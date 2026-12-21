@@ -187,11 +187,14 @@ pub enum LocalRpcCallError {
 
 #[cfg(unix)]
 async fn connect_client(path: &std::path::Path) -> std::io::Result<tokio::net::UnixStream> {
+    platform::require_addressable_path(path)?;
     tokio::net::UnixStream::connect(path).await
 }
 
+/// Open the client end of the named pipe at `path`, waiting out a server
+/// that is between instances. A pipe nobody serves fails with `NotFound`.
 #[cfg(windows)]
-async fn connect_client(
+pub async fn connect_client(
     path: &std::path::Path,
 ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     use tokio::net::windows::named_pipe::ClientOptions;
@@ -1164,6 +1167,14 @@ mod platform {
     /// neither the path nor the limit, and by then the sibling lock file
     /// would already have been created for an endpoint that can never exist.
     pub(super) fn require_bindable_path(path: &Path) -> Result<()> {
+        require_addressable_path(path)?;
+        Ok(())
+    }
+
+    /// Same check as [`require_bindable_path`] for the client side, so a
+    /// connect to an over-long path fails with the remedy instead of std's
+    /// bare `InvalidInput`.
+    pub(super) fn require_addressable_path(path: &Path) -> std::io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
 
         let len = path.as_os_str().as_bytes().len();
@@ -1176,8 +1187,7 @@ mod platform {
                      shorter --config-dir",
                     path.display()
                 ),
-            )
-            .into());
+            ));
         }
         Ok(())
     }
@@ -1623,6 +1633,35 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn call_local_explains_an_overlong_socket_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("d".repeat(platform::MAX_SOCKET_PATH_BYTES));
+        let config = Config {
+            data_dir,
+            ..Config::default()
+        };
+
+        let error = call_local(&config, "agents/list", serde_json::json!({}))
+            .await
+            .expect_err("an over-long socket path cannot connect");
+        let LocalRpcCallError::Unavailable { source, .. } = &error else {
+            panic!("expected Unavailable, got {error:?}");
+        };
+        assert_eq!(source.kind(), ErrorKind::InvalidInput);
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!(
+                "this platform allows at most {}",
+                platform::MAX_SOCKET_PATH_BYTES
+            )),
+            "{message}"
+        );
+        assert!(message.contains("ZEROCLAW_SOCKET"), "{message}");
+        assert!(message.contains("--config-dir"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn socket_rejects_before_initialize() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = test_ctx(tmp.path());
@@ -1750,6 +1789,29 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn concurrent_stale_start_is_serialized_before_cleanup() {
+        // A concurrently spawned child can inherit the temporary listener
+        // before this test drops it, making the stale endpoint appear live.
+        // Run the real body in a dedicated child so no other test can retain
+        // that descriptor during the stale-cleanup assertion.
+        if std::env::var_os(CONCURRENT_STALE_START_TEST_CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("resolve current test binary");
+            let status = tokio::process::Command::new(exe)
+                .arg("rpc::local::tests::concurrent_stale_start_is_serialized_before_cleanup")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env(CONCURRENT_STALE_START_TEST_CHILD_ENV, "1")
+                .status()
+                .await
+                .expect(
+                    "relaunch concurrent_stale_start_is_serialized_before_cleanup in isolation",
+                );
+            assert!(
+                status.success(),
+                "isolated concurrent_stale_start_is_serialized_before_cleanup failed: {status}"
+            );
+            return;
+        }
+
         use std::os::unix::fs::MetadataExt;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1886,6 +1948,13 @@ mod tests {
     /// runs its real assertions instead of relaunching itself again.
     #[cfg(unix)]
     const ENDPOINT_LOCK_TEST_CHILD_ENV: &str = "ZEROCLAW_ENDPOINT_LOCK_TEST_CHILD";
+
+    /// Set on the re-executed child so
+    /// `concurrent_stale_start_is_serialized_before_cleanup` runs its real
+    /// assertions instead of relaunching itself again.
+    #[cfg(unix)]
+    const CONCURRENT_STALE_START_TEST_CHILD_ENV: &str =
+        "ZEROCLAW_CONCURRENT_STALE_START_TEST_CHILD";
 
     #[cfg(unix)]
     #[tokio::test]

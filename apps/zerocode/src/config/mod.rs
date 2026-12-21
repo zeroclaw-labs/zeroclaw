@@ -562,6 +562,10 @@ pub(crate) struct SidebarSection {
     /// visible. Clamped at the shell boundary.
     #[serde(default = "default_sidebar_queue_percent")]
     pub queue_percent: u16,
+    /// Reopen the sessions that were open when zerocode last quit. On by
+    /// default; `--fresh` skips it for one launch.
+    #[serde(default = "default_true")]
+    pub restore_sessions: bool,
 }
 
 impl Default for SidebarSection {
@@ -574,7 +578,90 @@ impl Default for SidebarSection {
             side: None,
             sessions_percent: default_sidebar_sessions_percent(),
             queue_percent: default_sidebar_queue_percent(),
+            restore_sessions: true,
         }
+    }
+}
+
+// ── Tracked sessions ────────────────────────────────────────────────────────
+
+pub(crate) const DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE: usize = 8;
+pub(crate) const MAX_CONFIGURED_TRACKED_SESSIONS_PER_PANE: usize = 32;
+
+/// The `[sessions]` section: client-side tracked-session capacity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SessionsSection {
+    /// Maximum focused, background, and retained resume sessions tracked by
+    /// each chat-like pane.
+    #[serde(default = "default_max_tracked_sessions_per_pane")]
+    pub max_tracked_per_pane: usize,
+}
+
+impl Default for SessionsSection {
+    fn default() -> Self {
+        Self {
+            max_tracked_per_pane: default_max_tracked_sessions_per_pane(),
+        }
+    }
+}
+
+impl SessionsSection {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !(1..=MAX_CONFIGURED_TRACKED_SESSIONS_PER_PANE).contains(&self.max_tracked_per_pane) {
+            return Err(SessionsLimitOutOfRange {
+                min: 1,
+                max: MAX_CONFIGURED_TRACKED_SESSIONS_PER_PANE,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// `[sessions] max_tracked_per_pane` outside its allowed range. Formatted
+/// through the catalogue when displayed, so startup prints it in the
+/// selected language.
+#[derive(Debug)]
+struct SessionsLimitOutOfRange {
+    min: usize,
+    max: usize,
+}
+
+impl std::fmt::Display for SessionsLimitOutOfRange {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (min, max) = (self.min.to_string(), self.max.to_string());
+        formatter.write_str(&crate::i18n::t_args(
+            "zc-config-sessions-limit-range",
+            &[("min", min.as_str()), ("max", max.as_str())],
+        ))
+    }
+}
+
+impl std::error::Error for SessionsLimitOutOfRange {}
+
+/// Context for a `[sessions]` section in the config file that does not parse.
+#[derive(Debug)]
+struct SessionsSectionMalformed {
+    path: String,
+}
+
+impl std::fmt::Display for SessionsSectionMalformed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&crate::i18n::t_args(
+            "zc-config-sessions-malformed",
+            &[("path", self.path.as_str())],
+        ))
+    }
+}
+
+/// Context for a `[sessions]` value, from the file or the environment, that
+/// fails validation.
+#[derive(Debug)]
+struct SessionsSectionInvalid;
+
+impl std::fmt::Display for SessionsSectionInvalid {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&crate::i18n::t("zc-config-sessions-invalid"))
     }
 }
 
@@ -631,6 +718,10 @@ fn default_sidebar_sessions_percent() -> u16 {
 
 fn default_sidebar_queue_percent() -> u16 {
     50
+}
+
+const fn default_max_tracked_sessions_per_pane() -> usize {
+    DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE
 }
 
 impl TodoTrackerSection {
@@ -711,6 +802,8 @@ pub(crate) struct ZerocodeConfig {
     pub connection: ConnectionSection,
     #[serde(default)]
     pub sidebar: SidebarSection,
+    #[serde(default)]
+    pub sessions: SessionsSection,
     /// Sparse keybinding overrides keyed `"<tag>.<variant>"`. Absent
     /// entries fall back to compile-time defaults.
     #[serde(default)]
@@ -726,6 +819,7 @@ impl Default for ZerocodeConfig {
             theme: ThemeSection::default(),
             connection: ConnectionSection::default(),
             sidebar: SidebarSection::default(),
+            sessions: SessionsSection::default(),
             keybindings: HashMap::new(),
             todotracker: TodoTrackerSection::default(),
         }
@@ -831,6 +925,11 @@ impl ZerocodeConfig {
             .clamp(SIDEBAR_QUEUE_PERCENT_MIN, SIDEBAR_QUEUE_PERCENT_MAX)
     }
 
+    pub(crate) fn resolve_max_tracked_sessions_per_pane(&self) -> Result<usize> {
+        self.sessions.validate()?;
+        Ok(self.sessions.max_tracked_per_pane)
+    }
+
     /// Convert the `[todotracker]` section into the runtime settings type
     /// used by [`TodoTracker`](crate::todo_tracker::TodoTracker).
     pub fn resolve_todo_tracker(&self) -> TodoTrackerSettings {
@@ -853,6 +952,28 @@ pub(crate) fn ensure_and_load(config_dir: &Path) -> Result<ZerocodeConfig> {
     let mut config = load_persisted(config_dir)?;
     apply_env_overrides(&mut config)?;
     Ok(config)
+}
+
+/// Resolve the effective client-side tracked-session limit, rejecting a
+/// malformed section or an out-of-range file/environment value rather than
+/// silently falling back to the default.
+pub(crate) fn resolve_max_tracked_sessions_per_pane_checked(config_dir: &Path) -> Result<usize> {
+    let path = config_path(config_dir);
+    if path.exists() {
+        let doc = load_document(&path)?;
+        if let Some(value) = doc.get("sessions") {
+            value
+                .clone()
+                .try_into::<SessionsSection>()
+                .with_context(|| SessionsSectionMalformed {
+                    path: path.display().to_string(),
+                })?;
+        }
+    }
+    let config = ensure_and_load(config_dir)?;
+    config
+        .resolve_max_tracked_sessions_per_pane()
+        .map_err(|error| error.context(SessionsSectionInvalid))
 }
 
 /// Resolve the effective `[todotracker]` settings for a session boundary,
@@ -974,6 +1095,15 @@ pub(crate) fn load_persisted(config_dir: &Path) -> Result<ZerocodeConfig> {
                 Ok(section) => config.sidebar = section,
                 Err(e) => eprintln!(
                     "zerocode: ignoring [sidebar] in {} ({e}); using default",
+                    path.display()
+                ),
+            }
+        }
+        if let Some(v) = doc.get("sessions") {
+            match v.clone().try_into::<SessionsSection>() {
+                Ok(section) => config.sessions = section,
+                Err(e) => eprintln!(
+                    "zerocode: ignoring [sessions] in {} ({e}); using default",
                     path.display()
                 ),
             }
@@ -2689,6 +2819,138 @@ mod tests {
     }
 
     #[test]
+    fn restore_sessions_defaults_on_and_is_env_overridable() {
+        let _guard = env_test_lock();
+        let body = toml::to_string_pretty(&ZerocodeConfig::default()).unwrap();
+        assert!(
+            body.contains("restore_sessions = true"),
+            "the default document must carry restore_sessions so the env override resolves; got:\n{body}"
+        );
+        let legacy: SidebarSection = toml::from_str("visible = true").unwrap();
+        assert!(
+            legacy.restore_sessions,
+            "a file written before the setting existed restores"
+        );
+
+        let mut config = ZerocodeConfig::default();
+        set_prop(&mut config, "sidebar.restore_sessions", "false").unwrap();
+        assert!(!config.sidebar.restore_sessions);
+    }
+
+    #[test]
+    fn tracked_session_limit_defaults_and_round_trips() {
+        let default = ZerocodeConfig::default();
+        assert_eq!(default.resolve_max_tracked_sessions_per_pane().unwrap(), 8);
+        let default_body = toml::to_string_pretty(&default).unwrap();
+        assert!(
+            default_body.contains("[sessions]")
+                && default_body.contains("max_tracked_per_pane = 8"),
+            "default config must materialize [sessions] for schema-mirror overrides; got:\n{default_body}"
+        );
+
+        let config: ZerocodeConfig =
+            toml::from_str("[sessions]\nmax_tracked_per_pane = 12\n").unwrap();
+        assert_eq!(config.resolve_max_tracked_sessions_per_pane().unwrap(), 12);
+    }
+
+    #[test]
+    fn checked_tracked_session_limit_rejects_invalid_values() {
+        let _guard = env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+
+        for value in [0, MAX_CONFIGURED_TRACKED_SESSIONS_PER_PANE + 1] {
+            seed(
+                dir.path(),
+                &format!("[sessions]\nmax_tracked_per_pane = {value}\n"),
+            );
+            let error = resolve_max_tracked_sessions_per_pane_checked(dir.path()).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("max_tracked_per_pane must be between 1 and 32"),
+                "unexpected error for {value}: {error:#}"
+            );
+        }
+
+        seed(dir.path(), "[sessions]\nmax_tracked_per_pane = \"many\"\n");
+        let error = resolve_max_tracked_sessions_per_pane_checked(dir.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("[sessions]"));
+    }
+
+    /// The tracked-session startup errors go through the catalogue, so a
+    /// French operator sees them in French. Runs in a child process because
+    /// the selected locale is process-global.
+    #[test]
+    fn tracked_session_limit_errors_print_in_the_selected_language() {
+        if let Some(dir) = std::env::var_os("ZEROCODE_SESSIONS_LOCALE_CHILD") {
+            let dir = std::path::PathBuf::from(dir);
+            crate::i18n::init("fr", &dir);
+            seed(&dir, "[sessions]\nmax_tracked_per_pane = 0\n");
+            let range = resolve_max_tracked_sessions_per_pane_checked(&dir).unwrap_err();
+            eprintln!("RANGE<{range:#}>");
+            seed(&dir, "[sessions]\nmax_tracked_per_pane = \"many\"\n");
+            let malformed = resolve_max_tracked_sessions_per_pane_checked(&dir).unwrap_err();
+            eprintln!("MALFORMED<{malformed:#}>");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalogue = dir.path().join("data/ftl/fr");
+        std::fs::create_dir_all(&catalogue).unwrap();
+        std::fs::write(
+            catalogue.join("zerocode.ftl"),
+            include_str!("../../locales/fr/zerocode.ftl"),
+        )
+        .unwrap();
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("current zerocode test binary path"),
+        )
+        .args([
+            "config::tests::tracked_session_limit_errors_print_in_the_selected_language",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("ZEROCODE_SESSIONS_LOCALE_CHILD", dir.path())
+        .env_remove("ZEROCLAW_CONFIG_DIR")
+        .env_remove("ZEROCODE_LOCALE_DIR")
+        .env_remove("ZEROCODE_locale")
+        .env_remove("ZEROCODE_sessions__max_tracked_per_pane")
+        .output()
+        .expect("spawn tracked-session locale child");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {stderr}");
+        let between = |start: &str| {
+            let rest = stderr
+                .split_once(start)
+                .unwrap_or_else(|| panic!("child must print {start}: {stderr}"))
+                .1;
+            rest.split_once('>').expect("closed marker").0.to_string()
+        };
+        let range = between("RANGE<");
+        assert!(
+            range.starts_with("[sessions] n'est pas valide: ")
+                && range.contains("max_tracked_per_pane doit être compris entre 1 et 32"),
+            "out-of-range error must be French: {range}"
+        );
+        let malformed = between("MALFORMED<");
+        assert!(
+            malformed.contains("est mal formé") && !malformed.contains("is malformed"),
+            "malformed-section error must be French: {malformed}"
+        );
+    }
+
+    #[test]
+    fn canonical_env_spelling_overrides_tracked_session_limit() {
+        let _guard = env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        seed(dir.path(), "[sessions]\nmax_tracked_per_pane = 10\n");
+        let _value = EnvVarGuard::set("ZEROCODE_sessions__max_tracked_per_pane", "14");
+
+        assert_eq!(
+            resolve_max_tracked_sessions_per_pane_checked(dir.path()).unwrap(),
+            14
+        );
+    }
+
+    #[test]
     fn persist_sidebar_visible_preserves_other_sections() {
         let _guard = env_test_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -3796,6 +4058,84 @@ enroll_url = \"https://gateway.example/zeroclaw\"
                 .map(|saved| saved.auth_token.as_str()),
             Some("beta-final")
         );
+    }
+
+    #[test]
+    fn concurrent_theme_and_locale_persists_keep_both_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(dir.path()),
+            "[theme]\nname = \"default\"\n\n[future]\nkeep = true\n",
+        )
+        .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let theme_dir = dir.path().to_path_buf();
+        let locale_dir = dir.path().to_path_buf();
+        let theme_barrier = barrier.clone();
+        let locale_barrier = barrier;
+        let theme = std::thread::spawn(move || {
+            theme_barrier.wait();
+            for i in 0..20 {
+                let name = if i == 19 {
+                    "nord".to_string()
+                } else {
+                    format!("nord-{i}")
+                };
+                persist_theme(&theme_dir, &name).expect("concurrent theme save");
+            }
+        });
+        let locale = std::thread::spawn(move || {
+            locale_barrier.wait();
+            for i in 0..20 {
+                let value = if i == 19 { "fr" } else { "en" };
+                persist_locale(&locale_dir, value).expect("concurrent locale save");
+            }
+        });
+        theme.join().expect("theme persist thread");
+        locale.join().expect("locale persist thread");
+        let doc: toml::Table =
+            toml::from_str(&std::fs::read_to_string(config_path(dir.path())).unwrap()).unwrap();
+        assert_eq!(doc["theme"]["name"].as_str(), Some("nord"));
+        assert_eq!(doc["locale"].as_str(), Some("fr"));
+        assert_eq!(doc["future"]["keep"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn concurrent_theme_and_sidebar_persists_keep_both_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(dir.path()),
+            "[theme]\nname = \"default\"\n\n[sidebar]\nvisible = true\n",
+        )
+        .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let theme_dir = dir.path().to_path_buf();
+        let sidebar_dir = dir.path().to_path_buf();
+        let theme_barrier = barrier.clone();
+        let sidebar_barrier = barrier;
+        let theme = std::thread::spawn(move || {
+            theme_barrier.wait();
+            for i in 0..20 {
+                let name = if i == 19 {
+                    "nord".to_string()
+                } else {
+                    format!("nord-{i}")
+                };
+                persist_theme(&theme_dir, &name).expect("concurrent theme save");
+            }
+        });
+        let sidebar = std::thread::spawn(move || {
+            sidebar_barrier.wait();
+            for i in 0..20 {
+                persist_sidebar_visible(&sidebar_dir, i != 19).expect("concurrent sidebar save");
+            }
+        });
+        theme.join().expect("theme persist thread");
+        sidebar.join().expect("sidebar persist thread");
+        let doc: toml::Table =
+            toml::from_str(&std::fs::read_to_string(config_path(dir.path())).unwrap()).unwrap();
+        assert_eq!(doc["theme"]["name"].as_str(), Some("nord"));
+        assert_eq!(doc["sidebar"]["visible"].as_bool(), Some(false));
     }
 
     #[test]

@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -62,11 +62,21 @@ impl LogsCopyMenu {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LogsCopyFeedback {
     rect: Rect,
     surface: LogsTextSurface,
+    outcome: Result<crate::clipboard::CopyOutcome, String>,
     shown_at: Instant,
+}
+
+impl LogsCopyFeedback {
+    fn label(&self) -> String {
+        match &self.outcome {
+            Ok(outcome) => outcome.label(),
+            Err(notice) => notice.clone(),
+        }
+    }
 }
 
 fn copy_menu_rect(column: u16, row: u16, bounds: Rect) -> Option<Rect> {
@@ -103,11 +113,11 @@ const SEV_LEVELS: [u8; 5] = [SEV_TRACE, SEV_DEBUG, SEV_INFO, SEV_WARN, SEV_ERROR
 
 fn severity_style(num: u8) -> Style {
     match num {
-        SEV_TRACE..SEV_DEBUG => Style::default().fg(Color::DarkGray),
-        SEV_DEBUG..SEV_INFO => Style::default().fg(Color::Rgb(100, 200, 255)),
-        SEV_INFO..SEV_WARN => Style::default().fg(Color::Rgb(220, 240, 255)),
-        SEV_WARN..SEV_ERROR => Style::default().fg(Color::Rgb(255, 220, 80)),
-        _ => Style::default().fg(Color::Rgb(255, 100, 80)),
+        SEV_TRACE..SEV_DEBUG => theme::dim_style(),
+        SEV_DEBUG..SEV_INFO => Style::default().fg(theme::active().title),
+        SEV_INFO..SEV_WARN => theme::body_style(),
+        SEV_WARN..SEV_ERROR => theme::warn_style(),
+        _ => theme::status_error_style(),
     }
 }
 
@@ -200,13 +210,15 @@ impl LogEntry {
     }
 
     fn short_time(&self) -> &str {
-        if let Some(t_pos) = self.timestamp.find('T') {
-            let after_t = &self.timestamp[t_pos + 1..];
+        if let Some((_, after_t)) = self.timestamp.split_once('T') {
             let end = after_t
                 .find('Z')
                 .or_else(|| after_t.find('+'))
                 .unwrap_or(after_t.len());
-            &after_t[..end.min(12)]
+            // `@timestamp` is daemon data, so the 12-byte cut can land inside
+            // a character; keep the whole characters before it.
+            let end = after_t.floor_char_boundary(end.min(12));
+            after_t.get(..end).unwrap_or_default()
         } else {
             &self.timestamp
         }
@@ -1040,19 +1052,20 @@ impl Logs {
 
     fn draw_list(&mut self, frame: &mut ratatui::Frame, area: Rect, filtered: &[usize]) {
         self.last_list_area = area;
-        // Track inner height (minus borders) for scroll centering.
-        self.list_height = area.height.saturating_sub(2);
+        let block = if self.detail_open {
+            theme::drawer_block("")
+        } else {
+            theme::panel_block("")
+        };
+        let inner = block.inner(area);
+        self.list_height = inner.height;
 
         if let Some(reason) = &self.refused {
             let notice = crate::i18n::t_args("zc-logs-refused", &[("reason", reason)]);
             frame.render_widget(
                 Paragraph::new(Span::styled(notice, theme::warn_style()))
                     .wrap(Wrap { trim: true })
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(theme::dim_style()),
-                    ),
+                    .block(block),
                 area,
             );
             return;
@@ -1062,28 +1075,28 @@ impl Logs {
             .iter()
             .map(|&idx| {
                 let e = &self.events[idx];
-                let line = Line::from(vec![
+                let mut line = Line::from(vec![
                     Span::styled(format!("{} ", e.short_time()), theme::dim_style()),
                     Span::styled(
                         format!("{} ", severity_label(e.severity_number)),
                         severity_style(e.severity_number).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(format!("{}/{} ", e.category, e.action), theme::dim_style()),
-                    Span::styled(e.message.clone(), severity_style(e.severity_number)),
                 ]);
+                let remaining = usize::from(inner.width).saturating_sub(line.width());
+                line.push_span(Span::styled(
+                    crate::widgets::truncate_to_width(&e.message, remaining),
+                    severity_style(e.severity_number),
+                ));
                 ListItem::new(line)
             })
             .collect();
 
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
-        let inner = block.inner(area);
         let list = List::new(items)
             .block(block)
-            .highlight_style(theme::selected_style());
+            .highlight_style(theme::selected_bg_style());
 
-        frame.render_stateful_widget(list, area, &mut self.list_state);
+        crate::widgets::render_panel_list(frame, list, area, &mut self.list_state);
         let row_breaks = vec![TextRowBreak::Hard; usize::from(inner.height)];
         let visible_event_ids = filtered
             .iter()
@@ -1099,11 +1112,7 @@ impl Logs {
     }
 
     fn draw_detail(&mut self, frame: &mut ratatui::Frame, area: Rect) {
-        let block = Block::default()
-            .title(Span::styled(" Detail ", theme::title_style()))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
-
+        let block = theme::panel_block("Detail");
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -1120,7 +1129,11 @@ impl Logs {
                 theme::dim_style(),
             ))]
         };
-        let row_breaks = row_breaks_for_lines(&lines, inner.width)
+        let row_breaks = row_breaks_for_lines(&lines, inner.width);
+        let count = row_breaks.len();
+        self.detail_scroll =
+            usize::from(self.detail_scroll).min(count.saturating_sub(inner.height.into())) as u16;
+        let row_breaks = row_breaks
             .into_iter()
             .skip(usize::from(self.detail_scroll))
             .take(usize::from(inner.height))
@@ -1131,6 +1144,7 @@ impl Logs {
             .wrap(Wrap { trim: false })
             .scroll((self.detail_scroll, 0));
         frame.render_widget(para, inner);
+        crate::widgets::render_scroll_track(frame, inner, count, self.detail_scroll.into());
         let selected_event_id = self
             .selected_event_idx()
             .map(|idx| self.events[idx].id.clone());
@@ -1200,6 +1214,7 @@ impl Logs {
         }
         if self
             .copy_feedback
+            .as_ref()
             .is_some_and(|feedback| feedback.surface == surface)
         {
             self.copy_feedback = None;
@@ -1319,14 +1334,22 @@ impl Logs {
         if target.text.is_empty() {
             return false;
         }
-        crate::mouse::copy_osc52(&target.text);
-        self.text_selection = None;
+        let outcome = crate::clipboard::copy_text(&target.text)
+            .map_err(|error| crate::clipboard::copy_failure_notice(&error));
+        if outcome.is_ok() {
+            self.text_selection = None;
+        }
         self.copy_menu = None;
+        let label = match &outcome {
+            Ok(outcome) => outcome.label(),
+            Err(notice) => notice.clone(),
+        };
         self.copy_feedback = self
-            .feedback_rect(target.anchor, target.surface)
+            .feedback_rect(target.anchor, target.surface, &label)
             .map(|rect| LogsCopyFeedback {
                 rect,
                 surface: target.surface,
+                outcome,
                 shown_at: Instant::now(),
             });
         true
@@ -1453,12 +1476,11 @@ impl Logs {
         false
     }
 
-    fn feedback_rect(&self, anchor: Rect, surface: LogsTextSurface) -> Option<Rect> {
+    fn feedback_rect(&self, anchor: Rect, surface: LogsTextSurface, label: &str) -> Option<Rect> {
         use unicode_width::UnicodeWidthStr;
 
         let bounds = self.snapshot(surface)?.area;
-        let label = crate::i18n::t("zc-logs-copied");
-        let width = (UnicodeWidthStr::width(label.as_str()) as u16).min(bounds.width);
+        let width = (UnicodeWidthStr::width(label) as u16).min(bounds.width);
         if width == 0 || bounds.height == 0 {
             return None;
         }
@@ -1472,6 +1494,7 @@ impl Logs {
     fn expire_copy_feedback(&mut self) {
         if self
             .copy_feedback
+            .as_ref()
             .is_some_and(|feedback| feedback.shown_at.elapsed() >= COPY_FEEDBACK_TTL)
         {
             self.copy_feedback = None;
@@ -1491,16 +1514,22 @@ impl Logs {
     }
 
     fn render_copy_feedback(&self, frame: &mut ratatui::Frame) {
-        let Some(feedback) = self.copy_feedback else {
+        let Some(feedback) = &self.copy_feedback else {
             return;
         };
         frame.render_widget(Clear, feedback.rect);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                crate::i18n::t("zc-logs-copied"),
-                theme::success_style().add_modifier(Modifier::BOLD),
+                feedback.label(),
+                if feedback.outcome.is_ok() {
+                    theme::success_style()
+                } else {
+                    theme::error_style()
+                }
+                .add_modifier(Modifier::BOLD),
             )))
-            .alignment(Alignment::Center),
+            .alignment(Alignment::Center)
+            .style(theme::surface_style()),
             feedback.rect,
         );
     }
@@ -1516,11 +1545,7 @@ impl Logs {
                 theme::accent_style().add_modifier(Modifier::BOLD),
             )))
             .alignment(Alignment::Center)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(theme::accent_style()),
-            ),
+            .block(theme::drawer_block("")),
             menu.rect,
         );
     }
@@ -1861,7 +1886,8 @@ impl Logs {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if in_list
-                    && let Some(idx) = mouse::list_click_index(
+                    && let Some(idx) = mouse::panel_list_click_index(
+                        col,
                         row,
                         self.last_list_area,
                         self.list_state.offset(),
@@ -2095,6 +2121,51 @@ mod tests {
         }
     }
 
+    fn entry_at(timestamp: &str) -> LogEntry {
+        LogEntry {
+            timestamp: timestamp.into(),
+            ..sample_entry()
+        }
+    }
+
+    #[test]
+    fn short_time_keeps_the_clock_part_of_the_timestamp() {
+        assert_eq!(
+            entry_at("2026-05-29T11:31:43.543Z").short_time(),
+            "11:31:43.543"
+        );
+        assert_eq!(
+            entry_at("2026-05-29T11:31:43+02:00").short_time(),
+            "11:31:43"
+        );
+        assert_eq!(
+            entry_at("2026-05-29T11:31:43.5432109").short_time(),
+            "11:31:43.543"
+        );
+        assert_eq!(entry_at("2026-05-29").short_time(), "2026-05-29");
+        assert_eq!(entry_at("T").short_time(), "");
+    }
+
+    #[test]
+    fn short_time_cuts_a_non_ascii_timestamp_on_a_char_boundary() {
+        // The daemon owns `@timestamp`; byte 12 after the `T` falls inside
+        // the three-byte `日`, so the cut moves back to the previous character.
+        assert_eq!(
+            entry_at("2026-05-29T11:31:43.5日本").short_time(),
+            "11:31:43.5"
+        );
+        assert_eq!(entry_at("xTaééééééé").short_time(), "aééééé");
+    }
+
+    #[tokio::test]
+    async fn log_list_draws_a_non_ascii_timestamp() {
+        let mut logs = test_logs();
+        logs.events.push(entry_at("2026-05-29T11:31:43.5日本"));
+        logs.list_state.select(Some(0));
+        let screen = rendered(&mut logs, 100, 12);
+        assert!(screen.contains("11:31:43.5 "), "{screen}");
+    }
+
     fn test_logs() -> Logs {
         let (tx, _rx) = mpsc::channel::<String>(16);
         Logs::new(Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(
@@ -2116,6 +2187,34 @@ mod tests {
             column,
             row,
             modifiers,
+        }
+    }
+
+    #[tokio::test]
+    async fn log_rows_use_the_live_palette_and_keep_full_copy_targets() {
+        let mut logs = test_logs();
+        let mut entry = sample_entry();
+        entry.message = "Visible message followed by a long payload".repeat(4);
+        logs.events.push(entry);
+        let _guard = theme::set_active_for_test(theme::default_theme());
+        let mut terminal = Terminal::new(TestBackend::new(55, 12)).unwrap();
+        for name in ["operator_light", "operator_dark"] {
+            theme::set_active(theme::theme_by_name(name).unwrap());
+            terminal
+                .draw(|frame| logs.draw(frame, frame.area()))
+                .unwrap();
+            let area = logs.list_snapshot.as_ref().unwrap().area;
+            let buf = terminal.backend().buffer();
+            let row: String = (area.x..area.right())
+                .map(|x| buf[(x, area.y)].symbol())
+                .collect();
+            let x = row.find("Visible").unwrap() as u16 + area.x;
+            assert_eq!(buf[(x, area.y)].fg, theme::active().body);
+            assert!(row.ends_with('…'));
+            assert_eq!(
+                logs.selected_list_row_target().unwrap().text,
+                logs.events[0].message
+            );
         }
     }
 
@@ -2532,6 +2631,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_requested_copy_renders_log_outcome_label() {
+        use unicode_width::UnicodeWidthStr;
+
+        let mut logs = test_logs();
+        logs.events.push(sample_entry());
+        logs.list_state.select(Some(0));
+        draw(&mut logs, 100, 12);
+        let outcome = crate::clipboard::CopyOutcome::TerminalRequested;
+        crate::clipboard::with_copy_result(Ok(outcome), || {
+            assert!(logs.copy_current_selection_or_row());
+        });
+        let feedback = logs.copy_feedback.as_ref().expect("requested feedback");
+        assert_eq!(feedback.outcome, Ok(outcome));
+        assert_eq!(
+            usize::from(feedback.rect.width),
+            UnicodeWidthStr::width(outcome.label().as_str())
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).expect("test terminal");
+        terminal
+            .draw(|frame| logs.draw(frame, frame.area()))
+            .expect("draw logs");
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            rendered.contains(&outcome.label()),
+            "rendered: {rendered:?}"
+        );
+        assert!(!rendered.contains(&crate::clipboard::CopyOutcome::Copied.label()));
+    }
+
+    #[tokio::test]
+    async fn failed_log_copy_keeps_selection_and_renders_error() {
+        let mut logs = test_logs();
+        logs.events.push(sample_entry());
+        draw(&mut logs, 120, 12);
+        let area = logs.list_snapshot.as_ref().expect("list snapshot").area;
+        assert!(logs.begin_text_drag(area.x, area.y));
+        assert!(logs.update_text_drag(area.x + 5, area.y));
+        logs.finish_text_drag();
+        let selection = logs.text_selection;
+        let error = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer rejected copy");
+        let expected = crate::clipboard::copy_failure_notice(&error);
+        crate::clipboard::with_copy_result(Err(error), || {
+            assert!(
+                logs.copy_current_selection_or_row(),
+                "an attempted copy owns its key"
+            );
+        });
+        assert_eq!(logs.text_selection, selection);
+        assert_eq!(
+            logs.copy_feedback.as_ref().unwrap().outcome,
+            Err(expected.clone())
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 12)).expect("test terminal");
+        terminal
+            .draw(|frame| logs.draw(frame, frame.area()))
+            .expect("draw logs");
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains(&expected), "rendered: {rendered:?}");
+        assert!(!rendered.contains(&crate::clipboard::CopyOutcome::Copied.label()));
+        assert_eq!(logs.text_selection, selection);
+    }
+
+    #[tokio::test]
     async fn copy_shortcut_prefers_selection_and_whole_detail_y_still_works() {
         let mut logs = test_logs();
         let entry = sample_entry();
@@ -2549,7 +2723,10 @@ mod tests {
             .await;
         assert!(logs.text_selection.is_none());
         assert_eq!(
-            logs.copy_feedback.expect("selection feedback").surface,
+            logs.copy_feedback
+                .as_ref()
+                .expect("selection feedback")
+                .surface,
             LogsTextSurface::Detail,
         );
 
@@ -2581,7 +2758,7 @@ mod tests {
         logs.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER))
             .await;
         assert_eq!(
-            logs.copy_feedback.expect("row feedback").surface,
+            logs.copy_feedback.as_ref().expect("row feedback").surface,
             LogsTextSurface::List,
         );
     }

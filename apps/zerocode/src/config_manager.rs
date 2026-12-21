@@ -40,6 +40,14 @@ pub(crate) fn mouse_shift_capture_sequence(capture: bool) -> &'static str {
     if capture { "\x1b[>1s" } else { "\x1b[>0s" }
 }
 
+// Config/list displays string arrays as TOML values. Accept JSON too for
+// older responders, without dropping unresolved strings containing escapes.
+fn string_array_entries(raw: &str) -> Option<Vec<String>> {
+    serde_json::from_str(raw)
+        .ok()
+        .or_else(|| raw.parse::<toml::Value>().ok()?.try_into().ok())
+}
+
 fn type_template_label(template: &ConfigTemplateEntry) -> String {
     template
         .path
@@ -182,6 +190,46 @@ struct DetailOrigin {
     field_cursor: usize,
 }
 
+enum ConfigMutation {
+    Delete {
+        path: String,
+        key: String,
+        costs: bool,
+    },
+    Reset {
+        prop: String,
+        prefix: String,
+        tab: Option<ConfigTab>,
+    },
+}
+
+impl ConfigMutation {
+    fn target(&self) -> String {
+        match self {
+            Self::Delete { path, key, .. } => format!("{path}.{key}"),
+            Self::Reset { prop, .. } => prop.clone(),
+        }
+    }
+}
+
+struct PendingConfigMutation {
+    action: ConfigMutation,
+    preview: Option<crate::client::ConfigDeletePlan>,
+    scroll: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MutationDialogInput {
+    AwaitingDraw,
+    AwaitingDrain,
+    Armed,
+}
+
+enum ConfigMutationDialog {
+    Confirm(PendingConfigMutation),
+    Outcome { message: String, scroll: u16 },
+}
+
 enum FilterEditAction {
     Cancel,
     Accept,
@@ -272,10 +320,10 @@ fn scalar_validation_status_key(kind: PropKind, value: &str) -> Option<&'static 
             .parse::<i64>()
             .err()
             .map(|_| "zc-config-status-invalid-integer"),
-        PropKind::Float => value
-            .parse::<f64>()
-            .err()
-            .map(|_| "zc-config-status-invalid-float"),
+        // The daemon refuses `inf`, `NaN` and out-of-range text such as
+        // `1e999`, which `str::parse` reads as non-finite floats.
+        PropKind::Float => (!value.parse::<f64>().is_ok_and(f64::is_finite))
+            .then_some("zc-config-status-invalid-float"),
         _ => None,
     }
 }
@@ -400,6 +448,68 @@ fn localize_section_metadata(section: &mut ConfigSectionEntry) {
     localize_section_metadata_with(section, &crate::i18n::try_t_locale);
 }
 
+fn readable_field_label(path: &str) -> String {
+    crate::i18n::try_t(&config_i18n_key("field", path, Some("label"))).unwrap_or_else(|| {
+        path.split('.')
+            .map(|segment| {
+                segment
+                    .split(['_', '-'])
+                    .filter(|word| !word.is_empty())
+                    .map(|word| match word {
+                        "api" | "url" | "uri" | "id" | "mcp" | "tts" | "http" | "tls" | "json"
+                        | "rpc" | "cpu" | "gpu" => word.to_uppercase(),
+                        _ => {
+                            let mut chars = word.chars();
+                            chars.next().map_or_else(String::new, |first| {
+                                first.to_uppercase().collect::<String>() + chars.as_str()
+                            })
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    })
+}
+
+fn field_value_display(field: &ConfigFieldEntry) -> String {
+    if !field.populated {
+        crate::i18n::t("zc-config-field-unset")
+    } else if field.is_secret {
+        crate::i18n::t("zc-config-field-secret-set")
+    } else {
+        field.value.as_ref().map_or_else(
+            || crate::i18n::t("zc-config-field-value-unavailable"),
+            |value| match value {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            },
+        )
+    }
+}
+
+fn field_summary(text: &str, width: usize) -> String {
+    let text = text.replace(['\n', '\r', '\t'], " ");
+    if crate::display_width::display_width(&text) <= width {
+        return text;
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut summary = String::new();
+    let mut used = 0;
+    for (_, grapheme, cells) in crate::display_width::grapheme_widths(&text) {
+        if used + cells > width - 1 {
+            break;
+        }
+        summary.push_str(grapheme);
+        used += cells;
+    }
+    summary.push('…');
+    summary
+}
+
 /// Joined up/down display chords for list navigation footers.
 fn nav_keys() -> String {
     use crate::keymap::ConfigTabAction as A;
@@ -453,6 +563,13 @@ fn shorten_home(path: &Path) -> String {
 
 // ── App state ────────────────────────────────────────────────────
 
+struct ArraySelection {
+    entries: Vec<String>,
+    // The resolver supplies the configured prefix of select_items. Saved-only
+    // rows follow it, so their origin survives toggling without a second list.
+    configured_len: usize,
+}
+
 pub(crate) struct App {
     rpc: Arc<RpcClient>,
     /// Cached display string for the active config directory, computed once at
@@ -501,7 +618,15 @@ pub(crate) struct App {
     // Enum/bool select state
     select_cursor: usize,
     select_items: Vec<String>,
+    // Attempt-local ordered selection; None retains the scalar/text editor.
+    array_selection: Option<ArraySelection>,
     status_msg: Option<String>,
+    mutation_dialog: Option<ConfigMutationDialog>,
+    /// Created by each new dialog; only the renderer and outer input drain
+    /// advance this readiness state. A key handler cannot arm its own dialog.
+    mutation_input: std::cell::Cell<MutationDialogInput>,
+    /// Furthest the dialog text can scroll, measured at the last draw.
+    mutation_scroll_max: std::cell::Cell<u16>,
     /// The daemon's reason for refusing this principal its config sections
     /// (it lacks `config:read`), shown in place of the section list.
     refused: Option<String>,
@@ -584,7 +709,11 @@ impl App {
             confirmation_buttons: None,
             select_cursor: 0,
             select_items: Vec::new(),
+            array_selection: None,
             status_msg: None,
+            mutation_dialog: None,
+            mutation_input: std::cell::Cell::new(MutationDialogInput::AwaitingDraw),
+            mutation_scroll_max: std::cell::Cell::new(0),
             refused: None,
             application_feedback: crate::config_application::ApplicationFeedback::new(),
             filter: None,
@@ -681,6 +810,13 @@ impl App {
 
         if self.section == ConfigSection::Zerocode {
             self.zerocode.draw(frame, body);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    self.zerocode.bottom_hint(),
+                    theme::dim_style(),
+                )),
+                chunks[3],
+            );
             return;
         }
 
@@ -724,6 +860,10 @@ impl App {
         self.draw_sections_pane(frame, left, on_sections);
         self.last_section_pane_area = left;
 
+        if self.has_mutation_dialog() {
+            self.draw_mutation_confirmation(frame, right);
+            return;
+        }
         if self.section_filter_has_no_matches() {
             self.last_main_area = Rect::default();
             self.last_tab_area = None;
@@ -795,8 +935,10 @@ impl App {
         self.draw_confirmation(frame, body);
     }
 
-    fn field_draft(&self) -> &str {
-        if self.is_select_edit() {
+    fn field_draft(&self) -> String {
+        if let Some(selected) = &self.array_selection {
+            serde_json::json!(selected.entries).to_string()
+        } else if self.is_select_edit() {
             let idx = if self.filter.is_some() {
                 self.filtered_indices(&self.select_items)
                     .get(self.filter_cursor)
@@ -805,10 +947,10 @@ impl App {
                 Some(self.select_cursor)
             };
             idx.and_then(|idx| self.select_items.get(idx))
-                .map(String::as_str)
+                .cloned()
                 .unwrap_or_default()
         } else {
-            &self.edit_buf
+            self.edit_buf.clone()
         }
     }
 
@@ -836,7 +978,11 @@ impl App {
 
     fn discard_drafts(&mut self) {
         if matches!(self.screen, Screen::FieldEdit { .. }) {
-            if self.is_select_edit() {
+            if let Some(selected) = &mut self.array_selection {
+                if let Ok(loaded) = serde_json::from_str(&self.field_draft_loaded) {
+                    selected.entries = loaded;
+                }
+            } else if self.is_select_edit() {
                 self.select_cursor = self
                     .select_items
                     .iter()
@@ -874,7 +1020,7 @@ impl App {
             height,
         );
         frame.render_widget(ratatui::widgets::Clear, dialog);
-        let block = theme::panel_block(&crate::i18n::t(if external {
+        let block = theme::drawer_block(&crate::i18n::t(if external {
             "zc-config-external-editor-title"
         } else {
             "zc-config-discard-title"
@@ -980,6 +1126,10 @@ impl App {
     fn bottom_hint(&self) -> String {
         use crate::keymap::{ConfigEditorAction as E, ConfigTabAction as T};
 
+        if self.has_mutation_dialog() {
+            return String::new();
+        }
+
         if self.application_feedback.details_open() {
             return format!(
                 "{}={}",
@@ -1001,16 +1151,41 @@ impl App {
                 )
             }
             Screen::AliasList { .. }
-                if self.zeroclaw_pane == ZeroclawPane::Detail
-                    && self.provider_alias_rename_available()
-                    && self.detail_filter().is_none() =>
+                if self.zeroclaw_pane == ZeroclawPane::Detail && self.detail_filter().is_none() =>
             {
-                format!(
-                    " {}={}  ?={}",
-                    tab_key(T::RenameAlias),
-                    crate::i18n::t("zc-config-footer-action-rename"),
-                    crate::i18n::t("zc-config-footer-action-help"),
-                )
+                let existing_row = if self.alias_list_has_tabs() && self.alias_tab == 1 {
+                    self.cost_cursor < self.cost_resources.len()
+                } else {
+                    self.alias_cursor < self.aliases.len()
+                };
+                let mut actions = Vec::new();
+                if self.provider_alias_rename_available() {
+                    let rename_key = tab_key(T::RenameAlias);
+                    if !rename_key.is_empty() {
+                        actions.push(format!(
+                            "{}={}",
+                            rename_key,
+                            crate::i18n::t("zc-config-footer-action-rename")
+                        ));
+                    }
+                }
+                let delete_key = tab_key(T::Delete);
+                if existing_row && !delete_key.is_empty() {
+                    actions.push(format!(
+                        "{}={}",
+                        delete_key,
+                        crate::i18n::t("zc-config-footer-action-delete")
+                    ));
+                }
+                if actions.is_empty() {
+                    default()
+                } else {
+                    format!(
+                        " {}  ?={}",
+                        actions.join("  "),
+                        crate::i18n::t("zc-config-footer-action-help"),
+                    )
+                }
             }
             Screen::FieldList { .. } if self.zeroclaw_pane == ZeroclawPane::Detail => {
                 if self.detail_filter().is_some() {
@@ -1047,7 +1222,7 @@ impl App {
                         _ => default(),
                     }
                 } else {
-                    let help = crate::i18n::t("zc-config-footer-action-help");
+                    let help = crate::i18n::t("zc-config-footer-action-field-details");
                     let rename = if self.provider_alias_rename_available() {
                         format!(
                             "  {}={}",
@@ -1057,12 +1232,26 @@ impl App {
                     } else {
                         String::new()
                     };
+                    let reset_key = tab_key(T::Reset);
+                    let reset = if !reset_key.is_empty()
+                        && self
+                            .fields
+                            .get(self.field_cursor)
+                            .is_some_and(|field| self.field_reset_available(field))
+                    {
+                        format!(
+                            "  {}={}",
+                            reset_key,
+                            crate::i18n::t("zc-config-footer-action-reset"),
+                        )
+                    } else {
+                        String::new()
+                    };
                     format!(
-                        " {}={}  {}={}{}  ?={}",
+                        " {}={}{}{}  ?={}",
                         tab_key(T::Enter),
                         crate::i18n::t("zc-config-footer-action-edit"),
-                        tab_key(T::DeleteRow),
-                        crate::i18n::t("zc-config-footer-action-reset"),
+                        reset,
                         rename,
                         help,
                     )
@@ -1091,7 +1280,21 @@ impl App {
                 )
             }
             Screen::FieldEdit { field_idx, .. } => {
-                if self.is_select_edit() {
+                if self.array_selection.is_some() {
+                    format!(
+                        " {}={}  {}={}  {}={}",
+                        editor_key(E::Confirm),
+                        crate::i18n::t("zc-config-action-toggle-selection"),
+                        editor_key(E::Save),
+                        crate::i18n::t("zc-config-footer-action-save"),
+                        editor_key(E::Cancel),
+                        crate::i18n::t(if self.detail_filter().is_some() {
+                            "zc-config-footer-action-clear-filter"
+                        } else {
+                            "zc-config-footer-action-cancel"
+                        }),
+                    )
+                } else if self.is_select_edit() {
                     if self.detail_filter().is_some() {
                         let help = crate::i18n::t("zc-config-footer-action-help");
                         format!(
@@ -1168,13 +1371,9 @@ impl App {
         let mut spans = Vec::new();
         for (i, sec) in CONFIG_SECTIONS.iter().enumerate() {
             if i > 0 {
-                spans.push(Span::styled(" │ ", theme::dim_style()));
+                spans.push(Span::raw(theme::TAB_GAP));
             }
-            let style = if *sec == self.section {
-                theme::accent_style().add_modifier(Modifier::BOLD)
-            } else {
-                theme::dim_style()
-            };
+            let style = theme::subtab_style(*sec == self.section);
             spans.push(Span::styled(sec.label(), style));
         }
         // Surface the zerocode pane's last status inline on the bar.
@@ -1231,6 +1430,10 @@ impl App {
     }
 
     async fn handle_key_inner(&mut self, key: KeyEvent, term: &mut Term) -> Result<bool> {
+        if self.has_mutation_dialog() {
+            self.handle_mutation_confirmation(key).await?;
+            return Ok(false);
+        }
         if self.pending_confirmation.is_some() {
             self.handle_confirmation(key, term).await?;
             return Ok(false);
@@ -1249,10 +1452,10 @@ impl App {
         }
         self.status_msg = None;
 
-        // Tab / Shift+Tab cycle the outer Config section (zeroclaw ↔
-        // zerocode) from anywhere — neither is bound inside the daemon
-        // editor or the zerocode pane, so there is no shadowing.
-        if !self.editor_owns_key(&key)
+        // Section bindings cycle zeroclaw ↔ zerocode unless the active
+        // editor or literal text input owns the key.
+        if !self.binding_query_claims_key(&key)
+            && !self.editor_owns_key(&key)
             && !(self.wants_text_input()
                 && matches!(key.code, KeyCode::Char(_)) // keyguard: literal text must not trigger a list navigation binding.
                 && !key
@@ -1363,6 +1566,7 @@ impl App {
     fn cycle_section(&mut self, delta: isize) {
         self.cancel_alias_rename();
         self.deactivate_filter();
+        self.zerocode.finish_binding_query_edit();
         let i = CONFIG_SECTIONS
             .iter()
             .position(|s| *s == self.section)
@@ -1393,6 +1597,15 @@ impl App {
             return Ok(());
         }
 
+        if self.has_mutation_dialog() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll_mutation_dialog(false),
+                MouseEventKind::ScrollDown => self.scroll_mutation_dialog(true),
+                MouseEventKind::Down(_) => self.cancel_mutation_dialog(),
+                _ => {}
+            }
+            return Ok(());
+        }
         if self.pending_confirmation.is_some() {
             if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left)
                 && let Some((stay, proceed)) = self.confirmation_buttons
@@ -1412,11 +1625,14 @@ impl App {
             && mouse::in_rect(mouse.column, mouse.row, bar)
         {
             let labels: Vec<&str> = CONFIG_SECTIONS.iter().map(|s| s.label()).collect();
-            if let Some(idx) = mouse::tab_click_index(mouse.column, mouse.row, bar, &labels, 3) {
+            if let Some(idx) =
+                mouse::tab_click_index(mouse.column, mouse.row, bar, &labels, theme::TAB_GAP.len())
+            {
                 if self.section != CONFIG_SECTIONS[idx] {
                     self.cancel_alias_rename();
                 }
                 self.deactivate_filter();
+                self.zerocode.finish_binding_query_edit();
                 self.section = CONFIG_SECTIONS[idx];
                 return Ok(());
             }
@@ -1468,9 +1684,13 @@ impl App {
                         })
                         .collect();
                     let display_refs: Vec<&str> = display.iter().map(|s| s.as_str()).collect();
-                    if let Some(idx) =
-                        mouse::tab_click_index(mouse.column, mouse.row, tab_rect, &display_refs, 3)
-                        && idx < labels.len()
+                    if let Some(idx) = mouse::tab_click_index(
+                        mouse.column,
+                        mouse.row,
+                        tab_rect,
+                        &display_refs,
+                        theme::TAB_GAP.len(),
+                    ) && idx < labels.len()
                     {
                         self.zeroclaw_pane = ZeroclawPane::Detail;
                         if idx != self.alias_tab {
@@ -1507,7 +1727,7 @@ impl App {
                         mouse.row,
                         tab_rect,
                         &display_refs,
-                        3, // " │ " separator
+                        theme::TAB_GAP.len(),
                     ) && idx < self.tab_names.len()
                     {
                         self.zeroclaw_pane = ZeroclawPane::Detail;
@@ -1527,7 +1747,8 @@ impl App {
                 // rows resolve through the draw-time `last_section_rows` map so
                 // group headers are dead zones rather than off-by-N selections.
                 if mouse::in_rect(mouse.column, mouse.row, self.last_section_pane_area) {
-                    if let Some(pos) = mouse::list_click_index(
+                    if let Some(pos) = mouse::panel_list_click_index(
+                        mouse.column,
                         mouse.row,
                         self.last_section_list_area,
                         self.last_section_list_offset,
@@ -1575,12 +1796,10 @@ impl App {
                 }
 
                 // List area click.
-                if mouse::in_rect(mouse.column, mouse.row, self.last_main_area)
-                    && mouse.column > self.last_main_area.x
-                    && mouse.column < self.last_main_area.right().saturating_sub(1)
-                {
+                if mouse::in_rect(mouse.column, mouse.row, self.last_main_area) {
                     let count = self.visible_count();
-                    if let Some(pos) = mouse::list_click_index(
+                    if let Some(pos) = mouse::panel_list_click_index(
+                        mouse.column,
                         mouse.row,
                         self.last_main_area,
                         self.last_list_offset,
@@ -1681,7 +1900,8 @@ impl App {
                     return idx < current;
                 }
                 if in_rect(mouse.column, mouse.row, self.last_section_pane_area) {
-                    return crate::mouse::list_click_index(
+                    return crate::mouse::panel_list_click_index(
+                        mouse.column,
                         mouse.row,
                         self.last_section_list_area,
                         self.last_section_list_offset,
@@ -1712,7 +1932,7 @@ impl App {
                         mouse.row,
                         area,
                         &labels,
-                        3,
+                        theme::TAB_GAP.len(),
                     )
                     .is_some_and(|idx| idx != self.active_tab);
                 }
@@ -1788,39 +2008,86 @@ impl App {
         }
     }
 
-    /// Compute the display label for each tab-visible field. Labels are paths
-    /// relative to the current screen prefix so nested fields stay distinct
-    /// (e.g. `tool_receipts.enabled` instead of just `enabled`).
-    fn field_labels_for_tab(&self, tab_indices: &[usize]) -> Vec<String> {
-        let screen_prefix: &str = match &self.screen {
-            Screen::FieldList { prefix, .. } => prefix.as_str(),
-            _ => "",
-        };
+    /// Match tab-visible fields by relative path or the full readable row label.
+    /// Return positions within `tab_indices` so every selection path uses the same order.
+    fn filtered_field_indices(&self, tab_indices: &[usize]) -> Vec<usize> {
+        let needle = self.detail_filter().map(|query| query.to_lowercase());
         tab_indices
             .iter()
-            .map(|&i| {
-                let path = self.fields[i].path.as_str();
-                let rel = if !screen_prefix.is_empty() {
-                    path.strip_prefix(screen_prefix)
-                        .and_then(|s| s.strip_prefix('.'))
-                        .unwrap_or(path)
-                } else {
-                    path
-                };
-                if rel.is_empty() {
-                    path.rsplit('.').next().unwrap_or(path).to_string()
-                } else {
-                    rel.to_string()
-                }
+            .enumerate()
+            .filter_map(|(position, &index)| {
+                let path = self.relative_field_path(&self.fields[index]);
+                let matches = needle.as_ref().is_none_or(|needle| {
+                    path.to_lowercase().contains(needle)
+                        || readable_field_label(path).to_lowercase().contains(needle)
+                });
+                matches.then_some(position)
             })
             .collect()
+    }
+
+    /// Label/help override keys are screen-relative and shared by sections
+    /// exposing the same relative path.
+    fn relative_field_path<'a>(&self, field: &'a ConfigFieldEntry) -> &'a str {
+        let prefix = match &self.screen {
+            Screen::FieldList { prefix, .. } | Screen::FieldEdit { prefix, .. } => prefix,
+            _ => return &field.path,
+        };
+        field
+            .path
+            .strip_prefix(prefix)
+            .and_then(|path| path.strip_prefix('.'))
+            .filter(|path| !path.is_empty())
+            .unwrap_or(&field.path)
+    }
+
+    fn selected_field_index(&self) -> Option<usize> {
+        match &self.screen {
+            Screen::FieldEdit { field_idx, .. } => Some(*field_idx),
+            Screen::FieldList { .. } if !self.is_composite_tab() => {
+                let tab_indices = self.tab_field_indices();
+                let visible = self.filtered_field_indices(&tab_indices);
+                visible
+                    .get(self.visible_field_cursor())
+                    .and_then(|&index| tab_indices.get(index))
+                    .copied()
+            }
+            _ => None,
+        }
+    }
+
+    fn field_description(&self, field: &ConfigFieldEntry) -> String {
+        translated_config_value(
+            config_i18n_key("field", self.relative_field_path(field), Some("help")),
+            &field.description,
+            &crate::i18n::try_t_locale,
+        )
+    }
+
+    fn field_details(&self) -> Option<String> {
+        let field = self.fields.get(self.selected_field_index()?)?;
+        let mut details = vec![
+            readable_field_label(self.relative_field_path(field)),
+            crate::i18n::t_args("zc-config-field-path", &[("path", &field.path)]),
+        ];
+        if field.is_env_overridden {
+            details.push(crate::i18n::t("zc-config-field-environment-override"));
+        }
+        let description = self.field_description(field);
+        if !description.is_empty() {
+            details.push(String::new());
+            details.push(description);
+        }
+        details.push(String::new());
+        details.push(crate::i18n::t("zc-config-field-current-value"));
+        details.push(field_value_display(field));
+        Some(details.join("\n"))
     }
 
     /// Helper: visible field count for the regular (non-composite) field list.
     fn visible_field_count(&self) -> usize {
         let tab_indices = self.tab_field_indices();
-        let tab_names = self.field_labels_for_tab(&tab_indices);
-        let filter_vis = self.filtered_indices(&tab_names);
+        let filter_vis = self.filtered_field_indices(&tab_indices);
         filter_vis.len()
     }
 
@@ -1887,8 +2154,7 @@ impl App {
             return self.filter_cursor;
         }
         let tab_indices = self.tab_field_indices();
-        let tab_names = self.field_labels_for_tab(&tab_indices);
-        let filter_vis = self.filtered_indices(&tab_names);
+        let filter_vis = self.filtered_field_indices(&tab_indices);
         let visible: Vec<usize> = filter_vis.iter().map(|&fi| tab_indices[fi]).collect();
         visible
             .iter()
@@ -1966,8 +2232,7 @@ impl App {
     /// Helper: set field cursor from visible position.
     fn set_visible_field_cursor(&mut self, pos: usize) {
         let tab_indices = self.tab_field_indices();
-        let tab_names = self.field_labels_for_tab(&tab_indices);
-        let filter_vis = self.filtered_indices(&tab_names);
+        let filter_vis = self.filtered_field_indices(&tab_indices);
         let visible: Vec<usize> = filter_vis.iter().map(|&fi| tab_indices[fi]).collect();
         if self.detail_filter().is_some() {
             self.filter_cursor = pos.min(filter_vis.len().saturating_sub(1));
@@ -2014,8 +2279,7 @@ impl App {
                     // handler. For now, no-op on composite tabs.
                 } else {
                     let tab_indices = self.tab_field_indices();
-                    let labels = self.field_labels_for_tab(&tab_indices);
-                    let visible = self.filtered_indices(&labels);
+                    let visible = self.filtered_field_indices(&tab_indices);
                     if let Some(&pos) = visible.get(self.visible_field_cursor()) {
                         let idx = tab_indices[pos];
                         self.deactivate_filter();
@@ -2024,20 +2288,28 @@ impl App {
                     }
                 }
             }
-            Screen::FieldEdit { .. } => {
-                if self.is_select_edit() {
-                    let visible = self.filtered_indices(&self.select_items);
-                    let cursor = if self.detail_filter().is_some() {
-                        self.filter_cursor
-                    } else {
-                        self.select_cursor
-                    };
-                    if let Some(&orig) = visible.get(cursor) {
-                        self.deactivate_filter();
-                        self.commit_select(orig).await?;
-                    }
-                }
+            Screen::FieldEdit { .. } => self.activate_select_row().await?,
+        }
+        Ok(())
+    }
+
+    /// Mouse activation of the highlighted choice. An array picker stays open
+    /// after a toggle, so it keeps the search, as Enter does.
+    async fn activate_select_row(&mut self) -> Result<()> {
+        if !self.is_select_edit() {
+            return Ok(());
+        }
+        let visible = self.filtered_indices(&self.select_items);
+        let cursor = if self.detail_filter().is_some() {
+            self.filter_cursor
+        } else {
+            self.select_cursor
+        };
+        if let Some(&orig) = visible.get(cursor) {
+            if self.array_selection.is_none() {
+                self.deactivate_filter();
             }
+            self.commit_select(orig).await?;
         }
         Ok(())
     }
@@ -2233,6 +2505,28 @@ impl App {
 
     fn provider_alias_rename_available(&self) -> bool {
         self.provider_alias_rename_target().is_some()
+    }
+
+    fn field_reset_available(&self, field: &ConfigFieldEntry) -> bool {
+        if field.kind == PropKind::SecretMap {
+            return false;
+        }
+        // Configurable emits the full Rust type in config/list's type_hint.
+        // The daemon clears Option<T> on empty input; required scalars must
+        // instead parse it. Unknown type metadata must not enable a reset.
+        (field.type_hint.starts_with("Option<") && field.type_hint.ends_with('>'))
+            // Secret-map entries are String rows, but empty input removes
+            // their keys. Resolve their container from the same field list.
+            || (field.kind == PropKind::String
+                && field.is_secret
+                && self.fields.iter().any(|parent| {
+                    parent.kind == PropKind::SecretMap
+                        && field
+                            .path
+                            .strip_prefix(parent.path.as_str())
+                            .and_then(|suffix| suffix.strip_prefix('.'))
+                            .is_some_and(|key| !key.is_empty())
+                }))
     }
 
     fn start_alias_rename(&mut self) {
@@ -2923,32 +3217,11 @@ impl App {
             _ if into => {
                 self.activate_alias_list().await?;
             }
-            Some(ConfigTabAction::ToggleSecret) if self.alias_cursor < self.aliases.len() => {
+            Some(ConfigTabAction::Delete) if self.alias_cursor < self.aliases.len() => {
                 if let Screen::AliasList { map_path, .. } = &self.screen {
                     let alias = self.aliases[self.alias_cursor].clone();
                     let map_path = map_path.clone();
-                    match self.rpc.config_map_key_delete(&map_path, &alias).await {
-                        Ok(result) => {
-                            if result.changed {
-                                self.application_feedback
-                                    .record_saved(format!("{map_path}.{alias}"), result.revision);
-                            }
-                            self.status_msg = Some(crate::i18n::t_args(
-                                "zc-config-status-alias-deleted",
-                                &[("alias", &alias)],
-                            ));
-                            self.load_aliases(&map_path).await?;
-                            if self.alias_cursor > 0 && self.alias_cursor >= self.aliases.len() {
-                                self.alias_cursor = self.aliases.len().saturating_sub(1);
-                            }
-                        }
-                        Err(e) => {
-                            self.status_msg = Some(crate::i18n::t_args(
-                                "zc-config-status-delete-failed",
-                                &[("err", &e.to_string())],
-                            ));
-                        }
-                    }
+                    self.begin_delete_confirmation(map_path, alias, false).await;
                 }
             }
             _ => {}
@@ -3044,32 +3317,9 @@ impl App {
             Some(ConfigTabAction::Enter) => {
                 self.activate_alias_list().await?;
             }
-            Some(ConfigTabAction::DeleteRow | ConfigTabAction::ToggleSecret)
-                if self.cost_cursor < self.cost_resources.len() =>
-            {
+            Some(ConfigTabAction::Delete) if self.cost_cursor < self.cost_resources.len() => {
                 let resource = self.cost_resources[self.cost_cursor].clone();
-                match self.rpc.config_map_key_delete(&base, &resource).await {
-                    Ok(result) => {
-                        if result.changed {
-                            self.application_feedback
-                                .record_saved(format!("{base}.{resource}"), result.revision);
-                        }
-                        self.status_msg = Some(crate::i18n::t_args(
-                            "zc-config-status-alias-deleted",
-                            &[("alias", &resource)],
-                        ));
-                        self.load_cost_resources().await?;
-                        if self.cost_cursor > 0 && self.cost_cursor >= self.cost_resources.len() {
-                            self.cost_cursor = self.cost_resources.len().saturating_sub(1);
-                        }
-                    }
-                    Err(e) => {
-                        self.status_msg = Some(crate::i18n::t_args(
-                            "zc-config-status-delete-failed",
-                            &[("err", &e.to_string())],
-                        ));
-                    }
-                }
+                self.begin_delete_confirmation(base, resource, true).await;
             }
             _ => {}
         }
@@ -3502,8 +3752,7 @@ impl App {
 
         // Fields visible under active tab, then filtered by `/` query.
         let tab_indices = self.tab_field_indices();
-        let tab_names = self.field_labels_for_tab(&tab_indices);
-        let filter_vis = self.filtered_indices(&tab_names);
+        let filter_vis = self.filtered_field_indices(&tab_indices);
         // Map back to original field indices.
         let visible: Vec<usize> = filter_vis.iter().map(|&fi| tab_indices[fi]).collect();
 
@@ -3583,41 +3832,38 @@ impl App {
             Some(ConfigTabAction::Enter) if visible.contains(&self.field_cursor) => {
                 self.enter_field_edit(self.field_cursor, term).await;
             }
-            Some(ConfigTabAction::DeleteRow)
-                if self
-                    .fields
-                    .get(self.field_cursor)
-                    .is_some_and(|field| field.kind == PropKind::SecretMap) =>
+            Some(ConfigTabAction::Reset)
+                if visible.contains(&self.field_cursor)
+                    && self
+                        .fields
+                        .get(self.field_cursor)
+                        .is_some_and(|field| field.kind == PropKind::SecretMap) =>
             {
                 // The container row is not itself a value; entries are
                 // removed from their own `<path>.<KEY>` rows.
                 self.status_msg = Some(crate::i18n::t("zc-config-secret-map-delete-hint"));
             }
-            Some(ConfigTabAction::DeleteRow) => {
+            Some(ConfigTabAction::Reset) if visible.contains(&self.field_cursor) => {
                 if let Some(field) = self.fields.get(self.field_cursor) {
+                    if !self.field_reset_available(field) {
+                        self.status_msg =
+                            Some(crate::i18n::t("zc-config-status-reset-unavailable"));
+                        return Ok(());
+                    }
                     let prop = field.path.clone();
-                    let saved_cursor = self.field_cursor;
                     if let Screen::FieldList { prefix, .. } = &self.screen {
                         let prefix = prefix.clone();
-                        match self.rpc.config_delete(&prop).await {
-                            Ok(revision) => {
-                                self.application_feedback
-                                    .record_saved(prop.clone(), revision);
-                                self.status_msg = Some(crate::i18n::t_args(
-                                    "zc-config-status-field-reset",
-                                    &[("prop", &prop)],
-                                ));
-                                self.load_fields(&prefix).await?;
-                                self.field_cursor =
-                                    saved_cursor.min(self.fields.len().saturating_sub(1));
-                            }
-                            Err(e) => {
-                                self.status_msg = Some(crate::i18n::t_args(
-                                    "zc-config-status-delete-failed",
-                                    &[("err", &e.to_string())],
-                                ));
-                            }
-                        }
+                        self.show_mutation_dialog(ConfigMutationDialog::Confirm(
+                            PendingConfigMutation {
+                                action: ConfigMutation::Reset {
+                                    prop,
+                                    prefix,
+                                    tab: self.tab_names.get(self.active_tab).copied(),
+                                },
+                                preview: None,
+                                scroll: 0,
+                            },
+                        ));
                     }
                 }
             }
@@ -3627,6 +3873,429 @@ impl App {
     }
 
     // ── Composite tab helpers ──────────────────────────────────────
+
+    /// Record how far the dialog text can scroll at this size and clamp the
+    /// requested offset, so Down never scrolls the last line out of view.
+    fn clamp_mutation_scroll(&self, text: &Paragraph<'_>, area: Rect, scroll: u16) -> u16 {
+        let lines = u16::try_from(text.line_count(area.width)).unwrap_or(u16::MAX);
+        let max = lines.saturating_sub(area.height);
+        self.mutation_scroll_max.set(max);
+        scroll.min(max)
+    }
+
+    /// A reconnect rebuilds the Config pane. Carry a mutation result into the
+    /// replacement so an error or cleanup warning stays until dismissed; a
+    /// pending confirmation is dropped, since its preview came from the old
+    /// connection.
+    pub(crate) fn hand_off_mutation_outcome(&self, next: &mut App) {
+        if let Some(ConfigMutationDialog::Outcome { message, .. }) = self.mutation_dialog.as_ref() {
+            next.show_mutation_outcome(message.clone());
+        }
+    }
+
+    pub(crate) fn has_mutation_dialog(&self) -> bool {
+        self.mutation_dialog.is_some()
+    }
+
+    pub(crate) fn has_pending_mutation(&self) -> bool {
+        self.pending_mutation().is_some()
+    }
+
+    pub(crate) fn cancel_mutation_dialog(&mut self) {
+        self.mutation_dialog = None;
+    }
+
+    fn pending_mutation(&self) -> Option<&PendingConfigMutation> {
+        match self.mutation_dialog.as_ref() {
+            Some(ConfigMutationDialog::Confirm(pending)) => Some(pending),
+            _ => None,
+        }
+    }
+
+    fn show_mutation_dialog(&mut self, dialog: ConfigMutationDialog) {
+        self.mutation_dialog = Some(dialog);
+        self.mutation_input.set(MutationDialogInput::AwaitingDraw);
+        self.mutation_scroll_max.set(0);
+    }
+
+    fn show_mutation_outcome(&mut self, message: String) {
+        self.show_mutation_dialog(ConfigMutationDialog::Outcome { message, scroll: 0 });
+    }
+
+    /// Called only after a successful terminal draw. Discard type-ahead before
+    /// allowing Enter to confirm or dismiss this particular dialog.
+    pub(crate) fn arm_mutation_dialog_after_draw(
+        &mut self,
+        discard_buffered_input: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.has_mutation_dialog()
+            && self.mutation_input.get() == MutationDialogInput::AwaitingDrain
+        {
+            discard_buffered_input()?;
+            self.mutation_input.set(MutationDialogInput::Armed);
+        }
+        Ok(())
+    }
+
+    fn scroll_mutation_dialog(&mut self, down: bool) {
+        if let Some(dialog) = self.mutation_dialog.as_mut() {
+            let scroll = match dialog {
+                ConfigMutationDialog::Confirm(pending) => &mut pending.scroll,
+                ConfigMutationDialog::Outcome { scroll, .. } => scroll,
+            };
+            *scroll = if down {
+                scroll.saturating_add(1).min(self.mutation_scroll_max.get())
+            } else {
+                scroll.saturating_sub(1)
+            };
+        }
+    }
+
+    async fn begin_delete_confirmation(&mut self, path: String, key: String, costs: bool) {
+        match self.rpc.config_delete_plan(&path, &key).await {
+            Ok(preview)
+                if preview
+                    .as_ref()
+                    .is_none_or(|plan| plan.path == path && plan.key == key) =>
+            {
+                self.show_mutation_dialog(ConfigMutationDialog::Confirm(PendingConfigMutation {
+                    action: ConfigMutation::Delete { path, key, costs },
+                    preview,
+                    scroll: 0,
+                }));
+            }
+            Ok(_) => {
+                self.show_mutation_outcome(crate::i18n::t("zc-config-confirm-target-mismatch"))
+            }
+            Err(error) => self.show_mutation_outcome(crate::i18n::t_args(
+                "zc-config-confirm-preview-failed",
+                &[("err", &error.to_string())],
+            )),
+        }
+    }
+
+    async fn handle_mutation_confirmation(&mut self, key: KeyEvent) -> Result<()> {
+        use crate::keymap::{ConfigEditorAction as E, ConfigTabAction as T, GlobalAction as G};
+        if key.kind != KeyEventKind::Press {
+            return Ok(());
+        }
+        if E::from_chord(&key) == Some(E::Cancel)
+            || matches!(
+                T::from_chord(&key),
+                Some(T::Back | T::SectionNext | T::SectionPrev)
+            )
+            || matches!(
+                G::from_chord(&key),
+                Some(G::PaneNavLeft | G::PaneNavRight | G::Quit)
+            )
+        {
+            self.cancel_mutation_dialog();
+            return Ok(());
+        }
+        if E::from_chord(&key) == Some(E::Confirm)
+            && self.mutation_input.get() != MutationDialogInput::Armed
+        {
+            return Ok(());
+        }
+        if matches!(
+            self.mutation_dialog,
+            Some(ConfigMutationDialog::Outcome { .. })
+        ) && E::from_chord(&key) == Some(E::Confirm)
+        {
+            self.cancel_mutation_dialog();
+            return Ok(());
+        }
+        if E::from_chord(&key) != Some(E::Confirm) {
+            match T::from_chord(&key) {
+                Some(T::Up) => self.scroll_mutation_dialog(false),
+                Some(T::Down) => self.scroll_mutation_dialog(true),
+                _ => {}
+            }
+            return Ok(());
+        }
+        if self
+            .pending_mutation()
+            .is_some_and(|pending| pending.preview.as_ref().is_some_and(|plan| !plan.allowed))
+        {
+            return Ok(());
+        }
+        // Consume intent before any await. A transport or refresh failure cannot
+        // turn a second Enter into an automatic retry of an uncertain mutation.
+        let Some(ConfigMutationDialog::Confirm(pending)) = self.mutation_dialog.take() else {
+            return Ok(());
+        };
+        let target = pending.action.target();
+        match pending.action {
+            ConfigMutation::Delete { path, key, costs } => {
+                match self.rpc.config_map_key_delete(&path, &key).await {
+                    Ok(result) => {
+                        if result.deleted {
+                            self.application_feedback.record_saved(
+                                format!("{}.{}", result.path, result.key),
+                                result.revision,
+                            );
+                        }
+                        let mut status = if result.path != path || result.key != key {
+                            crate::i18n::t("zc-config-confirm-target-mismatch")
+                        } else if !result.deleted {
+                            crate::i18n::t_args(
+                                "zc-config-confirm-not-applied",
+                                &[("target", &target)],
+                            )
+                        } else {
+                            let refresh = if costs {
+                                self.rpc.config_map_keys(&path).await.map(|resources| {
+                                    self.cost_resources = resources;
+                                    self.cost_cursor = 0;
+                                })
+                            } else {
+                                self.load_aliases(&path).await
+                            };
+                            match refresh {
+                                Ok(()) => {
+                                    if costs {
+                                        self.cost_cursor = self
+                                            .cost_cursor
+                                            .min(self.cost_resources.len().saturating_sub(1));
+                                    } else {
+                                        self.alias_cursor = self
+                                            .alias_cursor
+                                            .min(self.aliases.len().saturating_sub(1));
+                                    }
+                                    crate::i18n::t_args(
+                                        "zc-config-confirm-deleted",
+                                        &[("target", &target)],
+                                    )
+                                }
+                                Err(error) => {
+                                    if costs {
+                                        self.cost_resources.clear();
+                                        self.cost_cursor = 0;
+                                    } else {
+                                        self.aliases.clear();
+                                        self.alias_enabled.clear();
+                                        self.alias_cursor = 0;
+                                    }
+                                    self.loaded_section = None;
+                                    crate::i18n::t_args(
+                                        "zc-config-confirm-deleted-refresh-failed",
+                                        &[("target", &target), ("err", &error.to_string())],
+                                    )
+                                }
+                            }
+                        };
+                        if let Some(warnings) =
+                            result.warnings.filter(|warnings| !warnings.is_empty())
+                        {
+                            status.push('\n');
+                            status.push_str(&crate::i18n::t_args(
+                                "zc-config-confirm-warnings",
+                                &[("warnings", &warnings.join("; "))],
+                            ));
+                        }
+                        self.status_msg = Some(status);
+                    }
+                    Err(error) => {
+                        self.status_msg = Some(crate::i18n::t_args(
+                            "zc-config-status-delete-failed",
+                            &[("err", &error.to_string())],
+                        ))
+                    }
+                }
+            }
+            ConfigMutation::Reset { prop, prefix, tab } => {
+                if !self
+                    .fields
+                    .iter()
+                    .find(|field| field.path == prop)
+                    .is_some_and(|field| self.field_reset_available(field))
+                {
+                    self.show_mutation_outcome(crate::i18n::t(
+                        "zc-config-status-reset-unavailable",
+                    ));
+                    return Ok(());
+                }
+                match self.rpc.config_delete(&prop).await {
+                    Ok(result) if result.prop != prop => {
+                        self.status_msg = Some(crate::i18n::t("zc-config-confirm-target-mismatch"))
+                    }
+                    Ok(result) if !result.deleted => {
+                        self.status_msg = Some(crate::i18n::t_args(
+                            "zc-config-confirm-not-applied",
+                            &[("target", &target)],
+                        ))
+                    }
+                    Ok(result) => {
+                        self.application_feedback
+                            .record_saved(prop.clone(), result.revision);
+                        self.status_msg = Some(match self.load_fields(&prefix).await {
+                            Ok(()) => {
+                                self.active_tab = tab
+                                    .and_then(|tab| {
+                                        self.tab_names
+                                            .iter()
+                                            .position(|candidate| *candidate == tab)
+                                    })
+                                    .unwrap_or(0);
+                                self.field_cursor = self
+                                    .fields
+                                    .iter()
+                                    .position(|field| field.path == prop)
+                                    .filter(|idx| self.tab_field_indices().contains(idx))
+                                    .or_else(|| self.tab_field_indices().first().copied())
+                                    .unwrap_or(0);
+                                crate::i18n::t_args(
+                                    "zc-config-status-field-reset",
+                                    &[("prop", &prop)],
+                                )
+                            }
+                            Err(error) => {
+                                self.fields.clear();
+                                self.tab_names.clear();
+                                self.active_tab = 0;
+                                self.field_cursor = 0;
+                                self.loaded_section = None;
+                                crate::i18n::t_args(
+                                    "zc-config-confirm-reset-refresh-failed",
+                                    &[("target", &target), ("err", &error.to_string())],
+                                )
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        self.status_msg = Some(crate::i18n::t_args(
+                            "zc-config-status-delete-failed",
+                            &[("err", &error.to_string())],
+                        ))
+                    }
+                }
+            }
+        }
+        if let Some(message) = self.status_msg.take() {
+            self.show_mutation_outcome(message);
+        }
+        Ok(())
+    }
+
+    fn mark_mutation_dialog_drawn(&self, content: Rect) {
+        if content.width > 0
+            && content.height > 0
+            && self.mutation_input.get() == MutationDialogInput::AwaitingDraw
+        {
+            self.mutation_input.set(MutationDialogInput::AwaitingDrain);
+        }
+    }
+
+    fn draw_mutation_confirmation(&self, frame: &mut Frame, area: Rect) {
+        if let Some(ConfigMutationDialog::Outcome { message, scroll }) =
+            self.mutation_dialog.as_ref()
+        {
+            let block = theme::panel_block(&crate::i18n::t("zc-config-confirm-result-title"));
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(0), Constraint::Length(2)])
+                .split(inner);
+            self.mark_mutation_dialog_drawn(chunks[0]);
+            let text = Paragraph::new(message.as_str()).wrap(Wrap { trim: false });
+            let scroll = self.clamp_mutation_scroll(&text, chunks[0], *scroll);
+            frame.render_widget(text.scroll((scroll, 0)), chunks[0]);
+            let hint = crate::i18n::t_args(
+                "zc-config-confirm-result-hint",
+                &[
+                    (
+                        "confirm",
+                        &editor_key(crate::keymap::ConfigEditorAction::Confirm),
+                    ),
+                    (
+                        "cancel",
+                        &editor_key(crate::keymap::ConfigEditorAction::Cancel),
+                    ),
+                    ("navigate", &nav_keys()),
+                ],
+            );
+            frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: false }), chunks[1]);
+            return;
+        }
+        let Some(pending) = self.pending_mutation() else {
+            return;
+        };
+        let deleting = matches!(pending.action, ConfigMutation::Delete { .. });
+        let title = crate::i18n::t(if deleting {
+            "zc-config-confirm-delete-title"
+        } else {
+            "zc-config-confirm-reset-title"
+        });
+        let block = theme::workspace_block(Span::styled(
+            format!(" {title}"),
+            theme::warn_style().add_modifier(Modifier::BOLD),
+        ));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(0), Constraint::Length(2)])
+            .split(inner);
+        self.mark_mutation_dialog_drawn(chunks[0]);
+        let mut lines = vec![Line::from(pending.action.target()), Line::default()];
+        if deleting {
+            if let Some(plan) = pending.preview.as_ref() {
+                if !plan.allowed {
+                    lines.push(Line::from(crate::i18n::t("zc-config-confirm-blocked")));
+                }
+                for site in &plan.blockers {
+                    lines.push(Line::from(crate::i18n::t_args(
+                        "zc-config-confirm-blocker",
+                        &[("path", &site.path)],
+                    )));
+                }
+                for site in &plan.scrubs {
+                    lines.push(Line::from(crate::i18n::t_args(
+                        "zc-config-confirm-scrub",
+                        &[("path", &site.path)],
+                    )));
+                }
+                if let Some(count) = plan.live_acp_sessions.filter(|count| *count > 0) {
+                    lines.push(Line::from(crate::i18n::t_args(
+                        "zc-config-confirm-live-sessions",
+                        &[("count", &count.to_string())],
+                    )));
+                }
+                if plan.cascades_owned_state {
+                    lines.push(Line::from(crate::i18n::t("zc-config-confirm-owned-state")));
+                }
+                lines.push(Line::from(crate::i18n::t("zc-config-confirm-rechecked")));
+            } else {
+                lines.push(Line::from(crate::i18n::t(
+                    "zc-config-confirm-preview-unavailable",
+                )));
+            }
+        } else {
+            lines.push(Line::from(crate::i18n::t("zc-config-confirm-reset-effect")));
+        }
+        let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let scroll = self.clamp_mutation_scroll(&text, chunks[0], pending.scroll);
+        frame.render_widget(text.scroll((scroll, 0)), chunks[0]);
+        let confirm = editor_key(crate::keymap::ConfigEditorAction::Confirm);
+        let cancel = editor_key(crate::keymap::ConfigEditorAction::Cancel);
+        let hint = if pending.preview.as_ref().is_some_and(|plan| !plan.allowed) {
+            crate::i18n::t_args(
+                "zc-config-confirm-cancel-hint",
+                &[("cancel", &cancel), ("navigate", &nav_keys())],
+            )
+        } else {
+            crate::i18n::t_args(
+                "zc-config-confirm-action-hint",
+                &[
+                    ("confirm", &confirm),
+                    ("cancel", &cancel),
+                    ("navigate", &nav_keys()),
+                ],
+            )
+        };
+        frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: false }), chunks[1]);
+    }
 
     /// Drop the cached composite-tab data for a section prefix, without
     /// issuing any request. A save inside a composite section can retarget
@@ -4018,7 +4687,7 @@ impl App {
                     }
                 }
             }
-            Some(ConfigTabAction::ToggleSecret) => {
+            Some(ConfigTabAction::Delete) => {
                 if let Some(skill) = self.skills_list.get(self.skills_cursor) {
                     let name = skill.name.clone();
                     let bundle = self.skills_bundle.clone();
@@ -4160,25 +4829,10 @@ impl App {
             }
         }
 
-        // Alias-reference fields resolve their picker list generically from
-        // the field's `alias_source` — no per-path special-casing.
-        if let Some(source) = self.fields[idx].alias_source {
+        if self.fields[idx].alias_source.is_some() {
             self.status_msg = Some(crate::i18n::t("zc-config-status-loading-aliases"));
             let _ = self.draw(term);
-            match self.rpc.config_resolve_alias_source(source).await {
-                Ok(values) if !values.is_empty() => {
-                    self.select_cursor =
-                        values.iter().position(|v| v == &field_current).unwrap_or(0);
-                    self.select_items = values;
-                    self.status_msg = None;
-                }
-                Ok(_) => {
-                    self.status_msg = Some(crate::i18n::t("zc-config-status-no-aliases"));
-                }
-                Err(_) => {
-                    self.status_msg = Some(crate::i18n::t("zc-config-status-alias-fetch-failed"));
-                }
-            }
+            self.resolve_field_aliases(idx).await;
         }
 
         if let Screen::FieldList {
@@ -4195,10 +4849,59 @@ impl App {
                 field_idx: idx,
             };
         }
-        self.field_draft_loaded = self.field_draft().to_string();
+        self.field_draft_loaded = self.field_draft();
+    }
+
+    async fn resolve_field_aliases(&mut self, idx: usize) {
+        let Some(source) = self.fields[idx].alias_source else {
+            return;
+        };
+        match self.rpc.config_resolve_alias_source(source).await {
+            Ok(mut values) if !values.is_empty() => {
+                if self.fields[idx].kind == PropKind::StringArray {
+                    let field = &self.fields[idx];
+                    let current = if field.populated {
+                        field.value.as_ref().and_then(|v| v.as_str()).unwrap_or("")
+                    } else {
+                        "[]"
+                    };
+                    // Do not replace an unreadable saved list with an empty selection.
+                    let Some(selected) = string_array_entries(current) else {
+                        return;
+                    };
+                    let configured_len = values.len();
+                    for entry in &selected {
+                        if !values.contains(entry) {
+                            values.push(entry.clone());
+                        }
+                    }
+                    self.array_selection = Some(ArraySelection {
+                        entries: selected,
+                        configured_len,
+                    });
+                    self.select_cursor = 0;
+                } else {
+                    let current = self.fields[idx].value.as_ref().and_then(|v| v.as_str());
+                    self.select_cursor = values
+                        .iter()
+                        .position(|v| Some(v.as_str()) == current)
+                        .unwrap_or(0);
+                }
+                self.select_items = values;
+                self.status_msg = None;
+            }
+            Ok(_) => {
+                self.status_msg = Some(crate::i18n::t("zc-config-status-no-aliases"));
+            }
+            Err(_) => {
+                self.status_msg = Some(crate::i18n::t("zc-config-status-alias-fetch-failed"));
+            }
+        }
     }
 
     fn prepare_edit_at(&mut self, idx: usize) {
+        self.array_selection = None;
+        self.deactivate_filter();
         let kind = self.fields[idx].kind;
         self.secret_map_entry_key = None;
         let value = if self.fields[idx].populated {
@@ -4234,8 +4937,7 @@ impl App {
                 // Deserialize the JSON array into one entry-per-line for editing.
                 self.select_items.clear();
                 let raw = value.unwrap_or_default();
-                let entries: Vec<String> =
-                    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default();
+                let entries = string_array_entries(&raw).unwrap_or_default();
                 self.edit_buf = entries.join("\n");
             }
             _ => {
@@ -4244,11 +4946,11 @@ impl App {
             }
         }
         self.edit_cursor = self.edit_buf.len();
-        self.field_draft_loaded = self.field_draft().to_string();
+        self.field_draft_loaded = self.field_draft();
     }
 
     fn is_select_edit(&self) -> bool {
-        !self.select_items.is_empty()
+        self.array_selection.is_some() || !self.select_items.is_empty()
     }
 
     // ── Filter helpers ───────────────────────────────────────────
@@ -4569,13 +5271,21 @@ impl App {
                 Some(ConfigEditorAction::Save) => {
                     if let Screen::FieldEdit { field_idx, .. } = &self.screen {
                         let prop = self.fields[*field_idx].path.clone();
-                        let entries: Vec<String> = self
-                            .edit_buf
-                            .lines()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect();
+                        let original = self.fields[*field_idx]
+                            .value
+                            .as_ref()
+                            .and_then(|value| value.as_str())
+                            .and_then(string_array_entries);
+                        let entries = match original {
+                            Some(entries) if entries.join("\n") == self.edit_buf => entries,
+                            _ => self
+                                .edit_buf
+                                .lines()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect(),
+                        };
                         let value = serde_json::Value::Array(
                             entries.into_iter().map(serde_json::Value::String).collect(),
                         );
@@ -4673,6 +5383,12 @@ impl App {
     }
 
     async fn handle_select_edit(&mut self, key: KeyEvent) -> Result<()> {
+        if self.array_selection.is_some()
+            && crate::keymap::ConfigEditorAction::from_chord(&key)
+                == Some(crate::keymap::ConfigEditorAction::Save)
+        {
+            return self.save_array_selection().await;
+        }
         let visible = self.filtered_indices(&self.select_items);
 
         use crate::keymap::ConfigEditorAction as E;
@@ -4680,6 +5396,8 @@ impl App {
             Some(E::Cancel) => {
                 if self.filter.is_some() {
                     self.cancel_filter().await?;
+                } else if self.array_selection.is_some() && self.has_pending_edits() {
+                    self.pending_confirmation = Some(PendingConfirmation::DiscardKey(key));
                 } else {
                     self.pop_to_field_list().await?;
                 }
@@ -4704,7 +5422,9 @@ impl App {
             FilterAction::Cancel => return self.cancel_filter().await,
             FilterAction::Accept => {
                 if let Some(&orig) = visible.get(self.filter_cursor) {
-                    self.deactivate_filter();
+                    if self.array_selection.is_none() {
+                        self.deactivate_filter();
+                    }
                     return self.commit_select(orig).await;
                 }
                 return Ok(());
@@ -4742,6 +5462,16 @@ impl App {
     }
 
     async fn commit_select(&mut self, orig_idx: usize) -> Result<()> {
+        if let Some(selected) = &mut self.array_selection {
+            if let Some(chosen) = self.select_items.get(orig_idx) {
+                if selected.entries.contains(chosen) {
+                    selected.entries.retain(|entry| entry != chosen);
+                } else {
+                    selected.entries.push(chosen.clone());
+                }
+            }
+            return Ok(());
+        }
         if let Some(chosen) = self.select_items.get(orig_idx)
             && let Screen::FieldEdit { field_idx, .. } = &self.screen
         {
@@ -4767,7 +5497,40 @@ impl App {
         Ok(())
     }
 
+    async fn save_array_selection(&mut self) -> Result<()> {
+        if self.array_selection.is_some()
+            && matches!(self.screen, Screen::FieldEdit { .. })
+            && self.field_draft() == self.field_draft_loaded
+        {
+            return self.pop_to_field_list_keep_cursor().await;
+        }
+        if let Some(selected) = &self.array_selection
+            && let Screen::FieldEdit { field_idx, .. } = &self.screen
+        {
+            let prop = self.fields[*field_idx].path.clone();
+            let value = serde_json::json!(selected.entries);
+            match self.rpc.config_set(&prop, value).await {
+                Ok(revision) => {
+                    self.application_feedback
+                        .record_saved(prop.clone(), revision);
+                    // The application summary below names the saved field.
+                    self.status_msg = None;
+                    self.pop_to_field_list_keep_cursor().await?;
+                }
+                Err(e) => {
+                    self.status_msg = Some(crate::i18n::t_args(
+                        "zc-config-status-set-failed",
+                        &[("err", &e.to_string())],
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn pop_to_field_list(&mut self) -> Result<()> {
+        self.array_selection = None;
+        self.deactivate_filter();
         if let Screen::FieldEdit {
             section_idx,
             prefix,
@@ -4787,6 +5550,8 @@ impl App {
     }
 
     async fn pop_to_field_list_keep_cursor(&mut self) -> Result<()> {
+        self.array_selection = None;
+        self.deactivate_filter();
         if let Screen::FieldEdit {
             section_idx,
             prefix,
@@ -4816,6 +5581,10 @@ impl App {
     fn draw(&mut self, term: &mut Term) -> Result<()> {
         term.draw(|frame| {
             let area = frame.area();
+            frame.render_widget(
+                ratatui::widgets::Block::default().style(theme::fill_style()),
+                area,
+            );
             self.draw_into(frame, area);
         })?;
         Ok(())
@@ -4835,6 +5604,10 @@ impl App {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(0)])
             .split(area);
+        frame.render_widget(
+            ratatui::widgets::Block::default().style(theme::panel_surface_style()),
+            rows[0],
+        );
         if let Some(buf) = self.filter_for(ZeroclawPane::Sections) {
             render_filter_bar(
                 frame,
@@ -4845,7 +5618,7 @@ impl App {
         } else {
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    format!("ZeroClaw v{}", self.rpc.server_version),
+                    format!(" ZeroClaw v{}", self.rpc.server_version),
                     theme::dim_style(),
                 )),
                 rows[0],
@@ -4857,7 +5630,8 @@ impl App {
             let notice = crate::i18n::t_args("zc-config-refused", &[("reason", reason)]);
             frame.render_widget(
                 Paragraph::new(Span::styled(notice, theme::warn_style()))
-                    .wrap(ratatui::widgets::Wrap { trim: true }),
+                    .wrap(ratatui::widgets::Wrap { trim: true })
+                    .block(theme::drawer_block("")),
                 list_area,
             );
             return;
@@ -4920,9 +5694,10 @@ impl App {
             (theme::selection_highlight(false, false), "  ")
         };
 
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(" Sections "))
+                .block(theme::drawer_block("Sections"))
                 .highlight_style(style)
                 .highlight_symbol(symbol),
             list_area,
@@ -4935,7 +5710,14 @@ impl App {
         self.last_section_list_offset = state.offset();
         self.last_tab_area = None;
         if self.section_filter_has_no_matches() {
-            render_no_matches(frame, list_area);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    crate::i18n::t("zc-config-filter-no-matches"),
+                    theme::dim_style(),
+                ))
+                .block(theme::drawer_block("Sections")),
+                list_area,
+            );
         }
     }
 
@@ -4957,7 +5739,7 @@ impl App {
         frame.render_widget(
             Paragraph::new(Span::styled(help, theme::body_style()))
                 .wrap(ratatui::widgets::Wrap { trim: true })
-                .block(theme::panel_block(" ")),
+                .block(theme::panel_block("")),
             rows[0],
         );
 
@@ -5025,9 +5807,10 @@ impl App {
         }
 
         let (dstyle, dsym) = self.detail_highlight();
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(&format!(" {} ", section.label)))
+                .block(theme::panel_block(&section.label))
                 .highlight_style(dstyle)
                 .highlight_symbol(dsym),
             r.main,
@@ -5104,12 +5887,12 @@ impl App {
             let mut spans = Vec::new();
             for (i, label) in labels.iter().enumerate() {
                 if i > 0 {
-                    spans.push(Span::styled(" │ ", theme::dim_style()));
+                    spans.push(Span::raw(theme::TAB_GAP));
                 }
                 if i == self.alias_tab {
                     spans.push(Span::styled(
                         format!("▸ {label}"),
-                        theme::accent_style().add_modifier(Modifier::BOLD),
+                        theme::subtab_style(true),
                     ));
                 } else {
                     spans.push(Span::styled(*label, theme::dim_style()));
@@ -5179,9 +5962,10 @@ impl App {
         }
 
         let (dstyle, dsym) = self.detail_highlight();
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(" Aliases "))
+                .block(theme::panel_block("Aliases"))
                 .highlight_style(dstyle)
                 .highlight_symbol(dsym),
             r.main,
@@ -5225,7 +6009,8 @@ impl App {
         }
 
         let (dstyle, dsym) = self.detail_highlight();
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
                 .block(theme::panel_block(&format!(
                     " {} ",
@@ -5294,7 +6079,7 @@ impl App {
             input_display,
             theme::input_style(),
         )))
-        .block(theme::panel_block(" Alias name "));
+        .block(theme::panel_block("Alias name"));
         frame.render_widget(input, r.main);
 
         self.draw_status(frame, r);
@@ -5386,13 +6171,13 @@ impl App {
             let mut spans = Vec::new();
             for (i, name) in self.tab_names.iter().enumerate() {
                 if i > 0 {
-                    spans.push(Span::styled(" │ ", theme::dim_style()));
+                    spans.push(Span::raw(theme::TAB_GAP));
                 }
                 let label = name.label();
                 if i == self.active_tab {
                     spans.push(Span::styled(
                         format!("▸ {label}"),
-                        theme::accent_style().add_modifier(Modifier::BOLD),
+                        theme::subtab_style(true),
                     ));
                 } else {
                     spans.push(Span::styled(label, theme::dim_style()));
@@ -5419,16 +6204,18 @@ impl App {
 
         // Fields visible under active tab, then filtered by `/` query.
         let tab_indices = self.tab_field_indices();
-        let tab_names = self.field_labels_for_tab(&tab_indices);
-        let filter_vis = self.filtered_indices(&tab_names);
+        let filter_vis = self.filtered_field_indices(&tab_indices);
         let visible: Vec<usize> = filter_vis.iter().map(|&fi| tab_indices[fi]).collect();
 
         if let Some(buf) = self.detail_filter() {
             render_filter_bar(frame, r.help, buf, &crate::i18n::t("zc-config-filter-list"));
-        } else if let Some(field) = self.fields.get(self.field_cursor) {
+        } else if let Some(field) = self.selected_field_index().and_then(|i| self.fields.get(i)) {
             frame.render_widget(
-                Paragraph::new(Span::styled(&field.description, theme::dim_style()))
-                    .wrap(Wrap { trim: false }),
+                Paragraph::new(Span::styled(
+                    self.field_description(field),
+                    theme::dim_style(),
+                ))
+                .wrap(Wrap { trim: false }),
                 r.help,
             );
         }
@@ -5441,30 +6228,23 @@ impl App {
                 .position(|&i| i == self.field_cursor)
                 .unwrap_or(0)
         };
-        let selected_field = visible.get(cursor).copied();
-
+        let row_width = r.main.width.saturating_sub(4) as usize;
+        let label_width = (row_width / 2).min(36);
         let items: Vec<ListItem> = visible
             .iter()
             .map(|&i| {
                 let f = &self.fields[i];
-                let short_name =
-                    &tab_names[tab_indices.iter().position(|&ti| ti == i).unwrap_or(0)];
-                let val_display = if f.kind == PropKind::SecretMap {
+                let label = field_summary(
+                    &readable_field_label(self.relative_field_path(f)),
+                    label_width,
+                );
+                let value = if f.kind == PropKind::SecretMap {
                     // Entries are listed as their own `<path>.<KEY>` rows;
                     // the container row is the add affordance.
                     crate::i18n::t("zc-config-secret-map-add")
-                } else if f.is_secret {
-                    "••••••".to_string()
                 } else {
-                    f.value
-                        .as_ref()
-                        .map(|v| match v {
-                            serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        })
-                        .unwrap_or_else(|| "<unset>".to_string())
+                    field_value_display(f)
                 };
-
                 let setup_marker = f
                     .setup
                     .as_ref()
@@ -5478,24 +6258,24 @@ impl App {
                     })
                     .unwrap_or_default();
                 let env_marker = if f.is_env_overridden { " [env]" } else { "" };
-                let press_hint = if Some(i) == selected_field {
-                    let enter_key = tab_key(crate::keymap::ConfigTabAction::Enter);
-                    format!(
-                        "  \u{2500}\u{2192} {}",
-                        crate::i18n::t_args("zc-config-field-edit-hint", &[("keys", &enter_key)])
-                    )
-                } else {
-                    String::new()
-                };
-                let line =
-                    format!("{short_name}{setup_marker} = {val_display}{env_marker}{press_hint}");
-
+                let value_width = row_width.saturating_sub(
+                    crate::display_width::display_width(&label)
+                        + crate::display_width::display_width(&setup_marker)
+                        + 3
+                        + env_marker.len(),
+                );
                 let style = if f.populated {
                     theme::body_style()
                 } else {
                     theme::dim_style()
                 };
-                ListItem::new(Line::from(Span::styled(line, style)))
+                ListItem::new(Line::from(vec![
+                    Span::styled(label, style),
+                    Span::styled(setup_marker, theme::warn_style()),
+                    Span::styled(" = ", theme::dim_style()),
+                    Span::styled(field_summary(&value, value_width), style),
+                    Span::styled(env_marker, theme::heading_style()),
+                ]))
             })
             .collect();
 
@@ -5505,9 +6285,10 @@ impl App {
         }
 
         let (dstyle, dsym) = self.detail_highlight();
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(" Fields "))
+                .block(theme::panel_block("Fields"))
                 .highlight_style(dstyle)
                 .highlight_symbol(dsym),
             r.main,
@@ -5541,7 +6322,7 @@ impl App {
             );
 
             // Show last ~N lines that fit the area, with a cursor block.
-            let height = r.main.height.saturating_sub(2) as usize; // border eats 2
+            let height = r.main.height.saturating_sub(2) as usize; // heading and bottom inset
             let lines: Vec<&str> = self.personality_content.split('\n').collect();
             let start = lines.len().saturating_sub(height);
             let mut visible_lines: Vec<Line> = lines[start..]
@@ -5556,7 +6337,7 @@ impl App {
             }
 
             frame.render_widget(
-                Paragraph::new(visible_lines).block(theme::panel_block(&format!(" {filename} "))),
+                Paragraph::new(visible_lines).block(theme::panel_block(filename)),
                 r.main,
             );
 
@@ -5604,9 +6385,10 @@ impl App {
                 ));
             }
 
-            frame.render_stateful_widget(
+            crate::widgets::render_panel_list(
+                frame,
                 List::new(items)
-                    .block(theme::panel_block(" Personality Files "))
+                    .block(theme::panel_block("Personality Files"))
                     .highlight_style(self.detail_highlight().0)
                     .highlight_symbol(self.detail_highlight().1),
                 r.main,
@@ -5649,7 +6431,7 @@ impl App {
 
             frame.render_widget(
                 Paragraph::new(visible_lines)
-                    .block(theme::panel_block(&format!(" SKILL.md — {name} "))),
+                    .block(theme::panel_block(&format!("SKILL.md — {name}"))),
                 r.main,
             );
 
@@ -5667,7 +6449,7 @@ impl App {
                             ),
                             (
                                 "archive_chord",
-                                &tab_key(crate::keymap::ConfigTabAction::ToggleSecret),
+                                &tab_key(crate::keymap::ConfigTabAction::Delete),
                             ),
                         ],
                     ),
@@ -5693,9 +6475,10 @@ impl App {
                 state.select(Some(self.skills_cursor.min(items.len().saturating_sub(1))));
             }
 
-            frame.render_stateful_widget(
+            crate::widgets::render_panel_list(
+                frame,
                 List::new(items)
-                    .block(theme::panel_block(" Skills "))
+                    .block(theme::panel_block("Skills"))
                     .highlight_style(self.detail_highlight().0)
                     .highlight_symbol(self.detail_highlight().1),
                 r.main,
@@ -5735,8 +6518,11 @@ impl App {
                 );
             } else {
                 frame.render_widget(
-                    Paragraph::new(Span::styled(&field.description, theme::dim_style()))
-                        .wrap(Wrap { trim: false }),
+                    Paragraph::new(Span::styled(
+                        self.field_description(field),
+                        theme::dim_style(),
+                    ))
+                    .wrap(Wrap { trim: false }),
                     r.help,
                 );
             }
@@ -5746,7 +6532,26 @@ impl App {
                 .iter()
                 .map(|&i| {
                     ListItem::new(Line::from(Span::styled(
-                        self.select_items[i].clone(),
+                        match &self.array_selection {
+                            Some(selected) => format!(
+                                "[{}] {}{}",
+                                if selected.entries.contains(&self.select_items[i]) {
+                                    "x"
+                                } else {
+                                    " "
+                                },
+                                self.select_items[i],
+                                if i >= selected.configured_len {
+                                    format!(
+                                        " ({})",
+                                        crate::i18n::t("zc-config-array-not-configured")
+                                    )
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                            None => self.select_items[i].clone(),
+                        },
                         theme::body_style(),
                     )))
                 })
@@ -5769,27 +6574,49 @@ impl App {
                 _ => format!(" {short_name} "),
             };
 
-            frame.render_stateful_widget(
+            let list_area = if self
+                .array_selection
+                .as_ref()
+                .is_some_and(|selected| selected.entries.is_empty())
+            {
+                let areas = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(0), Constraint::Length(1)])
+                    .split(r.main);
+                frame.render_widget(
+                    Paragraph::new(crate::i18n::t("zc-config-array-empty-selection"))
+                        .style(theme::dim_style()),
+                    areas[1],
+                );
+                areas[0]
+            } else {
+                r.main
+            };
+            crate::widgets::render_panel_list(
+                frame,
                 List::new(items)
                     .block(theme::panel_block(&title))
                     .highlight_style(theme::selection_highlight(true, false))
                     .highlight_symbol("\u{203a} "),
-                r.main,
+                list_area,
                 &mut state,
             );
-            self.last_main_area = r.main;
+            self.last_main_area = list_area;
             self.last_list_offset = state.offset();
             self.last_tab_area = None;
 
             if self.detail_filter().is_some() && visible.is_empty() {
-                render_no_matches(frame, r.main);
+                render_no_matches(frame, list_area);
             }
             self.draw_status(frame, r);
         } else {
             // Text input (masked for secrets) — help text always visible.
             frame.render_widget(
-                Paragraph::new(Span::styled(&field.description, theme::dim_style()))
-                    .wrap(Wrap { trim: false }),
+                Paragraph::new(Span::styled(
+                    self.field_description(field),
+                    theme::dim_style(),
+                ))
+                .wrap(Wrap { trim: false }),
                 r.help,
             );
             let type_prefix = crate::i18n::t("zc-config-field-type-prefix");
@@ -5876,7 +6703,7 @@ impl App {
                 Line::from(Span::styled(&kind_hint, theme::dim_style())),
                 Line::from(Span::styled(input_display, theme::input_style())),
             ])
-            .block(theme::panel_block(&format!(" {short_name} ")));
+            .block(theme::panel_block(short_name));
 
             frame.render_widget(input, r.main);
 
@@ -5900,7 +6727,7 @@ impl App {
     /// create/rename, personality/skills editor). Filters out the bracket-paste
     /// terminator bytes and normalises CRLF.
     pub(crate) async fn handle_paste(&mut self, text: &str) {
-        if self.application_feedback.details_open() {
+        if self.has_mutation_dialog() || self.application_feedback.details_open() {
             return;
         }
         if self.pending_confirmation.is_some() {
@@ -6001,6 +6828,14 @@ impl App {
         }
     }
 
+    pub(crate) fn binding_query_claims_key(&self, key: &KeyEvent) -> bool {
+        self.section == ConfigSection::Zerocode && self.zerocode.binding_query_claims_key(key)
+    }
+
+    pub(crate) fn finish_binding_query_edit(&mut self) {
+        self.zerocode.finish_binding_query_edit();
+    }
+
     pub(crate) fn claims_pane_navigation(&self, key: &KeyEvent) -> bool {
         self.section == ConfigSection::Zeroclaw
             && self.zeroclaw_pane == ZeroclawPane::Detail
@@ -6026,9 +6861,11 @@ impl App {
 
 fn scalar_edit_display(text: &str, cursor: usize, secret: bool) -> String {
     let cursor = crate::text_navigation::normalize_grapheme_cursor(text, cursor);
+    // The normalized cursor is a grapheme boundary, so the split succeeds.
+    let (before_cursor, after_cursor) = text.split_at_checked(cursor).unwrap_or((text, ""));
     if secret {
-        let before = text[..cursor].graphemes(true).count();
-        let after = text[cursor..].graphemes(true).count();
+        let before = before_cursor.graphemes(true).count();
+        let after = after_cursor.graphemes(true).count();
         let mut display = String::with_capacity((before + after + 1) * '•'.len_utf8());
         for _ in 0..before {
             display.push('•');
@@ -6039,7 +6876,7 @@ fn scalar_edit_display(text: &str, cursor: usize, secret: bool) -> String {
         }
         display
     } else {
-        format!("{}█{}", &text[..cursor], &text[cursor..])
+        format!("{before_cursor}█{after_cursor}")
     }
 }
 
@@ -6065,6 +6902,9 @@ impl crate::widgets::HelpContext for App {
         }
         let mut node = self.zeroclaw_help_context();
         node.entries.insert(0, section_nav);
+        if self.zeroclaw_pane == ZeroclawPane::Detail {
+            node.description = self.field_details();
+        }
         node
     }
 }
@@ -6164,7 +7004,7 @@ impl App {
                             crate::i18n::t("zc-config-help-switch-tabs"),
                         ),
                         k(A::Enter, "zc-config-help-open-alias"),
-                        k(A::ToggleSecret, "zc-config-help-delete-alias"),
+                        k(A::Delete, "zc-config-help-delete-alias"),
                         back(),
                         help(),
                         E::spacer(),
@@ -6179,7 +7019,7 @@ impl App {
                     let mut entries = vec![
                         nav(),
                         E::new(open, crate::i18n::t("zc-config-help-open-alias")),
-                        k(A::ToggleSecret, "zc-config-help-delete-alias"),
+                        k(A::Delete, "zc-config-help-delete-alias"),
                         filter(),
                         back(),
                         help(),
@@ -6278,7 +7118,7 @@ impl App {
                                     ),
                                     nav(),
                                     k(A::Enter, "zc-config-help-edit-skill"),
-                                    k(A::ToggleSecret, "zc-config-help-archive-skill"),
+                                    k(A::Delete, "zc-config-help-archive-skill"),
                                     back(),
                                     help(),
                                     E::spacer(),
@@ -6298,7 +7138,41 @@ impl App {
                     .get(*field_idx)
                     .map(|f| f.kind == PropKind::StringArray)
                     .unwrap_or(false);
-                if self.is_select_edit() {
+                if self.array_selection.is_some() {
+                    let entries = vec![
+                        nav(),
+                        E::new(
+                            vec![editor_key(crate::keymap::ConfigEditorAction::Confirm)],
+                            crate::i18n::t("zc-config-action-toggle-selection"),
+                        ),
+                        E::new(
+                            vec![editor_key(crate::keymap::ConfigEditorAction::Save)],
+                            crate::i18n::t("zc-config-help-save-array"),
+                        ),
+                        if self.detail_filter().is_some() {
+                            clear_filter()
+                        } else {
+                            filter()
+                        },
+                        if self.detail_filter().is_some() {
+                            E::key(
+                                format!(
+                                    "{0}, {0}",
+                                    editor_key(crate::keymap::ConfigEditorAction::Cancel)
+                                ),
+                                crate::i18n::t("zc-config-help-cancel"),
+                            )
+                        } else {
+                            E::new(
+                                vec![editor_key(crate::keymap::ConfigEditorAction::Cancel)],
+                                crate::i18n::t("zc-config-help-cancel"),
+                            )
+                        },
+                        help(),
+                        E::key("Mouse", crate::i18n::t("zc-config-help-mouse-toggle")),
+                    ];
+                    HelpNode::entries(entries)
+                } else if self.is_select_edit() {
                     let save_selection = || {
                         E::new(
                             vec![
@@ -6399,7 +7273,7 @@ impl App {
             ));
         }
         entries.push(E::new(
-            tab_keys(A::DeleteRow),
+            tab_keys(A::Reset),
             crate::i18n::t("zc-config-help-reset-default"),
         ));
         entries.push(E::new(
@@ -6495,7 +7369,7 @@ fn render_no_matches(frame: &mut Frame, area: Rect) {
     frame.render_widget(
         Paragraph::new(crate::i18n::t("zc-config-filter-no-matches"))
             .style(theme::dim_style())
-            .block(theme::panel_block(" ")),
+            .block(theme::panel_block("")),
         area,
     );
 }
@@ -6526,6 +7400,76 @@ fn render_breadcrumb(frame: &mut Frame, area: Rect, segments: &[String]) -> Vec<
 
 // ── $EDITOR helper ───────────────────────────────────────────────
 
+/// Sanitize a daemon-supplied filename hint down to a safe ASCII suffix (e.g. `.md`, `.toml`)
+/// so a `NamedTempFile` gets syntax highlighting without allowing path traversal or shell injection.
+fn safe_editor_suffix(filename_hint: &str) -> String {
+    let ext = std::path::Path::new(filename_hint)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    match ext {
+        Some(ext) => format!(".{ext}"),
+        None => ".txt".to_string(),
+    }
+}
+
+/// Split an `$EDITOR` / `$VISUAL` string into program + arguments without invoking a shell.
+/// Preserves Windows path backslashes (e.g. `"C:\Program Files\Code\code.exe" --wait`)
+/// by treating `\` as an escape only before `"` or `\` inside double quotes, or before
+/// whitespace/quotes outside quotes when not looking like a Windows drive path.
+fn parse_editor_command(editor: &str) -> Result<(String, Vec<String>), String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut token_started = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = editor.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() && !in_single && !in_double {
+            if token_started {
+                parts.push(std::mem::take(&mut current));
+                token_started = false;
+            }
+            continue;
+        }
+        token_started = true;
+        match ch {
+            '\\' if in_double => {
+                // Inside double quotes, only escape `"` or `\\` before `"`, so Windows
+                // paths like `"C:\Program Files\Code\code.exe"` retain their separators.
+                if matches!(chars.peek(), Some('"')) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push('\\');
+                }
+            }
+            '\\' if !in_single && !in_double => {
+                if matches!(chars.peek(), Some(' ' | '\t' | '"' | '\'')) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push('\\');
+                }
+            }
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c => current.push(c),
+        }
+    }
+    if in_single || in_double {
+        return Err("unterminated quote in EDITOR/VISUAL".to_string());
+    }
+    if token_started {
+        parts.push(current);
+    }
+    let mut iter = parts.into_iter();
+    let program = iter
+        .next()
+        .filter(|program| !program.is_empty())
+        .ok_or_else(|| "empty EDITOR/VISUAL command".to_string())?;
+    Ok((program, iter.collect()))
+}
+
 /// Open `content` in `$EDITOR` (or `$VISUAL`). Returns `Ok(edited)` on
 /// success, or `Err(reason)` if the editor could not be launched / exited
 /// non-zero. The caller falls back to the inline TUI editor on `Err`.
@@ -6537,11 +7481,18 @@ fn edit_in_external_editor(
     let Some(editor) = crate::editor::editor_from_env_or_path() else {
         return Err("no external editor found; set VISUAL or EDITOR".to_string());
     };
+    let (program, editor_args) = parse_editor_command(&editor)?;
 
-    // Write content to a temp file with the right extension.
-    let dir = std::env::temp_dir();
-    let tmp_path = dir.join(filename_hint);
-    std::fs::write(&tmp_path, content).map_err(|e| format!("tmp write: {e}"))?;
+    // Write content to a private, unique temp file (0600 on Unix) with a safe suffix.
+    let suffix = safe_editor_suffix(filename_hint);
+    let mut tmp = tempfile::Builder::new()
+        .prefix("zerocode-edit-")
+        .suffix(&suffix)
+        .tempfile()
+        .map_err(|e| format!("tmp create: {e}"))?;
+    std::io::Write::write_all(tmp.as_file_mut(), content.as_bytes())
+        .map_err(|e| format!("tmp write: {e}"))?;
+    let tmp_path = tmp.path().to_path_buf();
 
     // Suspend TUI: leave alternate screen + disable raw mode so the
     // child process gets a normal terminal.
@@ -6553,11 +7504,11 @@ fn edit_in_external_editor(
     );
     let _ = disable_raw_mode();
 
-    // Launch via `sh -c` so $EDITOR values with flags (e.g. "vim -u NONE",
-    // "code --wait") work correctly.
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{} \"{}\"", editor, tmp_path.display()))
+    // Launch directly via argv without `sh -c` so neither $EDITOR nor the temp
+    // file path is interpreted by a shell.
+    let status = std::process::Command::new(&program)
+        .args(&editor_args)
+        .arg(&tmp_path)
         .status();
 
     // Restore TUI.
@@ -6578,19 +7529,10 @@ fn edit_in_external_editor(
 
     match status {
         Ok(s) if s.success() => {
-            let edited =
-                std::fs::read_to_string(&tmp_path).map_err(|e| format!("tmp read: {e}"))?;
-            let _ = std::fs::remove_file(&tmp_path);
-            Ok(edited)
+            std::fs::read_to_string(&tmp_path).map_err(|e| format!("tmp read: {e}"))
         }
-        Ok(s) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(format!("{editor} exited with {s}"))
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(format!("failed to launch {editor}: {e}"))
-        }
+        Ok(s) => Err(format!("{editor} exited with {s}")),
+        Err(e) => Err(format!("failed to launch {editor}: {e}")),
     }
 }
 
@@ -6598,10 +7540,235 @@ fn edit_in_external_editor(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
+    async fn client_binding_query_owns_printable_outer_keys_and_paste() {
+        use crate::keymap::{Chord, ConfigTabAction as A, RebindableActions};
+        let _g = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(tx),
+        )));
+        let mut manager = App::new(rpc, dir.path());
+        manager.section = ConfigSection::Zerocode;
+        // Drive the production pane API to Bindings, the fourth section.
+        for _ in 0..3 {
+            manager
+                .zerocode
+                .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        manager
+            .zerocode
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let mut term = Terminal::with_options(
+            WideCellCleanupBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 120, 40)),
+            },
+        )
+        .unwrap();
+        manager
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+                &mut term,
+            )
+            .await
+            .unwrap();
+        crate::keymap::overrides::set_row(
+            "config_tab",
+            A::SectionNext.key().split_once('.').unwrap().1,
+            vec![Chord::char('d'), Chord::key(KeyCode::Tab)],
+        );
+        assert_eq!(
+            A::from_chord(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
+            Some(A::SectionNext)
+        );
+        manager.filter = Some("daemon filter".into());
+        manager.edit_buf = "daemon draft".into();
+        let before = std::fs::read(crate::config::config_path(dir.path())).unwrap();
+        manager
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                &mut term,
+            )
+            .await
+            .unwrap();
+        manager.handle_paste("qj?\n").await;
+        assert!(manager.section == ConfigSection::Zerocode);
+        assert!(manager.wants_text_input());
+        assert_eq!(manager.filter.as_deref(), Some("daemon filter"));
+        assert_eq!(manager.edit_buf, "daemon draft");
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| manager.draw_into(frame, frame.area()))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("dqj?"), "{text}");
+        assert!(
+            text.contains("browse matches"),
+            "client footer must render: {text}"
+        );
+        assert_eq!(
+            before,
+            std::fs::read(crate::config::config_path(dir.path())).unwrap()
+        );
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.section == ConfigSection::Zeroclaw);
+        manager.cycle_section(1);
+        assert!(!manager.zerocode.wants_text_input());
+        crate::keymap::overrides::reset();
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
+    async fn connection_editor_hints_follow_outer_section_routing() {
+        use crate::keymap::{
+            Chord, ConfigEditorAction as E, ConfigTabAction as A, RebindableActions,
+        };
+        let _g = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(tx),
+        )));
+        let mut manager = App::new(rpc, dir.path());
+        manager.section = ConfigSection::Zerocode;
+        // Connection is the sixth section; its first field is the URI editor.
+        for _ in 0..5 {
+            manager
+                .zerocode
+                .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        for _ in 0..2 {
+            manager
+                .zerocode
+                .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        assert!(manager.zerocode.wants_text_input());
+        let save = Chord::with(KeyCode::F(9), KeyModifiers::ALT);
+        crate::keymap::overrides::set_row(
+            "config_editor",
+            E::Save.key().split_once('.').unwrap().1,
+            vec![Chord::key(KeyCode::Tab), save.clone()],
+        );
+        crate::keymap::overrides::set_row(
+            "config_tab",
+            A::SectionNext.key().split_once('.').unwrap().1,
+            vec![Chord::char('n'), Chord::key(KeyCode::Tab)],
+        );
+        let entries = manager.zerocode.help_context().entries;
+        let advertised = |key: &str, action: &str| {
+            entries
+                .iter()
+                .any(|e| e.keys.contains(&key.to_string()) && e.action == crate::i18n::t(action))
+        };
+        assert!(advertised(&save.display(), "zc-config-footer-action-save"));
+        assert!(advertised("Tab", "zc-config-footer-action-save"));
+        assert!(!advertised("Tab", "zc-zerocode-hint-section"));
+        assert!(!advertised("n", "zc-zerocode-hint-section"));
+        let mut term = Terminal::with_options(
+            WideCellCleanupBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 120, 40)),
+            },
+        )
+        .unwrap();
+        manager.handle_paste("ws://127.0.0.1:42617").await;
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.section == ConfigSection::Zerocode);
+        assert!(!manager.zerocode.wants_text_input());
+        assert_eq!(
+            crate::config::ensure_and_load(dir.path())
+                .unwrap()
+                .connection
+                .wss
+                .uri
+                .as_deref(),
+            Some("ws://127.0.0.1:42617")
+        );
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.section == ConfigSection::Zeroclaw);
+        crate::keymap::overrides::reset();
+    }
+
     #[test]
     fn mouse_shift_capture_uses_xtshiftescape_sequences() {
         assert_eq!(mouse_shift_capture_sequence(true), "\x1b[>1s");
         assert_eq!(mouse_shift_capture_sequence(false), "\x1b[>0s");
+    }
+
+    #[test]
+    fn safe_editor_suffix_strips_traversal_and_shell_metachars() {
+        assert_eq!(safe_editor_suffix("SOUL.md"), ".md");
+        assert_eq!(safe_editor_suffix("config.toml"), ".toml");
+        assert_eq!(safe_editor_suffix("../../foo.md"), ".md");
+        assert_eq!(safe_editor_suffix("../../.bashrc"), ".txt");
+        assert_eq!(safe_editor_suffix("$(touch /tmp/pwn).md"), ".md");
+        assert_eq!(safe_editor_suffix("evil.\"$(id)\""), ".txt");
+        assert_eq!(safe_editor_suffix("noext"), ".txt");
+    }
+
+    #[test]
+    fn parse_editor_command_splits_flags_without_shell() {
+        assert_eq!(
+            parse_editor_command(r#"editor --label '' --title """#)
+                .unwrap()
+                .1,
+            ["--label", "", "--title", ""]
+        );
+        assert!(parse_editor_command("'' --wait").is_err());
+        assert_eq!(
+            parse_editor_command("vim -u NONE").unwrap(),
+            (
+                "vim".to_string(),
+                vec!["-u".to_string(), "NONE".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_editor_command("\"/Applications/Visual Studio Code.app/code\" --wait").unwrap(),
+            (
+                "/Applications/Visual Studio Code.app/code".to_string(),
+                vec!["--wait".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_editor_command("\"C:\\Program Files\\Microsoft VS Code\\Code.exe\" --wait")
+                .unwrap(),
+            (
+                "C:\\Program Files\\Microsoft VS Code\\Code.exe".to_string(),
+                vec!["--wait".to_string()]
+            )
+        );
+        assert!(parse_editor_command("vim \"unterminated").is_err());
+        assert!(parse_editor_command("   ").is_err());
     }
 
     #[test]
@@ -6636,6 +7803,29 @@ mod tests {
             Some("zc-config-status-invalid-float")
         );
         assert_eq!(scalar_validation_status_key(PropKind::Float, "0.7"), None);
+    }
+
+    /// The daemon refuses text that `str::parse` reads as infinity or NaN for
+    /// a float field, so the edit is refused here before it is sent. Finite
+    /// edge values still pass.
+    #[test]
+    fn config_scalar_validation_refuses_non_finite_float() {
+        for text in [
+            "inf", "+inf", "-inf", "Infinity", "infinity", "NaN", "nan", "1e999", "-1e999",
+        ] {
+            assert_eq!(
+                scalar_validation_status_key(PropKind::Float, text),
+                Some("zc-config-status-invalid-float"),
+                "{text}"
+            );
+        }
+        for text in ["-0.0", "5e-324", "1.7976931348623157e308", "5"] {
+            assert_eq!(
+                scalar_validation_status_key(PropKind::Float, text),
+                None,
+                "{text}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7093,6 +8283,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_draws_themed_navigation_and_repaints_confirmation() {
+        let mut manager = test_manager();
+        filter_fixture(&mut manager);
+        manager.pending_confirmation = Some(PendingConfirmation::ExternalSkill);
+        let _guard = theme::set_active_for_test(theme::theme_by_name("operator_light").unwrap());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 25)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                frame.render_widget(
+                    ratatui::widgets::Block::default().style(theme::fill_style()),
+                    area,
+                );
+                manager.draw_into(frame, area);
+            })
+            .unwrap();
+        let cells = terminal.backend().buffer();
+        let (stay, proceed) = manager.confirmation_buttons.expect("visible confirmation");
+        assert!(!stay.intersects(proceed));
+        let rail = manager.last_section_list_area;
+        assert_eq!(
+            Some(cells[(rail.x, rail.y)].bg),
+            theme::panel_surface_style().bg
+        );
+        assert_eq!(
+            Some(cells[(stay.x, stay.y)].bg),
+            theme::panel_surface_style().bg
+        );
+        assert!(
+            cells
+                .content()
+                .iter()
+                .all(|c| c.bg != ratatui::style::Color::Reset)
+        );
+        assert!(
+            cells
+                .content()
+                .iter()
+                .all(|c| !c.symbol().contains(['│', '─', '╭', '╯']))
+        );
+    }
+
+    #[tokio::test]
     async fn config_filter_cancel_restores_section_preview_cursor_and_focus_after_paste() {
         let (mut manager, calls) = responding_manager();
         filter_fixture(&mut manager);
@@ -7113,7 +8346,7 @@ mod tests {
         let rendered = render_config_120(&mut manager);
         assert!(rendered.contains("Filter sections: /MCP"));
         assert!(!rendered.contains("Filter list:"));
-        assert!(rendered.contains("first ="));
+        assert!(rendered.contains("First ="));
         manager
             .handle_key(key(KeyCode::Esc), &mut term)
             .await
@@ -7123,7 +8356,7 @@ mod tests {
         assert_eq!(manager.loaded_section, Some(1));
         assert_eq!(manager.field_cursor, 1);
         assert_eq!(manager.active_tab, 1);
-        assert!(render_config_120(&mut manager).contains("second ="));
+        assert!(render_config_120(&mut manager).contains("Second ="));
         assert_eq!(manager.zeroclaw_pane, ZeroclawPane::Sections);
         assert_eq!(
             calls.lock().unwrap().as_slice(),
@@ -7196,7 +8429,7 @@ mod tests {
         }
         let rendered = render_config_120(&mut manager);
         assert_eq!(rendered.matches("No matches").count(), 2);
-        assert!(!rendered.contains("second ="));
+        assert!(!rendered.contains("Second ="));
         assert!(manager.last_section_rows.is_empty());
         assert_eq!(manager.last_main_area, Rect::default());
         assert!(manager.last_tab_area.is_none());
@@ -7230,7 +8463,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(manager.section_cursor, 1);
-        assert!(render_config_120(&mut manager).contains("second ="));
+        assert!(render_config_120(&mut manager).contains("Second ="));
     }
 
     #[tokio::test]
@@ -7402,8 +8635,8 @@ mod tests {
             }
             assert!(manager.status_msg.is_some());
             let rendered = render_config_120(&mut manager);
-            assert!(!rendered.contains("first ="));
-            assert!(!rendered.contains("second ="));
+            assert!(!rendered.contains("First ="));
+            assert!(!rendered.contains("Second ="));
             assert_eq!(manager.last_main_area, Rect::default());
             assert!(manager.last_tab_area.is_none());
             manager
@@ -7751,7 +8984,12 @@ mod tests {
                     .iter()
                     .map(|cell| cell.symbol())
                     .collect();
-                let name = path.rsplit_once('.').unwrap().1;
+                let label_width =
+                    (manager.last_main_area.width.saturating_sub(4) as usize / 2).min(36);
+                let name = field_summary(
+                    &readable_field_label(path.rsplit_once('.').unwrap().1),
+                    label_width,
+                );
                 assert!(
                     text.contains(&format!("{name} [missing]")),
                     "{width} columns: {name}"
@@ -7789,6 +9027,206 @@ mod tests {
             group_key: String::new(),
             shape: None,
             cost_category: cost_category.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn field_label_overrides_use_screen_relative_paths() {
+        let mut manager = test_manager();
+        for (prefix, path, relative, label) in [
+            (
+                "agents.demo",
+                "agents.demo.precheck.timeout_secs",
+                "precheck.timeout_secs",
+                "Precheck timeout (seconds)",
+            ),
+            (
+                "runtime_profiles.demo",
+                "runtime_profiles.demo.max_cost_per_day_cents",
+                "max_cost_per_day_cents",
+                "Maximum cost per day (cents)",
+            ),
+        ] {
+            manager.screen = Screen::FieldList {
+                section_idx: 0,
+                prefix: prefix.into(),
+                breadcrumb: Vec::new(),
+            };
+            let field = field(path);
+            assert_eq!(manager.relative_field_path(&field), relative);
+            assert_eq!(readable_field_label(relative), label);
+        }
+    }
+
+    #[tokio::test]
+    async fn field_filter_matches_readable_labels_and_paths_for_help_and_editing() {
+        use crate::widgets::HelpContext;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        for (query, selected) in [
+            ("Forbidden Paths", 2),
+            ("fOrBiDdEn PaThS", 2),
+            ("forbidden_paths", 2),
+            ("Precheck timeout (seconds)", 3),
+            ("precheck.timeout_secs", 3),
+        ] {
+            let mut manager = test_manager();
+            manager.screen = Screen::FieldList {
+                section_idx: 0,
+                prefix: "agents.demo".into(),
+                breadcrumb: vec!["agents".into(), "demo".into()],
+            };
+            manager.zeroclaw_pane = ZeroclawPane::Detail;
+            manager.fields = vec![
+                field("agents.demo.other_forbidden_paths"),
+                field("agents.demo.enabled"),
+                field("agents.demo.forbidden_paths"),
+                field("agents.demo.precheck.timeout_secs"),
+            ];
+            manager.fields[0].tab = ConfigTab::Advanced;
+            for field in &mut manager.fields[1..] {
+                field.tab = ConfigTab::Settings;
+            }
+            manager.tab_names = vec![ConfigTab::Settings, ConfigTab::Advanced];
+            manager.field_cursor = 1;
+            manager.activate_filter(manager.visible_field_count());
+            manager.filter = Some(query.into());
+            manager.set_visible_field_cursor(0);
+
+            assert_eq!(manager.visible_field_count(), 1, "{query}");
+            assert_eq!(manager.selected_field_index(), Some(selected), "{query}");
+            let path = manager.fields[selected].path.clone();
+            assert!(manager.help_context().description.unwrap().contains(&path));
+            let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+            terminal
+                .draw(|frame| manager.draw_field_list(frame, frame.area(), 0, &[]))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            let label =
+                readable_field_label(manager.relative_field_path(&manager.fields[selected]));
+            assert!(text.contains(&format!("{label} =")), "{query}: {text}");
+            assert!(!text.contains("Enabled ="), "{query}: {text}");
+
+            let mut term = filter_test_term();
+            manager
+                .handle_field_list(key(KeyCode::Enter), &mut term)
+                .await
+                .unwrap();
+            assert!(manager.filter.is_none());
+            assert!(matches!(
+                manager.screen,
+                Screen::FieldEdit { field_idx, .. } if field_idx == selected
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn field_details_follow_filtered_selection_and_preserve_paths_and_masking() {
+        use crate::widgets::HelpContext;
+        let mut manager = test_manager();
+        manager.screen = Screen::FieldList {
+            section_idx: 0,
+            prefix: "agents.demo".into(),
+            breadcrumb: vec!["agents".into(), "demo".into()],
+        };
+        manager.zeroclaw_pane = ZeroclawPane::Detail;
+        let mut stale = field("agents.demo.enabled");
+        stale.description = "Old selection".into();
+        let mut selected = field("agents.demo.precheck.timeout_secs");
+        selected.description = "Timeout in seconds. Unset inherits the default.".into();
+        selected.value = Some(serde_json::json!("23"));
+        selected.populated = true;
+        selected.is_env_overridden = true;
+        manager.fields = vec![stale, selected];
+        manager.field_cursor = 0;
+        manager.filter = Some("precheck.timeout_secs".into());
+        manager.filter_origin = Some(FilterOrigin {
+            pane: ZeroclawPane::Detail,
+            section_cursor: 0,
+            active_tab: 0,
+            detail: None,
+        });
+        manager.filter_cursor = 0;
+        let details = manager.help_context().description.unwrap();
+        assert!(details.contains("Path: agents.demo.precheck.timeout_secs"));
+        assert!(details.contains(&manager.fields[1].description));
+        assert!(details.contains("Environment override is active."));
+        assert!(details.ends_with("23"));
+        assert!(!details.contains("Old selection"));
+
+        manager.fields[1].is_secret = true;
+        manager.fields[1].value = Some(serde_json::json!("must-stay-hidden"));
+        let details = manager.help_context().description.unwrap();
+        assert!(details.ends_with("Set (hidden)"));
+        assert!(!details.contains("must-stay-hidden"));
+        manager.fields[1].populated = false;
+        assert!(manager.field_details().unwrap().ends_with("<unset>"));
+        manager.filter = Some("no-matches".into());
+        assert!(manager.help_context().description.is_none());
+    }
+
+    #[tokio::test]
+    async fn field_details_are_read_only_in_an_editor_and_keep_complete_array_values() {
+        let mut manager = test_manager();
+        manager.screen = Screen::FieldEdit {
+            section_idx: 0,
+            prefix: "risk_profiles.demo".into(),
+            breadcrumb: vec!["risk_profiles".into(), "demo".into()],
+            field_idx: 0,
+        };
+        let mut array = field("risk_profiles.demo.allowed_commands");
+        array.kind = PropKind::StringArray;
+        array.populated = true;
+        let value = format!("[\"{}\"]", "long-item-".repeat(40));
+        array.value = Some(serde_json::json!(value));
+        manager.fields = vec![array];
+        manager.edit_buf = "unsaved draft".into();
+        assert!(manager.field_details().unwrap().ends_with(&value));
+        assert_eq!(manager.edit_buf, "unsaved draft");
+        assert_eq!(
+            manager.relative_field_path(&manager.fields[0]),
+            "allowed_commands"
+        );
+    }
+
+    #[tokio::test]
+    async fn field_rows_keep_value_summaries_visible_at_narrow_and_common_widths() {
+        use ratatui::{Terminal, backend::TestBackend};
+        for width in [60, 120] {
+            let mut manager = test_manager();
+            manager.screen = Screen::FieldList {
+                section_idx: 0,
+                prefix: "risk_profiles.demo".into(),
+                breadcrumb: vec!["risk_profiles".into(), "demo".into()],
+            };
+            let mut array = field("risk_profiles.demo.allowed_commands");
+            array.kind = PropKind::StringArray;
+            array.populated = true;
+            array.value = Some(serde_json::json!(format!("[\"{}\"]", "界".repeat(80))));
+            manager.fields = vec![array];
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|frame| manager.draw_field_list(frame, frame.area(), 0, &[]))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains("Allowed Commands = ["), "{width}: {text}");
+            assert!(
+                text.contains('…'),
+                "long array should visibly indicate omitted content"
+            );
+            assert!(manager.field_details().unwrap().contains(&"界".repeat(80)));
         }
     }
 
@@ -7980,7 +9418,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_save_dispatches_scalar_choice_and_array_values_with_resolved_shortcut() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8040,7 +9481,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_cancel_and_mouse_discard_never_write_the_field_draft() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8100,7 +9544,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_left_out_of_changed_choice_asks_before_discarding() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8131,7 +9578,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_staged_secret_map_key_counts_as_pending() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8156,7 +9606,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_filtered_choice_cancel_clears_filter_before_canceling() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8206,7 +9659,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "env_test_lock and TEST_GUARD serialize global state; no spawned task locks either"
+    )]
     async fn config_connection_paste_and_resolved_actions_leave_parked_draft_untouched() {
         let _env = crate::test_support::env_test_lock();
         let _keys = crate::keymap::overrides::TEST_GUARD
@@ -8266,7 +9722,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_alt_section_binding_parks_scalar_draft_without_inserting_text() {
         let _keys = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8318,7 +9777,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_personality_save_preserves_content_baseline_and_second_save() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8368,7 +9830,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_personality_failed_external_import_keeps_draft_for_inline_retry() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8419,7 +9884,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_personality_keyboard_departure_stays_or_discards_without_writes() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8449,7 +9917,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_requires_confirmation_and_refreshes_each_family() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8546,7 +10017,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_blank_unchanged_and_cancel_send_no_rpc() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8582,7 +10056,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_failure_keeps_editable_name_and_requires_reconfirmation() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8649,7 +10126,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_lost_reply_reconciles_before_another_mutation() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8738,7 +10218,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_refresh_failure_does_not_retry_committed_mutation() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8780,7 +10263,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_is_rebindable_and_excludes_other_rows() {
         use crate::keymap::{Chord, ConfigTabAction};
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -8838,7 +10324,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_settings_cancel_preserves_context_and_rebinding() {
         use crate::keymap::Chord;
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -8886,7 +10375,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_settings_excludes_non_alias_paths_and_search_input() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8924,7 +10416,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_is_cleared_when_switching_sections() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9078,7 +10573,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_detail_row_click_routes_keyboard_to_the_list() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9159,7 +10657,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_add_mouse_and_keyboard_open_without_mutation() {
         use crate::keymap::Chord;
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -9488,7 +10989,7 @@ mod tests {
             path: path.to_string(),
             category: String::new(),
             kind: PropKind::String,
-            type_hint: String::new(),
+            type_hint: "Option<String>".into(),
             value: None,
             populated: false,
             is_secret: false,
@@ -9795,6 +11296,13 @@ mod tests {
     /// and answers config/set and config/list. List responses echo the
     /// two-field tabbed fixture, applying the saved value to a.second.
     fn responding_manager() -> (App, Arc<std::sync::Mutex<Vec<String>>>) {
+        responding_manager_with_aliases(None, false)
+    }
+
+    fn responding_manager_with_aliases(
+        aliases: Option<Vec<String>>,
+        canonical_array_readback: bool,
+    ) -> (App, Arc<std::sync::Mutex<Vec<String>>>) {
         use crate::jsonrpc::RpcOutbound;
         use tokio::sync::mpsc;
         let (writer_tx, mut writer_rx) = mpsc::channel::<String>(16);
@@ -9816,7 +11324,22 @@ mod tests {
                     .unwrap_or_else(|e| e.into_inner())
                     .push(method.clone());
                 let id = req["id"].as_str().unwrap_or_default().to_string();
-                let result = if method == crate::client::method::CONFIG_SET {
+                if method == crate::client::method::CONFIG_RESOLVE_ALIAS_SOURCE && aliases.is_none()
+                {
+                    outbound_for_task.dispatch_response(
+                        &id,
+                        None,
+                        Some(crate::jsonrpc::JsonRpcError {
+                            code: -32601,
+                            message: "Unsupported method".into(),
+                            data: None,
+                        }),
+                    );
+                    continue;
+                }
+                let result = if method == crate::client::method::CONFIG_RESOLVE_ALIAS_SOURCE {
+                    serde_json::json!({ "values": aliases.as_ref().unwrap() })
+                } else if method == crate::client::method::CONFIG_SET {
                     saved = Some((
                         req["params"]["prop"]
                             .as_str()
@@ -9835,7 +11358,15 @@ mod tests {
                     if let Some((prop, value)) = &saved
                         && prop == "a.second"
                     {
-                        second.value = Some(value.clone());
+                        if canonical_array_readback && value.is_array() {
+                            second.kind = PropKind::StringArray;
+                            second.alias_source = Some(crate::wire::AliasSource::Channels);
+                            second.value = Some(serde_json::json!(
+                                toml::Value::try_from(value).unwrap().to_string()
+                            ));
+                        } else {
+                            second.value = Some(value.clone());
+                        }
                         second.populated = true;
                     }
                     serde_json::json!({ "entries": [
@@ -9864,6 +11395,1330 @@ mod tests {
             }
         });
         (manager, calls)
+    }
+
+    async fn array_picker_manager(
+        current: &[&str],
+        aliases: Option<Vec<String>>,
+    ) -> (App, Arc<std::sync::Mutex<Vec<String>>>) {
+        let (mut manager, calls) = responding_manager_with_aliases(aliases, true);
+        let first = field("a.first");
+        let mut second = field_with_value(
+            PropKind::StringArray,
+            &toml::Value::try_from(current).unwrap().to_string(),
+            true,
+        );
+        second.path = "a.second".into();
+        second.alias_source = Some(crate::wire::AliasSource::Channels);
+        manager.fields = vec![first, second];
+        manager.zeroclaw_pane = ZeroclawPane::Detail;
+        manager.screen = Screen::FieldEdit {
+            section_idx: 0,
+            prefix: "a".into(),
+            breadcrumb: vec!["a".into()],
+            field_idx: 1,
+        };
+        manager.prepare_edit_at(1);
+        manager.resolve_field_aliases(1).await;
+        manager.field_draft_loaded = manager.field_draft();
+        (manager, calls)
+    }
+
+    #[tokio::test]
+    async fn array_picker_marks_unresolved_rows_and_explains_empty_selection() {
+        let (mut manager, _) = array_picker_manager(
+            &["missing", "a.live"],
+            Some(vec!["a.live".into(), "b.new".into()]),
+        )
+        .await;
+        manager.sections = vec![typed_section("a")];
+        manager.loaded_section = Some(0);
+        let rendered = render_config_120(&mut manager);
+        assert!(
+            rendered.contains("[x] missing (not configured)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[x] a.live"), "{rendered}");
+        assert!(rendered.contains("[ ] b.new"), "{rendered}");
+        assert!(!rendered.contains("a.live (not configured)"));
+        assert!(!rendered.contains("No entries selected"));
+
+        // Saved-only rows keep their marker even when unchecked or filtered.
+        manager.select_cursor = 2;
+        manager
+            .handle_field_edit(key(KeyCode::Enter))
+            .await
+            .unwrap();
+        let rendered = render_config_120(&mut manager);
+        assert!(
+            rendered.contains("[ ] missing (not configured)"),
+            "{rendered}"
+        );
+        manager.select_cursor = 0;
+        manager
+            .handle_field_edit(key(KeyCode::Enter))
+            .await
+            .unwrap();
+        manager
+            .handle_field_edit(key(KeyCode::Char('/')))
+            .await
+            .unwrap();
+        for c in "missing".chars() {
+            manager
+                .handle_field_edit(key(KeyCode::Char(c)))
+                .await
+                .unwrap();
+        }
+        let rendered = render_config_120(&mut manager);
+        assert!(
+            rendered.contains("[ ] missing (not configured)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("No entries selected; saving clears this list"),
+            "{rendered}"
+        );
+        manager
+            .handle_field_edit(key(KeyCode::Char('!')))
+            .await
+            .unwrap();
+        let rendered = render_config_120(&mut manager);
+        assert!(rendered.contains("No matches"), "{rendered}");
+        assert!(rendered.contains("No entries selected; saving clears this list"));
+    }
+
+    #[tokio::test]
+    async fn array_picker_mouse_toggle_keeps_search() {
+        let (mut manager, _calls) = array_picker_manager(
+            &["z.old"],
+            Some(vec!["a.live".into(), "b.new".into(), "b.next".into()]),
+        )
+        .await;
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
+            .await
+            .unwrap();
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE))
+            .await
+            .unwrap();
+        manager.activate_select_row().await.unwrap();
+        assert_eq!(
+            &manager.array_selection.as_ref().unwrap().entries,
+            &["z.old", "b.new"]
+        );
+        assert_eq!(manager.detail_filter().map(String::as_str), Some("b"));
+        assert_eq!(manager.filtered_indices(&manager.select_items).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn array_picker_stages_filtered_toggles_and_saves_ordered_unresolved_values() {
+        let (mut manager, calls) = array_picker_manager(
+            &["z.old", "a.live", "missing"],
+            Some(vec!["a.live".into(), "b.new".into(), "z.old".into()]),
+        )
+        .await;
+        assert!(manager.select_items.contains(&"missing".into()));
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
+            .await
+            .unwrap();
+        for c in "b.new".chars() {
+            manager
+                .handle_field_edit(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                .await
+                .unwrap();
+        }
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(
+            &manager.array_selection.as_ref().unwrap().entries,
+            &["z.old", "a.live", "missing", "b.new"]
+        );
+        assert_eq!(*calls.lock().unwrap(), vec!["config/resolve-alias-source"]);
+        assert!(matches!(manager.screen, Screen::FieldEdit { .. }));
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert_eq!(
+            string_array_entries(manager.fields[1].value.as_ref().unwrap().as_str().unwrap()),
+            Some(vec![
+                "z.old".into(),
+                "a.live".into(),
+                "missing".into(),
+                "b.new".into()
+            ])
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["config/resolve-alias-source", "config/set", "config/list"]
+        );
+        assert!(manager.array_selection.is_none());
+        assert!(manager.filter.is_none());
+        manager.prepare_edit_at(1);
+        manager.resolve_field_aliases(1).await;
+        assert_eq!(
+            &manager.array_selection.as_ref().unwrap().entries,
+            &["z.old", "a.live", "missing", "b.new"]
+        );
+    }
+
+    #[tokio::test]
+    async fn array_picker_save_reports_saved_path_without_status_message() {
+        let (mut manager, calls) =
+            array_picker_manager(&["a.live"], Some(vec!["a.live".into(), "b.new".into()])).await;
+        assert!(manager.application_feedback.summary().is_empty());
+        manager.select_cursor = 1;
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["config/resolve-alias-source", "config/set", "config/list"]
+        );
+        assert_eq!(
+            string_array_entries(manager.fields[1].value.as_ref().unwrap().as_str().unwrap()),
+            Some(vec!["a.live".into(), "b.new".into()])
+        );
+        assert!(matches!(manager.screen, Screen::FieldList { .. }));
+        let summary = manager.application_feedback.summary();
+        assert!(summary.contains("a.second"), "{summary}");
+        // Successful saves name the field only in the application summary.
+        assert_eq!(manager.status_msg, None);
+    }
+
+    #[tokio::test]
+    async fn array_picker_cancel_confirms_discard_and_reentry_loads_saved_values() {
+        let (mut manager, calls) =
+            array_picker_manager(&["a.live"], Some(vec!["a.live".into(), "b.new".into()])).await;
+        let mut term = filter_test_term();
+        assert!(!manager.has_pending_edits());
+        assert!(manager.bottom_hint().contains("No pending edits"));
+        manager.select_cursor = 1;
+        config_key(&mut manager, &mut term, KeyCode::Enter).await;
+        assert!(manager.has_pending_edits());
+        assert!(manager.bottom_hint().contains("Pending edits"));
+
+        config_key(&mut manager, &mut term, KeyCode::Char('/')).await;
+        config_key(&mut manager, &mut term, KeyCode::Char('b')).await;
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        assert!(manager.filter.is_none());
+        assert!(manager.pending_confirmation.is_none());
+        assert!(manager.has_pending_edits());
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        assert!(manager.pending_confirmation.is_some());
+        assert_eq!(*calls.lock().unwrap(), vec!["config/resolve-alias-source"]);
+        // Stay preserves the entire staged list.
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        assert!(manager.pending_confirmation.is_none());
+        assert_eq!(
+            &manager.array_selection.as_ref().unwrap().entries,
+            &["a.live", "b.new"]
+        );
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        config_key(&mut manager, &mut term, KeyCode::Enter).await;
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["config/resolve-alias-source", "config/list"]
+        );
+        assert!(manager.array_selection.is_none());
+        assert!(matches!(manager.screen, Screen::FieldList { .. }));
+        manager.fields[1] = field_with_value(PropKind::StringArray, r#"["a.live"]"#, true);
+        manager.fields[1].alias_source = Some(crate::wire::AliasSource::Channels);
+        manager.prepare_edit_at(1);
+        manager.resolve_field_aliases(1).await;
+        assert_eq!(
+            &manager.array_selection.as_ref().unwrap().entries,
+            &["a.live"]
+        );
+    }
+
+    #[tokio::test]
+    async fn array_picker_skips_unchanged_saves_including_reverted_toggles() {
+        for current in [vec![], vec!["b.new", "a.live", "missing"]] {
+            for toggle_twice in [false, true] {
+                let (mut manager, calls) = array_picker_manager(
+                    &current,
+                    Some(vec!["a.live".into(), "b.new".into(), "c.new".into()]),
+                )
+                .await;
+                let feedback = manager.application_feedback.summary();
+                if toggle_twice {
+                    // Toggle an unselected entry, preserving the saved order.
+                    manager.select_cursor = 2;
+                    manager
+                        .handle_field_edit(key(KeyCode::Enter))
+                        .await
+                        .unwrap();
+                    assert!(manager.has_pending_edits());
+                    manager
+                        .handle_field_edit(key(KeyCode::Enter))
+                        .await
+                        .unwrap();
+                }
+                assert!(!manager.has_pending_edits());
+                if toggle_twice {
+                    manager
+                        .handle_field_edit(key(KeyCode::Char('/')))
+                        .await
+                        .unwrap();
+                    manager
+                        .handle_field_edit(key(KeyCode::Char('!')))
+                        .await
+                        .unwrap();
+                    assert!(manager.filtered_indices(&manager.select_items).is_empty());
+                }
+                manager
+                    .handle_field_edit(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    *calls.lock().unwrap(),
+                    vec!["config/resolve-alias-source", "config/list"]
+                );
+                assert_eq!(manager.application_feedback.summary(), feedback);
+                assert!(matches!(manager.screen, Screen::FieldList { .. }));
+                assert!(manager.array_selection.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn array_picker_removes_unresolved_entries_and_saves_empty_array() {
+        let (mut manager, calls) =
+            array_picker_manager(&["missing"], Some(vec!["a.live".into()])).await;
+        manager.select_cursor = 1;
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert_eq!(
+            string_array_entries(manager.fields[1].value.as_ref().unwrap().as_str().unwrap()),
+            Some(vec![])
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["config/resolve-alias-source", "config/set", "config/list"]
+        );
+    }
+
+    #[tokio::test]
+    async fn array_picker_resolver_failure_or_empty_options_retains_text_fallback() {
+        for aliases in [None, Some(vec![])] {
+            let (mut manager, _) = array_picker_manager(&["old", "missing"], aliases).await;
+            assert!(!manager.is_select_edit());
+            assert_eq!(manager.edit_buf, "old\nmissing");
+            manager
+                .handle_field_edit(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+                .await
+                .unwrap();
+            assert_eq!(
+                string_array_entries(manager.fields[1].value.as_ref().unwrap().as_str().unwrap()),
+                Some(vec!["old".into(), "missing".into()])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn array_picker_preserves_toml_quoted_and_escaped_unresolved_entries() {
+        let current = [
+            "known",
+            "missing\"name",
+            r"missing\path",
+            " padded ",
+            "two\nlines",
+        ];
+        for aliases in [Some(vec!["known".into(), "new".into()]), None, Some(vec![])] {
+            let (mut manager, _) = array_picker_manager(&current, aliases).await;
+            let mut expected: Vec<String> = current.iter().map(|s| s.to_string()).collect();
+            if manager.array_selection.is_some() {
+                manager.select_cursor = 1;
+                manager
+                    .handle_field_edit(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                    .await
+                    .unwrap();
+                expected.push("new".into());
+            }
+            manager
+                .handle_field_edit(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+                .await
+                .unwrap();
+            assert_eq!(
+                string_array_entries(manager.fields[1].value.as_ref().unwrap().as_str().unwrap()),
+                Some(expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scalar_alias_picker_still_commits_a_string_on_enter() {
+        let (mut manager, calls) =
+            array_picker_manager(&[], Some(vec!["a.live".into(), "b.new".into()])).await;
+        manager.fields[1].kind = PropKind::AliasRef;
+        manager.fields[1].value = Some(serde_json::json!("b.new"));
+        manager.prepare_edit_at(1);
+        manager.resolve_field_aliases(1).await;
+        assert!(manager.array_selection.is_none());
+        assert_eq!(manager.select_cursor, 1);
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(manager.fields[1].value, Some(serde_json::json!("b.new")));
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| *m == "config/set")
+                .count(),
+            1
+        );
+    }
+
+    fn confirmation_manager(
+        respond: impl Fn(
+            &serde_json::Value,
+        )
+            -> std::result::Result<serde_json::Value, crate::jsonrpc::JsonRpcError>
+        + Send
+        + 'static,
+    ) -> (App, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+        let outbound = Arc::new(crate::jsonrpc::RpcOutbound::new(tx));
+        let manager = App::new(
+            Arc::new(RpcClient::with_rpc(Arc::clone(&outbound))),
+            std::path::Path::new("/tmp"),
+        );
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Some(raw) = rx.recv().await {
+                let request: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                recorded.lock().unwrap().push(request.clone());
+                let id = request["id"].as_str().unwrap();
+                match respond(&request) {
+                    Ok(value) => outbound.dispatch_response(id, Some(value), None),
+                    Err(error) => outbound.dispatch_response(id, None, Some(error)),
+                }
+            }
+        });
+        (manager, requests)
+    }
+
+    fn confirmation_response(
+        request: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, crate::jsonrpc::JsonRpcError> {
+        use serde_json::json;
+        match request["method"].as_str().unwrap() {
+            "config/delete-plan" => Err(crate::jsonrpc::JsonRpcError {
+                code: crate::jsonrpc::error_codes::METHOD_NOT_FOUND,
+                message: "unavailable".into(),
+                data: None,
+            }),
+            "config/map-key-delete" => Ok(
+                json!({"path": request["params"]["path"], "key": request["params"]["key"], "deleted": true}),
+            ),
+            "config/delete" => Ok(json!({"prop": request["params"]["prop"], "deleted": true})),
+            "config/map-keys" => Ok(json!({"keys": []})),
+            "config/list" => {
+                let mut first = field("a.first");
+                first.tab = ConfigTab::Connection;
+                let mut second = field("a.second");
+                second.tab = ConfigTab::Advanced;
+                Ok(json!({"entries": [first, second]}))
+            }
+            other => panic!("unexpected request: {other}"),
+        }
+    }
+
+    fn confirmation_term() -> Term {
+        ratatui::Terminal::with_options(
+            WideCellCleanupBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+            },
+        )
+        .unwrap()
+    }
+
+    fn draw_and_arm_mutation_dialog(manager: &mut App) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| manager.draw_into(frame, frame.area()))
+            .unwrap();
+        manager.arm_mutation_dialog_after_draw(|| Ok(())).unwrap();
+        assert!(manager.mutation_input.get() == MutationDialogInput::Armed);
+    }
+
+    fn prepare_alias_confirmation(manager: &mut App) {
+        manager.sections = vec![entry_with_cost("providers.models", "models")];
+        manager.screen = Screen::AliasList {
+            section_idx: 0,
+            map_path: "providers.models.test".into(),
+            breadcrumb: vec!["providers.models".into(), "test".into()],
+        };
+        manager.aliases = vec!["first".into(), "second".into()];
+        manager.zeroclaw_pane = ZeroclawPane::Detail;
+    }
+
+    #[tokio::test]
+    async fn config_delete_footer_tracks_available_action_and_resolved_binding() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        crate::keymap::overrides::set_row(
+            "config_tab",
+            "toggle_secret",
+            vec![crate::keymap::Chord::char('z')],
+        );
+        let mut manager = test_manager();
+        prepare_alias_confirmation(&mut manager);
+        let delete_hint = format!("z={}", crate::i18n::t("zc-config-footer-action-delete"));
+        // A provider alias also offers rename; both actions must be listed.
+        let rename_hint = format!(
+            "{}={}",
+            tab_key(crate::keymap::ConfigTabAction::RenameAlias),
+            crate::i18n::t("zc-config-footer-action-rename")
+        );
+        assert!(manager.bottom_hint().contains(&delete_hint));
+        assert!(manager.bottom_hint().contains(&rename_hint));
+
+        manager.alias_cursor = manager.aliases.len();
+        assert!(!manager.bottom_hint().contains(&delete_hint));
+        manager.alias_tab = 1;
+        manager.cost_resources = vec!["priced-model".into()];
+        assert!(manager.bottom_hint().contains(&delete_hint));
+        manager.cost_cursor = manager.cost_resources.len();
+        manager.alias_cursor = 0;
+        assert!(!manager.bottom_hint().contains(&delete_hint));
+
+        manager.alias_tab = 0;
+        manager.filter = Some(String::new());
+        manager.filter_origin = Some(FilterOrigin {
+            pane: ZeroclawPane::Detail,
+            section_cursor: 0,
+            active_tab: 0,
+            detail: None,
+        });
+        assert!(!manager.bottom_hint().contains(&delete_hint));
+        manager.filter = None;
+        manager.filter_origin = None;
+        manager.zeroclaw_pane = ZeroclawPane::Sections;
+        assert!(!manager.bottom_hint().contains(&delete_hint));
+        manager.zeroclaw_pane = ZeroclawPane::Detail;
+        crate::keymap::overrides::set_row("config_tab", "toggle_secret", vec![]);
+        assert!(
+            !manager
+                .bottom_hint()
+                .contains(&crate::i18n::t("zc-config-footer-action-delete"))
+        );
+        crate::keymap::overrides::reset();
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_reset_non_clearable_fields_do_not_offer_or_confirm_reset() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        for (kind, type_hint, value) in [
+            (PropKind::Integer, "usize", serde_json::json!(20)),
+            (PropKind::Bool, "bool", serde_json::json!(true)),
+            (PropKind::Float, "f64", serde_json::json!(0.7)),
+            (PropKind::Enum, "StreamMode", serde_json::json!("auto")),
+            (PropKind::String, "String", serde_json::json!("configured")),
+            (
+                PropKind::StringArray,
+                "Vec<String>",
+                serde_json::json!(["a"]),
+            ),
+            (PropKind::Integer, "", serde_json::json!(20)),
+        ] {
+            let prop = "runtime_profiles.default.max_tool_iterations";
+            let mut configured = field(prop);
+            configured.kind = kind;
+            configured.type_hint = type_hint.into();
+            configured.value = Some(value);
+            configured.populated = true;
+            configured.is_secret = kind == PropKind::String;
+            let (mut manager, requests) = confirmation_manager(move |request| {
+                assert_eq!(request["method"], "config/list");
+                Ok(serde_json::json!({"entries": [configured.clone()]}))
+            });
+            manager
+                .load_fields("runtime_profiles.default")
+                .await
+                .unwrap();
+            manager.screen = Screen::FieldList {
+                section_idx: 0,
+                prefix: "runtime_profiles.default".into(),
+                breadcrumb: vec!["runtime_profiles".into(), "default".into()],
+            };
+            manager.zeroclaw_pane = ZeroclawPane::Detail;
+            assert!(manager.fields[0].populated);
+            assert!(
+                !manager
+                    .bottom_hint()
+                    .contains(&crate::i18n::t("zc-config-footer-action-reset")),
+                "{kind:?} {type_hint}"
+            );
+            let before = requests.lock().unwrap().len();
+            let mut term = confirmation_term();
+            manager
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                    &mut term,
+                )
+                .await
+                .unwrap();
+            assert!(!manager.has_mutation_dialog(), "{kind:?} {type_hint}");
+            assert_eq!(
+                manager.status_msg,
+                Some(crate::i18n::t("zc-config-status-reset-unavailable"))
+            );
+            assert_eq!(manager.fields[0].path, prop);
+            assert!(manager.fields[0].populated);
+            assert_eq!(requests.lock().unwrap().len(), before);
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_reset_clearable_fields_confirm_and_delete_once() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        for (kind, type_hint, value, secret_map_entry) in [
+            (
+                PropKind::Integer,
+                "Option<usize>",
+                serde_json::json!(20),
+                false,
+            ),
+            (
+                PropKind::String,
+                "Option<String>",
+                serde_json::json!("configured"),
+                false,
+            ),
+            (
+                PropKind::Float,
+                "Option<f64>",
+                serde_json::json!(0.7),
+                false,
+            ),
+            (
+                PropKind::Bool,
+                "Option<bool>",
+                serde_json::json!(true),
+                false,
+            ),
+            // Secret-map keys can contain dots and do not have Option types.
+            (PropKind::String, "String", serde_json::json!("****"), true),
+        ] {
+            let prefix = if secret_map_entry {
+                "mcp.servers.test"
+            } else {
+                "runtime_profiles.default"
+            };
+            let prop = if secret_map_entry {
+                "mcp.servers.test.env.HEADER.NAME"
+            } else {
+                "runtime_profiles.default.limit"
+            };
+            let mut configured = field(prop);
+            configured.kind = kind;
+            configured.type_hint = type_hint.into();
+            configured.value = Some(value);
+            configured.populated = true;
+            configured.is_secret = secret_map_entry;
+            let mut entries = vec![configured];
+            if secret_map_entry {
+                entries.push(secret_map_field("mcp.servers.test.env"));
+            }
+            let (mut manager, requests) = confirmation_manager(move |request| {
+                if request["method"] == "config/list" {
+                    Ok(serde_json::json!({"entries": entries.clone()}))
+                } else {
+                    confirmation_response(request)
+                }
+            });
+            manager.load_fields(prefix).await.unwrap();
+            manager.screen = Screen::FieldList {
+                section_idx: 0,
+                prefix: prefix.into(),
+                breadcrumb: vec![prefix.into()],
+            };
+            manager.zeroclaw_pane = ZeroclawPane::Detail;
+            let reset_hint = format!("d={}", crate::i18n::t("zc-config-footer-action-reset"));
+            assert!(manager.bottom_hint().contains(&reset_hint));
+            crate::keymap::overrides::set_row("config_tab", "delete_row", vec![]);
+            assert!(
+                !manager
+                    .bottom_hint()
+                    .contains(&crate::i18n::t("zc-config-footer-action-reset"))
+            );
+            crate::keymap::overrides::set_row(
+                "config_tab",
+                "delete_row",
+                vec![crate::keymap::Chord::char('z')],
+            );
+            assert!(manager.bottom_hint().contains(&format!(
+                "z={}",
+                crate::i18n::t("zc-config-footer-action-reset")
+            )));
+            let before = requests.lock().unwrap().len();
+            let mut term = confirmation_term();
+            manager
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
+                    &mut term,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                manager.pending_mutation().map(|pending| &pending.action),
+                Some(ConfigMutation::Reset { prop: target, .. }) if target == prop
+            ));
+            assert_eq!(requests.lock().unwrap().len(), before);
+            draw_and_arm_mutation_dialog(&mut manager);
+            manager
+                .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+                .await
+                .unwrap();
+            assert!(matches!(
+                manager.mutation_dialog.as_ref(),
+                Some(ConfigMutationDialog::Outcome { message, .. })
+                    if message == &crate::i18n::t_args("zc-config-status-field-reset", &[("prop", prop)])
+            ));
+            let recorded = requests.lock().unwrap();
+            let deletes: Vec<_> = recorded
+                .iter()
+                .filter(|request| request["method"] == "config/delete")
+                .collect();
+            assert_eq!(deletes.len(), 1);
+            assert_eq!(deletes[0]["params"], serde_json::json!({"prop": prop}));
+            assert_eq!(recorded.len(), before + 2);
+            crate::keymap::overrides::reset();
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_reset_confirmation_rechecks_clearability_without_rpc() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        for missing in [false, true] {
+            let (mut manager, requests) = confirmation_manager(confirmation_response);
+            prepare_alias_confirmation(&mut manager);
+            let mut configured = field("runtime_profiles.default.max_tool_iterations");
+            configured.kind = PropKind::Integer;
+            configured.type_hint = "Option<usize>".into();
+            configured.value = Some(serde_json::json!(20));
+            configured.populated = true;
+            manager.fields = vec![configured];
+            manager.screen = Screen::FieldList {
+                section_idx: 0,
+                prefix: "runtime_profiles.default".into(),
+                breadcrumb: vec!["runtime_profiles".into(), "default".into()],
+            };
+            let mut term = confirmation_term();
+            manager
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                    &mut term,
+                )
+                .await
+                .unwrap();
+            assert!(manager.has_pending_mutation());
+            // A pending intent must not bypass newer field metadata.
+            if missing {
+                manager.fields.clear();
+            } else {
+                manager.fields[0].type_hint = "usize".into();
+            }
+            draw_and_arm_mutation_dialog(&mut manager);
+            let before = requests.lock().unwrap().len();
+            manager
+                .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+                .await
+                .unwrap();
+            assert!(matches!(
+                manager.mutation_dialog.as_ref(),
+                Some(ConfigMutationDialog::Outcome { message, .. })
+                    if message == &crate::i18n::t("zc-config-status-reset-unavailable")
+            ));
+            assert_eq!(requests.lock().unwrap().len(), before);
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_confirmation_type_ahead_cannot_delete_or_reset_before_draw_and_drain() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        for reset in [false, true] {
+            let (mut manager, requests) = confirmation_manager(confirmation_response);
+            prepare_alias_confirmation(&mut manager);
+            let trigger = if reset {
+                manager.fields = vec![field("a.first")];
+                manager.screen = Screen::FieldList {
+                    section_idx: 0,
+                    prefix: "a".into(),
+                    breadcrumb: vec!["a".into()],
+                };
+                KeyCode::Char('d')
+            } else {
+                KeyCode::Char('x')
+            };
+            let mut term = confirmation_term();
+            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            manager.handle_key(key(trigger), &mut term).await.unwrap();
+            assert!(manager.has_pending_mutation());
+            let before = requests.lock().unwrap().len();
+            // Neither an early barrier call nor a plain Press can arm a dialog.
+            manager
+                .arm_mutation_dialog_after_draw(|| panic!("dialog has not been drawn"))
+                .unwrap();
+            manager
+                .handle_key(key(KeyCode::Enter), &mut term)
+                .await
+                .unwrap();
+            assert!(manager.has_pending_mutation());
+            assert_eq!(requests.lock().unwrap().len(), before);
+
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal
+                .draw(|frame| manager.draw_into(frame, frame.area()))
+                .unwrap();
+            manager
+                .handle_key(key(KeyCode::Enter), &mut term)
+                .await
+                .unwrap();
+            assert!(manager.has_pending_mutation());
+            assert_eq!(requests.lock().unwrap().len(), before);
+            assert!(
+                manager
+                    .arm_mutation_dialog_after_draw(|| anyhow::bail!("input drain failed"))
+                    .is_err()
+            );
+            manager
+                .handle_key(key(KeyCode::Enter), &mut term)
+                .await
+                .unwrap();
+            assert!(manager.has_pending_mutation());
+            assert_eq!(requests.lock().unwrap().len(), before);
+
+            manager.arm_mutation_dialog_after_draw(|| Ok(())).unwrap();
+            // Later frames must not discard fresh operator input again.
+            terminal
+                .draw(|frame| manager.draw_into(frame, frame.area()))
+                .unwrap();
+            manager
+                .arm_mutation_dialog_after_draw(|| panic!("dialog is already armed"))
+                .unwrap();
+            manager
+                .handle_key(key(KeyCode::Enter), &mut term)
+                .await
+                .unwrap();
+            assert!(!manager.has_pending_mutation());
+            manager
+                .handle_key(key(KeyCode::Enter), &mut term)
+                .await
+                .unwrap();
+            assert!(manager.has_mutation_dialog());
+            let mutation_method = if reset {
+                "config/delete"
+            } else {
+                "config/map-key-delete"
+            };
+            assert_eq!(
+                requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|request| request["method"] == mutation_method)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_confirmation_cancels_without_mutation_and_confirms_captured_target_once() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, requests) = confirmation_manager(confirmation_response);
+        prepare_alias_confirmation(&mut manager);
+        let mut term = confirmation_term();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for cancel in [KeyCode::Esc, KeyCode::Tab] {
+            manager
+                .handle_key(key(KeyCode::Char('x')), &mut term)
+                .await
+                .unwrap();
+            assert!(manager.pending_mutation().is_some());
+            assert!(manager.pending_mutation().unwrap().preview.is_none());
+            manager.handle_key(key(cancel), &mut term).await.unwrap();
+            assert!(!manager.has_mutation_dialog());
+        }
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| request["method"] == "config/delete-plan")
+        );
+        manager
+            .handle_key(key(KeyCode::Char('x')), &mut term)
+            .await
+            .unwrap();
+        manager
+            .handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                    column: 1,
+                    row: 2,
+                    modifiers: KeyModifiers::NONE,
+                },
+                Rect::new(0, 0, 100, 30),
+                &mut term,
+            )
+            .await
+            .unwrap();
+        assert!(!manager.has_mutation_dialog());
+        assert!(matches!(manager.screen, Screen::AliasList { .. }));
+        manager
+            .handle_key(key(KeyCode::Char('x')), &mut term)
+            .await
+            .unwrap();
+        manager.alias_cursor = 1;
+        manager.filter = Some("unchanged".into());
+        manager.handle_paste("unsafe\n").await;
+        assert_eq!(manager.filter.as_deref(), Some("unchanged"));
+        draw_and_arm_mutation_dialog(&mut manager);
+        let mut repeat = key(KeyCode::Enter);
+        repeat.kind = KeyEventKind::Repeat;
+        manager.handle_key(repeat, &mut term).await.unwrap();
+        assert!(manager.pending_mutation().is_some());
+        manager
+            .handle_key(key(KeyCode::Enter), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.pending_mutation().is_none());
+        let mutations: Vec<_> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "config/map-key-delete")
+            .cloned()
+            .collect();
+        assert_eq!(mutations.len(), 1);
+        assert_eq!(
+            mutations[0]["params"],
+            serde_json::json!({"path": "providers.models.test", "key": "first"})
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_confirmation_reset_keeps_tab_and_cost_delete_uses_the_cost_map() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, requests) = confirmation_manager(confirmation_response);
+        let mut term = confirmation_term();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        prepare_alias_confirmation(&mut manager);
+        manager.alias_tab = 1;
+        manager.cost_resources = vec!["priced-model".into()];
+        manager
+            .handle_key(key(KeyCode::Char('d')), &mut term)
+            .await
+            .unwrap();
+        assert!(!manager.has_mutation_dialog());
+        manager
+            .handle_key(key(KeyCode::Char('x')), &mut term)
+            .await
+            .unwrap();
+        draw_and_arm_mutation_dialog(&mut manager);
+        manager
+            .handle_key(key(KeyCode::Enter), &mut term)
+            .await
+            .unwrap();
+        assert_eq!(
+            requests.lock().unwrap()[1]["params"],
+            serde_json::json!({"path": "cost.rates.providers.models.test", "key": "priced-model"})
+        );
+        draw_and_arm_mutation_dialog(&mut manager);
+        manager
+            .handle_key(key(KeyCode::Enter), &mut term)
+            .await
+            .unwrap();
+        let mut first = field("a.first");
+        first.tab = ConfigTab::Connection;
+        let mut second = field("a.second");
+        second.tab = ConfigTab::Advanced;
+        manager.fields = vec![first, second];
+        manager.tab_names = vec![ConfigTab::Connection, ConfigTab::Advanced];
+        manager.active_tab = 1;
+        manager.field_cursor = 1;
+        manager.screen = Screen::FieldList {
+            section_idx: 0,
+            prefix: "a".into(),
+            breadcrumb: vec!["a".into()],
+        };
+        let before = requests.lock().unwrap().len();
+        let field_kind = manager.fields[1].kind;
+        manager.fields[1].kind = PropKind::SecretMap;
+        manager
+            .handle_key(key(KeyCode::Char('d')), &mut term)
+            .await
+            .unwrap();
+        assert!(!manager.has_mutation_dialog());
+        assert_eq!(requests.lock().unwrap().len(), before);
+        manager.fields[1].kind = field_kind;
+        manager
+            .handle_key(key(KeyCode::Char('d')), &mut term)
+            .await
+            .unwrap();
+        assert_eq!(requests.lock().unwrap().len(), before);
+        manager
+            .handle_key(key(KeyCode::Esc), &mut term)
+            .await
+            .unwrap();
+        assert_eq!(requests.lock().unwrap().len(), before);
+        manager
+            .handle_key(key(KeyCode::Char('d')), &mut term)
+            .await
+            .unwrap();
+        draw_and_arm_mutation_dialog(&mut manager);
+        manager
+            .handle_key(key(KeyCode::Enter), &mut term)
+            .await
+            .unwrap();
+        assert_eq!(manager.active_tab, 1);
+        assert_eq!(manager.field_cursor, 1);
+        assert_eq!(
+            requests.lock().unwrap()[before]["params"],
+            serde_json::json!({"prop": "a.second"})
+        );
+        assert_eq!(requests.lock().unwrap().len(), before + 2);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_confirmation_blockers_and_preview_errors_never_mutate() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        for denied_preview in [false, true] {
+            let (mut manager, requests) = confirmation_manager(move |request| {
+                assert_eq!(request["method"], "config/delete-plan");
+                if denied_preview {
+                    Err(crate::jsonrpc::JsonRpcError {
+                        code: -32001,
+                        message: "permission denied".into(),
+                        data: None,
+                    })
+                } else {
+                    Ok(
+                        serde_json::json!({"path": request["params"]["path"], "key": request["params"]["key"], "allowed": false,
+                        "blockers": [{"path": "agents.example.model_provider", "raw_value": "redacted"}], "scrubs": [], "cascades_owned_state": false}),
+                    )
+                }
+            });
+            prepare_alias_confirmation(&mut manager);
+            let mut term = confirmation_term();
+            manager
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                    &mut term,
+                )
+                .await
+                .unwrap();
+            draw_and_arm_mutation_dialog(&mut manager);
+            if denied_preview {
+                assert!(manager.pending_mutation().is_none());
+                assert!(
+                    matches!(&manager.mutation_dialog, Some(ConfigMutationDialog::Outcome { message, .. }) if message.contains("permission denied"))
+                );
+            } else {
+                manager
+                    .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+                    .await
+                    .unwrap();
+                assert!(manager.pending_mutation().is_some());
+            }
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_confirmation_reports_warnings_and_committed_refresh_failure_without_retry() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, requests) = confirmation_manager(|request| {
+            match request["method"].as_str().unwrap() {
+                "config/map-key-delete" => Ok(
+                    serde_json::json!({"path": request["params"]["path"], "key": request["params"]["key"], "deleted": true, "warnings": ["workspace cleanup incomplete"]}),
+                ),
+                "config/map-keys" => Err(crate::jsonrpc::JsonRpcError {
+                    code: -32603,
+                    message: "refresh unavailable".into(),
+                    data: None,
+                }),
+                _ => confirmation_response(request),
+            }
+        });
+        prepare_alias_confirmation(&mut manager);
+        let mut term = confirmation_term();
+        manager
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                &mut term,
+            )
+            .await
+            .unwrap();
+        draw_and_arm_mutation_dialog(&mut manager);
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        // A queued second Enter cannot dismiss a result that has not appeared.
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.pending_mutation().is_none());
+        let Some(ConfigMutationDialog::Outcome {
+            message: status, ..
+        }) = manager.mutation_dialog.as_ref()
+        else {
+            panic!("expected readable outcome");
+        };
+        assert!(status.contains("Deleted"));
+        assert!(status.contains("refresh unavailable"));
+        assert!(status.contains("workspace cleanup incomplete"));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| manager.draw_into(frame, frame.area()))
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("Config mutation result"));
+        assert!(rendered.contains("workspace cleanup incomplete"));
+        assert!(manager.aliases.is_empty());
+        assert!(manager.loaded_section.is_none());
+        // Rendering alone is not enough; buffered input must also be discarded.
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.has_mutation_dialog());
+        manager.arm_mutation_dialog_after_draw(|| Ok(())).unwrap();
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        assert!(!manager.has_mutation_dialog());
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["method"] == "config/map-key-delete")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn config_mutation_result_scroll_stops_at_the_last_line() {
+        let mut manager = test_manager();
+        manager.show_mutation_outcome("first\nsecond\nlast line".into());
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| manager.draw_mutation_confirmation(frame, frame.area()))
+            .unwrap();
+        let mut term = confirmation_term();
+        for _ in 0..40 {
+            manager
+                .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut term)
+                .await
+                .unwrap();
+        }
+        terminal
+            .draw(|frame| manager.draw_mutation_confirmation(frame, frame.area()))
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("last line"));
+        // The stored offset is clamped too, so one Up scrolls back at once.
+        assert!(matches!(
+            manager.mutation_dialog,
+            Some(ConfigMutationDialog::Outcome { scroll: 0, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn config_mutation_wheel_scrolls_confirmations_and_results_until_click() {
+        for outcome in [false, true] {
+            let mut manager = test_manager();
+            if outcome {
+                manager.show_mutation_outcome("warning\n".repeat(30));
+            } else {
+                manager.show_mutation_dialog(ConfigMutationDialog::Confirm(
+                    PendingConfigMutation {
+                        action: ConfigMutation::Reset {
+                            prop: "long.configured.path.".repeat(30),
+                            prefix: "a".into(),
+                            tab: None,
+                        },
+                        preview: None,
+                        scroll: 0,
+                    },
+                ));
+            }
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 10)).unwrap();
+            terminal
+                .draw(|frame| manager.draw_mutation_confirmation(frame, frame.area()))
+                .unwrap();
+            assert!(manager.mutation_scroll_max.get() > 0);
+            let mut term = confirmation_term();
+            let mouse = |kind| MouseEvent {
+                kind,
+                column: 1,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            };
+            let scroll = |manager: &App| match manager.mutation_dialog.as_ref().unwrap() {
+                ConfigMutationDialog::Confirm(pending) => pending.scroll,
+                ConfigMutationDialog::Outcome { scroll, .. } => *scroll,
+            };
+            for _ in 0..100 {
+                manager
+                    .handle_mouse(
+                        mouse(MouseEventKind::ScrollDown),
+                        Rect::default(),
+                        &mut term,
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(scroll(&manager), manager.mutation_scroll_max.get());
+            manager
+                .handle_mouse(mouse(MouseEventKind::ScrollUp), Rect::default(), &mut term)
+                .await
+                .unwrap();
+            assert_eq!(scroll(&manager), manager.mutation_scroll_max.get() - 1);
+            manager
+                .handle_mouse(
+                    mouse(MouseEventKind::Down(crossterm::event::MouseButton::Left)),
+                    Rect::default(),
+                    &mut term,
+                )
+                .await
+                .unwrap();
+            assert!(!manager.has_mutation_dialog());
+        }
+    }
+
+    #[tokio::test]
+    async fn config_reconnect_keeps_a_mutation_result_and_drops_a_pending_confirmation() {
+        let mut old = test_manager();
+        old.show_mutation_outcome("cleanup incomplete".into());
+        draw_and_arm_mutation_dialog(&mut old);
+        let mut next = test_manager();
+        old.hand_off_mutation_outcome(&mut next);
+        assert!(matches!(
+            next.mutation_dialog.as_ref(),
+            Some(ConfigMutationDialog::Outcome { message, .. }) if message == "cleanup incomplete"
+        ));
+
+        assert!(next.mutation_input.get() == MutationDialogInput::AwaitingDraw);
+
+        let mut old = test_manager();
+        old.show_mutation_dialog(ConfigMutationDialog::Confirm(PendingConfigMutation {
+            action: ConfigMutation::Reset {
+                prop: "cost.daily_limit_usd".into(),
+                prefix: "cost".into(),
+                tab: None,
+            },
+            preview: None,
+            scroll: 0,
+        }));
+        let mut next = test_manager();
+        old.hand_off_mutation_outcome(&mut next);
+        assert!(!next.has_mutation_dialog());
     }
 
     #[tokio::test]
@@ -10029,7 +12884,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn multiline_save_refreshes_once_and_keeps_tab_and_cursor() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()

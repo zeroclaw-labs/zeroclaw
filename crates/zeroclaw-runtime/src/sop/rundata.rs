@@ -122,14 +122,18 @@ fn unique_embedded_container(text: &str) -> Option<Value> {
     let mut cursor = 0;
 
     while cursor < text.len() {
-        let Some((relative_start, opening)) = text[cursor..]
-            .char_indices()
-            .find(|(_, ch)| matches!(ch, '{' | '['))
+        // `cursor` only advances past a whole character or a parsed
+        // container, so both lookups succeed; were one to miss, the scan could
+        // not rule out a second candidate, so recovery is refused.
+        let tail = text.get(cursor..)?;
+        let Some((relative_start, opening)) =
+            tail.char_indices().find(|(_, ch)| matches!(ch, '{' | '['))
         else {
             break;
         };
         let start = cursor + relative_start;
-        let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+        let container = tail.get(relative_start..)?;
+        let mut stream = serde_json::Deserializer::from_str(container).into_iter::<Value>();
         match stream.next() {
             Some(Ok(value)) if value.is_object() || value.is_array() => {
                 if candidate.is_some() {

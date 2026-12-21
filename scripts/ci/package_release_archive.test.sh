@@ -257,6 +257,19 @@ archiver_failure_case
 printf 'PASS archive baseline: %s / %s / 7 cases / source blob %s\n' \
   "$package_step" "$package_ext" "$archive_baseline_blob"
 
+# Repack in the same checkout after a frontend rebuild and a companion removal.
+# The second archive must describe current inputs, including deletions.
+repeat_fixture="$archive_test_tmp/repeated packaging"
+seed_fixture "$repeat_fixture" both
+printf 'obsolete frontend asset\n' > "$repeat_fixture/web/dist/assets/obsolete.js"
+run_packager shared "$repeat_fixture" > "$repeat_fixture/first-package.log" 2>&1
+rm "$repeat_fixture/web/dist/assets/obsolete.js" \
+  "$repeat_fixture/target/fixture-target/release/$code_name"
+printf 'rebuilt frontend asset\n' > "$repeat_fixture/web/dist/assets/app.js"
+run_packager shared "$repeat_fixture" > "$repeat_fixture/second-package.log" 2>&1
+assert_roundtrip "$repeat_fixture" relay
+echo "PASS archive repack: current payloads only, no removed assets or nested dist"
+
 verification_fixture="$archive_test_tmp/positive both/shared"
 verification_archive="$verification_fixture/zeroclaw-fixture-target.$package_ext"
 verification_manifest="$verification_fixture/input-manifest.json"
@@ -385,3 +398,6 @@ expect_verification_failure 'wrong attempt' 'attempt identity differs' verify --
 expect_verification_failure 'nonempty extraction directory' 'extraction directory is not empty' verify --manifest "$verification_manifest" \
   --archive "$verification_archive" --extract-dir "$verification_fixture/extracted" \
   --expected-source fixture-source --expected-target fixture-target --expected-run 101 --expected-attempt 2
+
+# Keep the retry handoff in the same Linux and Windows archive checks.
+"$archive_python" -B "$archive_test_root/scripts/ci/verify_qualification_download_test.py"
