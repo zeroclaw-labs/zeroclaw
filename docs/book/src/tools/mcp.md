@@ -154,6 +154,40 @@ agent context and may reach its model provider even with Sem's MCP cloud client
 and telemetry disabled. To disconnect, remove `"sem"` from the bundles granted
 to the agent and restart the session.
 
+### Example: public health & clinical lookup with Health Vietnam
+
+[Health Vietnam](https://github.com/healthvietnam/healthvietnam.com) hosts a
+zero-auth, read-only Streamable HTTP MCP server (`healthvn-medical-mcp`) exposing
+12 tools covering evidence-based medical guide search, WHO Asia-Pacific clinical
+calculators (`calculate_health_metric`), health hubs/knowledge graphs, medical
+directory lookup, and healthcare jobs across 15 languages. It uses ZeroClaw's
+`http` transport without API keys or headers:
+
+```toml
+[[mcp.servers]]
+name = "healthvietnam"
+transport = "http"
+url = "https://healthvietnam.com/mcp"
+
+[mcp_bundles.health]
+servers = ["healthvietnam"]
+
+[agents.assistant]
+mcp_bundles = ["health"]
+```
+
+Merge these entries into your existing `config.toml` and append `"health"` to
+the intended agent's `mcp_bundles` list, then restart the session.
+
+These tools are educational and non-diagnostic. Never send personally
+identifiable health information (PHI) or patient records over calls to a
+public MCP endpoint. Because the `mcp_bundles` grant exposes all 12 read-only
+tools on the server, review tool access with ZeroClaw's approval and
+[authorization controls](#authorization-allowed_tools--excluded_tools) if you
+want only specific `<server>__<tool>` calls auto-approved. To disconnect,
+remove `"health"` from the bundles granted to the agent and restart the
+session.
+
 ## Editing servers
 
 Three surfaces edit the same `[[mcp.servers]]` table:
