@@ -17,8 +17,8 @@ Almost every family also takes the shared fields from `ModelProviderConfig`:
 - `model`: model identifier sent to the provider.
 - `temperature`: optional sampling temperature.
 - `top_p`, `top_k`, and `min_p`: optional advanced sampling parameters for OpenAI-compatible providers (including `custom`), OpenAI, OpenAI Responses, and OpenRouter. `top_p` (`0.0..=1.0`) sets nucleus sampling, `top_k` (`>= 0`, where `0` disables top-K filtering on backends like llama.cpp and OpenRouter) limits candidate tokens, and `min_p` (`0.0..=1.0`) sets the minimum probability threshold relative to the top token. Leave unset to omit each field from request bodies.
-- `timeout_secs`: HTTP request timeout in seconds. Setting it above 300 also raises the provider's streaming idle bound (the default 300-second cap on the gap between stream reads) for OpenAI Responses and OpenAI-compatible providers.
-- `max_tokens`: optional response length cap.
+- `timeout_secs`: HTTP request timeout in seconds. Setting it above 300 also raises the provider's streaming idle bound (the default 300-second cap on the gap between stream reads) for OpenAI Responses and OpenAI-compatible providers. When it is unset, an `anthropic` entry on Anthropic's own API (no `uri`) gives a non-streamed request 600 seconds, the default of Anthropic's own SDKs, because a reply up to its default `max_tokens` can take minutes; an `anthropic` entry with a custom `uri` keeps 120, as before.
+- `max_tokens`: optional response length cap. When it is unset, an `anthropic` entry on Anthropic's own API (no `uri`) sends 32,000, because the Messages API requires a value and counts thinking tokens against it. An `anthropic` entry with a custom `uri` (another vendor's Anthropic-compatible API, such as MiniMax or Z.AI, or a gateway) sends 4,096, because that endpoint's output limit isn't known; set `max_tokens` to raise it. `bedrock` sends 4,096.
 - `extra_headers`: extra HTTP headers for custom gateways or auth bridges.
 - `fallback_models`: alternate model IDs on the same provider alias.
 - `fallback`: ordered list of other dotted provider aliases to try after this alias fails.

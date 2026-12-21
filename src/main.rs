@@ -1521,6 +1521,7 @@ an explicit IANA timezone.
 
 Examples:
   zeroclaw cron list
+  zeroclaw cron runs --limit 10
   zeroclaw cron add '0 9 * * 1-5' 'Good morning' --agent sentinel --prompt --tz America/New_York
   zeroclaw cron add '*/30 * * * *' 'Check system health' --agent sentinel --prompt
   zeroclaw cron add '*/5 * * * *' 'echo ok' --agent sentinel
@@ -2526,7 +2527,14 @@ async fn run_quickstart_cli(
                     &t("cli-quickstart-risk-profile-prompt", "Risk profile"),
                     RISK_PRESETS
                         .iter()
-                        .map(|p| (p.preset_name, p.label, p.help))
+                        .map(|p| {
+                            let help = match p.preset_name {
+                                "locked_down" => qta("cli-quickstart-risk-locked-down-help", &[]),
+                                "balanced" => qta("cli-quickstart-risk-balanced-help", &[]),
+                                _ => p.help.to_string(),
+                            };
+                            (p.preset_name, p.label, help)
+                        })
                         .collect(),
                     &state.risk_profiles,
                 )?;
@@ -3560,7 +3568,7 @@ fn prompt_for_catalog_model(
 #[cfg(feature = "agent-runtime")]
 fn pick_preset(
     prompt: &str,
-    presets: Vec<(&'static str, &'static str, &'static str)>,
+    presets: Vec<(&'static str, &'static str, String)>,
     existing: &[String],
 ) -> anyhow::Result<Option<Result<&'static str, String>>> {
     use dialoguer::FuzzySelect;
@@ -9474,6 +9482,24 @@ fn apply_i18n_to_command(cmd: clap::Command) -> clap::Command {
                 ))
             })
         });
+        let cmd = cmd.mut_subcommand("migrate", |cmd| {
+            cmd.mut_subcommand("session-ownership", |mut cmd| {
+                for (id, key) in [
+                    ("list", "cli-migrate-session-ownership-list-help"),
+                    ("claim", "cli-migrate-session-ownership-claim-help"),
+                    (
+                        "agent_alias",
+                        "cli-migrate-session-ownership-agent-alias-help",
+                    ),
+                    ("yes", "cli-migrate-session-ownership-yes-help"),
+                ] {
+                    cmd = cmd.mut_arg(id, |arg| {
+                        arg.help(crate::i18n::get_required_cli_string(key))
+                    });
+                }
+                cmd
+            })
+        });
         apply_cmd_translations(cmd, "cli")
     }
     #[cfg(not(feature = "agent-runtime"))]
@@ -10950,10 +10976,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     #[cfg(feature = "agent-runtime")]
     {
         zeroclaw_runtime::announcement::register_delivery_fn(Box::new(
-            |config, channel, target, thread_id, output| {
+            |config, channel, target, thread_id, unfurl, output| {
                 Box::pin(async move {
                     zeroclaw_channels::orchestrator::deliver_announcement(
-                        &config, &channel, &target, thread_id, &output,
+                        &config, &channel, &target, thread_id, unfurl, &output,
                     )
                     .await
                 })
@@ -12581,7 +12607,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 .resolved_runtime_agent_alias()
                 .filter(|alias| config.agents.get(*alias).is_some_and(|agent| agent.enabled))
                 .or_else(|| agent_aliases.first().map(|alias| alias.as_str()));
-            let memory_backend = zeroclaw_memory::configured_memory_backend(&config, runtime_agent);
+            let memory_backend = zeroclaw_memory::reportable_memory_backend(&config, runtime_agent)
+                .unwrap_or_else(|| t("cli-status-memory-invalid", "invalid (see memory.backend)"));
             let memory_auto_save = if config.memory.auto_save {
                 t("cli-status-word-on", "on")
             } else {

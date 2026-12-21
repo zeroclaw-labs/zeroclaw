@@ -63,7 +63,8 @@ pub use outcome::{
 };
 pub(crate) use outcome::{SteeringPending, StreamCancelledAfterOutput};
 pub(crate) use outcome::{
-    model_switch_provider_allowed, scope_model_switch_provider_allowlist, scope_model_switch_state,
+    current_provider_allowlist, model_switch_provider_allowed,
+    scope_model_switch_provider_allowlist, scope_model_switch_state,
 };
 #[cfg(test)]
 pub(crate) use parse_response::build_native_assistant_history;
@@ -222,7 +223,8 @@ pub type ContextLimitsResolver =
 
 /// Default maximum agentic tool-use iterations per user message to prevent runaway loops.
 /// Used as a safe fallback when `max_tool_iterations` is unset or configured as zero.
-pub(crate) const DEFAULT_MAX_TOOL_ITERATIONS: usize = 10;
+pub(crate) const DEFAULT_MAX_TOOL_ITERATIONS: usize =
+    zeroclaw_config::runtime_defaults::MAX_TOOL_ITERATIONS;
 
 const PROVIDER_IMAGE_ROUTE_MAX_ENTRIES: usize = 8;
 const PROVIDER_IMAGE_ACCEPTED_MAX_ENTRIES: usize = 32;
@@ -1407,6 +1409,28 @@ fn record_tool_context_collapse(
     );
 }
 
+fn record_reported_budget_trim(
+    reported_input_tokens: usize,
+    projected_input_tokens: u64,
+    context_token_budget: usize,
+    dropped_messages: usize,
+    kept_turns: usize,
+) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_category(::zeroclaw_log::EventCategory::Agent)
+            .with_attrs(::serde_json::json!({
+                "reported_input_tokens": reported_input_tokens,
+                "projected_input_tokens": projected_input_tokens,
+                "context_token_budget": context_token_budget,
+                "dropped_messages": dropped_messages,
+                "kept_turns": kept_turns,
+            })),
+        "context_budget_trim: dropped history; reported usage is measured, projected usage is estimated before trimming"
+    );
+}
+
 fn record_dispatch_trim(
     (provider_name, model): (&str, &str),
     trim: &PreDispatchTrimResult,
@@ -1716,6 +1740,13 @@ async fn enforce_reported_budget<'policy>(
                 .saturating_sub(1),
         );
         result.kept_turns = crate::agent::history_trim::count_turns(&trimmed).saturating_sub(1);
+        record_reported_budget_trim(
+            reported_input_tokens,
+            projected_pre_trim as u64,
+            decision_budget,
+            result.dropped_messages,
+            result.kept_turns,
+        );
         // The emitted `tokens_after` describes the durable retained context that
         // is persisted and re-dispatched next — a calibrated estimate of the
         // prepared retained population (breadcrumb included, schemas included),
@@ -1967,30 +1998,26 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     bridge_profile_effort: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
-        Box::pin(run_tool_call_loop_impl(
-            p,
-            Some(subject),
-            reported_usage,
-            repetition_guard,
-            bridge_profile_effort,
-        )),
+        Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
+            run_tool_call_loop_impl(
+                p,
+                Some(subject),
+                reported_usage,
+                repetition_guard,
+                bridge_profile_effort,
+            ),
+        ))),
     ))
 }
 
-/// Non-streamed Agent turns own the guard without steering ingress.
-/// Low-level and nested SOP callers use the public wrapper without a guard.
 pub(crate) fn run_tool_call_loop_with_guard<'a>(
     p: ToolLoop<'a>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
-        Box::pin(run_tool_call_loop_impl(
-            p,
-            None,
-            None,
-            repetition_guard,
-            false,
-        )),
+        Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
+            run_tool_call_loop_impl(p, None, None, repetition_guard, false),
+        ))),
     ))
 }
 
@@ -1998,7 +2025,9 @@ pub fn run_tool_call_loop(
     p: ToolLoop<'_>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
-        Box::pin(run_tool_call_loop_impl(p, None, None, None, false)),
+        Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
+            run_tool_call_loop_impl(p, None, None, None, false),
+        ))),
     ))
 }
 
@@ -2955,6 +2984,13 @@ async fn run_tool_call_loop_scoped<'a>(
         // Reuse a report only for the route that produced it. A model switch
         // must not inherit another model's token calibration. Keep the existing
         // raw-estimate dispatch guard as a lower bound even if usage was lower.
+        let reported_for_route = pending_reported_usage
+            .as_ref()
+            .filter(|usage| {
+                usage.provider_name == active_model_provider_name
+                    && usage.model == provider_request_model
+            })
+            .map(|usage| usage.reported_tokens);
         let token_counter = DispatchTokenCounter::for_route(
             pending_reported_usage.take(),
             active_model_provider_name,
@@ -3124,6 +3160,17 @@ async fn run_tool_call_loop_scoped<'a>(
                 trim_budget
             };
             trim_result.dropped_messages = total_dropped_messages;
+            if trim_result.dropped_messages > 0
+                && let Some(reported) = reported_for_route
+            {
+                record_reported_budget_trim(
+                    reported,
+                    tokens_before_dispatch,
+                    trim_budget,
+                    trim_result.dropped_messages,
+                    trim_result.kept_turns,
+                );
+            }
             record_dispatch_trim(
                 (active_model_provider_name, provider_request_model),
                 &trim_result,
@@ -3575,6 +3622,23 @@ async fn run_tool_call_loop_scoped<'a>(
             }
         };
 
+        if let Some(reported) = reported_input_tokens {
+            let reported_input_tokens = reported as usize;
+            let context_token_budget = ctx.context_limits.context_token_budget;
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_category(::zeroclaw_log::EventCategory::Agent)
+                    .with_attrs(::serde_json::json!({
+                        "reported_input_tokens": reported_input_tokens,
+                        "context_token_budget": context_token_budget,
+                        "over_budget": context_token_budget > 0
+                            && reported_input_tokens > context_token_budget,
+                    })),
+                "context_usage"
+            );
+        }
+
         let display_text = resolve_display_text(
             &response_text,
             &parsed_text,
@@ -3590,6 +3654,19 @@ async fn run_tool_call_loop_scoped<'a>(
             // are settled but never accepted — project them before retrying
             // with a fresh vec or returning the fallback.
             emit_rejected_attempt_usage(ctx.event_tx, &attempts).await;
+            // The stream normalizer drops a newline tail. Restore one break
+            // before the retry or diagnostic, but leave a forwarded space alone.
+            let prose = streamed_visible_text.trim_end();
+            if !prose.is_empty()
+                && streamed_visible_text
+                    .strip_prefix(prose)
+                    .is_some_and(|tail| tail.contains(['\n', '\r']))
+            {
+                events::emit_posthoc_turn_chunk(event_tx.as_ref(), "\n").await;
+                if let Some(tx) = &on_delta {
+                    let _ = tx.send(StreamDelta::Text("\n".to_string())).await;
+                }
+            }
             malformed_tool_protocol_retries += 1;
             ::zeroclaw_log::record!(
                 WARN,
@@ -3795,7 +3872,8 @@ async fn run_tool_call_loop_scoped<'a>(
 
             // If text wasn't streamed live, send it now post-hoc. Gated on
             // event_tx independently of on_delta (never nested — §8.4).
-            if !response_streamed_live && !protocol_suppressed {
+            let display_has_visible_text = !display_text.trim().is_empty();
+            if !response_streamed_live && !protocol_suppressed && display_has_visible_text {
                 events::emit_posthoc_turn_chunk(event_tx.as_ref(), &display_text).await;
             }
 
@@ -3804,6 +3882,7 @@ async fn run_tool_call_loop_scoped<'a>(
             if let Some(ref tx) = on_delta
                 && !response_streamed_live
                 && !protocol_suppressed
+                && display_has_visible_text
             {
                 events::stream_text_posthoc_chunks(tx, &display_text, cancellation_token.as_ref())
                     .await?;
@@ -3874,8 +3953,9 @@ async fn run_tool_call_loop_scoped<'a>(
 
         // Relay only the portion of narration the live stream did not already
         // deliver: re-sending the whole thing duplicates it.
+        let mut narration_newline_sent = false;
         if !display_text.is_empty() {
-            let remainder = unforwarded_narration(&display_text, &streamed_visible_text);
+            let remainder = unforwarded_narration(&display_text, &streamed_visible_text).trim_end();
             // Send any unforwarded remainder as a post-hoc Chunk, even when an
             // earlier prefix streamed live. Gated on event_tx independently of
             // on_delta (never nested — §8.4). The native-tool-calls condition
@@ -3901,11 +3981,39 @@ async fn run_tool_call_loop_scoped<'a>(
                 if !narration.ends_with('\n') {
                     narration.push('\n');
                 }
+                narration_newline_sent = true;
                 let _ = tx.send(StreamDelta::Text(narration)).await;
             }
             if !silent {
                 eprint!("{display_text}");
                 let _ = std::io::stderr().flush();
+            }
+        }
+
+        // Close the visible narration before the tool events. This sits
+        // after the relay so it also covers post-hoc text, and after
+        // `interpret_chat_response` so it covers native and text-parsed calls.
+        // This newline is framing, not model output: it is deliberately kept
+        // out of `forwarded_visible_text`, whose raw prefix feeds
+        // `unforwarded_narration` and must stay exactly what the model sent.
+        // Only narration that was actually shown is closed: text-protocol
+        // markup residue is withheld, so it has no line to terminate.
+        let narration_was_shown = !streamed_visible_text.trim().is_empty()
+            || (!protocol_suppressed
+                && !native_tool_calls.is_empty()
+                && !display_text.trim().is_empty());
+        if !tool_calls.is_empty() && narration_was_shown {
+            if let Some(ref tx) = event_tx {
+                let _ = tx
+                    .send(TurnEvent::Chunk {
+                        delta: "\n".to_string(),
+                    })
+                    .await;
+            }
+            if let Some(ref tx) = on_delta
+                && !narration_newline_sent
+            {
+                let _ = tx.send(StreamDelta::Text("\n".to_string())).await;
             }
         }
 
@@ -5507,7 +5615,9 @@ pub async fn drive_live_sop_actions(
                                     TOOL_PROTOCOL_PROMPTS.scope(step_protocol_prompts,
                                     crate::agent::history_trim::scope_breadcrumb_context(
                                     step_breadcrumb_context,
-                                    Box::pin(zeroclaw_api::NATIVE_THINKING_LEVEL.scope(
+                                    Box::pin(crate::ports::sop::with_active_step_scope(
+                                        step_scope,
+                                        zeroclaw_api::NATIVE_THINKING_LEVEL.scope(
                                         step_native_level,
                                         run_tool_call_loop(ToolLoop {
                                     exec: ResolvedAgentExecution::resolve(
@@ -5636,7 +5746,7 @@ pub async fn drive_live_sop_actions(
                                     // The step runs on the queuing loop's
                                     // binding, same-agent or cross-agent.
                                     capability_binding,
-                                    }))),
+                                    })))),
                                     ),
                                     ),
                                 )

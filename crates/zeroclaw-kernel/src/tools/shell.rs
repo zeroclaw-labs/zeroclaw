@@ -9,12 +9,14 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::platform::is_android;
+use zeroclaw_api::runtime_traits::ShellDialect;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 use zeroclaw_config::policy::ShellTarget;
 
 // Standalone MIT-licensed parser, copied from
 // https://github.com/Mattbusel/throng/blob/9714afbaeda2af2664eabe7be4f477238c3b626e/integrations/rust/throng_counts.rs
 mod throng_counts;
+mod throng_verification;
 
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;
@@ -62,6 +64,30 @@ impl Drop for ChildGroupGuard {
         unsafe {
             libc::kill(-pgid, libc::SIGKILL);
         }
+    }
+}
+
+// The host broker executes outside OS sandboxes. Never pass that capability
+// through a sandbox, including values supplied by passthrough/TUI overlays.
+fn configure_task_ssh_environment(
+    cmd: &mut tokio::process::Command,
+    sandbox: &dyn Sandbox,
+    runtime_name: &str,
+    task: Option<zeroclaw_tools::task_ssh::SshTask>,
+) {
+    for name in [
+        "ZEROCLAW_SSH_TASK",
+        "ZEROCLAW_SSH_STATE_DIR",
+        "ZEROCLAW_SSH_TASK_HELPER",
+    ] {
+        cmd.env_remove(name);
+    }
+    if sandbox.name() == "none"
+        && runtime_name == "native"
+        && let Some(task) = task
+    {
+        cmd.env("ZEROCLAW_SSH_TASK", task.id);
+        cmd.env("ZEROCLAW_SSH_STATE_DIR", task.state_dir);
     }
 }
 
@@ -273,9 +299,8 @@ impl Tool for ShellTool {
         // The policy reads the command in the grammar of the program this
         // runtime will resolve on that `PATH`. Nothing is built until the
         // policy accepts the command.
-        let shell = self
-            .security
-            .command_shell(ShellTarget::of(self.runtime.as_ref(), effective_path));
+        let target = ShellTarget::of(self.runtime.as_ref(), effective_path);
+        let shell = self.security.command_shell(target);
 
         match self
             .security
@@ -303,6 +328,21 @@ impl Tool for ShellTool {
                 success: false,
                 output: ToolOutput::default(),
                 error: Some(format!("Path blocked by security policy: {path}")),
+            });
+        }
+
+        // A shared host broker must not be reachable from an OS sandbox,
+        // even by discovering its socket in a shared directory such as /tmp.
+        if self.sandbox.name() != "none"
+            && (super::task_ssh_sandbox::host_broker_configured()
+                || zeroclaw_tools::task_ssh::current().is_some())
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string(
+                    "tool-shell-ssh-broker-sandbox-unsupported",
+                )),
             });
         }
 
@@ -383,6 +423,13 @@ impl Tool for ShellTool {
             }
         }
 
+        configure_task_ssh_environment(
+            &mut cmd,
+            self.sandbox.as_ref(),
+            self.runtime.name(),
+            zeroclaw_tools::task_ssh::current(),
+        );
+
         // Android: platform tools (sh, getprop, am, dumpsys, content, pm, ...)
         // live in /system/bin and /system/xbin. The cleared+rebuilt PATH above
         // may omit them, leaving the shell unable to resolve any platform tool.
@@ -399,7 +446,7 @@ impl Tool for ShellTool {
             cmd,
             self.timeout_secs,
             self.security.shell_max_memory_mb,
-            Some(command),
+            Some((command, target.dialect)),
         )
         .await;
 
@@ -452,7 +499,7 @@ async fn capture_shell_command(
     mut cmd: tokio::process::Command,
     timeout_secs: u64,
     memory_mb: u64,
-    command: Option<&str>,
+    command: Option<(&str, ShellDialect)>,
 ) -> ToolResult {
     // A process group alone still inherits the daemon's controlling terminal.
     // A new session detaches it and gives ChildGroupGuard the same child-owned PGID.
@@ -521,28 +568,50 @@ async fn capture_shell_command(
             } else {
                 ToolOutput::text(stdout.clone())
             };
+            let mut error = if success {
+                (!stderr.is_empty()).then_some(stderr.clone())
+            } else {
+                Some(format_shell_failure_error(status, &stderr, &stdout))
+            };
             if stdout_capture.complete
                 && stderr_capture.complete
                 && !stdout_capture.truncated
                 && !stderr_capture.truncated
                 && stdout.len() <= MAX_OUTPUT_BYTES
                 && stderr.len() <= MAX_OUTPUT_BYTES
-                && let Some(data) = command.and_then(|cmd| test_summary(cmd, &stdout, &stderr))
+                && let Some((command, dialect)) = command
             {
-                output = ToolOutput::json_with_text(data, output.into_string());
+                let counts = test_summary(command, &stdout, &stderr);
+                let is_runner_summary = counts.is_some();
+                let observation = if let Some(mut data) = counts {
+                    let hint = throng_verification::test_observation(&mut data, success);
+                    Some((data, hint))
+                } else {
+                    status.code().and_then(|code| {
+                        throng_verification::proof_observation(command, dialect, &stdout, code)
+                    })
+                };
+                if let Some((data, hint)) = observation {
+                    let mut text = output.into_string();
+                    if let Some(hint) = hint {
+                        if !success {
+                            if let Some(detail) = &mut error {
+                                detail.push_str("\n\n");
+                                detail.push_str(&hint.message());
+                            }
+                        } else if is_runner_summary {
+                            // Keep Throng's machine-readable JSONL stdout intact.
+                            text.push_str("\n\n");
+                            text.push_str(&hint.message());
+                        }
+                    }
+                    output = ToolOutput::json_with_text(data, text);
+                }
             }
             return ToolResult {
                 success,
                 output,
-                error: if success {
-                    if stderr.is_empty() {
-                        None
-                    } else {
-                        Some(stderr)
-                    }
-                } else {
-                    Some(format_shell_failure_error(status, &stderr, &stdout))
-                },
+                error,
             };
         }
         Ok(Err(error)) => super::runtime_command_error::format_memory_wait_error(&error),
@@ -914,13 +983,326 @@ mod tests {
         assert!(test_summary("pytest", "4294967295 passed, 1 passed in 1s", "").is_none());
     }
 
+    #[test]
+    fn test_summary_understands_unittest_verdicts() {
+        let log = "Ran 5 tests in 0.003s\n\nFAILED (failures=1, errors=1, skipped=1, expected failures=1)\n";
+        let data = test_summary("python -m unittest discover", "", log).unwrap();
+        assert_eq!(
+            data["test_summary"],
+            json!({"runner": "unittest", "passed": 1, "failed": 2, "ignored": 2, "filtered": 0})
+        );
+        let empty = test_summary("python3 -m unittest", "", "Ran 0 tests in 0.0s\n\nOK").unwrap();
+        assert_eq!(empty["test_summary"]["passed"], 0);
+        assert!(
+            test_summary(
+                "python -m unittest",
+                "",
+                "Ran 1 test in 0.1s\n\nFAILED (failures=2)"
+            )
+            .is_none()
+        );
+        assert!(
+            test_summary(
+                "python -m unittest",
+                "",
+                "Ran 1 test in 0.1s\n\nOK\nRan 1 test in 0.1s\n\nOK"
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_summary_reports_empty_or_conflicting_verification_without_changing_exit() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "printf 'Ran 0 tests in 0.000s\n\nOK\n'"]);
+        let result = capture_shell_command(
+            cmd,
+            10,
+            0,
+            Some(("python -m unittest discover", ShellDialect::Posix)),
+        )
+        .await;
+        assert!(result.success);
+        let data = result.output.data().unwrap();
+        assert_eq!(
+            data["verification"]["status"],
+            "no_reported_passes_or_failures"
+        );
+        assert_eq!(data["test_summary"]["passed"], 0);
+        assert!(result.output.as_str().contains("Ran 0 tests"));
+        assert!(
+            result
+                .output
+                .as_str()
+                .contains("test runner's discovery configuration")
+        );
+        assert!(data["verification"].get("help_url").is_none());
+        assert!(!result.output.as_str().contains("http"));
+
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "printf '1 failed in 0.10s\n'"]);
+        let result = capture_shell_command(cmd, 10, 0, Some(("pytest", ShellDialect::Posix))).await;
+        assert!(result.success);
+        assert_eq!(
+            result.output.data().unwrap()["verification"]["status"],
+            "reported_failures"
+        );
+        assert!(
+            result
+                .output
+                .as_str()
+                .contains("test summary reports failures")
+        );
+        assert!(
+            result.output.data().unwrap()["verification"]
+                .get("help_url")
+                .is_none()
+        );
+        assert!(!result.output.as_str().contains("http"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_summary_shell_tool_shows_no_test_evidence() {
+        let repo = tempfile::tempdir().unwrap();
+        // The real Python unittest runner reports success for an empty suite.
+        // Keep the test runnable on source builds without Python installed.
+        if which::which("python3").is_err() {
+            return;
+        }
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: repo.path().to_owned(),
+            // This fixture uses the documented trusted-workspace policy. The
+            // production policy and its Python -m restrictions are unchanged.
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        });
+        let tool = wrapped_shell(security);
+        let result = tool
+            .execute(json!({"command": "python3 -m unittest discover"}))
+            .await
+            .unwrap();
+        let data = result
+            .output
+            .data()
+            .unwrap_or_else(|| panic!("runner counts and observation: {result:?}"));
+        assert_eq!(data["test_summary"]["passed"], 0);
+        assert_eq!(
+            data["verification"]["status"],
+            "no_reported_passes_or_failures"
+        );
+        let visible = if result.success {
+            result.output.as_str()
+        } else {
+            result.error.as_deref().unwrap()
+        };
+        assert!(visible.contains("No passing or failing tests were reported"));
+        assert!(visible.contains("test runner's discovery configuration"));
+        assert!(data["verification"].get("help_url").is_none());
+        assert!(!visible.contains("http"));
+        println!("shell result (success={}): {visible}", result.success);
+    }
+
+    fn proof_verdict_fixture(verified: bool) -> serde_json::Value {
+        let (exit, outcome, evidence, status, failures) = if verified {
+            (0, "verified_change", "proof", "pass", json!([]))
+        } else {
+            (
+                3,
+                "not_verified",
+                "existing_tests",
+                "fail",
+                json!(["private/test_path"]),
+            )
+        };
+        json!({
+            "type": "result", "exit_code": exit, "verdict": {
+                "schema": "throng.verdict/1", "exit_code": exit, "outcome": outcome,
+                "evidence": evidence, "applied": true, "gates": [{"name": "proof", "status": status}],
+                "proof": {"kept": [{"name": "test_proof", "file": "private/test_path"}], "candidate_failures": failures}
+            }
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_summary_projects_throng_proof_without_running_an_extra_process() {
+        for verified in [false, true] {
+            let response = format!(
+                "{{\"type\":\"check\"}}\n{}\n",
+                proof_verdict_fixture(verified)
+            );
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args([
+                "-c",
+                "printf '%s' \"$1\"; exit \"$2\"",
+                "fixture",
+                &response,
+                if verified { "0" } else { "3" },
+            ]);
+            let result = capture_shell_command(
+                cmd,
+                10,
+                0,
+                Some((r#"throng -p "fix A & B" --json"#, ShellDialect::Posix)),
+            )
+            .await;
+            assert_eq!(result.success, verified);
+            let proof = &result.output.data().unwrap()["verification"];
+            assert_eq!(proof["proof_gate"], if verified { "pass" } else { "fail" });
+            assert_eq!(proof["kept_tests"], 1);
+            assert!(!proof.to_string().contains("private/test_path"));
+            assert!(proof.get("help_url").is_none());
+            if verified {
+                assert_eq!(result.output.as_str(), response);
+            } else {
+                let detail = result.error.unwrap();
+                assert!(detail.contains("not_verified"));
+                assert!(detail.contains("Throng's independent proof tests failed"));
+                assert!(detail.contains("rerun local verification"));
+                assert!(!detail.contains("http"));
+                assert!(!detail.contains("Cloud Pro"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_summary_rejects_mismatched_or_nonterminal_throng_verdicts() {
+        let proof = proof_verdict_fixture(true).to_string();
+        assert!(
+            throng_verification::proof_observation(
+                "echo throng -p task --json",
+                ShellDialect::Posix,
+                &proof,
+                0,
+            )
+            .is_none()
+        );
+        assert!(
+            throng_verification::proof_observation(
+                "throng -p task --json",
+                ShellDialect::Posix,
+                &proof,
+                3,
+            )
+            .is_none()
+        );
+        assert!(
+            throng_verification::proof_observation(
+                "throng -p task --json",
+                ShellDialect::Posix,
+                &format!("{proof}\n{proof}"),
+                0
+            )
+            .is_none()
+        );
+        let mut malformed = proof_verdict_fixture(true);
+        malformed["verdict"]["proof"]["kept"] = json!([]);
+        assert!(
+            throng_verification::proof_observation(
+                "throng -p task --json",
+                ShellDialect::Posix,
+                &malformed.to_string(),
+                0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn test_summary_rejects_malformed_throng_proof_entries() {
+        for kept in [
+            json!([null]),
+            json!([{"file": "private/test_path"}]),
+            json!([{"name": 42, "file": "private/test_path"}]),
+        ] {
+            let mut malformed = proof_verdict_fixture(true);
+            malformed["verdict"]["proof"]["kept"] = kept;
+            assert!(
+                throng_verification::proof_observation(
+                    "throng -p task --json",
+                    ShellDialect::Posix,
+                    &malformed.to_string(),
+                    0,
+                )
+                .is_none()
+            );
+        }
+        let mut malformed = proof_verdict_fixture(false);
+        malformed["verdict"]["proof"]["candidate_failures"] = json!([null]);
+        assert!(
+            throng_verification::proof_observation(
+                "throng -p task --json",
+                ShellDialect::Posix,
+                &malformed.to_string(),
+                3,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn test_summary_distinguishes_quoted_goals_from_shell_operators() {
+        let proof = proof_verdict_fixture(true).to_string();
+        for dialect in [
+            ShellDialect::Posix,
+            ShellDialect::PowerShell,
+            ShellDialect::WindowsCmd,
+        ] {
+            assert!(
+                throng_verification::proof_observation(
+                    r#"throng -p "fix A & B; C | D" --json"#,
+                    dialect,
+                    &proof,
+                    0,
+                )
+                .is_some()
+            );
+            for command in [
+                r#"throng -p "fix A" & B --json"#,
+                r#"throng -p "fix A | B --json"#,
+                r#"throng -p "task --json""#,
+                r#"throng -p "task" --json | cat"#,
+                r#"throng -p "task" --json > other.json"#,
+                r#"throng -p "task $(echo changed)" --json"#,
+            ] {
+                assert!(
+                    throng_verification::proof_observation(command, dialect, &proof, 0).is_none(),
+                    "{command}"
+                );
+            }
+        }
+        assert!(
+            throng_verification::proof_observation(
+                "throng -p 'fix A & B' --json",
+                ShellDialect::Posix,
+                &proof,
+                0,
+            )
+            .is_some()
+        );
+        assert!(
+            throng_verification::proof_observation(
+                "throng -p 'fix A & B' --json",
+                ShellDialect::WindowsCmd,
+                &proof,
+                0,
+            )
+            .is_none()
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn test_summary_preserves_display_and_ordinary_command_wire_shape() {
         for command in ["pytest", "echo test"] {
             let mut cmd = tokio::process::Command::new("sh");
             cmd.args(["-c", "echo '2 passed in 0.12s'"]);
-            let result = capture_shell_command(cmd, 10, 0, Some(command)).await;
+            let result =
+                capture_shell_command(cmd, 10, 0, Some((command, ShellDialect::Posix))).await;
             assert!(result.success);
             assert_eq!(result.output.as_str(), "2 passed in 0.12s\n");
             let wire = serde_json::to_value(&result.output).unwrap();
@@ -941,7 +1323,9 @@ mod tests {
             "-c",
             "echo '1 failed, 2 passed, 3 deselected in 0.12s'; exit 1",
         ]);
-        let result = capture_shell_command(cmd, 10, 0, Some("python -m pytest")).await;
+        let result =
+            capture_shell_command(cmd, 10, 0, Some(("python -m pytest", ShellDialect::Posix)))
+                .await;
         assert!(!result.success);
         assert!(result.output.is_empty());
         assert!(result.error.unwrap().contains("1 failed, 2 passed"));
@@ -2902,6 +3286,101 @@ mod tests {
         assert!(
             r2.error.as_deref().unwrap_or("").contains("Rate limit")
                 || r2.error.as_deref().unwrap_or("").contains("budget")
+        );
+    }
+
+    #[cfg(unix)]
+    struct BrokerIsolationSandbox;
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl Sandbox for BrokerIsolationSandbox {
+        fn wrap_command(&self, _: &mut std::process::Command) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn name(&self) -> &str {
+            "isolated-test"
+        }
+        fn description(&self) -> &str {
+            "Synthetic OS isolation"
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn sandboxed_shell_cannot_inherit_host_ssh_broker() {
+        let mut command = tokio::process::Command::new("/usr/bin/env");
+        command.env_clear();
+        for name in [
+            "ZEROCLAW_SSH_TASK",
+            "ZEROCLAW_SSH_STATE_DIR",
+            "ZEROCLAW_SSH_TASK_HELPER",
+        ] {
+            command.env(name, "untrusted-overlay");
+        }
+        configure_task_ssh_environment(
+            &mut command,
+            &BrokerIsolationSandbox,
+            "native",
+            Some(zeroclaw_tools::task_ssh::SshTask {
+                id: "test-task".into(),
+                state_dir: "/tmp/test-broker".into(),
+            }),
+        );
+        let output = command.output().await.unwrap();
+        assert!(output.status.success());
+        assert!(
+            !String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("ZEROCLAW_SSH_")
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn unsandboxed_shell_uses_only_current_broker_identity() {
+        let mut command = tokio::process::Command::new("/usr/bin/env");
+        command.env_clear();
+        command.env("ZEROCLAW_SSH_TASK_HELPER", "untrusted-overlay");
+        command.env("ZEROCLAW_SSH_TASK", "stale-task");
+        configure_task_ssh_environment(
+            &mut command,
+            &crate::security::NoopSandbox,
+            "native",
+            Some(zeroclaw_tools::task_ssh::SshTask {
+                id: "test-task".into(),
+                state_dir: "/tmp/test-broker".into(),
+            }),
+        );
+        let output = command.output().await.unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("ZEROCLAW_SSH_TASK=test-task"));
+        assert!(text.contains("ZEROCLAW_SSH_STATE_DIR=/tmp/test-broker"));
+        assert!(!text.contains("untrusted-overlay"));
+        assert!(!text.contains("stale-task"));
+    }
+
+    #[test]
+    fn container_runtime_cannot_receive_task_broker_variables() {
+        let mut command = tokio::process::Command::new("synthetic-not-executed");
+        command.env("ZEROCLAW_SSH_TASK", "untrusted-overlay");
+        configure_task_ssh_environment(
+            &mut command,
+            &crate::security::NoopSandbox,
+            "docker",
+            Some(zeroclaw_tools::task_ssh::SshTask {
+                id: "test-task".into(),
+                state_dir: "/tmp/test-broker".into(),
+            }),
+        );
+        assert!(
+            command
+                .as_std()
+                .get_envs()
+                .filter(|(name, _)| name.to_string_lossy().starts_with("ZEROCLAW_SSH_"))
+                .all(|(_, value)| value.is_none())
         );
     }
 

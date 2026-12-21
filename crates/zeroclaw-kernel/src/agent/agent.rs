@@ -4763,6 +4763,19 @@ impl Agent {
     }
 
     pub async fn turn(&mut self, user_message: &str) -> Result<String> {
+        let session_agent = self
+            .forwarded_environment
+            .as_ref()
+            .and_then(|environment| environment.get("SSH_AUTH_SOCK"))
+            .map(std::ffi::OsString::from);
+        zeroclaw_tools::task_ssh::scope_with_agent(
+            session_agent,
+            Box::pin(self.turn_body(user_message)),
+        )
+        .await
+    }
+
+    async fn turn_body(&mut self, user_message: &str) -> Result<String> {
         if user_message.trim().is_empty() {
             ::zeroclaw_log::record!(
                 WARN,
@@ -5123,13 +5136,13 @@ impl Agent {
         // any return below drops it — including the error path, which must
         // still report usage from calls that succeeded earlier in the turn.
         let usage = cost_context.snapshot_turn_usage();
-        if usage.input_tokens > 0 || usage.output_tokens > 0 {
+        if !usage.is_zero() {
             guard.set_usage(
                 Some(zeroclaw_api::observability_traits::TurnTokenUsage {
                     input_tokens: usage.input_tokens,
                     output_tokens: usage.output_tokens,
                 }),
-                None,
+                usage.complete_cost(),
             );
         }
         // Write back any token-budget trim that happened inside the loop to
@@ -5361,34 +5374,72 @@ impl Agent {
         bridge_profile_effort: bool,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         let mut steering = CloseSteeringOnExit(steering_rx);
-        // One link provenance store for the whole turn: steering is admitted
-        // between the rounds, outside each round's own loop.
-        let link_provenance =
-            crate::agent::turn::link_provenance_for_turn(self.full_config(), None);
-        // A trait object, so that a caller proving this future `Send` stops
-        // here instead of walking the whole body type, which nests deeply
-        // enough to reach the compiler's recursion limit.
-        let body: std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = std::result::Result<StreamedTurnSuccess, StreamedTurnError>,
-                    > + Send
-                    + '_,
-            >,
-        > = Box::pin(self.turn_streamed_with_steering_body(
-            user_message,
-            ingress,
-            event_tx,
-            cancel_token,
-            steering.0.as_deref_mut(),
-            bridge_profile_effort,
-        ));
-        zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
-            .scope(
-                link_provenance,
-                zeroclaw_providers::multimodal::scope_ephemeral_images(body),
-            )
-            .await
+        // One logical turn owns SSH across every SteeringPending re-entry.
+        // Inner tool-loop scopes reuse this owner rather than resetting failures.
+        let mut outcome = None;
+        let session_agent = self
+            .forwarded_environment
+            .as_ref()
+            .and_then(|environment| environment.get("SSH_AUTH_SOCK"))
+            .map(std::ffi::OsString::from);
+        let cleanup = zeroclaw_tools::task_ssh::scope_with_agent(
+            session_agent,
+            Box::pin(async {
+                // One link provenance store for the whole turn: steering is admitted
+                // between the rounds, outside each round's own loop.
+                let link_provenance =
+                    crate::agent::turn::link_provenance_for_turn(self.full_config(), None);
+                // A trait object, so that a caller proving this future `Send` stops
+                // here instead of walking the whole body type, which nests deeply
+                // enough to reach the compiler's recursion limit.
+                let body: std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = std::result::Result<
+                                    StreamedTurnSuccess,
+                                    StreamedTurnError,
+                                >,
+                            > + Send
+                            + '_,
+                    >,
+                > = Box::pin(self.turn_streamed_with_steering_body(
+                    user_message,
+                    ingress,
+                    event_tx,
+                    cancel_token,
+                    steering.0.as_deref_mut(),
+                    bridge_profile_effort,
+                ));
+                outcome = Some(
+                    zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+                        .scope(
+                            link_provenance,
+                            zeroclaw_providers::multimodal::scope_ephemeral_images(body),
+                        )
+                        .await,
+                );
+                Ok(())
+            }),
+        )
+        .await;
+        match (cleanup, outcome) {
+            (Ok(()), Some(outcome)) => outcome,
+            (Err(error), Some(Ok(done))) => Err(StreamedTurnError {
+                error,
+                committed_response: done.response,
+                new_messages: done.new_messages,
+            }),
+            (Err(error), Some(Err(mut failed))) => {
+                failed.error = failed.error.context(error);
+                Err(failed)
+            }
+            (Err(error), None) => Err(StreamedTurnError {
+                error,
+                committed_response: String::new(),
+                new_messages: Vec::new(),
+            }),
+            (Ok(()), None) => unreachable!("SSH scope completed without running its turn"),
+        }
     }
 
     /// Body of [`Self::turn_streamed_with_steering_state`]. The successful
@@ -5894,13 +5945,13 @@ impl Agent {
             // below drops it — the error paths must still report usage from
             // calls that succeeded earlier in the turn.
             let usage = cost_context.snapshot_turn_usage();
-            if usage.input_tokens > 0 || usage.output_tokens > 0 {
+            if !usage.is_zero() {
                 guard.set_usage(
                     Some(zeroclaw_api::observability_traits::TurnTokenUsage {
                         input_tokens: usage.input_tokens,
                         output_tokens: usage.output_tokens,
                     }),
-                    None,
+                    usage.complete_cost(),
                 );
             }
 
@@ -10737,18 +10788,20 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!(
-                ordered,
-                [
-                    "text:before-first",
-                    "call:call-one",
-                    "result:call-one",
-                    "text:after-first",
-                    "call:call-two",
-                    "result:call-two",
-                    "text:done"
-                ]
-            );
+            let mut expected = vec![
+                "text:before-first",
+                "call:call-one",
+                "result:call-one",
+                "text:after-first",
+                "call:call-two",
+                "result:call-two",
+                "text:done",
+            ];
+            // The runtime closes each visible tool-call round with one separator,
+            // whether the narration streamed or arrived post-hoc.
+            expected.insert(1, "text:\n");
+            expected.insert(5, "text:\n");
+            assert_eq!(ordered, expected);
             let usage = *usage.lock();
             assert_eq!((usage.input_tokens, usage.output_tokens), (60, 15));
             assert!((usage.cost_usd - 0.00009).abs() < 1e-10);
@@ -10763,6 +10816,58 @@ mod tests {
             assert_eq!(calls.len(), 2);
             assert!(calls.iter().all(|batch| batch.len() == 1));
         }
+    }
+
+    #[tokio::test]
+    async fn post_hoc_tool_round_trims_trailing_narration_newlines() {
+        // Non-streaming provider: display_text arrives post-hoc. Its newline
+        // pair must be trimmed before the separator, or the pair becomes an
+        // internal blank line when the next segment arrives.
+        let (mut agent, _, _) = round_agent(
+            vec![
+                round_response("before-first\n\n", &["call-one"], 10),
+                round_response("done", &[], 10),
+            ],
+            false,
+            true,
+            Some(true),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        agent.turn_streamed("one step", tx, None).await.unwrap();
+
+        let mut chunks = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let TurnEvent::Chunk { delta } = event {
+                chunks.push(delta);
+            }
+        }
+        assert_eq!(chunks, vec!["before-first", "\n", "done"]);
+    }
+
+    #[tokio::test]
+    async fn whitespace_only_response_is_not_relayed_post_hoc() {
+        // The normalizer forwards nothing for whitespace-only content. The
+        // turn loop must not mistake that for withheld text and re-send it.
+        let (mut agent, _, _) = round_agent(
+            vec![round_response("\n\n", &[], 10)],
+            false,
+            true,
+            Some(true),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        // Empty output may be rejected by the turn; the guard is what matters.
+        let _ = agent.turn_streamed("say nothing", tx, None).await;
+
+        let mut chunks = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let TurnEvent::Chunk { delta } = event {
+                chunks.push(delta);
+            }
+        }
+        assert!(
+            chunks.is_empty(),
+            "whitespace-only output must not be re-sent"
+        );
     }
 
     #[tokio::test]
@@ -19479,13 +19584,99 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn non_streamed_turn_forwards_session_agent_to_task_helper() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        if let Some(capture) = std::env::var_os("ZEROCLAW_TEST_NONSTREAMED_SSH_CAPTURE") {
+            let provider = Box::new(TranscriptCaptureModelProvider {
+                alias: "session-agent".into(),
+                responses: Mutex::new(
+                    (0..2)
+                        .map(|_| zeroclaw_providers::ChatResponse {
+                            text: Some("done".into()),
+                            tool_calls: vec![],
+                            usage: None,
+                            reasoning_content: None,
+                        })
+                        .collect(),
+                ),
+                seen_messages: Arc::new(Mutex::new(Vec::new())),
+            });
+            let memory_cfg = zeroclaw_config::schema::MemoryConfig {
+                backend: "none".into(),
+                ..Default::default()
+            };
+            let mut agent = Agent::builder()
+                .model_provider(provider)
+                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    vec![],
+                ))
+                .memory(Arc::from(
+                    zeroclaw_memory::create_memory(&memory_cfg, directory.path(), None).unwrap(),
+                ))
+                .observer(Arc::new(crate::observability::NoopObserver {}))
+                .tool_dispatcher(Box::new(NativeToolDispatcher))
+                .workspace_dir(directory.path().into())
+                .build()
+                .unwrap();
+            for socket in [
+                "/synthetic/session-a/agent.sock",
+                "/synthetic/session-b/agent.sock",
+            ] {
+                agent.forwarded_environment = Some(Arc::new(std::collections::HashMap::from([(
+                    "SSH_AUTH_SOCK".into(),
+                    socket.into(),
+                )])));
+                assert_eq!(agent.turn("synthetic request").await.unwrap(), "done");
+                assert_eq!(std::fs::read_to_string(&capture).unwrap(), socket);
+                assert!(zeroclaw_tools::task_ssh::current().is_none());
+            }
+            return;
+        }
+        // Run with an isolated process environment: other tests must never
+        // inherit the synthetic helper or either session's agent socket.
+        let helper = directory.path().join("helper");
+        std::fs::write(&helper, "#!/bin/sh\nprintf '%s' \"$SSH_AUTH_SOCK\" > \"$ZEROCLAW_TEST_NONSTREAMED_SSH_CAPTURE\"\nprintf '{\"ready\":true,\"state_dir\":\"/tmp\"}\\n'\ncat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                &format!("{module}::non_streamed_turn_forwards_session_agent_to_task_helper"),
+                "--nocapture",
+            ])
+            .env("ZEROCLAW_SSH_TASK_HELPER", &helper)
+            .env(
+                "ZEROCLAW_TEST_NONSTREAMED_SSH_CAPTURE",
+                directory.path().join("captured-agent"),
+            )
+            .env("SSH_AUTH_SOCK", "/synthetic/wrong-inherited-agent.sock")
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.output())
+            .await
+            .expect("non-streamed agent child must finish")
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     /// Steering sent while a tool runs reaches the model at the very next
     /// step of the same turn, after that tool's result, not after the model's
     /// final answer.
     #[tokio::test]
     async fn steering_sent_during_a_tool_reaches_the_next_step() {
         // Sends once, during the first tool call only.
+        let ssh_ids = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
         struct SteerDuringTool {
+            ssh_ids: Arc<Mutex<Vec<Option<String>>>>,
             tx: Mutex<Option<tokio::sync::mpsc::Sender<crate::agent::SteeringInput>>>,
         }
         #[async_trait]
@@ -19500,6 +19691,9 @@ mod tests {
                 serde_json::json!({"type": "object"})
             }
             async fn execute(&self, _args: serde_json::Value) -> Result<crate::tools::ToolResult> {
+                self.ssh_ids
+                    .lock()
+                    .push(zeroclaw_tools::task_ssh::current().map(|task| task.id));
                 let tx = self.tx.lock().take();
                 if let Some(tx) = tx {
                     tx.send("steer-now".into())
@@ -19553,6 +19747,7 @@ mod tests {
             .model_provider(model_provider)
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
                 vec![Box::new(SteerDuringTool {
+                    ssh_ids: ssh_ids.clone(),
                     tx: Mutex::new(Some(steering_tx)),
                 })],
             ))
@@ -19580,6 +19775,16 @@ mod tests {
         .expect("steered turn must finish")
         .expect("steered turn should succeed");
         assert_eq!(outcome.response, "final");
+        let ids = ssh_ids.lock();
+        assert_eq!(ids.len(), 2, "both steering rounds must execute their tool");
+        assert_eq!(ids[0], ids[1], "steering must retain the owning SSH task");
+        if std::env::var_os("ZEROCLAW_SSH_TASK_HELPER").is_some() {
+            assert!(
+                ids[0].is_some(),
+                "opt-in test must observe a real SSH owner"
+            );
+        }
+        drop(ids);
 
         let seen = seen.lock();
         let second_call = seen.get(1).expect("the turn must make a second model call");
