@@ -823,6 +823,17 @@ model = "deepseek/deepseek-v4.1-flash"
 api_key = "..."
 ```
 
+**AtmoRouter**: slot `atmorouter`. OpenAI-compatible endpoint
+`https://atmorouter.dev/v1` with bearer-token auth.
+`GET https://atmorouter.dev/v1/models` lists available model IDs without a
+key. Model IDs carry a route prefix, for example `zai/glm-5.4`.
+
+```toml
+[providers.models.atmorouter.default]
+model = "zai/glm-5.4"
+api_key = "..."
+```
+
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
 
