@@ -140,6 +140,14 @@ tool-git-operations-error-not-in-repo = Not in a Git repository at '{ $path }'. 
 tool-git-operations-error-repository-outside-authorized-roots = No Git repository is reachable within the authorized roots for '{ $path }'. Choose a path inside a repository covered by the applicable allowed root, or initialize a repository before running git_operations.
 tool-git-operations-error-repository-not-authorized = Git repository metadata at '{ $path }' is not authorized for this operation. Choose a repository covered by the applicable allowed root.
 tool-git-operations-error-path-not-authorized = Git path '{ $path }' is not authorized for this operation. Choose a path covered by the applicable allowed root.
+tool-git-operations-error-preflight-read-denied = { $operation } blocked: '{ $path }' is denied by the current read policy
+tool-git-operations-error-preflight-write-denied = { $operation } blocked: '{ $path }' is denied by the current write policy
+tool-git-operations-error-pathset-unlisted = { $operation } blocked: cannot determine which files it would affect: { $error }
+tool-git-operations-error-pathset-trailing-bytes = { $operation } blocked: preflight could not prove the affected pathset (NUL-delimited git output ended with trailing non-NUL bytes)
+tool-git-operations-error-pathset-empty-entry = { $operation } blocked: preflight could not prove the affected pathset (empty entry inside NUL-delimited git output)
+tool-git-operations-error-pathset-non-utf8 = { $operation } blocked: preflight could not prove the affected pathset (repository path is not valid UTF-8: { $path }); refusing to authorize a pathname that cannot be matched exactly against the policy
+tool-git-operations-error-worktree-remove-unlisted = Worktree remove blocked: cannot enumerate '{ $path }': { $error }
+tool-git-operations-error-worktree-remove-uninspectable = Worktree remove blocked: cannot inspect '{ $path }': { $error }
 
 tool-git-forge-error-requires-field = { $resource }.{ $action } requires '{ $field }'.
 tool-git-forge-error-requires-number = { $resource }.{ $action } requires 'number'.
