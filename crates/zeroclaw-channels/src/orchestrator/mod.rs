@@ -15653,7 +15653,7 @@ fn build_channel_by_id(
                     peer_resolver,
                     wc.api_base_url.clone(),
                     wc.cdn_base_url.clone(),
-                    Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                    Some(WeChatChannel::instance_state_dir(&config, "default")),
                     wc.text_format,
                 )?
                 .with_persistence_authority(authority.clone())
@@ -18110,9 +18110,7 @@ fn collect_configured_channels_with_authority(
             peer_resolver,
             wechat.api_base_url.clone(),
             wechat.cdn_base_url.clone(),
-            Some(WeChatChannel::resolve_state_dir(
-                wechat.state_dir.as_deref(),
-            )),
+            Some(WeChatChannel::instance_state_dir(&config, alias)),
             text_format_resolver,
         ) {
             Ok(channel) => {
@@ -20241,7 +20239,7 @@ pub async fn deliver_announcement(
                 peer_resolver,
                 wc.api_base_url.clone(),
                 wc.cdn_base_url.clone(),
-                Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                Some(WeChatChannel::instance_state_dir(config, alias)),
                 wc.text_format,
             )?
             .with_workspace_dir(config.channel_workspace_dir(channel));
