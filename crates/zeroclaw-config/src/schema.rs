@@ -81,6 +81,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "channel.lark",
     "channel.matrix",
     "channel.mattermost",
+    "channel.zulip",
     "channel.nextcloud_talk",
     "channel.qq",
     "channel.signal",
@@ -10180,7 +10181,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "perplexity" (requires API key), or "deepseek" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "perplexity" (requires API key), or "deepseek" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -10252,6 +10253,12 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub sofya_api_key: Option<String>,
+    /// SearchApi API key (required if search_provider is `"searchapi"`). Obtain at <https://www.searchapi.io>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub searchapi_api_key: Option<String>,
     /// Perplexity Search API key (required if search_provider is `"perplexity"`). Obtain at <https://console.perplexity.ai>.
     #[serde(default)]
     #[secret]
@@ -10311,6 +10318,7 @@ impl Default for WebSearchConfig {
             autom_api_key: None,
             autom_engine: None,
             sofya_api_key: None,
+            searchapi_api_key: None,
             perplexity_api_key: None,
             deepseek_api_key: None,
             searxng_instance_url: None,
@@ -16938,7 +16946,9 @@ pub struct SchedulerConfig {
     /// Maximum number of persisted scheduled tasks per polling cycle.
     #[serde(default = "default_scheduler_max_tasks")]
     pub max_tasks: usize,
-    /// Maximum tasks executed in parallel within a single polling cycle.
+    /// Maximum jobs the scheduler runs at once. The limit holds across
+    /// polling cycles: polling continues while jobs run, and a cycle starts
+    /// due jobs only in free slots, so one long job holds one slot.
     #[serde(default = "default_scheduler_max_concurrent")]
     pub max_concurrent: usize,
     /// Run all overdue jobs at scheduler startup. Default: `true`.
@@ -17693,6 +17703,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub mattermost: HashMap<String, MattermostConfig>,
+    /// Zulip bot channel instances (`[channels.zulip.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub zulip: HashMap<String, ZulipConfig>,
     /// Webhook channel instances (`[channels.webhook.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -17942,6 +17956,13 @@ impl ChannelsConfig {
                 name: "Mattermost",
                 desc: "connect to your bot",
                 configured: !self.mattermost.is_empty(),
+            },
+            ChannelInfo {
+                kind: "zulip",
+                config_key: "zulip",
+                name: "Zulip",
+                desc: "connect your bot",
+                configured: !self.zulip.is_empty(),
             },
             ChannelInfo {
                 kind: "imessage",
@@ -18209,6 +18230,7 @@ impl ChannelsConfig {
             "discord" => excluded!(discord),
             "slack" => excluded!(slack),
             "mattermost" => excluded!(mattermost),
+            "zulip" => excluded!(zulip),
             "webhook" => excluded!(webhook),
             "imessage" => excluded!(imessage),
             "matrix" => excluded!(matrix),
@@ -18254,6 +18276,7 @@ impl ChannelsConfig {
             || self.discord.values().any(|c| c.enabled)
             || self.slack.values().any(|c| c.enabled)
             || self.mattermost.values().any(|c| c.enabled)
+            || self.zulip.values().any(|c| c.enabled)
             || self.webhook.values().any(|c| c.enabled)
             || self.imessage.values().any(|c| c.enabled)
             || self.matrix.values().any(|c| c.enabled)
@@ -18293,12 +18316,13 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 34] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 35] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
             ("slack", !self.slack.is_empty(), true),
             ("mattermost", !self.mattermost.is_empty(), true),
+            ("zulip", !self.zulip.is_empty(), true),
             ("webhook", !self.webhook.is_empty(), true),
             ("imessage", !self.imessage.is_empty(), true),
             ("matrix", !self.matrix.is_empty(), true),
@@ -18396,6 +18420,7 @@ impl Default for ChannelsConfig {
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::new(),
             matrix: HashMap::new(),
@@ -19673,6 +19698,104 @@ impl ChannelConfig for MattermostConfig {
     }
 }
 
+/// Zulip bot channel configuration.
+///
+/// `Default` is implemented below rather than derived, for the same reason as
+/// [`MattermostConfig`]: a derived `approval_timeout_secs` of `0` would deny
+/// every approval.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.zulip"]
+pub struct ZulipConfig {
+    /// Whether this channel is active. The runtime only loads channels whose
+    /// `enabled = true`.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub enabled: bool,
+    /// Zulip server URL (e.g. `"https://zulip.example.com"`).
+    #[tab(Connection)]
+    #[serde(default)]
+    pub site: String,
+    /// Bot email (Settings → Bots).
+    #[tab(Connection)]
+    #[serde(default)]
+    pub email: String,
+    /// Bot API key.
+    #[secret]
+    #[tab(Connection)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[serde(default)]
+    pub api_key: String,
+    /// PEM file with an extra root CA to trust for `site`, for servers behind
+    /// a private certificate authority. Added to the built-in web PKI roots.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub tls_ca_cert_path: Option<String>,
+    /// Numeric stream IDs to listen on. Empty = every stream the bot is
+    /// subscribed to.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub stream_ids: Vec<String>,
+    /// In streams, respond only when mentioned. DMs always bypass this filter.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub mention_only: Option<bool>,
+    /// Whether this alias answers direct messages (default true). Set false when
+    /// several aliases share one bot, each bound to its own streams.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub dm_enabled: Option<bool>,
+    /// Per-channel proxy URL; overrides the global `[proxy]` setting.
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// Tools excluded from this channel's tool spec.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
+    /// Per-(channel, recipient) outbound pacing floor in seconds.
+    #[serde(default)]
+    pub reply_min_interval_secs: u64,
+    /// Per-(channel, recipient) outbound pacing queue depth.
+    #[serde(default)]
+    pub reply_queue_depth_max: u16,
+    /// Seconds to wait for operator approval before auto-denying.
+    #[tab(Behavior)]
+    #[serde(default = "default_channel_approval_timeout_secs")]
+    pub approval_timeout_secs: u64,
+}
+
+impl Default for ZulipConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            site: String::new(),
+            email: String::new(),
+            api_key: String::new(),
+            tls_ca_cert_path: None,
+            stream_ids: Vec::new(),
+            mention_only: None,
+            dm_enabled: None,
+            proxy_url: None,
+            excluded_tools: Vec::new(),
+            reply_min_interval_secs: 0,
+            reply_queue_depth_max: 0,
+            approval_timeout_secs: default_channel_approval_timeout_secs(),
+        }
+    }
+}
+
+impl ChannelConfig for ZulipConfig {
+    fn name() -> &'static str {
+        "Zulip"
+    }
+    fn desc() -> &'static str {
+        "connect your bot"
+    }
+}
+
 /// Webhook channel configuration.
 ///
 /// Receives messages via HTTP POST and sends replies to a configurable outbound URL.
@@ -20536,6 +20659,7 @@ impl_reply_pacing!(
     DiscordConfig,
     SlackConfig,
     MattermostConfig,
+    ZulipConfig,
     WebhookConfig,
     IMessageConfig,
     MatrixConfig,
@@ -26761,6 +26885,7 @@ impl Config {
             .chain(rows("discord", &c.discord))
             .chain(rows("slack", &c.slack))
             .chain(rows("mattermost", &c.mattermost))
+            .chain(rows("zulip", &c.zulip))
             .chain(rows("webhook", &c.webhook))
             .chain(rows("imessage", &c.imessage))
             .chain(rows("matrix", &c.matrix))
@@ -36480,6 +36605,7 @@ enabled = true
             "default",
             "",
             "sofya",
+            "searchapi",
         ] {
             config.web_search.search_provider = name.into();
             config
@@ -39155,6 +39281,7 @@ auto_save = true
                 discord: HashMap::new(),
                 slack: HashMap::new(),
                 mattermost: HashMap::new(),
+                zulip: HashMap::new(),
                 webhook: HashMap::new(),
                 imessage: HashMap::new(),
                 matrix: HashMap::new(),
@@ -41852,6 +41979,7 @@ access_token = "tok"
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::from([(
                 "default".to_string(),
@@ -42533,6 +42661,7 @@ allowed_numbers = ["+1", "+2"]
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::new(),
             matrix: HashMap::new(),

@@ -78,6 +78,8 @@ pub use crate::wecom_ws::WeComWsChannel;
 use crate::wecom_ws::WeComWsRuntimePolicy;
 #[cfg(feature = "channel-whatsapp-cloud")]
 pub use crate::whatsapp::WhatsAppChannel;
+#[cfg(feature = "channel-zulip")]
+pub use crate::zulip::ZulipChannel;
 pub use zeroclaw_api::channel::{
     Channel, ChannelMessage, DraftProgress, DraftProgressKind, ListenerHealth, SendMessage,
 };
@@ -1855,6 +1857,9 @@ fn conversation_history_key_in_scope(
     {
         return matrix_thread_history_key(msg, channel_scope, root);
     }
+    if msg.channel == "zulip" {
+        return zulip_history_key(msg, channel_scope);
+    }
     let thread_scope = match msg.thread_ts.as_deref() {
         // Matrix thread_ts is a delivery anchor, not a topic boundary: root
         // and follow-ups share one sender+room session unless the alias opted
@@ -1902,6 +1907,30 @@ fn matrix_thread_history_key(
     );
     let digest = hex::encode(Sha256::digest(identity.as_bytes()));
     sanitize_session_key(&format!("{channel_scope}_thread_{digest}"))
+}
+
+/// History key for a Zulip conversation.
+///
+/// A Zulip topic is free text carried in `reply_target`
+/// (`stream:<id>:<topic>`), and sanitizing maps its punctuation to `_`, so
+/// topics `deploy/v1` and `deploy_v1` would share one transcript. Like
+/// [`matrix_thread_history_key`], this hashes the length-prefixed raw
+/// components; delivery keeps using the raw `reply_target`.
+fn zulip_history_key(msg: &zeroclaw_api::channel::ChannelMessage, channel_scope: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let target = &msg.reply_target;
+    let sender = match msg.conversation_scope {
+        zeroclaw_api::channel::ChannelConversationScope::Sender => msg.sender.as_str(),
+        zeroclaw_api::channel::ChannelConversationScope::ReplyTarget => "",
+    };
+    let identity = format!(
+        "{}:{channel_scope}:{}:{target}:{}:{sender}",
+        channel_scope.len(),
+        target.len(),
+        sender.len()
+    );
+    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    sanitize_session_key(&format!("{channel_scope}_conv_{digest}"))
 }
 
 /// History key with every channel's default thread semantics. Runtime paths
@@ -12237,17 +12266,18 @@ async fn process_channel_message_body(
         outgoing_user_turn_composed_content.as_deref(),
     );
 
-    let turn_tokens_used = cost_tracking_context.as_ref().and_then(|ctx| {
-        let usage = ctx.snapshot_turn_usage();
-        (usage.input_tokens > 0 || usage.output_tokens > 0).then_some(
-            zeroclaw_api::observability_traits::TurnTokenUsage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-            },
-        )
-    });
+    let turn_usage = cost_tracking_context
+        .as_ref()
+        .map(|ctx| ctx.snapshot_turn_usage())
+        .filter(|usage| !usage.is_zero());
+    let turn_tokens_used =
+        turn_usage.map(|usage| zeroclaw_api::observability_traits::TurnTokenUsage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+        });
+    let turn_cost_usd = turn_usage.and_then(|usage| usage.complete_cost());
     turn_guard.set_model_route(route.model_provider.clone(), route.model.clone());
-    turn_guard.set_usage(turn_tokens_used, None);
+    turn_guard.set_usage(turn_tokens_used, turn_cost_usd);
     turn_guard.finish();
 
     // Drop all senders so updater tasks can exit (rx.recv() returns None).
@@ -14993,7 +15023,7 @@ impl std::fmt::Display for UnknownChannelId {
         write!(
             f,
             "Unknown channel '{channel_id}'. Supported: telegram, discord, slack, mattermost, \
-            signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, nextcloud_talk, \
+            zulip, signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, nextcloud_talk, \
             linq, email, gmail_push, git, twitter, mochat, imessage, line, voice-call"
         )
     }
@@ -15042,6 +15072,7 @@ fn build_channel_by_id(
             feature = "channel-wechat",
             feature = "channel-wecom",
             feature = "channel-wecom-ws",
+            feature = "channel-zulip",
             feature = "whatsapp-web"
         )),
         expect(
@@ -15255,6 +15286,39 @@ fn build_channel_by_id(
         #[cfg(not(feature = "channel-mattermost"))]
         "mattermost" => {
             anyhow::bail!("Mattermost channel requires the `channel-mattermost` feature");
+        }
+        #[cfg(feature = "channel-zulip")]
+        "zulip" => {
+            let zc = config
+                .channels
+                .zulip
+                .get("default")
+                .context("Zulip channel is not configured")?;
+            let alias = "default".to_string();
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || cfg_arc.read().channel_external_peers("zulip", &alias))
+            };
+            Ok(Arc::new(
+                ZulipChannel::new(
+                    zc.site.clone(),
+                    zc.email.clone(),
+                    zc.api_key.clone(),
+                    alias,
+                    peer_resolver,
+                    zc.mention_only.unwrap_or(false),
+                )
+                .with_stream_ids(&zc.stream_ids)?
+                .with_proxy_url(zc.proxy_url.clone())
+                .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+                .with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref())?
+                .with_approval_timeout_secs(zc.approval_timeout_secs),
+            ))
+        }
+        #[cfg(not(feature = "channel-zulip"))]
+        "zulip" => {
+            anyhow::bail!("Zulip channel requires the `channel-zulip` feature");
         }
         #[cfg(feature = "channel-signal")]
         "signal" => {
@@ -16666,6 +16730,7 @@ fn collect_configured_channels_with_authority(
             feature = "channel-wecom-ws",
             feature = "channel-whatsapp-cloud",
             feature = "channel-xmpp",
+            feature = "channel-zulip",
             feature = "voice-wake",
             feature = "whatsapp-web"
         )),
@@ -16969,6 +17034,66 @@ fn collect_configured_channels_with_authority(
                 mm,
             ),
         });
+    }
+
+    #[cfg(feature = "channel-zulip")]
+    for (alias, zc) in &config.channels.zulip {
+        if !active_channel_aliases.contains(&format!("zulip.{alias}")) {
+            continue;
+        }
+        if !zc.enabled {
+            continue;
+        }
+        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || cfg_arc.read().channel_external_peers("zulip", &alias))
+        };
+        let built = ZulipChannel::new(
+            zc.site.clone(),
+            zc.email.clone(),
+            zc.api_key.clone(),
+            alias.clone(),
+            peer_resolver,
+            zc.mention_only.unwrap_or(false),
+        )
+        .with_stream_ids(&zc.stream_ids)
+        .map(|c| {
+            c.with_proxy_url(zc.proxy_url.clone())
+                .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+        })
+        .and_then(|c| c.with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref()));
+        let channel = match built {
+            Ok(channel) => channel.with_approval_timeout_secs(zc.approval_timeout_secs),
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(
+                            ::serde_json::json!({"alias": alias, "error": format!("{error:#}")})
+                        ),
+                    "Zulip channel skipped: invalid configuration"
+                );
+                continue;
+            }
+        };
+        channels.push(ConfiguredChannel {
+            display_name: "Zulip",
+            alias: Some(alias.clone()),
+            channel: crate::paced_channel::PacedChannel::wrap(Arc::new(channel), zc),
+        });
+    }
+
+    #[cfg(not(feature = "channel-zulip"))]
+    if !config.channels.zulip.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Zulip channel is configured but this build was compiled without \
+             `channel-zulip`; skipping Zulip."
+        );
     }
 
     #[cfg(not(feature = "channel-mattermost"))]
@@ -20114,6 +20239,34 @@ pub async fn deliver_announcement(
         "qq" => {
             anyhow::bail!("QQ channel requires the `channel-qq` feature");
         }
+        #[cfg(feature = "channel-zulip")]
+        "zulip" => {
+            let zc = config
+                .channels
+                .zulip
+                .get(alias)
+                .ok_or_else(not_configured)?;
+            let peers = config.channel_external_peers("zulip", alias);
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
+                Arc::new(move || peers.clone());
+            let ch = ZulipChannel::new(
+                zc.site.clone(),
+                zc.email.clone(),
+                zc.api_key.clone(),
+                alias,
+                peer_resolver,
+                zc.mention_only.unwrap_or(false),
+            )
+            .with_stream_ids(&zc.stream_ids)?
+            .with_proxy_url(zc.proxy_url.clone())
+            .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+            .with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref())?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+        }
+        #[cfg(not(feature = "channel-zulip"))]
+        "zulip" => {
+            anyhow::bail!("Zulip channel requires the `channel-zulip` feature");
+        }
         #[cfg(feature = "channel-lark")]
         "lark" | "feishu" => {
             // [channels.lark.<alias>] is the single source of truth for both
@@ -20263,6 +20416,7 @@ pub async fn deliver_announcement(
             feature = "channel-telegram",
             feature = "channel-webhook",
             feature = "channel-wechat",
+            feature = "channel-zulip",
             feature = "whatsapp-web"
         )),
         expect(
@@ -47003,6 +47157,25 @@ api_key = "other-key"
     }
 
     #[test]
+    fn zulip_topics_that_sanitize_alike_keep_separate_history() {
+        let msg = |topic: &str, sender: &str| zeroclaw_api::channel::ChannelMessage {
+            id: "zulip_1".into(),
+            sender: sender.into(),
+            reply_target: format!("stream:5:{topic}"),
+            content: "hi".into(),
+            channel: "zulip".into(),
+            channel_alias: Some("work".into()),
+            timestamp: 1,
+            ..Default::default()
+        };
+        let key = conversation_history_key(&msg("deploy/v1", "10"));
+        assert_ne!(key, conversation_history_key(&msg("deploy_v1", "10")));
+        assert_ne!(key, conversation_history_key(&msg("deploy/v1", "11")));
+        assert_eq!(key, conversation_history_key(&msg("deploy/v1", "10")));
+        assert!(key.starts_with("zulip_work_conv_"), "{key}");
+    }
+
+    #[test]
     fn reply_target_conversation_scope_omits_sender_from_history_key() {
         let first = zeroclaw_api::channel::ChannelMessage {
             id: "msg-1".into(),
@@ -67549,6 +67722,85 @@ Done."#;
         assert!(
             !msg.contains("unsupported delivery channel"),
             "disabled alias must reach the QQ arm; got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-zulip")]
+    async fn deliver_announcement_routes_zulip_to_zulip_arm() {
+        let config = zeroclaw_config::schema::Config::default();
+
+        let err = deliver_announcement(&config, "zulip.work", "stream:5:daily", None, "hi")
+            .await
+            .expect_err("expected zulip.work to bail because channel is not configured");
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("unsupported delivery channel"),
+            "zulip.work must route to the Zulip arm, not fall through; got: {msg}"
+        );
+        assert!(
+            msg.contains("[channels.zulip.work] not configured"),
+            "zulip.work must report the real config table; got: {msg}"
+        );
+    }
+
+    #[cfg(feature = "channel-zulip")]
+    fn zulip_work_config(site: String, enabled: bool) -> zeroclaw_config::schema::Config {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.zulip.insert(
+            "work".to_string(),
+            zeroclaw_config::schema::ZulipConfig {
+                enabled,
+                site,
+                email: "bot@example.com".to_string(),
+                api_key: "test-api-key".to_string(),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-zulip")]
+    async fn deliver_announcement_sends_to_the_zulip_alias_site() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/messages"))
+            .and(body_string_contains("type=stream"))
+            .and(body_string_contains("to=5"))
+            .and(body_string_contains("topic=daily+report"))
+            .and(body_string_contains("content=hi"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"result": "success", "msg": "", "id": 42})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = zulip_work_config(server.uri(), true);
+        deliver_announcement(&config, "zulip.work", "stream:5:daily report", None, "hi")
+            .await
+            .expect("a configured zulip alias must deliver");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-zulip")]
+    async fn deliver_announcement_rejects_disabled_zulip_alias() {
+        // A refused loopback port: if the guard regresses, the send fails
+        // there instead of reaching a real server.
+        let config = zulip_work_config("http://127.0.0.1:1".to_string(), false);
+
+        let err = deliver_announcement(&config, "zulip.work", "stream:5:daily", None, "hi")
+            .await
+            .expect_err("a disabled zulip alias must not be delivered to");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("[channels.zulip.work] is disabled"),
+            "disabled alias must report the off switch; got: {msg}"
         );
     }
 
