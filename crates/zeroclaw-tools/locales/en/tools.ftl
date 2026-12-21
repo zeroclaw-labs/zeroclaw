@@ -418,6 +418,7 @@ tool-ssh-task-state-directory = Task SSH owner omitted state directory
 tool-native-ssh-arguments = Use a configured SSH destination and an explicit noninteractive command.
 tool-native-ssh-denied = Task SSH could not authorize or open the requested transport.
 tool-native-ssh-capacity = Task SSH is at capacity (64 active or pending commands). Wait for a command to finish before retrying; this command was not started.
+tool-native-ssh-cleanup = Task SSH cleanup failed. Verify that the task's SSH processes have stopped before continuing.
 tool-ssh-task-unsupported = The task SSH broker requires Linux.
 tool-native-ssh-connection = The managed SSH connection could not be established.
 tool-native-ssh-exit-255 = SSH returned status 255; this may be a remote command status or a transport failure. Verify the remote result before retrying.

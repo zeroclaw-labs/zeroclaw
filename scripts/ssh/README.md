@@ -58,6 +58,9 @@ Masters use a separate native supervisor/process group with a stdin lifetime
 lease. Task EOF, cancellation, setup failure and idle retirement stop the owned
 group; abrupt broker death closes the lease even when Rust Drop cannot run.
 Post-KILL waits are bounded to three seconds. Reaped group IDs are never signalled.
+Cleanup attempts every owned group before reporting failures. A failed cleanup
+worker, supervisor wait or state removal makes the helper exit unsuccessfully;
+idle retirement errors also end the broker after stopping the remaining masters.
 An external SIGKILL of the supervisor itself can strand a proxy; service-level
 containment is necessary for that failure mode. Processes deliberately leaving the
 owned group are outside this cleanup contract.
