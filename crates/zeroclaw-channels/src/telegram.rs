@@ -105,6 +105,62 @@ impl std::fmt::Display for SendChunksError {
     }
 }
 
+/// Telegram rejected a media request's caption (bad HTML entities or an
+/// over-length caption) rather than the upload itself. Retrying the same
+/// attachment without the caption is safe; other media errors are not.
+#[derive(Debug)]
+struct TelegramCaptionRejected {
+    message: String,
+}
+
+impl std::fmt::Display for TelegramCaptionRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TelegramCaptionRejected {}
+
+/// Telegram flood-limited a media request. Callers must not fire another
+/// request for `retry_after`; the attached sender does not wait inline, so the
+/// caller stops and lets finalization report what is already on the wire.
+#[derive(Debug)]
+struct TelegramRateLimited {
+    message: String,
+    /// `None` when the wait came from a path that only knows Telegram asked
+    /// for one (a text chunk sender) rather than the server's exact seconds.
+    retry_after: Option<Duration>,
+}
+
+impl std::fmt::Display for TelegramRateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.retry_after {
+            Some(wait) => write!(f, "{} (retry after {}s)", self.message, wait.as_secs()),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
+impl std::error::Error for TelegramRateLimited {}
+
+/// Failure from a captioned media delivery plus how many physical messages
+/// Telegram already accepted, so a finalizer can report partial delivery
+/// instead of letting the caller replay the whole reply.
+#[derive(Debug)]
+struct CaptionedDeliveryError {
+    delivered: usize,
+    rate_limited: bool,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for CaptionedDeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+impl std::error::Error for CaptionedDeliveryError {}
+
 /// Longest `retry_after` the send path waits out inline before retrying the
 /// same request. A longer penalty fails the send instead of blocking the reply
 /// task for many minutes; either way no request is fired into an active limit.
@@ -126,6 +182,60 @@ fn telegram_retry_after(status: reqwest::StatusCode, body: &str) -> Option<Durat
         .and_then(|v| v.get("parameters")?.get("retry_after")?.as_u64())
         .unwrap_or(1);
     Some(Duration::from_secs(secs))
+}
+
+/// Classify a failed Bot API media send from the error its sender returned.
+///
+/// The public media senders keep their generic error contract, so the media
+/// dispatcher reads the embedded Bot API JSON to tell a flood wait and a
+/// caption rejection from other failures. Caption interpretation applies only
+/// when the request actually carried one.
+fn classify_telegram_media_error(error: anyhow::Error, captioned: bool) -> anyhow::Error {
+    let message = format!("{error:#}");
+    let parsed = message
+        .find('{')
+        .and_then(|start| message.get(start..))
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok());
+    if let Some(value) = parsed {
+        let error_code = value.get("error_code").and_then(serde_json::Value::as_u64);
+        let description = value
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let retry_after = value
+            .get("parameters")
+            .and_then(|parameters| parameters.get("retry_after"))
+            .and_then(serde_json::Value::as_u64)
+            .map(Duration::from_secs);
+        if error_code == Some(429)
+            || retry_after.is_some()
+            || description.contains("too many requests")
+        {
+            return anyhow::Error::new(TelegramRateLimited {
+                message,
+                retry_after,
+            });
+        }
+        if captioned
+            && matches!(error_code, None | Some(400))
+            && (description.contains("caption") || description.contains("entities"))
+        {
+            return anyhow::Error::new(TelegramCaptionRejected { message });
+        }
+        return error;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("too many requests")
+        || lower.contains("retry_after")
+        || message.contains("\"error_code\":429")
+    {
+        return anyhow::Error::new(TelegramRateLimited {
+            message,
+            retry_after: None,
+        });
+    }
+    error
 }
 
 /// Result of one logical `sendMessage` call after rate-limit handling.
@@ -2169,6 +2279,17 @@ impl TelegramAttachmentKind {
             _ => None,
         }
     }
+
+    /// Whether reply text can ride as this attachment's caption.
+    ///
+    /// Audio and voice messages do accept a caption in the Bot API, but the
+    /// caption grammar is shared with WhatsApp, where only image, video, and
+    /// document messages have one. Folding text into a voice note would also
+    /// turn an explicit `[VOICE:...]` marker into a mixed reply, so those
+    /// kinds keep the text in its own message.
+    fn supports_caption(self) -> bool {
+        matches!(self, Self::Image | Self::Document | Self::Video)
+    }
 }
 
 fn telegram_audio_send_spec(
@@ -2384,6 +2505,24 @@ fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) 
     (cleaned.trim().to_string(), attachments)
 }
 
+/// The attachment index and text caption an outbound message's text can ride
+/// as, or `None` when the text keeps its own message.
+///
+/// Only the first attachment that can carry a caption gets it; later media in
+/// the same message stays caption-free. A caption is only useful when one
+/// exists and the text fits the Bot API's caption limit; otherwise the message
+/// keeps the pre-existing text-then-media shape.
+fn outbound_caption<'a>(
+    attachments: &[TelegramAttachment],
+    text: &'a str,
+) -> Option<(usize, &'a str)> {
+    let caption = crate::util::media_caption(text)?;
+    attachments
+        .iter()
+        .position(|attachment| attachment.kind.supports_caption())
+        .map(|index| (index, caption))
+}
+
 /// Telegram Bot API maximum file download size (20 MB).
 const TELEGRAM_MAX_FILE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -2422,6 +2561,10 @@ pub struct TelegramChannel {
     mention_only: bool,
     /// When true, final replies use Bot API `sendRichMessage`.
     rich_messages: bool,
+    /// When true, each voice-note transcript is echoed back to the sender.
+    /// Fallback for a handle with no live-config authority; see
+    /// `send_transcript_enabled`.
+    send_transcript: bool,
     /// When `false`, group-chat sessions are shared per chat/topic instead of
     /// per sender. See `with_per_user_session`.
     per_user_session: bool,
@@ -2838,7 +2981,7 @@ impl TelegramChannel {
                 && route.model == selected.model
         };
         if !Self::configured_model_provider(config, &selected.model_provider)
-            || !config.model_routes.iter().any(&is_selected_route)
+            || !config.model_routes.iter().any(is_selected_route)
             || !runtime_routes.iter().any(|route| route == selected)
         {
             return Some(ModelPickerExclusion::Unresolvable);
@@ -4151,6 +4294,7 @@ impl TelegramChannel {
             typing_handle: Mutex::new(None),
             mention_only,
             rich_messages: false,
+            send_transcript: false,
             per_user_session: true,
             passive_group_context: false,
             bot_username: Mutex::new(None),
@@ -4334,6 +4478,32 @@ impl TelegramChannel {
             .telegram
             .get(&self.alias)
             .is_some_and(|telegram| telegram.rich_messages)
+    }
+
+    /// Echo each voice-note transcript back to the sender when `enabled`.
+    ///
+    /// This value is only the fallback for a handle with no live-config
+    /// authority. A wired authority is read when the transcript arrives.
+    pub fn with_send_transcript(mut self, enabled: bool) -> Self {
+        self.send_transcript = enabled;
+        self
+    }
+
+    /// Whether a transcribed voice note is echoed to its sender.
+    ///
+    /// A long-lived channel reads `channels.telegram.<alias>.send_transcript`
+    /// from the live config. The constructor snapshot is used only when no
+    /// authority is wired, as with one-shot handles and tests.
+    fn send_transcript_enabled(&self) -> bool {
+        let Some(authority) = &self.persist else {
+            return self.send_transcript;
+        };
+        let config = authority.live_handle();
+        let cfg = config.read();
+        cfg.channels
+            .telegram
+            .get(&self.alias)
+            .is_some_and(|telegram| telegram.send_transcript)
     }
 
     /// Set by the orchestrator from `[channels.telegram.<alias>].per_user_session`.
@@ -4960,25 +5130,54 @@ impl TelegramChannel {
         // are emitted via `flush_draft_turn`; send the final turn in full.
         let remainder = sanitize_multi_message_visible_text(&text_without_markers);
 
-        if !remainder.is_empty() && !voice_only {
-            self.pace_multi_message_send(last_sent_at).await;
-            // Progress-preserving send: if Telegram accepts an earlier physical
-            // chunk of the final answer and a later one fails, this returns
-            // `FinalizePartialDelivery` (via `finalize_send_chunks`) instead of a
-            // bare error, so the orchestrator's finalize fallback does not resend
-            // the whole answer from chunk zero and duplicate the accepted prefix.
-            self.finalize_send_chunks(&remainder, &chat_id, thread_id.as_deref())
-                .await?;
-        }
-
         // Attachments are permanent Bot API sends, so they fall under the same
         // voice-only guard as narration and final text: an unsuppressed voice
         // peer receives only the voice note. A `suppress_voice = true` (text
         // routed) peer still gets its media, matching ordinary text delivery.
         if !voice_only {
-            for attachment in &attachments {
-                self.send_attachment(&chat_id, thread_id.as_deref(), attachment)
-                    .await?;
+            if let Some((caption_index, caption)) = outbound_caption(&attachments, &remainder) {
+                self.pace_multi_message_send(last_sent_at).await;
+                if let Err(err) = self
+                    .send_captioned_attachments(
+                        &chat_id,
+                        thread_id.as_deref(),
+                        &attachments,
+                        caption_index,
+                        caption,
+                    )
+                    .await
+                {
+                    return Err(Self::finalize_delivery_failure(
+                        err.delivered,
+                        err.rate_limited,
+                        err.source,
+                    ));
+                }
+            } else {
+                let mut delivered = 0usize;
+                if !remainder.is_empty() {
+                    self.pace_multi_message_send(last_sent_at).await;
+                    // Progress-preserving send: if Telegram accepts an earlier
+                    // physical chunk of the final answer and a later one fails,
+                    // this returns `FinalizePartialDelivery` (via
+                    // `finalize_send_chunks`) instead of a bare error, so the
+                    // orchestrator's finalize fallback does not resend the whole
+                    // answer from chunk zero and duplicate the accepted prefix.
+                    self.finalize_send_chunks(&remainder, &chat_id, thread_id.as_deref())
+                        .await?;
+                    delivered += 1;
+                }
+                for attachment in &attachments {
+                    match self
+                        .send_attachment(&chat_id, thread_id.as_deref(), attachment, None)
+                        .await
+                    {
+                        Ok(()) => delivered += 1,
+                        Err(err) => {
+                            return Err(Self::finalize_attachment_failure(delivered, err));
+                        }
+                    }
+                }
             }
         }
 
@@ -7550,6 +7749,60 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
     }
 
+    /// Show the sender what was heard in their voice note.
+    ///
+    /// Send literal text even when rich messages are enabled. The same
+    /// timeout as [`Self::notify_voice_drop`] bounds the entire echo, so a
+    /// failed or stalled send cannot prevent processing the voice message.
+    async fn notify_voice_transcript(&self, chat_id: &str, thread_id: Option<&str>, text: &str) {
+        let notice = i18n::get_required_cli_string_with_args(
+            "channel-telegram-voice-transcript",
+            &[("transcript", text)],
+        );
+        let attempt = async {
+            for chunk in split_plain_for_limit(&notice, TELEGRAM_MAX_MESSAGE_LENGTH) {
+                let mut body = serde_json::json!({ "chat_id": chat_id, "text": chunk });
+                if let Some(tid) = thread_id {
+                    body["message_thread_id"] = serde_json::Value::String(tid.to_string());
+                }
+                match self.send_message_honoring_rate_limit(&body).await? {
+                    SendMessageAttempt::Sent => {}
+                    SendMessageAttempt::RateLimited { status, .. }
+                    | SendMessageAttempt::Failed { status, .. } => {
+                        // The response body could repeat the transcript.
+                        anyhow::bail!("Telegram sendMessage failed ({status})");
+                    }
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        match tokio::time::timeout(self.voice_drop_notice_timeout, attempt).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "error": zeroclaw_runtime::security::scrub(&format!("{}", e)),
+                        })),
+                    "Failed to echo voice transcript to sender"
+                );
+            }
+            Err(_) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "timeout_secs": self.voice_drop_notice_timeout.as_secs_f64(),
+                        })),
+                    "Timed out echoing voice transcript to sender; abandoning the echo"
+                );
+            }
+        }
+    }
+
     /// Attempt to parse a Telegram update as a voice message and transcribe it.
     /// Returns `SkipPermanent` if the message is not a voice message, transcription is
     /// disabled, the message exceeds duration limits, or the transcription endpoint
@@ -7751,6 +8004,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 cache.clear();
             }
             cache.insert(format!("{chat_id}:{message_id}"), text.clone());
+        }
+
+        if self.send_transcript_enabled() {
+            self.notify_voice_transcript(&chat_id, thread_id.as_deref(), &text)
+                .await;
         }
 
         let content = if let Some(quote) = self.extract_reply_context(message) {
@@ -8723,7 +8981,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            body["caption"] = serde_json::Value::String(cap.to_string());
+            body["caption"] = serde_json::Value::String(Self::markdown_to_telegram_html(cap));
+            body["parse_mode"] = serde_json::Value::String("HTML".to_string());
         }
 
         let resp = self
@@ -8753,37 +9012,48 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         chat_id: &str,
         thread_id: Option<&str>,
         attachment: &TelegramAttachment,
+        caption: Option<&str>,
     ) -> anyhow::Result<()> {
         let target = attachment.target.trim();
 
         if is_http_url(target) {
             let result = match attachment.kind {
                 TelegramAttachmentKind::Image => {
-                    self.send_photo_by_url(chat_id, thread_id, target, None)
+                    self.send_photo_by_url(chat_id, thread_id, target, caption)
                         .await
                 }
                 TelegramAttachmentKind::Document => {
-                    self.send_document_by_url(chat_id, thread_id, target, None)
+                    self.send_document_by_url(chat_id, thread_id, target, caption)
                         .await
                 }
                 TelegramAttachmentKind::Video => {
-                    self.send_video_by_url(chat_id, thread_id, target, None)
+                    self.send_video_by_url(chat_id, thread_id, target, caption)
                         .await
                 }
                 TelegramAttachmentKind::Audio => {
-                    self.send_audio_by_url(chat_id, thread_id, target, None)
+                    self.send_audio_by_url(chat_id, thread_id, target, caption)
                         .await
                 }
                 TelegramAttachmentKind::Voice => {
-                    self.send_voice_by_url(chat_id, thread_id, target, None)
+                    self.send_voice_by_url(chat_id, thread_id, target, caption)
                         .await
                 }
             };
+            let result =
+                result.map_err(|err| classify_telegram_media_error(err, caption.is_some()));
 
             // If sending media by URL failed (e.g. Telegram can't fetch the URL,
             // wrong content type, etc.), fall back to sending the URL as a text link
             // instead of losing the reply entirely.
             if let Err(e) = result {
+                // A rejected caption or a flood wait is not a URL-fetch
+                // failure: let the caller retry without the caption or stop
+                // sending until the wait is over.
+                if e.downcast_ref::<TelegramRateLimited>().is_some()
+                    || e.downcast_ref::<TelegramCaptionRejected>().is_some()
+                {
+                    return Err(e);
+                }
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -8800,10 +9070,24 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     TelegramAttachmentKind::Audio => "Audio",
                     TelegramAttachmentKind::Voice => "Voice",
                 };
-                let fallback_text = format!("{kind_label}: {target}");
-                self.send_text_chunks(&fallback_text, chat_id, thread_id, 0)
+                let fallback_text = match caption {
+                    // The media never landed, so the caption has to travel
+                    // with the link fallback or the reply text is lost.
+                    Some(caption) => format!("{kind_label}: {target}\n\n{caption}"),
+                    None => format!("{kind_label}: {target}"),
+                };
+                if let Err(text_err) = self
+                    .send_text_chunks(&fallback_text, chat_id, thread_id, 0)
                     .await
-                    .map_err(|e| e.source)?;
+                {
+                    if text_err.rate_limited {
+                        return Err(anyhow::Error::new(TelegramRateLimited {
+                            message: format!("Telegram link fallback rate limited: {text_err}"),
+                            retry_after: None,
+                        }));
+                    }
+                    return Err(text_err.source);
+                }
             }
 
             return Ok(());
@@ -8822,14 +9106,20 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         .await
         .map_err(|e| anyhow::Error::msg(format!("attachment read task failed: {e}")))??;
 
-        match attachment.kind {
+        let result = match attachment.kind {
             TelegramAttachmentKind::Image => {
-                self.send_photo_bytes(chat_id, thread_id, opened.bytes, &opened.file_name, None)
+                self.send_photo_bytes(chat_id, thread_id, opened.bytes, &opened.file_name, caption)
                     .await
             }
             TelegramAttachmentKind::Document => {
-                self.send_document_bytes(chat_id, thread_id, opened.bytes, &opened.file_name, None)
-                    .await
+                self.send_document_bytes(
+                    chat_id,
+                    thread_id,
+                    opened.bytes,
+                    &opened.file_name,
+                    caption,
+                )
+                .await
             }
             TelegramAttachmentKind::Video => {
                 self.send_media_bytes(
@@ -8839,7 +9129,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     &opened.file_name,
                     "video",
                     "sendVideo",
-                    None,
+                    caption,
                 )
                 .await
             }
@@ -8851,7 +9141,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     &opened.file_name,
                     "audio",
                     "sendAudio",
-                    None,
+                    caption,
                 )
                 .await
             }
@@ -8863,11 +9153,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     &opened.file_name,
                     "voice",
                     "sendVoice",
-                    None,
+                    caption,
                 )
                 .await
             }
-        }
+        };
+        result.map_err(|err| classify_telegram_media_error(err, caption.is_some()))
     }
 
     async fn send_media_bytes(
@@ -8889,7 +9180,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             form = form.text("message_thread_id", tid.to_string());
         }
         if let Some(cap) = caption {
-            form = form.text("caption", cap.to_string());
+            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("parse_mode", "HTML");
         }
 
         let resp = self
@@ -8912,6 +9204,186 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             "media sent to"
         );
         Ok(())
+    }
+
+    /// Deliver `attachments` with `caption` riding on `attachments[caption_index]`.
+    ///
+    /// Callers withhold the same text from their own send because the caption
+    /// carries it. Only a confirmed caption rejection retries the attachment
+    /// once without the caption; a flood wait stops the loop immediately and a
+    /// generic media failure still delivers the text separately. The returned
+    /// error carries how many sends Telegram accepted, so a finalizer can
+    /// report partial delivery instead of replaying the whole reply.
+    async fn send_captioned_attachments(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        attachments: &[TelegramAttachment],
+        caption_index: usize,
+        caption: &str,
+    ) -> Result<(), CaptionedDeliveryError> {
+        let mut delivered = 0usize;
+        let mut caption_sent = false;
+        for (index, attachment) in attachments.iter().enumerate() {
+            let attachment_caption = if !caption_sent && index == caption_index {
+                Some(caption)
+            } else {
+                None
+            };
+            match self
+                .send_attachment(chat_id, thread_id, attachment, attachment_caption)
+                .await
+            {
+                Ok(()) => {
+                    delivered += 1;
+                    caption_sent |= attachment_caption.is_some();
+                }
+                Err(err) => {
+                    if err.downcast_ref::<TelegramRateLimited>().is_some() {
+                        // Telegram asked for no requests during retry_after:
+                        // neither retry the attachment nor post the text.
+                        return Err(CaptionedDeliveryError {
+                            delivered,
+                            rate_limited: true,
+                            source: err,
+                        });
+                    }
+                    if attachment_caption.is_some()
+                        && err.downcast_ref::<TelegramCaptionRejected>().is_some()
+                    {
+                        // Confirmed caption rejection: retry the same attachment
+                        // without it so the media still lands, then deliver the
+                        // text separately (the text sender has its own
+                        // HTML-to-plain fallback).
+                        match self
+                            .send_attachment(chat_id, thread_id, attachment, None)
+                            .await
+                        {
+                            Ok(()) => {
+                                delivered += 1;
+                                match self.send_text_chunks(caption, chat_id, thread_id, 0).await {
+                                    Ok(chunks) => {
+                                        delivered += chunks.max(1);
+                                        caption_sent = true;
+                                        continue;
+                                    }
+                                    Err(text_err) => {
+                                        Self::log_caption_fallback_failure(&text_err);
+                                        let text_delivered =
+                                            text_err.delivered.max(text_err.html_fallback_skip);
+                                        return Err(CaptionedDeliveryError {
+                                            delivered: delivered + text_delivered,
+                                            rate_limited: text_err.rate_limited,
+                                            source: text_err.source,
+                                        });
+                                    }
+                                }
+                            }
+                            Err(retry_err) => {
+                                if retry_err.downcast_ref::<TelegramRateLimited>().is_some() {
+                                    return Err(CaptionedDeliveryError {
+                                        delivered,
+                                        rate_limited: true,
+                                        source: retry_err,
+                                    });
+                                }
+                                // The media still did not land; keep master's
+                                // text delivery and report the failed attachment.
+                                if !caption_sent {
+                                    match self
+                                        .send_text_chunks(caption, chat_id, thread_id, 0)
+                                        .await
+                                    {
+                                        Ok(chunks) => {
+                                            delivered += chunks.max(1);
+                                        }
+                                        Err(text_err) => {
+                                            Self::log_caption_fallback_failure(&text_err);
+                                            let text_delivered =
+                                                text_err.delivered.max(text_err.html_fallback_skip);
+                                            return Err(CaptionedDeliveryError {
+                                                delivered: delivered + text_delivered,
+                                                rate_limited: text_err.rate_limited,
+                                                source: retry_err,
+                                            });
+                                        }
+                                    }
+                                }
+                                return Err(CaptionedDeliveryError {
+                                    delivered,
+                                    rate_limited: false,
+                                    source: retry_err,
+                                });
+                            }
+                        }
+                    }
+                    // Not a confirmed caption rejection: preserve master's
+                    // text-first delivery by sending the text separately,
+                    // unless Telegram asked for no more requests.
+                    if !caption_sent {
+                        match self.send_text_chunks(caption, chat_id, thread_id, 0).await {
+                            Ok(chunks) => {
+                                delivered += chunks.max(1);
+                            }
+                            Err(text_err) => {
+                                Self::log_caption_fallback_failure(&text_err);
+                                let text_delivered =
+                                    text_err.delivered.max(text_err.html_fallback_skip);
+                                return Err(CaptionedDeliveryError {
+                                    delivered: delivered + text_delivered,
+                                    rate_limited: text_err.rate_limited,
+                                    source: err,
+                                });
+                            }
+                        }
+                    }
+                    return Err(CaptionedDeliveryError {
+                        delivered,
+                        rate_limited: false,
+                        source: err,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Convert a captioned media failure into the finalize error contract:
+    /// accepted sends become [`FinalizePartialDelivery`], a flood wait with
+    /// nothing accepted becomes [`FinalizeUndelivered`], and a failure with
+    /// nothing on the wire stays resendable.
+    fn finalize_delivery_failure(
+        delivered: usize,
+        rate_limited: bool,
+        source: anyhow::Error,
+    ) -> anyhow::Error {
+        if delivered > 0 {
+            return zeroclaw_api::channel::FinalizePartialDelivery { delivered }.into();
+        }
+        if rate_limited {
+            return zeroclaw_api::channel::FinalizeUndelivered {
+                reason: format!("{source:#}"),
+            }
+            .into();
+        }
+        source
+    }
+
+    fn finalize_attachment_failure(delivered: usize, error: anyhow::Error) -> anyhow::Error {
+        let rate_limited = error.downcast_ref::<TelegramRateLimited>().is_some();
+        Self::finalize_delivery_failure(delivered, rate_limited, error)
+    }
+
+    fn log_caption_fallback_failure(error: &SendChunksError) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "error": zeroclaw_runtime::security::scrub(&format!("{error}")),
+                })),
+            "Telegram caption fallback text failed"
+        );
     }
 
     /// Send a document/file to a Telegram chat
@@ -8939,7 +9411,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", cap.to_string());
+            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("parse_mode", "HTML");
         }
 
         let resp = self
@@ -8983,7 +9456,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", cap.to_string());
+            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("parse_mode", "HTML");
         }
 
         let resp = self
@@ -9032,7 +9506,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", cap.to_string());
+            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("parse_mode", "HTML");
         }
 
         let resp = self
@@ -9076,7 +9551,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", cap.to_string());
+            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("parse_mode", "HTML");
         }
 
         let resp = self
@@ -9125,7 +9601,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", cap.to_string());
+            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("parse_mode", "HTML");
         }
 
         let resp = self
@@ -9174,7 +9651,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", cap.to_string());
+            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("parse_mode", "HTML");
         }
 
         let resp = self
@@ -9223,7 +9701,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            form = form.text("caption", cap.to_string());
+            form = form.text("caption", Self::markdown_to_telegram_html(cap));
+            form = form.text("parse_mode", "HTML");
         }
 
         let resp = self
@@ -9265,7 +9744,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            body["caption"] = serde_json::Value::String(cap.to_string());
+            body["caption"] = serde_json::Value::String(Self::markdown_to_telegram_html(cap));
+            body["parse_mode"] = serde_json::Value::String("HTML".to_string());
         }
 
         let resp = self
@@ -9307,7 +9787,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
 
         if let Some(cap) = caption {
-            body["caption"] = serde_json::Value::String(cap.to_string());
+            body["caption"] = serde_json::Value::String(Self::markdown_to_telegram_html(cap));
+            body["parse_mode"] = serde_json::Value::String("HTML".to_string());
         }
 
         let resp = self
@@ -10755,16 +11236,50 @@ impl Channel for TelegramChannel {
                     .await;
             }
 
+            // A text+media outbound message lands as one captioned message: the text
+            // rides on the first caption-capable attachment instead of going
+            // out as its own message first.
+            if let Some((caption_index, caption)) =
+                outbound_caption(&attachments, &text_without_markers)
+            {
+                return match self
+                    .send_captioned_attachments(
+                        &chat_id,
+                        thread_id.as_deref(),
+                        &attachments,
+                        caption_index,
+                        caption,
+                    )
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(err) => Err(Self::finalize_delivery_failure(
+                        err.delivered,
+                        err.rate_limited,
+                        err.source,
+                    )),
+                };
+            }
+
             // Send text without markers
+            let mut delivered = 0usize;
             if !text_without_markers.is_empty() {
                 self.finalize_send_chunks(&text_without_markers, &chat_id, thread_id.as_deref())
                     .await?;
+                delivered += 1;
             }
 
             // Send attachments
             for attachment in &attachments {
-                self.send_attachment(&chat_id, thread_id.as_deref(), attachment)
-                    .await?;
+                match self
+                    .send_attachment(&chat_id, thread_id.as_deref(), attachment, None)
+                    .await
+                {
+                    Ok(()) => delivered += 1,
+                    Err(err) => {
+                        return Err(Self::finalize_attachment_failure(delivered, err));
+                    }
+                }
             }
 
             return Ok(());
@@ -11059,6 +11574,23 @@ impl Channel for TelegramChannel {
         let (text_without_markers, attachments) = parse_attachment_markers(&content);
 
         if !attachments.is_empty() {
+            // A text+media outbound message lands as one captioned message: the text
+            // rides on the first caption-capable attachment instead of going
+            // out as its own message first.
+            if let Some((caption_index, caption)) =
+                outbound_caption(&attachments, &text_without_markers)
+            {
+                self.send_captioned_attachments(
+                    chat_id,
+                    thread_id,
+                    &attachments,
+                    caption_index,
+                    caption,
+                )
+                .await?;
+                return Ok(());
+            }
+
             if !text_without_markers.is_empty() {
                 self.send_text_chunks(&text_without_markers, chat_id, thread_id, 0)
                     .await
@@ -11066,14 +11598,15 @@ impl Channel for TelegramChannel {
             }
 
             for attachment in &attachments {
-                self.send_attachment(chat_id, thread_id, attachment).await?;
+                self.send_attachment(chat_id, thread_id, attachment, None)
+                    .await?;
             }
 
             return Ok(());
         }
 
         if let Some(attachment) = parse_path_only_attachment(&content) {
-            self.send_attachment(chat_id, thread_id, &attachment)
+            self.send_attachment(chat_id, thread_id, &attachment, None)
                 .await?;
             return Ok(());
         }
@@ -16672,9 +17205,10 @@ mod tests {
     /// dropped. Intermediate narration is withheld during the turn (a voice peer
     /// does not stream permanent narration — that is decided by stable config,
     /// not the mid-turn override), but the COMPLETE text — the accumulated
-    /// narration AND the final answer — is delivered together at finalize, and
-    /// no voice note is synthesized. This is what makes the voice-only skip in
-    /// `flush_unsent` content-safe rather than lossy.
+    /// narration AND the final answer — is delivered at finalize, and no voice
+    /// note is synthesized. This is what makes the voice-only skip in
+    /// `flush_unsent` content-safe rather than lossy. The final answer rides as
+    /// the attachment's caption instead of a second text message.
     #[tokio::test]
     async fn multi_message_text_routed_voice_peer_gets_full_text_at_finalize() {
         use wiremock::matchers::method;
@@ -16750,22 +17284,24 @@ mod tests {
             .map(|r| String::from_utf8_lossy(&r.body).into_owned())
             .collect();
 
-        // The accumulated narration AND the final answer are both delivered.
+        // The accumulated narration is still delivered as text ...
         assert!(
             sent_bodies.iter().any(|b| b.contains("NARR_TOKEN")),
             "text-routed voice peer must still receive the accumulated narration; bodies: {sent_bodies:?}"
         );
+        // ... while the final answer rides as the attachment's caption.
+        let photo_body = reqs
+            .iter()
+            .find(|r| r.url.path().ends_with("/sendPhoto"))
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .expect("text-routed voice peer must receive the attachment");
         assert!(
-            sent_bodies.iter().any(|b| b.contains("FINAL_TOKEN")),
-            "text-routed voice peer must receive the final answer; bodies: {sent_bodies:?}"
+            photo_body.contains("FINAL_TOKEN"),
+            "text-routed voice peer must receive the final answer as the caption; photo body: {photo_body:?}"
         );
-        // The attachment is delivered too — text-mode routing includes media.
         assert!(
-            reqs.iter().any(|r| r.url.path().ends_with("/sendPhoto")),
-            "text-routed voice peer must receive the attachment; paths: {:?}",
-            reqs.iter()
-                .map(|r| r.url.path().to_string())
-                .collect::<Vec<_>>()
+            !sent_bodies.iter().any(|b| b.contains("FINAL_TOKEN")),
+            "the final answer must not be repeated as text; bodies: {sent_bodies:?}"
         );
         // No voice note: suppress_voice=true is text-only.
         assert!(
@@ -18181,6 +18717,52 @@ mod tests {
         )
         .with_rich_messages(true);
         assert!(snapshot.rich_messages_enabled());
+    }
+
+    #[test]
+    fn send_transcript_enabled_reads_live_config_not_the_snapshot() {
+        let mut enabled = Config::default();
+        let telegram = zeroclaw_config::schema::TelegramConfig {
+            send_transcript: true,
+            ..Default::default()
+        };
+        enabled
+            .channels
+            .telegram
+            .insert("home".to_string(), telegram);
+        let from_live = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_send_transcript(false)
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(enabled));
+        assert!(from_live.send_transcript_enabled());
+
+        let mut disabled = Config::default();
+        disabled.channels.telegram.insert(
+            "home".to_string(),
+            zeroclaw_config::schema::TelegramConfig::default(),
+        );
+        let from_live_off = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_send_transcript(true)
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(disabled));
+        assert!(!from_live_off.send_transcript_enabled());
+
+        let snapshot = TelegramChannel::new(
+            "token".into(),
+            "home".to_string(),
+            Arc::new(Vec::<String>::new),
+            false,
+        )
+        .with_send_transcript(true);
+        assert!(snapshot.send_transcript_enabled());
     }
 
     #[test]
@@ -23920,6 +24502,586 @@ mod tests {
 
     // ── Caption handling tests ──────────────────────────────────────
 
+    fn caption_test_attachment(kind: TelegramAttachmentKind, target: &str) -> TelegramAttachment {
+        TelegramAttachment {
+            kind,
+            target: target.to_string(),
+        }
+    }
+
+    fn outbound_text_message(content: &str) -> SendMessage {
+        SendMessage::new(content, "123456").suppress_voice()
+    }
+
+    #[test]
+    fn outbound_caption_rides_on_caption_capable_media_only() {
+        for kind in [
+            TelegramAttachmentKind::Image,
+            TelegramAttachmentKind::Document,
+            TelegramAttachmentKind::Video,
+        ] {
+            let attachments = [caption_test_attachment(kind, "media.bin")];
+            assert_eq!(
+                outbound_caption(&attachments, "First line\nSecond line"),
+                Some((0, "First line\nSecond line")),
+                "{kind:?} carries the message text as a caption"
+            );
+        }
+
+        for kind in [TelegramAttachmentKind::Audio, TelegramAttachmentKind::Voice] {
+            let attachments = [caption_test_attachment(kind, "media.bin")];
+            assert_eq!(
+                outbound_caption(&attachments, "First line"),
+                None,
+                "{kind:?} keeps the message text in its own message"
+            );
+        }
+
+        assert_eq!(outbound_caption(&[], "First line"), None);
+    }
+
+    #[test]
+    fn outbound_caption_uses_the_first_caption_capable_attachment() {
+        let attachments = [
+            caption_test_attachment(TelegramAttachmentKind::Voice, "voice.ogg"),
+            caption_test_attachment(TelegramAttachmentKind::Image, "photo.png"),
+        ];
+
+        assert_eq!(
+            outbound_caption(&attachments, "caption"),
+            Some((1, "caption"))
+        );
+    }
+
+    #[test]
+    fn outbound_caption_trims_layout_and_respects_the_limit() {
+        let attachments = [caption_test_attachment(
+            TelegramAttachmentKind::Image,
+            "photo.png",
+        )];
+        let limit = crate::util::MAX_MEDIA_CAPTION_CHARS;
+
+        assert_eq!(
+            outbound_caption(&attachments, "\n\ncaption\n\n"),
+            Some((0, "caption"))
+        );
+        assert_eq!(outbound_caption(&attachments, "   "), None);
+        assert!(outbound_caption(&attachments, &"x".repeat(limit)).is_some());
+        assert_eq!(outbound_caption(&attachments, &"x".repeat(limit + 1)), None);
+
+        // Telegram counts astral characters as two UTF-16 units, so 512 emoji
+        // fit while 513 do not even though the scalar count is half the limit.
+        let emoji = "\u{1f600}".repeat(limit / 2);
+        assert!(outbound_caption(&attachments, &emoji).is_some());
+        assert_eq!(
+            outbound_caption(&attachments, &format!("{emoji}\u{1f600}")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn send_folds_text_into_the_media_caption() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPhoto$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 1}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        std::fs::write(workspace.path().join("photo.png"), b"png-bytes").unwrap();
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_workspace_dir(workspace.path().to_path_buf())
+        .with_mock_api_base(server.uri());
+
+        channel
+            .send(&outbound_text_message(
+                "First line\nSecond line\n[IMAGE:photo.png]",
+            ))
+            .await
+            .expect("captioned photo send");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "a captioned reply must be one message: {requests:?}"
+        );
+        assert!(requests[0].url.path().ends_with("/sendPhoto"));
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains("name=\"caption\""), "caption part missing");
+        assert!(body.contains("First line"), "caption text missing");
+    }
+
+    #[tokio::test]
+    async fn send_renders_markdown_in_the_media_caption() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPhoto$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 1}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        std::fs::write(workspace.path().join("photo.png"), b"png-bytes").unwrap();
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_workspace_dir(workspace.path().to_path_buf())
+        .with_mock_api_base(server.uri());
+
+        channel
+            .send(&outbound_text_message(
+                "**bold** and `code`\n[IMAGE:photo.png]",
+            ))
+            .await
+            .expect("captioned photo send");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(
+            body.contains("name=\"parse_mode\"") && body.contains("HTML"),
+            "caption must be sent with parse_mode=HTML"
+        );
+        assert!(
+            body.contains("<b>bold</b>") && body.contains("<code>code</code>"),
+            "markdown must be rendered into the caption: {body}"
+        );
+        assert!(!body.contains("**bold**"), "raw markdown leaked");
+    }
+
+    #[tokio::test]
+    async fn send_retries_a_rejected_caption_without_it_and_posts_the_text() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct RejectOnlyTheCaption;
+        impl Respond for RejectOnlyTheCaption {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                if String::from_utf8_lossy(&request.body).contains("name=\"caption\"") {
+                    ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "ok": false,
+                        "description": "Bad Request: can't parse entities"
+                    }))
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 1}}))
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPhoto$"))
+            .respond_with(RejectOnlyTheCaption)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 1}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        std::fs::write(workspace.path().join("photo.png"), b"png-bytes").unwrap();
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_workspace_dir(workspace.path().to_path_buf())
+        .with_mock_api_base(server.uri());
+
+        channel
+            .send(&outbound_text_message(
+                "**bold** caption\n[IMAGE:photo.png]",
+            ))
+            .await
+            .expect("the photo is retried without the rejected caption");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3, "two photo attempts and one text send");
+        let photos: Vec<_> = requests
+            .iter()
+            .filter(|request| request.url.path().ends_with("/sendPhoto"))
+            .collect();
+        assert_eq!(photos.len(), 2);
+        assert!(String::from_utf8_lossy(&photos[0].body).contains("name=\"caption\""));
+        assert!(!String::from_utf8_lossy(&photos[1].body).contains("name=\"caption\""));
+        let message = requests
+            .iter()
+            .find(|request| request.url.path().ends_with("/sendMessage"))
+            .expect("fallback text send");
+        let body = String::from_utf8_lossy(&message.body);
+        assert!(body.contains("bold") && body.contains("caption"));
+    }
+
+    #[tokio::test]
+    async fn send_keeps_a_reply_above_the_caption_limit_in_its_own_message() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for method_path in [r"/bot[^/]+/sendMessage$", r"/bot[^/]+/sendPhoto$"] {
+            Mock::given(method("POST"))
+                .and(path_regex(method_path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true,
+                    "result": {"message_id": 1}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        std::fs::write(workspace.path().join("photo.png"), b"png-bytes").unwrap();
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_workspace_dir(workspace.path().to_path_buf())
+        .with_mock_api_base(server.uri());
+
+        let over_limit = format!(
+            "{}\n[IMAGE:photo.png]",
+            "x".repeat(crate::util::MAX_MEDIA_CAPTION_CHARS + 1)
+        );
+        channel
+            .send(&outbound_text_message(&over_limit))
+            .await
+            .expect("long reply sends text and media");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "the text keeps its own message");
+        let photo = requests
+            .iter()
+            .find(|request| request.url.path().ends_with("/sendPhoto"))
+            .expect("photo request");
+        assert!(
+            !String::from_utf8_lossy(&photo.body).contains("name=\"caption\""),
+            "an over-limit caption must not be attached"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_captions_only_the_first_caption_capable_attachment() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPhoto$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 1}})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        std::fs::write(workspace.path().join("first.png"), b"first").unwrap();
+        std::fs::write(workspace.path().join("second.png"), b"second").unwrap();
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_workspace_dir(workspace.path().to_path_buf())
+        .with_mock_api_base(server.uri());
+
+        channel
+            .send(&outbound_text_message(
+                "The caption\n[IMAGE:first.png]\n[IMAGE:second.png]",
+            ))
+            .await
+            .expect("two photos send");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let captioned = String::from_utf8_lossy(&requests[0].body).contains("name=\"caption\"");
+        let second_captioned =
+            String::from_utf8_lossy(&requests[1].body).contains("name=\"caption\"");
+        assert!(captioned, "the first photo takes the caption");
+        assert!(!second_captioned, "the text is delivered only once");
+    }
+
+    #[tokio::test]
+    async fn send_posts_the_text_when_the_captioned_media_fails() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPhoto$"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "synthetic photo rejection"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 1}})),
+            )
+            .mount(&server)
+            .await;
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        std::fs::write(workspace.path().join("photo.png"), b"png-bytes").unwrap();
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_workspace_dir(workspace.path().to_path_buf())
+        .with_mock_api_base(server.uri());
+
+        let error = channel
+            .send(&outbound_text_message("The caption\n[IMAGE:photo.png]"))
+            .await
+            .expect_err("the failed media send is reported");
+        assert!(
+            format!("{error:#}").contains("synthetic photo rejection"),
+            "unexpected error: {error:#}"
+        );
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.url.path().ends_with("/sendMessage")),
+            "the reply text must not be lost with the failed media"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_draft_rereports_partial_when_caption_retry_then_text_fails() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct RejectOnlyTheCaption;
+        impl Respond for RejectOnlyTheCaption {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                if String::from_utf8_lossy(&request.body).contains("name=\"caption\"") {
+                    ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "ok": false,
+                        "description": "Bad Request: can't parse entities"
+                    }))
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 1}}))
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/deleteMessage$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": true})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPhoto$"))
+            .respond_with(RejectOnlyTheCaption)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "ok": false,
+                "description": "synthetic text failure"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        std::fs::write(workspace.path().join("photo.png"), b"png-bytes").unwrap();
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_workspace_dir(workspace.path().to_path_buf())
+        .with_mock_api_base(server.uri());
+
+        let error = channel
+            .finalize_draft("123456", "77", "**bold** caption\n[IMAGE:photo.png]", true)
+            .await
+            .expect_err("the text failure is reported");
+        let partial = error
+            .downcast_ref::<zeroclaw_api::channel::FinalizePartialDelivery>()
+            .unwrap_or_else(|| panic!("accepted photo must prevent replay, got: {error:#}"));
+        assert!(partial.delivered >= 1);
+    }
+
+    #[tokio::test]
+    async fn finalize_draft_stops_on_a_media_flood_wait() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/deleteMessage$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": true})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPhoto$"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests: retry after 30",
+                "parameters": {"retry_after": 30}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        std::fs::write(workspace.path().join("photo.png"), b"png-bytes").unwrap();
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_workspace_dir(workspace.path().to_path_buf())
+        .with_mock_api_base(server.uri());
+
+        let error = channel
+            .finalize_draft("123456", "77", "The caption\n[IMAGE:photo.png]", true)
+            .await
+            .expect_err("the flood wait is reported");
+        let reason = error
+            .downcast_ref::<zeroclaw_api::channel::FinalizeUndelivered>()
+            .unwrap_or_else(|| panic!("nothing landed during the wait, got: {error:#}"));
+        assert!(
+            format!("{reason}").contains("retry after 30s"),
+            "the flood wait must be reported, got: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalize_draft_folds_the_final_answer_into_the_media_caption() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/deleteMessage$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": true})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendPhoto$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {"message_id": 1}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        std::fs::write(workspace.path().join("photo.png"), b"png-bytes").unwrap();
+
+        let channel = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_workspace_dir(workspace.path().to_path_buf())
+        .with_mock_api_base(server.uri());
+
+        channel
+            .finalize_draft("123456", "77", "The final caption\n[IMAGE:photo.png]", true)
+            .await
+            .expect("captioned final answer");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "only the draft deletion and the captioned photo are sent: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.url.path().ends_with("/sendMessage")),
+            "the caption must not be repeated as text"
+        );
+        let photo = requests
+            .iter()
+            .find(|request| request.url.path().ends_with("/sendPhoto"))
+            .expect("photo request");
+        assert!(String::from_utf8_lossy(&photo.body).contains("name=\"caption\""));
+    }
+
     #[tokio::test]
     async fn telegram_send_document_bytes_with_caption() {
         let mention_only = false;
@@ -25788,6 +26950,179 @@ mod tests {
         };
         assert_eq!(message.platform_sender_id.as_deref(), Some("123"));
         assert_eq!(message.content, "[Voice] hello from voice");
+    }
+
+    /// A Telegram mock that serves a transcribable voice note and records
+    /// every `sendMessage`, plus a channel wired to it.
+    async fn voice_transcript_fixture(
+        send_transcript: bool,
+        transcript: &str,
+        send_message_status: u16,
+    ) -> (wiremock::MockServer, TelegramChannel) {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getFile$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {"file_path": "voice/file.ogg"}
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/file/bot[^/]+/voice/file\.ogg$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 100]))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/transcribe$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "text": transcript })),
+            )
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(send_message_status).set_body_json(
+                serde_json::json!({
+                    "ok": send_message_status == 200,
+                    "result": { "message_id": 77 }
+                }),
+            ))
+            .mount(&mock_server)
+            .await;
+
+        let tc = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            api_key: Some("test_key".to_string()),
+            api_url: format!("{}/transcribe", mock_server.uri()),
+            max_duration_secs: 120,
+            ..Default::default()
+        };
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri())
+        .with_transcription(tc)
+        .with_send_transcript(send_transcript);
+        (mock_server, ch)
+    }
+
+    #[tokio::test]
+    async fn send_transcript_echoes_to_the_same_topic_without_touching_content() {
+        let transcript = "2*3*4 <b> _hello_ & `code`";
+        let (mock_server, ch) = voice_transcript_fixture(true, transcript, 200).await;
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 6,
+                "message_thread_id": 42,
+                "is_topic_message": true,
+                "voice": { "file_id": "voice_file", "duration": 4 },
+                "from": { "id": 123, "username": "alice" },
+                "chat": { "id": -1004389982480_i64, "type": "supergroup" }
+            }
+        });
+
+        let msg = ch
+            .try_parse_voice_message(&update)
+            .await
+            .expect_parsed("a transcribed voice note must still reach the agent");
+        assert_eq!(
+            msg.content,
+            format!("[Voice] {transcript}"),
+            "the echo must never become part of the agent-facing content"
+        );
+
+        let sent: Vec<serde_json::Value> = mock_server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/sendMessage"))
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(sent.len(), 1, "exactly one echo message: {sent:?}");
+        assert_eq!(sent[0]["chat_id"], "-1004389982480");
+        assert_eq!(sent[0]["message_thread_id"], "42");
+        let text = sent[0]["text"].as_str().unwrap();
+        assert!(text.contains(transcript), "echo text: {text}");
+        assert!(sent[0].get("parse_mode").is_none());
+    }
+
+    #[tokio::test]
+    async fn send_transcript_preserves_long_literal_text_even_with_rich_messages() {
+        let transcript = format!("{}2*3*4", "🌍".repeat(TELEGRAM_MAX_MESSAGE_LENGTH));
+        let (server, ch) = voice_transcript_fixture(true, &transcript, 200).await;
+        ch.with_rich_messages(true)
+            .notify_voice_transcript("456", Some("42"), &transcript)
+            .await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let mut echoed = String::new();
+        for request in requests {
+            assert!(request.url.path().ends_with("/sendMessage"));
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert!(body.get("parse_mode").is_none());
+            assert_eq!(body["chat_id"], "456");
+            assert_eq!(body["message_thread_id"], "42");
+            let chunk = body["text"].as_str().unwrap();
+            assert!(chunk.chars().count() <= TELEGRAM_MAX_MESSAGE_LENGTH);
+            echoed.push_str(chunk);
+        }
+        assert!(echoed.contains(&transcript));
+    }
+
+    #[tokio::test]
+    async fn send_transcript_off_sends_nothing_extra() {
+        let (mock_server, ch) = voice_transcript_fixture(false, "book a table for two", 200).await;
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 7,
+                "voice": { "file_id": "voice_file", "duration": 4 },
+                "from": { "id": 123, "username": "alice" },
+                "chat": { "id": 456, "type": "private" }
+            }
+        });
+
+        let msg = ch
+            .try_parse_voice_message(&update)
+            .await
+            .expect_parsed("a transcribed voice note must reach the agent");
+        assert_eq!(msg.content, "[Voice] book a table for two");
+        assert!(
+            !mock_server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.url.path().ends_with("/sendMessage")),
+            "with send_transcript off the sender must not get an echo"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_transcript_echo_failure_does_not_drop_the_voice_message() {
+        let (_mock_server, ch) = voice_transcript_fixture(true, "book a table for two", 500).await;
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 8,
+                "voice": { "file_id": "voice_file", "duration": 4 },
+                "from": { "id": 123, "username": "alice" },
+                "chat": { "id": 456, "type": "private" }
+            }
+        });
+
+        let msg = ch
+            .try_parse_voice_message(&update)
+            .await
+            .expect_parsed("a failed echo must not drop the voice message");
+        assert_eq!(msg.content, "[Voice] book a table for two");
     }
 
     // ─────────────────────────────────────────────────────────────────────

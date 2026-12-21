@@ -162,6 +162,43 @@ Telegram client that does not implement Bot API 10.1 still shows its own
 "message is not supported" placeholder for the native rich bubble; that
 placeholder is client-side and is not the text ZeroClaw stores.
 
+### Captioned media
+
+When an outbound message contains both text and an `[IMAGE:...]`,
+`[VIDEO:...]`, or `[DOCUMENT:...]` marker, the first such marker carries the
+text as its caption instead of the text going out as its own message; further
+media in the same message is sent without a caption. Captions are rendered
+from markdown as Telegram HTML, matching the text-message path. If Telegram
+rejects the caption, the attachment is retried without it and the text is sent
+as a separate message.
+
+The Bot API also accepts captions on audio and voice messages, but ZeroClaw
+keeps the text next to `[AUDIO:...]` and `[VOICE:...]` markers in its own
+message so the marker grammar behaves the same on every channel. A message
+whose text is longer than the Bot API's 1024-character caption limit also
+keeps the text in its own message.
+
+### Voice-note transcripts
+
+When `[transcription]` is enabled, ZeroClaw transcribes voice notes and passes
+the text to the agent as `[Voice] ...`. The sender does not see that text, so a
+misheard word only shows up in the agent's answer.
+
+Set `send_transcript = true` on the channel alias to have ZeroClaw send the
+transcript back to the sender first, as a plain text message in the same chat
+or topic.
+
+```toml
+[channels.telegram.home]
+send_transcript = true
+```
+
+The echo is off by default. It is a direct text message and is not part of
+the message the agent receives, so it is never read by the model or spoken in
+a voice reply. If the echo cannot be sent, a warning is logged and the voice
+note is still processed. Each voice note produces one extra message, so
+enable it only where that is acceptable.
+
 ## 3. Choose how the first users are authorized
 
 Choose one of the following paths before starting the bot.

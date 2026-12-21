@@ -63,7 +63,8 @@ pub use outcome::{
 };
 pub(crate) use outcome::{SteeringPending, StreamCancelledAfterOutput};
 pub(crate) use outcome::{
-    model_switch_provider_allowed, scope_model_switch_provider_allowlist, scope_model_switch_state,
+    current_provider_allowlist, model_switch_provider_allowed,
+    scope_model_switch_provider_allowlist, scope_model_switch_state,
 };
 #[cfg(test)]
 pub(crate) use parse_response::build_native_assistant_history;
@@ -222,7 +223,8 @@ pub type ContextLimitsResolver =
 
 /// Default maximum agentic tool-use iterations per user message to prevent runaway loops.
 /// Used as a safe fallback when `max_tool_iterations` is unset or configured as zero.
-pub(crate) const DEFAULT_MAX_TOOL_ITERATIONS: usize = 10;
+pub(crate) const DEFAULT_MAX_TOOL_ITERATIONS: usize =
+    zeroclaw_config::runtime_defaults::MAX_TOOL_ITERATIONS;
 
 const PROVIDER_IMAGE_ROUTE_MAX_ENTRIES: usize = 8;
 const PROVIDER_IMAGE_ACCEPTED_MAX_ENTRIES: usize = 32;
@@ -5569,7 +5571,9 @@ pub async fn drive_live_sop_actions(
                                     TOOL_PROTOCOL_PROMPTS.scope(step_protocol_prompts,
                                     crate::agent::history_trim::scope_breadcrumb_context(
                                     step_breadcrumb_context,
-                                    Box::pin(zeroclaw_api::NATIVE_THINKING_LEVEL.scope(
+                                    Box::pin(crate::ports::sop::with_active_step_scope(
+                                        step_scope,
+                                        zeroclaw_api::NATIVE_THINKING_LEVEL.scope(
                                         step_native_level,
                                         run_tool_call_loop(ToolLoop {
                                     exec: ResolvedAgentExecution::resolve(
@@ -5698,7 +5702,7 @@ pub async fn drive_live_sop_actions(
                                     // The step runs on the queuing loop's
                                     // binding, same-agent or cross-agent.
                                     capability_binding,
-                                    }))),
+                                    })))),
                                     ),
                                     ),
                                 )
