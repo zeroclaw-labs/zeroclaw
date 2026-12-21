@@ -205,6 +205,12 @@ impl AuthProfilesStore {
         &self.path
     }
 
+    /// The install's secret store, which also holds the install key that
+    /// keyed digests are derived with.
+    pub(crate) fn secret_store(&self) -> &SecretStore {
+        &self.secret_store
+    }
+
     pub async fn load(&self) -> Result<AuthProfilesData> {
         let _lock = self.acquire_lock().await?;
         self.load_locked().await

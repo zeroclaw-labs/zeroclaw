@@ -29,10 +29,12 @@ Real-time messaging where the agent can hold a conversation, get notified of new
 | Channel | Feature flag | Dedicated guide |
 |---|---|---|
 | Matrix | `channel-matrix` | [Matrix](./matrix.md) |
+| XMPP / Prosody | `channel-xmpp` | [XMPP](./xmpp.md) |
 | Telegram | `channel-telegram` | [Telegram](./telegram.md) |
 | Discord | `channel-discord` | [Discord](./discord.md) |
 | Slack | `channel-slack` | [Slack](./slack.md) |
 | Mattermost | `channel-mattermost` | [Mattermost](./mattermost.md) |
+| Zulip | `channel-zulip` | [Zulip](./zulip.md) |
 | LINE | `channel-line` | [LINE](./line.md) |
 | Nextcloud Talk | `channel-nextcloud` | [Nextcloud Talk](./nextcloud-talk.md) |
 | Signal | `channel-signal` | [Signal](./signal.md) |

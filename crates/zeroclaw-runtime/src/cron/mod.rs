@@ -19,14 +19,19 @@ pub mod scheduler;
 pub use schedule::{
     next_run_for_schedule, normalize_expression, schedule_cron_expression, validate_schedule,
 };
+pub(crate) use store::{
+    JobSnapshot, add_agent_job_bound, job_conversation_binding, job_snapshot_for_agent,
+    list_job_snapshots_by_agent,
+};
 pub use store::{
     RunOutcomes, RunProvenance, add_agent_job, all_overdue_jobs, claim_job, claim_job_for_agent,
     claim_job_for_agent_with_token, clear_stale_locks, due_jobs, get_job, get_job_for_agent,
-    job_not_found, list_jobs, list_jobs_by_agent, list_runs, list_runs_for_agent, record_last_run,
-    record_last_run_with_status, record_run, release_job, release_job_for_token, remove_job,
-    remove_job_for_agent, remove_jobs_by_agent, rename_jobs_by_agent, reschedule_after_run,
-    reschedule_after_run_with_status, resolve_job_id_or_name, skip_missed_run,
-    sync_declarative_jobs, update_job, update_job_for_agent, update_job_reassigning_owner,
+    job_not_found, list_jobs, list_jobs_by_agent, list_recent_runs, list_runs, list_runs_for_agent,
+    record_last_run, record_last_run_with_status, record_run, release_job, release_job_for_token,
+    remove_job, remove_job_for_agent, remove_jobs_by_agent, rename_jobs_by_agent,
+    reschedule_after_run, reschedule_after_run_with_status, resolve_job_id_or_name,
+    skip_missed_run, sync_declarative_jobs, update_job, update_job_for_agent,
+    update_job_reassigning_owner,
 };
 pub(crate) use store::{finish_agent_claim, update_job_authorized};
 #[cfg(test)]
@@ -39,41 +44,9 @@ pub use types::{
     deserialize_maybe_stringified,
 };
 
-/// Channel names exposed by the cron tool schemas. Actual runtime delivery is
-/// provided by the registered channel delivery handler, not this static enum.
-pub(crate) const CRON_DELIVERY_SCHEMA_CHANNELS: &[&str] = &[
-    "telegram",
-    "discord",
-    "slack",
-    "mattermost",
-    "matrix",
-    "qq",
-    "whatsapp",
-    "webhook",
-    "lark",
-    "feishu",
-    "dingtalk",
-    "wechat",
-    "signal",
-    "email",
-];
-
-/// JSON Schema `pattern` for a cron delivery channel.
-///
-/// Accepts either a bare channel type (`telegram`) or a configured instance's
-/// composite key (`telegram.work`). The tool descriptions recommend the
-/// composite form, and a bare-type enum would reject exactly what they
-/// recommend — `cron_update` in particular has no other unambiguous way to
-/// select one instance in a multi-instance setup.
-///
-/// Built from `CRON_DELIVERY_SCHEMA_CHANNELS` so the supported types stay
-/// declared once.
-pub(crate) fn cron_delivery_channel_pattern() -> String {
-    format!(
-        "^({})(\\.[A-Za-z0-9_-]+)?$",
-        CRON_DELIVERY_SCHEMA_CHANNELS.join("|")
-    )
-}
+#[cfg(test)]
+pub(crate) use zeroclaw_config::cron_delivery::CRON_DELIVERY_SCHEMA_CHANNELS;
+pub(crate) use zeroclaw_config::cron_delivery::cron_delivery_channel_pattern;
 
 /// Validate a shell command against an agent's security policy
 /// (allowlist + risk gate). `agent_alias` names the agent under whose
@@ -771,6 +744,8 @@ mod validate_delivery_tests {
             to: Some("user-42".into()),
             thread_id: Some("conv-99".into()),
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         validate_delivery_config(Some(&delivery)).expect("webhook with thread_id must validate");
     }
@@ -783,6 +758,8 @@ mod validate_delivery_tests {
             to: Some("user-42".into()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         validate_delivery_config(Some(&delivery)).expect("webhook without thread_id must validate");
     }
