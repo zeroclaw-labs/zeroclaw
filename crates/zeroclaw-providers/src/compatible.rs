@@ -5042,9 +5042,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        // Keep the full request and fallback future out of both chat wrappers.
-        // Nested delegates already poll through several provider scopes.
-        Box::pin(self.chat_inner(request, model, temperature, None)).await
+        self.chat_inner(request, model, temperature, None).await
     }
 
     async fn chat_with_attempt_budget(
@@ -5055,7 +5053,8 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
         budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
     ) -> anyhow::Result<crate::traits::ChatResponse> {
-        Box::pin(self.chat_inner(request, model, temperature, Some(budget))).await
+        self.chat_inner(request, model, temperature, Some(budget))
+            .await
     }
 
     fn supports_native_tools(&self) -> bool {

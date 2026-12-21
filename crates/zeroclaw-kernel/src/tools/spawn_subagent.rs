@@ -385,6 +385,8 @@ impl Tool for SpawnSubagentTool {
                     delivered: false,
                     idem_key: None,
                     principal_id: None,
+                    session_id: None,
+                    execution_epoch: 0,
                     started_at: chrono::Utc::now().to_rfc3339(),
                     finished_at: None,
                 })
@@ -399,7 +401,7 @@ impl Tool for SpawnSubagentTool {
         let bound = self.capabilities.get().cloned();
         let config = (*config).clone();
         let timeout_secs = resolve_subagent_timeout_secs(&config, &self.parent_alias);
-        let run_future = Box::pin(scope!(
+        let subagent_turn = Box::pin(scope!(
             agent_alias: parent_alias,
             session_key: run_id,
             =>
@@ -444,8 +446,10 @@ impl Tool for SpawnSubagentTool {
                 }
             }
         ));
+        let scoped_turn =
+            zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(false, subagent_turn);
         let run_result =
-            run_with_subagent_timeout(run_future, &self.parent_alias, timeout_secs).await;
+            run_with_subagent_timeout(scoped_turn, &self.parent_alias, timeout_secs).await;
 
         // Supervision: mirror the subagent's terminal state into the control-plane.
         if let Some(cp) = crate::control_plane::control_plane() {
