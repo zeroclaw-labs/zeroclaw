@@ -2352,6 +2352,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("obscurify", "Obscurify.ai", false),
             ("inference_net", "Inference.net", false),
             ("martllm", "MartLLM", false),
+            ("atmorouter", "AtmoRouter", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -2850,6 +2851,24 @@ model = "{MODEL}"
         assert!(
             create_model_provider("inference_net", Some("provider-test-credential")).is_ok(),
             "Inference.net should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn atmorouter_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let atmorouter = providers
+            .iter()
+            .find(|provider| provider.name == "atmorouter")
+            .expect("AtmoRouter provider should be listed");
+        assert_eq!(atmorouter.display_name, "AtmoRouter");
+        assert_eq!(
+            canonicalize_v2_model_provider_name("atmorouter"),
+            "atmorouter"
+        );
+        assert!(
+            create_model_provider("atmorouter", Some("provider-test-credential")).is_ok(),
+            "AtmoRouter should construct through the OpenAI-compatible family factory"
         );
     }
 

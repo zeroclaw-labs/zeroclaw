@@ -601,10 +601,10 @@ pub(crate) fn fallback_auth_ready_for_alias(
 use zeroclaw_config::schema::{
     Ai21ModelProviderConfig, AihubmixModelProviderConfig, AnthropicModelProviderConfig,
     AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
-    AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtomicChatModelProviderConfig,
-    AuthMode, AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
-    BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
-    CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
+    AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig,
+    AtomicChatModelProviderConfig, AuthMode, AvianModelProviderConfig, AzureModelProviderConfig,
+    BaichuanModelProviderConfig, BasetenModelProviderConfig, BedrockModelProviderConfig,
+    Bf16ModelProviderConfig, CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
     CloudflareModelProviderConfig, CohereModelProviderConfig, CopilotModelProviderConfig,
     CrusoeModelProviderConfig, CustomModelProviderConfig, DeepinfraModelProviderConfig,
     DeepmystModelProviderConfig, DeepseekModelProviderConfig, DoubaoModelProviderConfig,
@@ -753,6 +753,13 @@ impl CompatFamilySpec for InferenceNetModelProviderConfig {
 impl CompatFamilySpec for MartllmModelProviderConfig {
     const DISPLAY: &'static str = "MartLLM";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::MartllmEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for AtmorouterModelProviderConfig {
+    const DISPLAY: &'static str = "AtmoRouter";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::AtmorouterEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
@@ -3076,6 +3083,20 @@ mod tests {
         assert_eq!(
             InferenceNetEndpoint::default().uri(),
             "https://api.inference.net/v1"
+        );
+    }
+
+    #[test]
+    fn atmorouter_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{AtmorouterEndpoint, ModelEndpoint};
+        assert_eq!(
+            <AtmorouterModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            AtmorouterEndpoint::default().uri(),
+            "schema AtmorouterEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            AtmorouterEndpoint::default().uri(),
+            "https://atmorouter.dev/v1"
         );
     }
 
