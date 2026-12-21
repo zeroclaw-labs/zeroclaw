@@ -28,8 +28,56 @@ fn supports_bridge_profile_effort(model: &str) -> bool {
 
 /// Anthropic's API documentation lists 1.0 as the default sampling temperature.
 const TEMPERATURE_DEFAULT: f64 = 1.0;
+/// Output-token cap sent to Anthropic's own endpoint when the config sets no
+/// `max_tokens`. The Messages API requires one, and thinking tokens count
+/// against it. On models where adaptive thinking is always on, the shared 4096
+/// baseline can be spent on thinking before any text or tool call is written,
+/// so the reply ends with `stop_reason: "max_tokens"` and only a thinking block.
+/// 32,000 is at or below the max output Anthropic publishes for every model in
+/// its models table (64K or 128K), and for the retired Opus 4 and 4.1 (32K).
+/// A custom endpoint keeps the baseline (see [`unset_max_tokens`]).
+const MAX_TOKENS_DEFAULT: u32 = 32_000;
+/// Whole-request timeout for a non-streamed call to Anthropic's own endpoint
+/// when the config sets no `timeout_secs`. A reply that may run to
+/// `MAX_TOKENS_DEFAULT` tokens can take minutes, and the shared 120-second
+/// baseline cuts it off before it arrives. 600 seconds is the default that
+/// Anthropic's own SDKs give a non-streaming request; Anthropic recommends
+/// streaming for anything longer. Streamed calls have no whole-request
+/// deadline, and their header wait keeps the baseline. A custom endpoint keeps
+/// the baseline (see [`unset_timeout_secs`]).
+const TIMEOUT_SECS_DEFAULT: u64 = 600;
 /// Anthropic's public API endpoint. Overrideable via `model_providers.<name>.base_url`.
 pub(crate) const BASE_URL: &str = "https://api.anthropic.com";
+
+/// Whether `base_url` is Anthropic's own API rather than a custom `uri` such
+/// as another vendor's Messages-compatible endpoint (MiniMax, Z.AI) or a
+/// gateway. Anthropic's published model limits only hold for its own API.
+pub(crate) fn is_first_party_endpoint(base_url: &str) -> bool {
+    base_url.trim_end_matches('/') == BASE_URL
+}
+
+/// Output-token cap for a request to `base_url` when the config sets no
+/// `max_tokens`. A custom endpoint keeps the shared baseline, because its
+/// output limit is unknown and may be lower than 32,000.
+fn unset_max_tokens(base_url: &str) -> u32 {
+    if is_first_party_endpoint(base_url) {
+        MAX_TOKENS_DEFAULT
+    } else {
+        zeroclaw_api::model_provider::BASELINE_MAX_TOKENS
+    }
+}
+
+/// Whole-request timeout for a non-streamed request to `base_url` when the
+/// config sets no `timeout_secs`. It follows [`unset_max_tokens`]: a custom
+/// endpoint, which keeps the smaller token cap, keeps the shared baseline.
+fn unset_timeout_secs(base_url: &str) -> u64 {
+    if is_first_party_endpoint(base_url) {
+        TIMEOUT_SECS_DEFAULT
+    } else {
+        zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS
+    }
+}
+
 use crate::dispatch::accounting::NativeIncompleteObserver;
 /// Per-image ceiling for base64-encoded payloads, shared with the multimodal
 /// structural check so this adapter and the pre-dispatch resolvability count
@@ -103,7 +151,14 @@ pub struct AnthropicModelProvider {
     base_url: String,
     single_tool_rounds_supported: bool,
     max_tokens: u32,
+    /// Whole-request deadline for a non-streamed call: the configured
+    /// `timeout_secs`, or [`unset_timeout_secs`] for this endpoint.
     timeout_secs: u64,
+    /// Deadline for a request that doesn't wait on a model's reply: the
+    /// connection warmup, and a streamed call's response headers and error
+    /// body (a stream has no whole-request deadline). The configured
+    /// `timeout_secs`, or the shared 120-second baseline.
+    setup_timeout_secs: u64,
     /// Opt-in Anthropic server-side fallback targets, sent as the native
     /// `fallbacks` parameter (plus the server-side-fallback beta) on
     /// non-streaming requests only. Empty means requests are byte-identical to
@@ -906,7 +961,9 @@ struct NativeContentIn {
 /// `alias` is the only positional argument. Everything else has a
 /// sensible default: the base URL falls back to Anthropic's published
 /// endpoint, no credential leaves the provider unauthenticated (fine
-/// for local mocks), and token/timeout limits use the workspace baselines.
+/// for local mocks), and token and timeout limits follow the endpoint:
+/// Anthropic's own API gets this family's defaults and any other base URL
+/// the workspace baselines.
 #[must_use]
 pub struct AnthropicBuilder {
     alias: String,
@@ -946,15 +1003,19 @@ impl AnthropicBuilder {
         self
     }
 
-    /// Override the maximum output tokens for API requests. Defaults to
-    /// [`zeroclaw_api::model_provider::BASELINE_MAX_TOKENS`] when unset.
+    /// Override the maximum output tokens for API requests. When unset,
+    /// Anthropic's own endpoint gets 32,000 (`MAX_TOKENS_DEFAULT`) and a custom
+    /// base URL gets [`zeroclaw_api::model_provider::BASELINE_MAX_TOKENS`].
     pub fn max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
         self
     }
 
-    /// Override the HTTP request timeout for LLM API calls. Defaults to
-    /// [`zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS`] when unset.
+    /// Override the HTTP request timeout for LLM API calls. When unset, a
+    /// non-streamed call to Anthropic's own endpoint gets 600 seconds
+    /// (`TIMEOUT_SECS_DEFAULT`), one to a custom base URL gets
+    /// [`zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS`], and the
+    /// warmup and a streamed call's response headers wait the baseline.
     pub fn timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.timeout_secs = Some(timeout_secs);
         self
@@ -992,15 +1053,19 @@ impl AnthropicBuilder {
     }
 
     pub fn build(self) -> AnthropicModelProvider {
+        let base_url = self.base_url.unwrap_or_else(|| BASE_URL.to_string());
         AnthropicModelProvider {
             alias: self.alias,
             credential: self.credential,
-            base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
             single_tool_rounds_supported: self.single_tool_rounds_supported,
             max_tokens: self
                 .max_tokens
-                .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
+                .unwrap_or_else(|| unset_max_tokens(&base_url)),
             timeout_secs: self
+                .timeout_secs
+                .unwrap_or_else(|| unset_timeout_secs(&base_url)),
+            base_url,
+            setup_timeout_secs: self
                 .timeout_secs
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS),
             server_fallback_models: self.server_fallback_models,
@@ -2913,7 +2978,7 @@ impl AnthropicModelProvider {
         if let Some(forced) = self.block_binding_override {
             return forced;
         }
-        self.base_url.trim_end_matches('/') == BASE_URL
+        is_first_party_endpoint(&self.base_url)
     }
 
     fn http_client(&self) -> Client {
@@ -3540,6 +3605,164 @@ impl AnthropicModelProvider {
     }
 }
 
+impl AnthropicModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        commit_safeguard_fallback(None);
+        if let Some(refusal) = crate::reliable::take_stream_refusal_recovery() {
+            crate::dispatch::accounting::suppress_current_attempt();
+            return Err(anyhow::Error::new(refusal));
+        }
+        let credential = self.credential.as_ref().ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
+                "anthropic: no credentials configured"
+            );
+            anyhow::Error::msg(
+                "Anthropic credentials not set. Run `zeroclaw quickstart` or `zeroclaw config set` to configure.",
+            )
+        })?;
+
+        let (system_prompt, mut messages) =
+            Self::convert_messages(request.messages, self.cache_ttl);
+
+        // Auto-cache last message if conversation is long
+        if Self::should_cache_conversation(request.messages) {
+            Self::apply_cache_to_last_message(&mut messages, self.cache_ttl);
+        }
+
+        // Check for tool_choice override from the agent loop (e.g. "any"
+        // to force tool use for hardware requests).
+        let tool_choice_override = zeroclaw_api::TOOL_CHOICE_OVERRIDE
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
+        let native_tools = self.convert_tools(request.tools);
+        let tools_count = native_tools.as_ref().map_or(0, Vec::len);
+        let tool_choice = if tools_count > 0
+            && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
+            && self.supports_single_tool_rounds(model)
+        {
+            Some(serde_json::json!({
+                "type": tool_choice_override.as_deref().unwrap_or("auto"),
+                "disable_parallel_tool_use": true,
+            }))
+        } else if native_tools.is_some() {
+            tool_choice_override.map(|tc| serde_json::json!({ "type": tc }))
+        } else {
+            None
+        };
+
+        // For OAuth tokens, prepend Claude Code identity to system prompt
+        let system_prompt = if Self::is_setup_token(credential) {
+            Self::apply_oauth_system_prompt(system_prompt, self.cache_ttl)
+        } else {
+            system_prompt
+        };
+
+        let (effective_temperature, thinking_config, effective_max_tokens) =
+            self.resolve_thinking(request.thinking, temperature, model);
+        let thinking_display_beta = thinking_config
+            .as_ref()
+            .is_some_and(|config| config.display.is_some());
+
+        if ::zeroclaw_log::debug_enabled() {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "provider": "anthropic",
+                        "alias": &self.alias,
+                        "request_api": "messages",
+                        "model": model,
+                        "stream": false,
+                        "max_tokens": effective_max_tokens,
+                        "tools_count": tools_count,
+                        "tool_choice": tool_choice.as_ref().and_then(|value| value.get("type")).and_then(|value| value.as_str()),
+                        "thinking_enabled": thinking_config.as_ref().is_some_and(|config| !config.implicit),
+                    })),
+                "anthropic provider request prepared"
+            );
+        }
+        // Non-streaming: opt into server-side fallback when configured, unless
+        // native thinking is active on this request.
+        let fallbacks = self.server_fallbacks_for(model, thinking_config.as_ref());
+        // A request that opts into server-side fallback keeps its pre-binding
+        // shape: a fallback target need not think by default.
+        let thinking_config = if fallbacks.is_some() {
+            thinking_config.filter(|config| !config.implicit)
+        } else {
+            thinking_config
+        };
+        let mut extra_betas: Vec<&str> = thinking_binding_betas(thinking_config.as_ref()).to_vec();
+        if fallbacks.is_some() {
+            extra_betas.push(ANTHROPIC_SERVER_FALLBACK_BETA);
+        }
+        let output_config =
+            self.request_output_config(request.thinking_level, model, fallbacks.as_deref());
+        let native_request = NativeChatRequest {
+            model: model.to_string(),
+            max_tokens: effective_max_tokens,
+            system: system_prompt,
+            messages,
+            temperature: effective_temperature,
+            tools: native_tools,
+            tool_choice,
+            stream: None,
+            thinking: thinking_config,
+            fallbacks,
+            output_config,
+        };
+
+        let client = match budget {
+            Some(_) => {
+                crate::bounded::timeout_client("model_provider.anthropic", self.timeout_secs)?
+            }
+            None => self.http_client(),
+        };
+        let req = client
+            .post(format!("{}/v1/messages", self.base_url))
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&native_request);
+
+        let req = self.apply_auth(req, credential, thinking_display_beta, &extra_betas);
+        let response = crate::bounded::send(req, budget, None).await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let error = super::api_error("Anthropic", response).await;
+            return Err(anyhow::Error::new(crate::reliable::ProviderHttpError::new(
+                status,
+                error.to_string(),
+            )));
+        }
+
+        let native_response: NativeChatResponse = response.json().await?;
+        commit_safeguard_fallback(None);
+        Self::record_response_transformations(&native_response);
+        Self::check_refusal(&native_response, model)?;
+        Self::check_output_limit(&native_response, request.thinking.is_some())?;
+        let safeguard_notice = Self::server_fallback_notice(&native_response, model);
+        let parsed = Self::parse_native_response(native_response);
+        if !parsed.is_semantically_empty_terminal() {
+            commit_safeguard_fallback(safeguard_notice);
+        }
+        Ok(parsed)
+    }
+}
+
 #[async_trait]
 impl ModelProvider for AnthropicModelProvider {
     fn supports_single_tool_rounds(&self, _model: &str) -> bool {
@@ -3556,6 +3779,14 @@ impl ModelProvider for AnthropicModelProvider {
 
     fn default_temperature(&self) -> f64 {
         TEMPERATURE_DEFAULT
+    }
+
+    fn default_max_tokens(&self) -> u32 {
+        unset_max_tokens(&self.base_url)
+    }
+
+    fn default_timeout_secs(&self) -> u64 {
+        unset_timeout_secs(&self.base_url)
     }
 
     fn default_base_url(&self) -> Option<&str> {
@@ -3680,146 +3911,20 @@ impl ModelProvider for AnthropicModelProvider {
         temperature: Option<f64>,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> anyhow::Result<ProviderChatResponse> {
-        commit_safeguard_fallback(None);
-        if let Some(refusal) = crate::reliable::take_stream_refusal_recovery() {
-            crate::dispatch::accounting::suppress_current_attempt();
-            return Err(anyhow::Error::new(refusal));
-        }
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
-                "anthropic: no credentials configured"
-            );
-            anyhow::Error::msg(
-                "Anthropic credentials not set. Run `zeroclaw quickstart` or `zeroclaw config set` to configure.",
-            )
-        })?;
+        self.chat_inner(request, model, temperature, policy, None)
+            .await
+    }
 
-        let (system_prompt, mut messages) =
-            Self::convert_messages(request.messages, self.cache_ttl);
-
-        // Auto-cache last message if conversation is long
-        if Self::should_cache_conversation(request.messages) {
-            Self::apply_cache_to_last_message(&mut messages, self.cache_ttl);
-        }
-
-        // Check for tool_choice override from the agent loop (e.g. "any"
-        // to force tool use for hardware requests).
-        let tool_choice_override = zeroclaw_api::TOOL_CHOICE_OVERRIDE
-            .try_with(Clone::clone)
-            .ok()
-            .flatten();
-        let native_tools = self.convert_tools(request.tools);
-        let tools_count = native_tools.as_ref().map_or(0, Vec::len);
-        let tool_choice = if tools_count > 0
-            && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
-            && self.supports_single_tool_rounds(model)
-        {
-            Some(serde_json::json!({
-                "type": tool_choice_override.as_deref().unwrap_or("auto"),
-                "disable_parallel_tool_use": true,
-            }))
-        } else if native_tools.is_some() {
-            tool_choice_override.map(|tc| serde_json::json!({ "type": tc }))
-        } else {
-            None
-        };
-
-        // For OAuth tokens, prepend Claude Code identity to system prompt
-        let system_prompt = if Self::is_setup_token(credential) {
-            Self::apply_oauth_system_prompt(system_prompt, self.cache_ttl)
-        } else {
-            system_prompt
-        };
-
-        let (effective_temperature, thinking_config, effective_max_tokens) =
-            self.resolve_thinking(request.thinking, temperature, model);
-        let thinking_display_beta = thinking_config
-            .as_ref()
-            .is_some_and(|config| config.display.is_some());
-
-        if ::zeroclaw_log::debug_enabled() {
-            ::zeroclaw_log::record!(
-                DEBUG,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
-                        "provider": "anthropic",
-                        "alias": &self.alias,
-                        "request_api": "messages",
-                        "model": model,
-                        "stream": false,
-                        "max_tokens": effective_max_tokens,
-                        "tools_count": tools_count,
-                        "tool_choice": tool_choice.as_ref().and_then(|value| value.get("type")).and_then(|value| value.as_str()),
-                        "thinking_enabled": thinking_config.as_ref().is_some_and(|config| !config.implicit),
-                    })),
-                "anthropic provider request prepared"
-            );
-        }
-        // Non-streaming: opt into server-side fallback when configured, unless
-        // native thinking is active on this request.
-        let fallbacks = self.server_fallbacks_for(model, thinking_config.as_ref());
-        // A request that opts into server-side fallback keeps its pre-binding
-        // shape: a fallback target need not think by default.
-        let thinking_config = if fallbacks.is_some() {
-            thinking_config.filter(|config| !config.implicit)
-        } else {
-            thinking_config
-        };
-        let mut extra_betas: Vec<&str> = thinking_binding_betas(thinking_config.as_ref()).to_vec();
-        if fallbacks.is_some() {
-            extra_betas.push(ANTHROPIC_SERVER_FALLBACK_BETA);
-        }
-        let output_config =
-            self.request_output_config(request.thinking_level, model, fallbacks.as_deref());
-        let native_request = NativeChatRequest {
-            model: model.to_string(),
-            max_tokens: effective_max_tokens,
-            system: system_prompt,
-            messages,
-            temperature: effective_temperature,
-            tools: native_tools,
-            tool_choice,
-            stream: None,
-            thinking: thinking_config,
-            fallbacks,
-            output_config,
-        };
-
-        let req = self
-            .http_client()
-            .post(format!("{}/v1/messages", self.base_url))
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .json(&native_request);
-
-        let response = self
-            .apply_auth(req, credential, thinking_display_beta, &extra_betas)
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let error = super::api_error("Anthropic", response).await;
-            return Err(anyhow::Error::new(crate::reliable::ProviderHttpError::new(
-                status,
-                error.to_string(),
-            )));
-        }
-
-        let native_response: NativeChatResponse = response.json().await?;
-        commit_safeguard_fallback(None);
-        Self::record_response_transformations(&native_response);
-        Self::check_refusal(&native_response, model)?;
-        Self::check_output_limit(&native_response, request.thinking.is_some())?;
-        let safeguard_notice = Self::server_fallback_notice(&native_response, model);
-        let parsed = Self::parse_native_response(native_response);
-        if !parsed.is_semantically_empty_terminal() {
-            commit_safeguard_fallback(safeguard_notice);
-        }
-        Ok(parsed)
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, policy, Some(budget))
+            .await
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -3894,9 +3999,13 @@ impl ModelProvider for AnthropicModelProvider {
 
     async fn warmup(&self) -> anyhow::Result<()> {
         if let Some(credential) = self.credential.as_ref() {
+            // A warmup waits on no model reply, so the request gets the setup
+            // deadline. It stays on the reply client, whose pool is keyed by
+            // its timeout, so later calls reuse the connection it opens.
             let mut request = self
                 .http_client()
                 .post(format!("{}/v1/messages", self.base_url))
+                .timeout(std::time::Duration::from_secs(self.setup_timeout_secs))
                 .header("anthropic-version", "2023-06-01");
             request = self.apply_auth(request, credential, false, &[]);
             // Send a minimal request; the goal is TLS + HTTP/2 setup, not a valid response.
@@ -4181,7 +4290,7 @@ impl ModelProvider for AnthropicModelProvider {
         let client = self.streaming_http_client();
         let url = format!("{}/v1/messages", self.base_url);
         let is_oauth = Self::is_setup_token(&credential);
-        let phase_timeout = std::time::Duration::from_secs(self.timeout_secs);
+        let phase_timeout = std::time::Duration::from_secs(self.setup_timeout_secs);
         let requested_model = model.to_string();
         let native_thinking = request.thinking.is_some();
 
@@ -6501,6 +6610,57 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
+    /// The warmup waits on no model reply, so it gives up at the setup
+    /// deadline, not the longer reply deadline.
+    #[tokio::test]
+    async fn warmup_uses_setup_deadline_not_reply_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let received_srv = std::sync::Arc::clone(&received);
+        let server = zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 4096];
+                if stream.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                    received_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let mut provider = AnthropicModelProvider::builder("warmup")
+            .credential(Some("sk-ant-test"))
+            .base_url(&format!("http://{addr}"))
+            .build();
+        provider.timeout_secs = 30;
+        provider.setup_timeout_secs = 1;
+
+        // With the 30 s reply deadline the warmup would wait out the 5 s
+        // delay and accept the 400 as success.
+        let result = provider.warmup().await;
+        server.abort();
+
+        assert!(
+            received.load(std::sync::atomic::Ordering::SeqCst),
+            "stand-in never received the warmup request"
+        );
+        let error = result.expect_err("warmup should time out at the setup deadline");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected a timeout, got {error:?}"
+        );
+    }
+
     #[tokio::test]
     async fn warmup_without_key_is_noop() {
         let model_provider = AnthropicModelProvider::builder("test").build();
@@ -7459,6 +7619,152 @@ data: {\"type\":\"message_stop\"}\n\n";
             elapsed < Duration::from_secs(3),
             "request waited for the server response instead of using configured timeout: {elapsed:?}"
         );
+    }
+
+    /// An `anthropic` entry whose `uri` points somewhere other than Anthropic's
+    /// own API (here a local mock) posts the shared 4096 baseline when no
+    /// `max_tokens` is configured, as it did before the 32,000 default; a
+    /// configured value wins in either direction.
+    #[tokio::test]
+    async fn anthropic_factory_custom_uri_sends_baseline_max_tokens_unless_configured() {
+        use crate::ModelProviderRuntimeOptions;
+        use crate::factory::FamilyProviderFactory;
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+        use zeroclaw_api::model_provider::BASELINE_MAX_TOKENS;
+        use zeroclaw_config::schema::AnthropicModelProviderConfig;
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let cap = Arc::clone(&captured_clone);
+                async move {
+                    cap.lock().expect("capture lock").push(body);
+                    Json(serde_json::json!({
+                        "id": "msg_test",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "model": "claude-opus-5-5",
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 1, "output_tokens": 1}
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+        let base_url = format!("http://{addr}");
+
+        for (configured, expected) in [
+            (None, BASELINE_MAX_TOKENS),
+            (Some(2048), 2048),
+            (Some(64_000), 64_000),
+        ] {
+            let opts = ModelProviderRuntimeOptions {
+                provider_max_tokens: configured,
+                ..Default::default()
+            };
+            let provider = AnthropicModelProviderConfig::default()
+                .create_provider("gateway", Some("test-key"), Some(&base_url), &opts)
+                .expect("anthropic provider should build");
+            assert_eq!(provider.default_max_tokens(), BASELINE_MAX_TOKENS);
+
+            provider
+                .chat_with_system(None, "hello", "claude-opus-5-5", None)
+                .await
+                .expect("mock server answers");
+            let body = captured
+                .lock()
+                .expect("capture lock")
+                .pop()
+                .expect("request body captured");
+            assert_eq!(
+                body["max_tokens"],
+                serde_json::json!(expected),
+                "configured max_tokens {configured:?}"
+            );
+        }
+
+        server.abort();
+    }
+
+    /// The factory gives an entry with no `uri`, or with Anthropic's own URL,
+    /// the family defaults, and an entry with any other `uri` the shared
+    /// baselines, when `max_tokens` and `timeout_secs` are unset.
+    #[test]
+    fn anthropic_factory_unset_defaults_follow_the_endpoint() {
+        use crate::ModelProviderRuntimeOptions;
+        use crate::factory::FamilyProviderFactory;
+        use zeroclaw_api::model_provider::{BASELINE_MAX_TOKENS, BASELINE_TIMEOUT_SECS};
+        use zeroclaw_config::schema::AnthropicModelProviderConfig;
+
+        let first_party = (32_000, 600);
+        let baseline = (BASELINE_MAX_TOKENS, BASELINE_TIMEOUT_SECS);
+        for (uri, expected) in [
+            (None, first_party),
+            (Some("https://api.anthropic.com"), first_party),
+            (Some("https://api.anthropic.com/"), first_party),
+            (Some("https://api.minimax.io/anthropic"), baseline),
+            (Some("https://api.z.ai/api/anthropic"), baseline),
+            (Some("https://your-gateway.example.com"), baseline),
+        ] {
+            let provider = AnthropicModelProviderConfig::default()
+                .create_provider(
+                    "entry",
+                    Some("test-key"),
+                    uri,
+                    &ModelProviderRuntimeOptions::default(),
+                )
+                .expect("anthropic provider should build");
+            assert_eq!(
+                (
+                    provider.default_max_tokens(),
+                    provider.default_timeout_secs()
+                ),
+                expected,
+                "uri {uri:?}"
+            );
+        }
+    }
+
+    /// With nothing configured, a non-streamed call to Anthropic's own API
+    /// gets 32,000 tokens and 600 seconds, and one to a custom base URL keeps
+    /// the baselines; a streamed call's header wait keeps the baseline on both.
+    /// Configured values set all three on both.
+    #[test]
+    fn anthropic_builder_defaults_follow_the_endpoint_unless_configured() {
+        use zeroclaw_api::model_provider::{BASELINE_MAX_TOKENS, BASELINE_TIMEOUT_SECS};
+
+        let first_party = AnthropicModelProvider::builder("first-party").build();
+        assert_eq!(first_party.max_tokens, 32_000);
+        assert_eq!(first_party.timeout_secs, 600);
+        assert_eq!(first_party.setup_timeout_secs, BASELINE_TIMEOUT_SECS);
+
+        let custom = AnthropicModelProvider::builder("custom")
+            .base_url("https://api.minimax.io/anthropic")
+            .build();
+        assert_eq!(custom.max_tokens, BASELINE_MAX_TOKENS);
+        assert_eq!(custom.timeout_secs, BASELINE_TIMEOUT_SECS);
+        assert_eq!(custom.setup_timeout_secs, BASELINE_TIMEOUT_SECS);
+
+        for base_url in [BASE_URL, "https://api.minimax.io/anthropic"] {
+            let configured = AnthropicModelProvider::builder("configured")
+                .base_url(base_url)
+                .max_tokens(2048)
+                .timeout_secs(45)
+                .build();
+            assert_eq!(configured.max_tokens, 2048, "{base_url}");
+            assert_eq!(configured.timeout_secs, 45, "{base_url}");
+            assert_eq!(configured.setup_timeout_secs, 45, "{base_url}");
+        }
     }
 
     /// The issue's exact repro, through the mock server so the assertion is on
@@ -13609,5 +13915,79 @@ data: {\"type\":\"message_stop\"}\n\n";
             reused_single_conn,
             "consecutive streaming_http_client() calls must reuse a pooled TCP connection"
         );
+    }
+}
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    #[tokio::test]
+    async fn effort_is_preserved_in_ordinary_and_bounded_chat() {
+        for effort in [Some("medium"), None] {
+            let server = fixture::server(vec![
+                fixture::Reply::json(200, fixture::ANTHROPIC_OK),
+                fixture::Reply::json(200, fixture::ANTHROPIC_OK),
+            ])
+            .await;
+            let provider = AnthropicModelProvider::builder("fixture")
+                .credential(Some("fixture-key"))
+                .base_url(&server.url)
+                .effort(effort)
+                .build();
+            let messages = [ChatMessage::user("fixture")];
+            let request = || ProviderChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+                thinking_level: None,
+            };
+            provider
+                .chat(request(), "claude-opus-5-5", None)
+                .await
+                .unwrap();
+            let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
+            for expected_success in [true, false] {
+                let result = provider
+                    .chat_with_attempt_budget(
+                        request(),
+                        "claude-opus-5-5",
+                        None,
+                        zeroclaw_api::model_provider::ToolRoundPolicy::Single,
+                        &budget,
+                    )
+                    .await;
+                if expected_success {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .is::<zeroclaw_api::model_provider::GenerationAttemptBudgetExhausted>()
+                    );
+                }
+            }
+            assert_eq!(budget.remaining(), 0);
+            let requests = server.requests.lock();
+            assert_eq!(requests.len(), 2);
+            let expected = effort.map(|value| serde_json::json!({"effort": value}));
+            for (_, body) in requests.iter() {
+                assert_eq!(body.get("output_config"), expected.as_ref());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::ANTHROPIC_OK),
+            fixture::Reply::json(200, fixture::ANTHROPIC_OK),
+        ])
+        .await;
+        let provider = AnthropicModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
     }
 }

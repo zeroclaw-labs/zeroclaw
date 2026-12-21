@@ -4071,7 +4071,7 @@ impl Channel for DiscordChannel {
         if message_id.starts_with(INTERACTION_MESSAGE_ID_PREFIX) {
             return Ok(());
         }
-        let url = discord_reaction_url(channel_id, message_id, emoji);
+        let url = discord_reaction_url(channel_id, message_id, emoji)?;
 
         let resp = self
             .http_client()
@@ -4108,7 +4108,7 @@ impl Channel for DiscordChannel {
         if message_id.starts_with(INTERACTION_MESSAGE_ID_PREFIX) {
             return Ok(());
         }
-        let url = discord_reaction_url(channel_id, message_id, emoji);
+        let url = discord_reaction_url(channel_id, message_id, emoji)?;
 
         let resp = self
             .http_client()
@@ -7352,6 +7352,24 @@ mod tests {
     }
 
     #[test]
+    fn encode_emoji_custom_guild_emoji_with_markup() {
+        let encoded = encode_emoji_for_discord("<:custom_emoji:123456789>");
+        assert_eq!(encoded, "custom_emoji:123456789");
+        let animated = encode_emoji_for_discord("<a:party_blob:987654321>");
+        assert_eq!(animated, "party_blob:987654321");
+    }
+
+    #[test]
+    fn encode_emoji_rejects_path_traversal_and_percent_encodes() {
+        let malicious = ":x/../../#";
+        let encoded = encode_emoji_for_discord(malicious);
+        assert_eq!(encoded, "%3A%78%2F%2E%2E%2F%2E%2E%2F%23");
+        assert!(!encoded.contains('/'));
+        assert!(!encoded.contains('#'));
+        assert!(!encoded.contains('?'));
+    }
+
+    #[test]
     fn encode_emoji_simple_ascii_char() {
         let encoded = encode_emoji_for_discord("A");
         assert_eq!(encoded, "%41");
@@ -7367,11 +7385,64 @@ mod tests {
 
     #[test]
     fn discord_reaction_url_encodes_emoji_and_strips_prefix() {
-        let url = discord_reaction_url("123", "discord_456", "👀");
+        let url = discord_reaction_url("123", "discord_456", "👀").unwrap();
         assert_eq!(
             url,
             "https://discord.com/api/v10/channels/123/messages/456/reactions/%F0%9F%91%80/@me"
         );
+    }
+
+    #[test]
+    fn discord_reaction_url_rejects_non_snowflake_ids() {
+        for bad in ["123/../x", "123#", "123?x", "", "discord_", "../456"] {
+            assert!(
+                discord_reaction_url(bad, "456", "👀").is_err(),
+                "channel id {bad:?} must be rejected"
+            );
+            assert!(
+                discord_reaction_url("123", bad, "👀").is_err(),
+                "message id {bad:?} must be rejected"
+            );
+            let prefixed = format!("discord_{bad}");
+            assert!(
+                discord_reaction_url("123", &prefixed, "👀").is_err(),
+                "message id {prefixed:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn discord_reaction_url_rejects_dot_segment_and_empty_emoji() {
+        for bad in ["", " ", ".", "..", " .. "] {
+            assert!(
+                discord_reaction_url("123", "456", bad).is_err(),
+                "emoji {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn discord_reaction_url_keeps_malicious_emoji_in_one_segment() {
+        let url = discord_reaction_url("123", "456", ":x/../../#").unwrap();
+        assert_eq!(
+            url,
+            "https://discord.com/api/v10/channels/123/messages/456/reactions/%3A%78%2F%2E%2E%2F%2E%2E%2F%23/@me"
+        );
+    }
+
+    #[test]
+    fn encode_emoji_bare_animated_form_normalizes() {
+        assert_eq!(
+            encode_emoji_for_discord("a:party_blob:987654321"),
+            "party_blob:987654321"
+        );
+        // A plain custom emoji literally named `a` still works.
+        assert_eq!(encode_emoji_for_discord("a:123"), "a:123");
+    }
+
+    #[test]
+    fn encode_emoji_trims_before_encoding_unicode() {
+        assert_eq!(encode_emoji_for_discord(" 👀 "), "%F0%9F%91%80");
     }
 
     // ── Message ID edge cases ─────────────────────────────────────

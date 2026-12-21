@@ -1,7 +1,8 @@
-use crate::cron::{CronJob, CronJobPatch, Schedule, deserialize_maybe_stringified};
+use crate::cron::{CronJob, CronJobPatch, JobSnapshot, Schedule, deserialize_maybe_stringified};
 use chrono::DateTime;
 use serde_json::{Value, json};
 use std::str::FromStr;
+use zeroclaw_api::conversation_binding::ConversationBinding;
 
 pub(crate) const CRON_TZ_DESCRIPTION: &str = "Optional explicit IANA timezone name, e.g. 'America/New_York'. If omitted, the schedule uses the runtime local timezone. For user-facing schedules, pass an explicit IANA timezone.";
 
@@ -25,6 +26,36 @@ pub(crate) fn deserialize_patch_arg(value: &Value) -> Result<CronJobPatch, Strin
         .map_err(|err| format!("Invalid patch payload: {err}"))
 }
 
+/// Who may read the output of a job's runs that were tied to a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundOutput {
+    /// The job has no conversation binding.
+    Unbound,
+    /// The job is bound to the conversation this tool call is running in.
+    Readable,
+    /// The job is bound to another conversation, or its binding cannot be
+    /// read. Output tied to a conversation stays with that conversation.
+    Withheld,
+}
+
+/// Decide [`BoundOutput`] from a job's stored binding and the conversation the
+/// current turn is serving. Neither can be set by a tool argument. An
+/// unreadable binding withholds.
+pub(crate) fn bound_output(
+    binding: &anyhow::Result<Option<ConversationBinding>>,
+    agent_alias: &str,
+) -> BoundOutput {
+    match binding {
+        Ok(None) => BoundOutput::Unbound,
+        Ok(Some(binding))
+            if ConversationBinding::of_current_turn(agent_alias).as_ref() == Some(binding) =>
+        {
+            BoundOutput::Readable
+        }
+        Ok(Some(_)) | Err(_) => BoundOutput::Withheld,
+    }
+}
+
 pub(crate) fn cron_add_output(job: &CronJob) -> Value {
     let fields = timezone_confirmation_fields(job);
     json!({
@@ -42,7 +73,7 @@ pub(crate) fn cron_add_output(job: &CronJob) -> Value {
     })
 }
 
-pub(crate) fn cron_job_output(job: &CronJob) -> serde_json::Result<Value> {
+fn cron_job_output(job: &CronJob) -> serde_json::Result<Value> {
     let mut output = serde_json::to_value(job)?;
     if let Value::Object(ref mut object) = output {
         let fields = timezone_confirmation_fields(job);
@@ -52,6 +83,24 @@ pub(crate) fn cron_job_output(job: &CronJob) -> serde_json::Result<Value> {
         object.insert("next_run_local".to_string(), fields.next_run_local);
     }
     Ok(output)
+}
+
+/// The job as an agent's cron tools show it: [`cron_job_output`], with
+/// `last_output` left out when the binding read together with it says that
+/// output belongs to another conversation.
+pub(crate) fn cron_job_view(
+    snapshot: &JobSnapshot,
+    agent_alias: &str,
+) -> serde_json::Result<Value> {
+    let mut view = cron_job_output(&snapshot.job)?;
+    if snapshot.job.last_output.is_some()
+        && bound_output(&snapshot.binding, agent_alias) == BoundOutput::Withheld
+        && let Value::Object(ref mut object) = view
+    {
+        object.insert("last_output".to_string(), Value::Null);
+        object.insert("last_output_withheld".to_string(), json!(true));
+    }
+    Ok(view)
 }
 
 struct TimezoneConfirmationFields {
