@@ -2062,7 +2062,9 @@ impl SessionBackend for SqliteSessionBackend {
 
     fn remove_last(&self, session_key: &str) -> std::io::Result<bool> {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(std::io::Error::other)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
 
         let last_id: Option<i64> = tx
             .query_row(
