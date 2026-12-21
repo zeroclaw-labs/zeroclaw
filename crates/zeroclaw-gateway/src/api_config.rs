@@ -771,14 +771,10 @@ async fn persist_and_swap_prepared(
         .await
         .map_err(error_response)?;
     let credential_check = if scoped_credential_mutation {
-        let current = commit.current_config();
-        ensure_scoped_credential_disk_unchanged(
-            &current,
-            snapshot.as_deref(),
-            &new_config.dirty_paths,
-        )
-        .map_err(error_response)?;
-        Some((current, new_config.dirty_paths.clone()))
+        let expected = scoped_credential_expectations(commit, &new_config.dirty_paths);
+        ensure_scoped_credential_disk_unchanged(&expected, snapshot.as_deref())
+            .map_err(error_response)?;
+        Some(expected)
     } else {
         None
     };
@@ -797,17 +793,13 @@ async fn persist_and_swap_prepared(
     #[cfg(test)]
     test_pre_save_pause_gate::pause(&config_path).await;
 
-    let saved = if let Some((current, dirty_paths)) = &credential_check {
+    let saved = if let Some(expected) = &credential_check {
         // The incremental writer may read a newer file after our snapshot.
         // Check the same original document it will use to materialize the save.
         new_config
             .save_dirty_with_validation(&[], |original, _| {
-                ensure_scoped_credential_disk_unchanged(
-                    current,
-                    original.map(str::as_bytes),
-                    dirty_paths,
-                )
-                .map_err(Into::into)
+                ensure_scoped_credential_disk_unchanged(expected, original.map(str::as_bytes))
+                    .map_err(Into::into)
             })
             .await
     } else {
@@ -825,7 +817,7 @@ async fn persist_and_swap_prepared(
                 "device refresh fence could not be cleared after a failed config save; affected refresh stays unavailable"
             );
         }
-        if let Some((current, dirty_paths)) = &credential_check {
+        if let Some(expected) = &credential_check {
             if let Some(conflict) = e.downcast_ref::<ConfigApiError>()
                 && conflict.code == ConfigApiCode::ConfigChangedExternally
             {
@@ -837,7 +829,7 @@ async fn persist_and_swap_prepared(
             let actual = read_config_snapshot(&config_path)
                 .await
                 .map_err(error_response)?;
-            ensure_scoped_credential_disk_unchanged(current, actual.as_deref(), dirty_paths)
+            ensure_scoped_credential_disk_unchanged(expected, actual.as_deref())
                 .map_err(error_response)?;
         } else if let Some(prev) = snapshot {
             let _ = tokio::fs::write(&config_path, prev).await;
@@ -1641,10 +1633,31 @@ impl ScopedCredentialAudit {
     }
 }
 
-fn ensure_scoped_credential_disk_unchanged(
-    current: &zeroclaw_config::schema::Config,
-    snapshot: Option<&[u8]>,
+fn scoped_credential_expectations(
+    commit: &ConfigWriteGuard,
     dirty_paths: &std::collections::HashSet<String>,
+) -> Vec<(String, Option<String>)> {
+    // Retain only the targeted alias values across the persistence await.
+    // Keeping a whole Config in that shared future enlarges the stack even
+    // for ordinary configuration writes that never edit credentials.
+    let current = commit.current_config();
+    dirty_paths
+        .iter()
+        // Overrides have their own source and cannot be edited by this route.
+        .filter(|path| !current.prop_is_env_overridden(path))
+        .filter_map(|path| path.strip_prefix("http_request.scoped_credentials."))
+        .map(|name| {
+            (
+                name.to_owned(),
+                current.http_request.scoped_credentials.get(name).cloned(),
+            )
+        })
+        .collect()
+}
+
+fn ensure_scoped_credential_disk_unchanged(
+    expected: &[(String, Option<String>)],
+    snapshot: Option<&[u8]>,
 ) -> Result<(), ConfigApiError> {
     let conflict = || {
         ConfigApiError::new(
@@ -1667,24 +1680,14 @@ fn ensure_scoped_credential_disk_unchanged(
     {
         return Err(conflict());
     }
-    for name in dirty_paths
-        .iter()
-        // Overrides have their own source and cannot be edited by this route.
-        .filter(|path| !current.prop_is_env_overridden(path))
-        .filter_map(|path| path.strip_prefix("http_request.scoped_credentials."))
-    {
+    for (name, expected_value) in expected {
         let stored = disk
             .as_ref()
             .and_then(|value| value.get("http_request"))
             .and_then(|value| value.get("scoped_credentials"))
-            .and_then(|value| value.get(name));
+            .and_then(|value| value.get(name.as_str()));
         if stored.is_some_and(|value| value.as_str().is_none())
-            || stored.and_then(toml::Value::as_str)
-                != current
-                    .http_request
-                    .scoped_credentials
-                    .get(name)
-                    .map(String::as_str)
+            || stored.and_then(toml::Value::as_str) != expected_value.as_deref()
         {
             return Err(conflict());
         }
