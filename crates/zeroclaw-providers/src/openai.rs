@@ -1334,6 +1334,32 @@ impl OpenAiResponsesModelProvider {
                 effort: effort.as_str().to_owned(),
             });
             request.temperature = profile_temperature(request.temperature, Some(effort));
+        } else {
+            request.temperature = Self::fallback_temperature(
+                &request.model,
+                request.temperature,
+                request
+                    .reasoning
+                    .as_ref()
+                    .map(|reasoning| reasoning.effort.as_str()),
+            );
+        }
+    }
+
+    // Custom Responses aliases may lack a native profile. Only a turn override
+    // selecting reasoning should suppress their configured sampling behavior.
+    fn fallback_temperature(
+        model: &str,
+        temperature: Option<f64>,
+        effort: Option<&str>,
+    ) -> Option<f64> {
+        if zeroclaw_api::reasoning_effort_override().is_some()
+            && super::is_openai_reasoning_model(model)
+            && effort.is_some_and(|value| value != "none")
+        {
+            None
+        } else {
+            temperature
         }
     }
 
@@ -1767,7 +1793,10 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         let reasoning_effort = effort.map(|effort| effort.as_str().to_owned()).or_else(|| {
             self.reasoning_effort_for_model(&model, zeroclaw_api::reasoning_effort_override())
         });
-        let temperature = profile_temperature(temperature, effort);
+        let temperature = match effort {
+            Some(_) => profile_temperature(temperature, effort),
+            None => Self::fallback_temperature(&model, temperature, reasoning_effort.as_deref()),
+        };
         let max_tokens = self.max_tokens;
         let top_p = self.top_p;
         let top_k = self.top_k;
@@ -4053,6 +4082,27 @@ mod tests {
             })
             .await;
         assert_eq!(effort("o3").as_deref(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn custom_responses_turn_reasoning_omits_temperature() {
+        let provider = OpenAiResponsesModelProvider::builder("custom")
+            .reasoning_effort(Some("none".to_string()))
+            .build();
+        let request = |model: &str| {
+            let mut req = provider.build_request(None, vec![], None, model, Some(0.4), false);
+            provider.apply_profile_effort(&mut req, None, ReasoningCall::Turn);
+            req
+        };
+        assert_eq!(request("gpt-5.1").temperature, Some(0.4));
+        zeroclaw_api::REASONING_EFFORT_OVERRIDE
+            .scope(Some("high"), async {
+                let req = request("gpt-5.1");
+                assert_eq!(req.reasoning.unwrap().effort, "high");
+                assert_eq!(req.temperature, None);
+                assert_eq!(request("gpt-4o").temperature, Some(0.4));
+            })
+            .await;
     }
 
     #[test]
