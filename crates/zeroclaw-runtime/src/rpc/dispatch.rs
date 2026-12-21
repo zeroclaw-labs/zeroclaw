@@ -3289,7 +3289,7 @@ impl RpcDispatcher {
             let caller = Arc::clone(&caller);
             let origin = origin.clone();
             Box::pin(async move {
-                let source = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                let source = zeroclaw_api::TOOL_LOOP_SESSION_ID
                     .try_with(Clone::clone)
                     .ok()
                     .flatten();
@@ -60390,10 +60390,13 @@ mod tests {
     /// `caller` agent gets `delegation` and a delegate entry for `test-agent`.
     mod injected_session_prompt {
         use super::*;
+        use zeroclaw_api::tool::{Tool, ToolResult};
         use zeroclaw_config::schema::{
             AliasedAgentConfig, DelegateExecutionMode, DelegateTargetConfig, RiskProfileConfig,
         };
-        use zeroclaw_tools::sessions_prompt::SessionPromptRefusal;
+        use zeroclaw_tools::sessions_prompt::{
+            SessionPromptRefusal, SessionsPromptTool, scope_session_prompt_runner,
+        };
 
         const SID: &str = "s-injected-target";
 
@@ -60559,6 +60562,34 @@ mod tests {
                 .await
         }
 
+        async fn run_prompt_tool_as(
+            dispatcher: &RpcDispatcher,
+            session_id: &str,
+            session_key: &str,
+        ) -> ToolResult {
+            let origin = test_origin(
+                dispatcher,
+                "test-agent",
+                dispatcher.connection_cancel.child_token(),
+            )
+            .await;
+            let runner = dispatcher.session_prompt_runner(origin);
+            let tool = SessionsPromptTool::new("test-agent");
+            zeroclaw_api::TOOL_LOOP_SESSION_ID
+                .scope(
+                    Some(session_id.into()),
+                    zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
+                        Some(session_key.into()),
+                        scope_session_prompt_runner(
+                            Some(runner),
+                            tool.execute(json!({"session_id": SID, "message": "status?"})),
+                        ),
+                    ),
+                )
+                .await
+                .unwrap()
+        }
+
         #[tokio::test]
         async fn an_unknown_session_is_not_found() {
             let fixture = fixture(None, None, false).await;
@@ -60572,11 +60603,30 @@ mod tests {
         async fn a_same_alias_session_on_this_connection_runs_the_turn() {
             let fixture = fixture(None, None, false).await;
             let dispatcher = connection(&fixture.ctx, None).await;
-            let outcome = inject(&dispatcher, SID, "test-agent").await;
-            assert!(outcome.is_ok(), "{:?}", outcome.err().map(|_| ()));
+            let outcome = run_prompt_tool_as(&dispatcher, "s-caller", "rpc_s-caller").await;
+            assert!(outcome.success, "{:?}", outcome.error);
             let calls = fixture.handles.calls().await;
             assert_eq!(calls.len(), 1);
+            assert!(
+                calls[0]
+                    .0
+                    .contains("[from agent test-agent, session s-caller]"),
+                "{}",
+                calls[0].0
+            );
             assert!(calls[0].0.contains("status?"), "{}", calls[0].0);
+            assert!(!calls[0].0.contains("rpc_s-caller"), "{}", calls[0].0);
+        }
+
+        #[tokio::test]
+        async fn session_prompt_runner_refuses_a_changed_caller_session_id() {
+            let fixture = fixture(None, None, false).await;
+            let dispatcher = connection(&fixture.ctx, None).await;
+            let outcome = run_prompt_tool_as(&dispatcher, "s-other", "rpc_s-caller").await;
+            assert!(!outcome.success);
+            let error = outcome.error.unwrap();
+            assert!(error.contains("Session prompt origin changed"), "{error}");
+            assert!(fixture.handles.calls().await.is_empty());
         }
 
         #[tokio::test]

@@ -658,7 +658,7 @@ async fn registered_sop_tools_persist_audit_trail() {
 /// on. The data and config directories, the knowledge database, the security
 /// playbook and report directories, the project report directory, the SOP
 /// directory, and the plugin directory all point under `tmp`.
-fn maximal_config(tmp: &TempDir) -> Config {
+fn maximal_config(tmp: &TempDir, prompt_granted: bool) -> Config {
     use zeroclaw_config::schema::{
         DiscordConfig, McpBundleConfig, McpServerConfig, McpTransport, Microsoft365Config,
         OpenAIModelProviderConfig, SkillsPromptInjectionMode,
@@ -668,7 +668,7 @@ fn maximal_config(tmp: &TempDir) -> Config {
     cfg.tools.optional = vec!["*".into()];
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
     // Include the opt-in Chat attachment tools in inventory parity. This
-    // fixture does not execute them or admit a session-prompt capability.
+    // fixture does not execute the attachment tools.
     cfg.channels.session_persistence = true;
     cfg.channels.session_backend = "sqlite".into();
     cfg.channels.session_prompts_enabled = true;
@@ -767,6 +767,11 @@ fn maximal_config(tmp: &TempDir) -> Config {
             enabled: true,
             model_provider: "openai.inventory".into(),
             mcp_bundles: vec!["inventory".into()],
+            session_prompt_targets: if prompt_granted {
+                vec!["test-agent".into()]
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         },
     );
@@ -822,14 +827,7 @@ async fn maximal_registry_names_for(
     prompt_granted: bool,
 ) -> std::collections::BTreeSet<String> {
     crate::install_default_ports();
-    let mut cfg = maximal_config(tmp);
-    if let Some(agent) = cfg.agents.get_mut("test-agent") {
-        agent.session_prompt_targets = if prompt_granted {
-            vec!["test-agent".into()]
-        } else {
-            Vec::new()
-        };
-    }
+    let cfg = maximal_config(tmp, prompt_granted);
     let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let security = Arc::new(SecurityPolicy {
@@ -1126,7 +1124,7 @@ async fn cli_reserved_names_match_the_names_refused_to_plugins() {
     );
 
     let maximal_tmp = TempDir::new().unwrap();
-    let maximal = maximal_config(&maximal_tmp);
+    let maximal = maximal_config(&maximal_tmp, true);
 
     let mut refused_under_some_config = std::collections::BTreeSet::new();
     for (label, tmp, config, agent_alias) in [

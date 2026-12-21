@@ -1448,11 +1448,16 @@ impl DelegateTool {
 
         // Pricing stays live from the resolved config: the map is rebuilt
         // from the snapshot at every hop.
-        Some(tool_loop_cost_tracking_context_from_tracker(
-            &config,
-            target_alias,
-            scope_tracker,
-        ))
+        let context =
+            tool_loop_cost_tracking_context_from_tracker(&config, target_alias, scope_tracker);
+        // A prompted session pays through its origin, even after this hop
+        // re-admits the target with its own alias, tracker and ceiling.
+        Some(
+            match zeroclaw_tools::sessions_prompt::current_injected_from_session() {
+                Some(origin) => context.with_conversation_id(origin),
+                None => context,
+            },
+        )
     }
 
     /// Snapshot the config a delegate's cost context resolves from: the live
@@ -2345,6 +2350,11 @@ impl DelegateTool {
         inherited: Option<ExecutionTreeBudget>,
         target_limit: Option<usize>,
     ) -> Option<ExecutionTreeBudget> {
+        // Independent agents can tighten the injected tree's allowance,
+        // but cannot start a fresh tree while the originating call waits.
+        if zeroclaw_tools::sessions_prompt::current_injected_from_session().is_some() {
+            return inherited.map(|budget| budget.child_with_limit(target_limit));
+        }
         match mode {
             DelegateExecutionMode::Bounded => inherited
                 .map(|budget| budget.child())
@@ -3227,6 +3237,17 @@ impl Tool for DelegateTool {
             DelegateAction::CancelTask => return self.handle_cancel_task(&args).await,
             DelegateAction::AwaitSessions => return self.handle_await_sessions(&args).await,
             DelegateAction::Delegate => {}
+        }
+
+        if zeroclaw_tools::sessions_prompt::current_injected_from_session().is_some() {
+            if args.get("background").and_then(serde_json::Value::as_bool) == Some(true) {
+                return Ok(ToolResult::err(
+                    "sessions_prompt_background_delegation_forbidden",
+                ));
+            }
+            if ExecutionTreeBudget::current().is_none() {
+                return Ok(ToolResult::err("sessions_prompt_origin_budget_unavailable"));
+            }
         }
 
         // --- Parallel mode ---
@@ -4485,6 +4506,7 @@ impl DelegateTool {
         let parent_session_id = current_tool_loop_session_id();
         let parent_native_level = zeroclaw_api::current_native_thinking_level();
         let parent_budget = ExecutionTreeBudget::current();
+        let parent_origin = zeroclaw_tools::sessions_prompt::current_injected_from_session();
         // Captured once here and restored inside every worker: each fan-out
         // target runs on its own spawned task, which does not inherit the SOP
         // step scope this call was made under. Fanning work out must not widen
@@ -4555,6 +4577,7 @@ impl DelegateTool {
             let session_key = parent_session_key.clone();
             let session_id = parent_session_id.clone();
             let inherited_budget = parent_budget.clone();
+            let origin = parent_origin.clone();
             let thread_scope = parent_thread_id.clone();
             let step_scope = parent_step_scope.clone();
             let channel_restriction = parent_channel_restriction.clone();
@@ -4650,7 +4673,9 @@ impl DelegateTool {
                                 channel_restriction,
                                 crate::ports::sop::with_inherited_step_scope(
                                     step_scope,
-                                    scope_delegate_session_context(session_key, session_id, work),
+                                    zeroclaw_tools::sessions_prompt::scope_injected_from_session(
+                                        origin, scope_delegate_session_context(session_key, session_id, work),
+                                    ),
                                 ),
                             ),
                         ),
@@ -24768,6 +24793,114 @@ command = "rm independent-delegate-marker"
             read_agent_cost(&fixture.data_dir, "caller").is_none(),
             "spend must be attributed to the target alias, not the caller's"
         );
+    }
+
+    #[tokio::test]
+    async fn session_prompt_delegates_share_origin_budget_and_payer() {
+        use zeroclaw_tools::sessions_prompt::scope_injected_from_session;
+
+        let (server, requests) = start_usage_chat_server(4).await;
+        let mut fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
+        let config = Arc::make_mut(fixture.tool.root_config.as_mut().unwrap());
+        config.agents.get_mut("caller").unwrap().delegates = ["target", "target2"]
+            .into_iter()
+            .map(|agent| DelegateTargetConfig {
+                agent: agent.into(),
+                mode: DelegateExecutionMode::Independent,
+            })
+            .collect();
+        let origin = ExecutionTreeBudget::root(4);
+        let prompt = json!({"agent": "target", "prompt": "report status"});
+        scope_injected_from_session(
+            Some("origin".into()),
+            scope_delegate_session_context(
+                Some("rpc_recipient".into()),
+                Some("recipient".into()),
+                ExecutionTreeBudget::scope(origin.child_with_limit(None), async {
+                    let detached = fixture
+                        .tool
+                        .execute(json!({
+                            "agent": "target", "prompt": "detach", "background": true
+                        }))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        detached.error.as_deref(),
+                        Some("sessions_prompt_background_delegation_forbidden")
+                    );
+                    let direct = fixture.tool.execute(prompt.clone()).await.unwrap();
+                    assert!(direct.success, "{direct:?}");
+                    assert_eq!(origin.remaining(), 3);
+                    let parallel = fixture
+                        .tool
+                        .execute(json!({
+                            "parallel": ["target", "target2"], "prompt": "report status"
+                        }))
+                        .await
+                        .unwrap();
+                    assert!(parallel.success, "{parallel:?}");
+                    assert_eq!(origin.remaining(), 1);
+                    let exhausted = fixture.tool.execute(prompt).await.unwrap();
+                    assert!(!exhausted.success, "{exhausted:?}");
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(origin.remaining(), 1);
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(
+            poll_agent_cost(&fixture.data_dir, "target")
+                .await
+                .request_count,
+            2
+        );
+        assert_eq!(
+            poll_agent_cost(&fixture.data_dir, "target2")
+                .await
+                .request_count,
+            1
+        );
+        let ledger = std::fs::read_to_string(fixture.data_dir.join("state/costs.jsonl")).unwrap();
+        let records: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 3);
+        assert!(
+            records
+                .iter()
+                .all(|record| record.conversation_id.as_deref() == Some("origin"))
+        );
+    }
+
+    #[tokio::test]
+    async fn session_prompt_independent_delegate_respects_each_local_limit() {
+        zeroclaw_tools::sessions_prompt::scope_injected_from_session(
+            Some("origin".into()),
+            async {
+                let origin = ExecutionTreeBudget::root(10);
+                let target = origin.child_with_limit(Some(3));
+                let child = DelegateTool::execution_tree_budget_for_agentic_loop(
+                    DelegateExecutionMode::Independent,
+                    Some(target.clone()),
+                    Some(1),
+                )
+                .unwrap();
+                child.reserve().unwrap();
+                assert!(child.reserve().is_err());
+                let sibling = DelegateTool::execution_tree_budget_for_agentic_loop(
+                    DelegateExecutionMode::Independent,
+                    Some(target.clone()),
+                    None,
+                )
+                .unwrap();
+                sibling.reserve().unwrap();
+                assert!(sibling.reserve().is_err());
+                assert_eq!(target.remaining(), 1);
+                assert_eq!(origin.remaining(), 8);
+            },
+        )
+        .await;
     }
 
     #[tokio::test]

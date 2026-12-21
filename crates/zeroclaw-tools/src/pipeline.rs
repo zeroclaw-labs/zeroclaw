@@ -231,13 +231,23 @@ impl PipelineTool {
         &self,
         steps: &[PipelineStep],
     ) -> std::result::Result<Vec<StepResult>, PipelineError> {
+        use futures_util::stream::FuturesUnordered;
         use tokio::task::JoinSet;
+        use tokio_stream::StreamExt;
 
+        // Injected steps must share the kernel's task-local execution budget.
+        // Poll them concurrently on this task rather than detaching that scope.
+        let injected = crate::sessions_prompt::current_injected_from_session().is_some();
+        let mut scoped = FuturesUnordered::new();
         let mut join_set = JoinSet::new();
         let context = ToolExecutionContext::current().unwrap_or_default();
-        // Task-locals do not cross spawn: carry the turn's session key and
-        // the sessions_prompt runner into each parallel step.
+        // Spawned steps need both the storage key and the public ID
+        // checked by the session prompt runner.
         let prompt_scope = crate::sessions_prompt::SessionPromptScope::capture();
+        let session_id = zeroclaw_api::TOOL_LOOP_SESSION_ID
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
         let session_key = zeroclaw_api::TOOL_LOOP_SESSION_KEY
             .try_with(Clone::clone)
             .ok()
@@ -255,21 +265,34 @@ impl PipelineTool {
 
             let context = context.clone();
             let prompt_scope = prompt_scope.clone();
+            let session_id = session_id.clone();
             let session_key = session_key.clone();
-            join_set.spawn(async move {
+            let step = async move {
                 let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
                     .scope(
                         session_key,
-                        prompt_scope.scope(tool_arc.execute_with_context(args, &context)),
+                        zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
+                            session_id,
+                            prompt_scope.scope(tool_arc.execute_with_context(args, &context)),
+                        ),
                     )
                     .await;
                 (i, tool_name, result)
-            });
+            };
+            if injected {
+                scoped.push(step);
+            } else {
+                join_set.spawn(step);
+            }
         }
 
         let mut results: Vec<StepResult> = Vec::with_capacity(steps.len());
 
-        while let Some(join_result) = join_set.join_next().await {
+        while let Some(join_result) = if injected {
+            scoped.next().await.map(Ok)
+        } else {
+            join_set.join_next().await
+        } {
             let (index, tool_name, tool_result) =
                 join_result.map_err(|e| PipelineError::StepFailed {
                     index: 0,
@@ -591,8 +614,12 @@ mod tests {
         assert_steps_inherit_context(true).await;
     }
 
-    /// Whether a step saw the runner, and the session key it saw.
-    type ScopeObservations = Arc<std::sync::Mutex<Vec<(bool, Option<String>)>>>;
+    tokio::task_local! {
+        static INJECTED_BUDGET_PROBE: ();
+    }
+
+    type ScopeObservations =
+        Arc<std::sync::Mutex<Vec<(bool, Option<String>, Option<String>, bool)>>>;
 
     struct SessionScopeProbe {
         seen: ScopeObservations,
@@ -617,7 +644,12 @@ mod tests {
                 .try_with(Clone::clone)
                 .ok()
                 .flatten();
-            self.seen.lock().unwrap().push((runner, key));
+            let id = zeroclaw_api::TOOL_LOOP_SESSION_ID
+                .try_with(Clone::clone)
+                .ok()
+                .flatten();
+            let scoped = INJECTED_BUDGET_PROBE.try_with(|_| ()).is_ok();
+            self.seen.lock().unwrap().push((runner, key, id, scoped));
             Ok(ToolResult::ok("probed"))
         }
     }
@@ -637,27 +669,44 @@ mod tests {
             Box::pin(async { Err(crate::sessions_prompt::SessionPromptRefusal::Busy) })
                 as crate::sessions_prompt::SessionPromptFuture
         }));
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
-            .scope(
-                Some("caller".into()),
-                crate::sessions_prompt::scope_session_prompt_runner(
-                    Some(runner),
-                    tool.execute(serde_json::json!({
-                        "steps": [
-                            {"tool": "session_scope_probe", "args": {}},
-                            {"tool": "session_scope_probe", "args": {}}
-                        ],
-                        "parallel": true
-                    })),
-                ),
-            )
-            .await
-            .unwrap();
-        assert!(result.success, "{:?}", result.error);
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![(true, Some("caller".to_string())); 2]
-        );
+        for injected in [false, true] {
+            let run = tool.execute(serde_json::json!({
+                "steps": [
+                    {"tool": "session_scope_probe", "args": {}},
+                    {"tool": "session_scope_probe", "args": {}}
+                ],
+                "parallel": true
+            }));
+            let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                .scope(
+                    Some("rpc_caller".into()),
+                    zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
+                        Some("caller".into()),
+                        crate::sessions_prompt::scope_session_prompt_runner(
+                            Some(runner.clone()),
+                            crate::sessions_prompt::scope_injected_from_session(
+                                injected.then(|| "origin".into()),
+                                INJECTED_BUDGET_PROBE.scope((), run),
+                            ),
+                        ),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert!(result.success, "{:?}", result.error);
+            assert_eq!(
+                std::mem::take(&mut *seen.lock().unwrap()),
+                vec![
+                    (
+                        true,
+                        Some("rpc_caller".into()),
+                        Some("caller".into()),
+                        injected
+                    );
+                    2
+                ]
+            );
+        }
     }
 
     // ── Interpolation ──────────────────────────────────────
