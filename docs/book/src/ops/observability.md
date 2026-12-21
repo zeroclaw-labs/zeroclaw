@@ -14,13 +14,13 @@ The Desktop supervisor captures daemon stdout and stderr into one bounded file: 
 Defaults: `log_persistence = "rolling"`, `log_persistence_max_entries = 200`,
 `log_tool_io = "redacted"`, `log_tool_io_truncate_bytes = 40960`,
 `log_llm_request_payload = "off"`. A fresh
-install produces a 200-event rolling JSONL at
-`~/.zeroclaw/data/state/runtime-trace.jsonl`, and the dashboard's Logs page
-works without further configuration.
+install keeps the newest 200 events in a rolling JSONL at
+`~/.zeroclaw/data/state/runtime-trace.jsonl`, which holds up to 250 between
+trims, and the dashboard's Logs page works without further configuration.
 
 `log_persistence = "none"` disables persistence entirely but does not gate the broadcast stream used by dashboard SSE or native OTLP export. The optional typed `Observer` bridge is also independent of persistence, but it receives canonical log events only when explicitly bound; the current production bootstrap does not install that binding.
 
-Persistence is best-effort rather than a transactional audit guarantee. The Observer bridge, native OTLP queue, and broadcast delivery happen before the event is offered to a bounded background-writer queue. A full queue or worker write failure can leave an event out of JSONL. Periodic sync covers the current active file; daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. See [Logging architecture](../architecture/logging.md#delivery-surfaces-have-different-guarantees) for the separate delivery contracts.
+Persistence is not a transactional audit guarantee. The Observer bridge, native OTLP queue, and broadcast delivery happen before the event is offered to a bounded background-writer queue. A full queue makes the caller wait for the writer rather than lose the event. An event can still miss JSONL when the writer is stalled for 10 seconds or more, when its write fails, or when the process dies with events queued; the first two are counted and [recorded in the log](#events-that-were-not-written). Periodic sync covers the current active file; daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. See [Logging architecture](../architecture/logging.md#delivery-surfaces-have-different-guarantees) for the separate delivery contracts.
 
 ### Archive rotation (`log_persistence = "rotating"`)
 
@@ -235,19 +235,44 @@ redeploy.
 ## On-disk format
 
 JSONL: one event per line, UTF-8, `0o600` permissions on Unix. The
-hot path is non-blocking: `record_event` hands the serialized event
+hot path does no file I/O: `record_event` hands the serialized event
 to a dedicated background thread (`zeroclaw-log-writer`) via a bounded
-channel and returns immediately. The worker calls `sync_all` on a
+channel and returns, unless the channel is full (see
+[Events that were not written](#events-that-were-not-written)). The worker calls `sync_all` on a
 periodic cadence: every 100 writes or every 1 second of wall-clock
 time, whichever fires first, plus a final `sync_all` when the channel
 closes on normal shutdown. This trades per-event durability (the prior
 synchronous behaviour) for bounded write latency: a process crash may
 lose up to one sync interval of pending writes. If the worker falls
-behind, `record_event` drops the event with a `tracing::warn!` rather
-than blocking the async runtime. Workers are per-process singletons;
+behind and the channel fills, `record_event` waits for room instead of
+dropping the event. Workers are per-process singletons;
 disabling and re-enabling persistence via `init_from_config` drops the
 old worker (channel close triggers its final sync and thread exit) and
 spawns a fresh one.
+
+The worker is a detached thread, so events still in its queue when the
+process ends would never be written. A process that exits normally
+therefore first gives the worker up to 5 seconds to write what is
+queued. If that time runs out, or a write has failed, it prints a
+warning on stderr with the cause and exits anyway. The wait covers the
+events that had reached the queue before it began. A command that
+reports its errors as JSON on stderr leaves the warning out, to keep
+that output one JSON document. A process that is killed loses what was
+queued.
+
+A daemon's exit also syncs the active file, within the same 5 seconds,
+so that its last events survive the machine going down. Other commands
+do not sync: what they wrote outlives the process, and a sync on every
+exit would cost each command a disk flush. A segment that rotation
+moved aside since its last sync is not covered by that sync. A daemon
+or standalone gateway that restarts itself after an upgrade first
+writes its backlog, as far as 5 more seconds allow, and then starts its
+successor.
+
+The 5 seconds come out of the time a supervisor allows a stopping
+daemon: 10 seconds under the launchd service wrapper, 600 under the
+generated systemd and OpenRC units, 15 under the Nix module. A daemon
+whose own teardown uses up that time is killed before the wait ends.
 
 Line shape mirrors `zeroclaw_log::event::LogEvent`. Top-level keys:
 
@@ -268,6 +293,67 @@ Line shape mirrors `zeroclaw_log::event::LogEvent`. Top-level keys:
 | `message` | string \| omitted | Human-readable line body. |
 | `attributes` | object \| omitted | Free-form per-action payload. |
 | `schema_version` | u8 | Currently `2`. v1 rows migrate in-place on startup. |
+
+### Events that were not written
+
+The writer queue holds 1,024 events. A caller that finds it full waits,
+so a burst slows the callers down instead of thinning the log out. The
+wait follows the writer's progress, not a clock: it lasts as long as
+the writer keeps moving, with no upper limit. A writer on a slow disk
+therefore slows everything that logs. Waiting callers are not served in
+order of arrival.
+
+If the writer takes nothing for 10 seconds, the disk is treated as
+stalled. Callers stop waiting, so the daemon keeps running, and each
+event that cannot be queued is counted. Waiting resumes as soon as the
+writer takes an event again. The same rule covers a config reload that
+does not finish while its 1,024-event buffer is full.
+
+An event that does not reach the file for one of the reasons in the
+table below is counted, and the writer adds a row for the count once it
+can write again. On its own it adds at
+most one per second; a flush and the writer's exit add one whenever a
+count is pending:
+
+```json
+{
+  "severity_text": "WARN",
+  "event": { "category": "system", "action": "note", "outcome": "failure" },
+  "message": "12 log event(s) were not written to the trace log",
+  "attributes": {
+    "events_lost": 12,
+    "writer_stalled": 10,
+    "write_failed": 2,
+    "first_lost_at": "2026-12-10T16:20:11.412Z"
+  }
+}
+```
+
+| Attribute | Counts events that |
+| --- | --- |
+| `events_lost` | were not written, in total |
+| `writer_stalled` | met a full queue while the writer was stalled |
+| `reload_stalled` | met a full reload buffer while the reload was stalled |
+| `write_failed` | the writer took but could not write to the file |
+| `writer_stopped` | were offered after the writer thread had exited |
+| `writer_diagnostics` | the writer thread recorded about its own work and could not hold until they were written |
+
+A reason with a count of zero is left out. A count that cannot be
+written stays pending and is reported later, by the next writer if a
+reload replaces this one.
+
+The absence of such a row does not prove the log is complete. A count
+is only in memory until it is written: a writer thread that has stopped,
+or a log file that stays unwritable, never reports it, and neither does
+a process that is killed. Events the writer had accepted when its
+thread died are not counted at all, nor is an event that could not be
+serialized. Under `rolling`, the row ages out of the
+window like any other. A row that was written but whose trim or
+rotation failed is not counted as lost, and neither is one that reached
+the file without the newline that ends it. The writer starts its next
+row in that file on a new line. A second process that appends to the
+same file first does not, and the two rows then share one line that
+cannot be parsed.
 
 ### `zeroclaw.*` attribution
 
@@ -446,11 +532,13 @@ Span fields are visible inline.
 
 ## Schema migration
 
-On startup, if `log_persistence` is enabled and the file exists, the
-writer streams any schema-1 rows through an in-place migration to
-schema-2 before the first append. Pure streaming, bounded by a
-single line's allocation regardless of file size. The migrated file is
-atomically renamed into place. Files already at v2 are left untouched.
+On startup, if `log_persistence` is enabled and the active file exists,
+the writer scans the file for schema-1 rows, including rows after v2 or
+malformed entries. If it finds legacy rows, it streams the file one line
+at a time, converts those rows to schema-2, and atomically replaces the
+active file. Malformed rows remain in the file and trigger a warning
+during the rewrite. With no legacy rows, the file stays untouched.
+See [Logging architecture](../architecture/logging.md#schema-migration-is-an-active-file-rewrite) for the detection and rewrite details.
 
 If migration fails, the daemon logs a `warn` and continues writing v2
 appends; the old v1 rows remain readable by tools that still
@@ -484,7 +572,7 @@ volume governor for genuine errors.
   projection for Prometheus / OTel consumers.
 - `crates/zeroclaw-log/src/export_bridge.rs`: nonblocking canonical-event
   bridge used by the native OTLP log exporter.
-- `crates/zeroclaw-runtime/src/observability/otel_logs.rs`: OTel Logs Data
+- `crates/zeroclaw-observability/src/observability/otel_logs.rs`: OTel Logs Data
   Model mapping and OTLP/HTTP protobuf exporter.
 - `crates/zeroclaw-gateway/src/api_logs.rs`: the HTTP adapter.
 
