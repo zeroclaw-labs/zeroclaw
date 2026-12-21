@@ -17291,6 +17291,10 @@ pub struct SchedulerConfig {
     /// due jobs only in free slots, so one long job holds one slot.
     #[serde(default = "default_scheduler_max_concurrent")]
     pub max_concurrent: usize,
+    /// Maximum scheduled dispatch delay in seconds (0..=300). Zero disables
+    /// jitter. Applies to cron starts and the daemon heartbeat's first wake.
+    #[serde(default)]
+    pub jitter_secs: u32,
     /// Run all overdue jobs at scheduler startup. Default: `true`.
     ///
     /// When the daemon restarts late, jobs whose `next_run` is in the past
@@ -17321,6 +17325,7 @@ impl Default for SchedulerConfig {
             enabled: default_scheduler_enabled(),
             max_tasks: default_scheduler_max_tasks(),
             max_concurrent: default_scheduler_max_concurrent(),
+            jitter_secs: 0,
             catch_up_on_startup: true,
             max_run_history: default_max_run_history(),
         }
@@ -28425,6 +28430,27 @@ impl Config {
         }
 
         // Scheduler
+        let jitter = self.scheduler.jitter_secs;
+        if jitter > 300 {
+            validation_bail!(
+                InvalidNumericRange,
+                "scheduler.jitter_secs",
+                "scheduler.jitter_secs must be between 0 and 300 seconds"
+            );
+        }
+        if jitter > 0 && self.heartbeat.enabled {
+            let mut minutes = self.heartbeat.interval_minutes;
+            if self.heartbeat.adaptive {
+                minutes = minutes.min(self.heartbeat.min_interval_minutes);
+            }
+            if u64::from(jitter) >= u64::from(minutes) * 60 {
+                validation_bail!(
+                    InvalidNumericRange,
+                    "scheduler.jitter_secs",
+                    "scheduler.jitter_secs must be shorter than the heartbeat interval and its adaptive minimum when enabled"
+                );
+            }
+        }
         if self.scheduler.max_concurrent == 0 {
             validation_bail!(
                 InvalidNumericRange,
@@ -39119,6 +39145,7 @@ recipient = "42"
         let s = SchedulerConfig::default();
         assert!(s.enabled);
         assert!(s.catch_up_on_startup);
+        assert_eq!(s.jitter_secs, 0);
         assert_eq!(s.max_run_history, 50);
     }
 
@@ -39128,6 +39155,7 @@ recipient = "42"
             enabled: false,
             max_tasks: 16,
             max_concurrent: 2,
+            jitter_secs: 30,
             catch_up_on_startup: false,
             max_run_history: 100,
         };
@@ -39136,6 +39164,75 @@ recipient = "42"
         assert!(!parsed.enabled);
         assert!(!parsed.catch_up_on_startup);
         assert_eq!(parsed.max_run_history, 100);
+        assert_eq!(parsed.jitter_secs, 30);
+    }
+
+    #[test]
+    async fn scheduler_jitter_limits_and_compatibility() {
+        let old: SchedulerConfig = toml::from_str("enabled = true").unwrap();
+        assert_eq!(old.jitter_secs, 0);
+        for invalid in ["-1", "0.5", "true", "'30'", "4294967296"] {
+            assert!(
+                toml::from_str::<SchedulerConfig>(&format!("jitter_secs = {invalid}")).is_err()
+            );
+        }
+        let mut config = Config::default();
+        config.scheduler.jitter_secs = 300;
+        config.validate().unwrap();
+        config.scheduler.jitter_secs = 301;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("scheduler.jitter_secs")
+        );
+        config.heartbeat.enabled = true;
+        config.heartbeat.agent = "test".into();
+        config.agents.insert(
+            "test".into(),
+            AliasedAgentConfig {
+                risk_profile: "default".into(),
+                runtime_profile: "default".into(),
+                model_provider: "openrouter.default".into(),
+                ..Default::default()
+            },
+        );
+        config
+            .risk_profiles
+            .insert("default".into(), RiskProfileConfig::default());
+        config
+            .runtime_profiles
+            .insert("default".into(), RuntimeProfileConfig::default());
+        config
+            .providers
+            .models
+            .openrouter
+            .insert("default".into(), OpenRouterModelProviderConfig::default());
+        config.heartbeat.interval_minutes = 1;
+        config.scheduler.jitter_secs = 59;
+        config.validate().unwrap();
+        config.scheduler.jitter_secs = 60;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("scheduler.jitter_secs")
+        );
+        config.heartbeat.interval_minutes = 10;
+        config.heartbeat.min_interval_minutes = 1;
+        config.validate().unwrap();
+        config.heartbeat.adaptive = true;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("scheduler.jitter_secs")
+        );
+        config.scheduler.jitter_secs = 0;
+        config.validate().unwrap();
     }
 
     #[test]
@@ -39149,6 +39246,7 @@ default_temperature = 0.7
         let parsed = parse_test_config(toml_str);
         assert!(parsed.scheduler.enabled);
         assert!(parsed.scheduler.catch_up_on_startup);
+        assert_eq!(parsed.scheduler.jitter_secs, 0);
         assert_eq!(parsed.scheduler.max_run_history, 50);
         assert!(parsed.cron.is_empty());
     }
