@@ -50,6 +50,10 @@ impl Sandbox for TaskSshSandbox {
         self.check_task()?;
         self.sandbox.wrap_command(command)
     }
+    fn wrap_literal_command(&self, command: &mut Command) -> std::io::Result<()> {
+        self.check_task()?;
+        self.sandbox.wrap_literal_command(command)
+    }
     fn wrap_shell_command(
         &self,
         command: &mut Command,
@@ -167,6 +171,14 @@ mod tests {
         };
         let mut command = Command::new("synthetic-not-executed");
         sandbox.wrap_command(&mut command).unwrap();
+        // Witness accepts ordinary commands but does not opt in to literal argv.
+        assert_eq!(
+            sandbox
+                .wrap_literal_command(&mut command)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Unsupported
+        );
         zeroclaw_tools::task_ssh::scope_inherited(
             Some(zeroclaw_tools::task_ssh::SshTask {
                 id: "synthetic-task".into(),
@@ -175,6 +187,13 @@ mod tests {
             async {
                 assert_eq!(
                     sandbox.wrap_command(&mut command).unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+                assert_eq!(
+                    sandbox
+                        .wrap_literal_command(&mut command)
+                        .unwrap_err()
+                        .kind(),
                     std::io::ErrorKind::PermissionDenied
                 );
                 assert_eq!(
@@ -221,6 +240,13 @@ mod tests {
                 let mut command = Command::new(executor);
                 assert_eq!(
                     sandbox.wrap_command(&mut command).unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+                assert_eq!(
+                    sandbox
+                        .wrap_literal_command(&mut command)
+                        .unwrap_err()
+                        .kind(),
                     std::io::ErrorKind::PermissionDenied
                 );
                 assert_eq!(
