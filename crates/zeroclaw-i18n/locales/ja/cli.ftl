@@ -199,6 +199,33 @@ cli-migrate-openclaw-agent-not-configured = エージェント '{$alias}' は設
 cli-migrate-openclaw-no-agents = (なし)
 cli-migrate-openclaw-agent-choice-required = 複数のエージェントが設定されています ({$agents})。--agent <alias> でインポートしたメモリを受け取るエージェントを指定してください
 cli-migrate-openclaw-agent-backend-incompatible = エージェント '{$alias}' は {$backend} メモリバックエンドを使用しているため、インストール全体の {$store} ストアにインポートされたメモリを読み取れません。インストール全体のストアを使うエージェントを選ぶか、移行前に agents.{$alias}.memory.backend を変更してください。
+
+# migrate session-ownership（オペレーター管理コマンド）
+cli-migrate-session-ownership-about = 移行前のセッションの所有権メタデータをバックフィルします
+cli-migrate-session-ownership-list-help = 所有者のいないセッションを、所有者を割り当てずに一覧表示します
+cli-migrate-session-ownership-claim-help = キーで指定したセッションの所有者を設定します。新しい所有者の指定には --agent-alias が必要です
+cli-migrate-session-ownership-agent-alias-help = このエイリアスのエージェントを所有者に設定します
+cli-migrate-session-ownership-yes-help = 確認を省略します
+cli-migrate-session-ownership-err-open-backend = セッションバックエンドを開く
+cli-migrate-session-ownership-err-backend-unsupported = セッションバックエンドがアトミックな所有者宣言を実装していないため、非アトミックな「読み取り→上書き」（並行書き込みの所有者を静かに上書きする可能性）にフォールバックするより、実行を拒否します。契約（例: sqlite など）を実装したバックエンドで再実行するか、このバックエンドにアトミック宣言のサポートを追加してから再試行してください。
+cli-migrate-session-ownership-err-missing-alias = --claim には所有者となる --agent-alias <alias> が必要です。所有者なしで書き込むとセッションが永久にアクセス不能になるため拒否します
+cli-migrate-session-ownership-confirm-claim = セッション "{$key}" をエージェント "{$alias}" に割り当てますか？[y/N]
+cli-migrate-session-ownership-aborted = 中止しました。
+cli-migrate-session-ownership-claimed-one = セッション "{$key}" はエージェント "{$alias}" が所有するようになりました。
+cli-migrate-session-ownership-err-already-owned = セッション "{$key}" はすでにエージェント "{$existing}" が所有しています。--agent-alias "{$existing}" を使用するか、先に所有権を解除してください
+cli-migrate-session-ownership-err-write = セッション "{$key}" の所有権を書き込む
+cli-migrate-session-ownership-err-unknown-agent = 不明なエージェントエイリアス "{$alias}"。設定されたエージェントではありません — 永久にアクセス不能になる所有権の書き込みを拒否します
+cli-migrate-session-ownership-err-unknown-session = セッション "{$key}" は存在しません。ゴーストセッションの作成を拒否します
+cli-migrate-session-ownership-none-found = 所有者のいない空でないセッションは見つかりませんでした。
+cli-migrate-session-ownership-found-count = 所有者のいない空でないセッションが {$count} 件見つかりました：
+cli-migrate-session-ownership-list-header = 所有者のいない空でないセッション：
+cli-migrate-session-ownership-list-item = {$key}  （{$count} 件のメッセージ）
+cli-migrate-session-ownership-prompt-alias = 所有者として割り当てるエージェントエイリアス：
+cli-migrate-session-ownership-no-alias = エイリアスが指定されていません。中止します。
+cli-migrate-session-ownership-skip-owned = "{$key}" をスキップ：すでに "{$existing}" が所有しています
+cli-migrate-session-ownership-skip-error = "{$key}" をスキップ：{$error}
+cli-migrate-session-ownership-summary = 完了：割り当て {$claimed} 件、スキップ {$skipped} 件、失敗 {$failed} 件。
+cli-migrate-session-ownership-err-partial = {$failed} 件のセッションの割り当てに失敗しました
 cli-agent-long-about =
     AI エージェントループを起動します。
 

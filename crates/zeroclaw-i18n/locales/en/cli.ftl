@@ -231,6 +231,33 @@ cli-migrate-openclaw-no-agents = (none)
 cli-migrate-openclaw-agent-choice-required = Several agents are configured ({$agents}); pass --agent <alias> to choose which one receives the imported memory
 cli-migrate-openclaw-agent-backend-incompatible = Agent '{$alias}' uses the {$backend} memory backend and cannot read memory imported into the install-wide {$store} store. Choose an agent that uses the install-wide store, or change agents.{$alias}.memory.backend before migrating.
 
+# migrate session-ownership (operator admin command)
+cli-migrate-session-ownership-about = Backfill session ownership metadata for pre-migration sessions
+cli-migrate-session-ownership-list-help = List unowned sessions without claiming them
+cli-migrate-session-ownership-claim-help = Claim a session by key. Requires --agent-alias to identify the new owner
+cli-migrate-session-ownership-agent-alias-help = Assign ownership to this agent alias
+cli-migrate-session-ownership-yes-help = Skip the confirmation prompt
+cli-migrate-session-ownership-err-open-backend = open session backend
+cli-migrate-session-ownership-err-backend-unsupported = session backend does not implement atomic ownership claim; refusing to run rather than fall back to a non-atomic read-then-overwrite that could silently overwrite a concurrent owner. Re-run on a backend that implements the contract (e.g. sqlite) or add atomic claim support to this backend first.
+cli-migrate-session-ownership-err-missing-alias = --claim requires --agent-alias <alias> to record an owner; refusing to write ownership for an unowned session without a target agent
+cli-migrate-session-ownership-confirm-claim = Claim session "{$key}" for agent "{$alias}"? [y/N]
+cli-migrate-session-ownership-aborted = Aborted.
+cli-migrate-session-ownership-claimed-one = Session "{$key}" now owned by agent "{$alias}".
+cli-migrate-session-ownership-err-already-owned = session "{$key}" already owned by agent "{$existing}"; use --agent-alias "{$existing}" or clear ownership first
+cli-migrate-session-ownership-err-write = write ownership for session "{$key}"
+cli-migrate-session-ownership-err-unknown-agent = unknown agent alias "{$alias}"; it is not a configured agent — refusing to write ownership that would be permanently inaccessible
+cli-migrate-session-ownership-err-unknown-session = session "{$key}" does not exist; refusing to create a ghost session
+cli-migrate-session-ownership-none-found = No unowned non-empty sessions found.
+cli-migrate-session-ownership-found-count = Found {$count} unowned non-empty session(s):
+cli-migrate-session-ownership-list-header = Unowned non-empty sessions:
+cli-migrate-session-ownership-list-item = {$key}  ({$count} messages)
+cli-migrate-session-ownership-prompt-alias = Agent alias to assign as owner:
+cli-migrate-session-ownership-no-alias = No alias provided; aborting.
+cli-migrate-session-ownership-skip-owned = Skipping "{$key}": already owned by "{$existing}"
+cli-migrate-session-ownership-skip-error = Skipping "{$key}": {$error}
+cli-migrate-session-ownership-summary = Done: claimed {$claimed}, skipped {$skipped}, failed {$failed}.
+cli-migrate-session-ownership-err-partial = {$failed} session(s) failed to claim
+
 cli-agent-long-about =
     Start the AI agent loop.
 

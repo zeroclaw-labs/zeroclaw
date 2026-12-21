@@ -200,6 +200,33 @@ cli-migrate-openclaw-agent-not-configured = 智能体 '{$alias}' 未配置。已
 cli-migrate-openclaw-no-agents = (无)
 cli-migrate-openclaw-agent-choice-required = 配置了多个智能体 ({$agents})；请使用 --agent <alias> 选择接收导入记忆的智能体
 cli-migrate-openclaw-agent-backend-incompatible = 智能体 '{$alias}' 使用 {$backend} 记忆后端，无法读取导入到全局 {$store} 存储中的记忆。请选择使用全局存储的智能体，或在迁移前修改 agents.{$alias}.memory.backend。
+
+# migrate session-ownership（运维管理命令）
+cli-migrate-session-ownership-about = 为迁移前的会话回填所有权元数据
+cli-migrate-session-ownership-list-help = 列出尚无所有者的会话，不更改其归属
+cli-migrate-session-ownership-claim-help = 按会话键认领会话。必须使用 --agent-alias 指定新所有者
+cli-migrate-session-ownership-agent-alias-help = 将会话分配给此别名对应的智能体
+cli-migrate-session-ownership-yes-help = 跳过确认提示
+cli-migrate-session-ownership-err-open-backend = 打开会话后端
+cli-migrate-session-ownership-err-backend-unsupported = 会话后端未实现原子所有者声明；与其退化为非原子的「读后覆写」（可能悄无声息地覆盖并发写入的所有者），不如直接拒绝。请改用实现了原子声明的后端（如 sqlite），或先为该后端补上原子声明能力再重试。
+cli-migrate-session-ownership-err-missing-alias = --claim 必须配合 --agent-alias <alias> 来记录所有者；没有目标代理就拒绝写入，否则会话将永久不可访问
+cli-migrate-session-ownership-confirm-claim = 将会话 "{$key}" 认领给代理 "{$alias}"？[y/N]
+cli-migrate-session-ownership-aborted = 已中止。
+cli-migrate-session-ownership-claimed-one = 会话 "{$key}" 现由代理 "{$alias}" 拥有。
+cli-migrate-session-ownership-err-already-owned = 会话 "{$key}" 已由代理 "{$existing}" 拥有；请使用 --agent-alias "{$existing}" 或先清除所有权
+cli-migrate-session-ownership-err-write = 为会话 "{$key}" 写入所有权
+cli-migrate-session-ownership-err-unknown-agent = 未知的代理别名 "{$alias}"；它不是已配置的代理——拒绝写入将导致永久无法访问的所有权
+cli-migrate-session-ownership-err-unknown-session = 会话 "{$key}" 不存在；拒绝创建幽灵会话
+cli-migrate-session-ownership-none-found = 未找到无主的非空会话。
+cli-migrate-session-ownership-found-count = 找到 {$count} 个无主的非空会话：
+cli-migrate-session-ownership-list-header = 无主的非空会话：
+cli-migrate-session-ownership-list-item = {$key}  （{$count} 条消息）
+cli-migrate-session-ownership-prompt-alias = 要指定为拥有者的代理别名：
+cli-migrate-session-ownership-no-alias = 未提供别名；正在中止。
+cli-migrate-session-ownership-skip-owned = 跳过 "{$key}"：已由 "{$existing}" 拥有
+cli-migrate-session-ownership-skip-error = 跳过 "{$key}"：{$error}
+cli-migrate-session-ownership-summary = 完成：已认领 {$claimed}，已跳过 {$skipped}，失败 {$failed}。
+cli-migrate-session-ownership-err-partial = {$failed} 个会话认领失败
 cli-agent-long-about =
     启动 AI 代理循环。
 
