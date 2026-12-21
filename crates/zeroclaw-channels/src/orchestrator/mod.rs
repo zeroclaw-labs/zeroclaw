@@ -78,6 +78,8 @@ pub use crate::wecom_ws::WeComWsChannel;
 use crate::wecom_ws::WeComWsRuntimePolicy;
 #[cfg(feature = "channel-whatsapp-cloud")]
 pub use crate::whatsapp::WhatsAppChannel;
+#[cfg(feature = "channel-zulip")]
+pub use crate::zulip::ZulipChannel;
 pub use zeroclaw_api::channel::{
     Channel, ChannelMessage, DraftProgress, DraftProgressKind, ListenerHealth, SendMessage,
 };
@@ -249,14 +251,11 @@ type HistoryCrumbMap = Arc<Mutex<lru::LruCache<String, bool>>>;
 type PendingNewSessionSet = Arc<Mutex<HashSet<String>>>;
 /// Maximum conversation senders kept in memory (LRU eviction beyond this).
 const MAX_CONVERSATION_SENDERS: usize = 1000;
-/// Maximum history messages to keep per sender. Shared with the gateway's
-/// direct webhook ingress so durable transcripts trim identically across the
-/// orchestrated and gateway-direct paths.
+/// Fixed cap on a sender's history hydrated from the durable store at
+/// startup. Independent of the runtime profile's `max_history_messages`.
+/// Shared with the gateway's direct webhook ingress so durable transcripts
+/// trim identically across the orchestrated and gateway-direct paths.
 pub const MAX_CHANNEL_HISTORY: usize = 50;
-/// Minimum user-message length (in chars) for auto-save to memory.
-/// Messages shorter than this (e.g. "ok", "thanks") are not stored,
-/// reducing noise in memory recall.
-const AUTOSAVE_MIN_MESSAGE_CHARS: usize = 20;
 const CURRENT_DATE_HEADING: &str = "## Current Date\n\n";
 const LEGACY_CURRENT_DATE_TIME_HEADING: &str = "## Current Date & Time\n\n";
 const WHATSAPP_OBSERVED_GROUP_MESSAGE_LABEL: &str = "Observed WhatsApp group message";
@@ -869,6 +868,14 @@ impl ModelPickerDispatchOwnership {
     /// Nothing to settle. Mirrors the Telegram token's `release` so callers
     /// never `drop()` this type, which has no drop glue.
     fn release(self) {}
+}
+
+#[cfg(not(feature = "channel-telegram"))]
+// This deliberate no-op Drop keeps the feature-neutral ownership guard
+// non-movable, matching the Telegram-backed guard's scope semantics and
+// satisfying the feature-specific clippy/ownership contract.
+impl Drop for ModelPickerDispatchOwnership {
+    fn drop(&mut self) {}
 }
 
 /// A turn waiting for its conversation lane.
@@ -1847,6 +1854,9 @@ fn conversation_history_key_in_scope(
     {
         return matrix_thread_history_key(msg, channel_scope, root);
     }
+    if msg.channel == "zulip" {
+        return zulip_history_key(msg, channel_scope);
+    }
     let thread_scope = match msg.thread_ts.as_deref() {
         // Matrix thread_ts is a delivery anchor, not a topic boundary: root
         // and follow-ups share one sender+room session unless the alias opted
@@ -1894,6 +1904,50 @@ fn matrix_thread_history_key(
     );
     let digest = hex::encode(Sha256::digest(identity.as_bytes()));
     sanitize_session_key(&format!("{channel_scope}_thread_{digest}"))
+}
+
+/// Live resolver for a Zulip alias's `agent_topic_prefixes`, so a prefix
+/// removed from the config stops applying without a restart.
+#[cfg(feature = "channel-zulip")]
+fn zulip_agent_topic_prefixes(
+    config_arc: &zeroclaw_config::live::LiveConfigHandle,
+    alias: &str,
+) -> Arc<dyn Fn() -> Vec<String> + Send + Sync> {
+    let cfg_arc = config_arc.clone();
+    let alias = alias.to_string();
+    Arc::new(move || {
+        cfg_arc
+            .read()
+            .channels
+            .zulip
+            .get(&alias)
+            .map(|zc| zc.agent_topic_prefixes.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// History key for a Zulip conversation.
+///
+/// A Zulip topic is free text carried in `reply_target`
+/// (`stream:<id>:<topic>`), and sanitizing maps its punctuation to `_`, so
+/// topics `deploy/v1` and `deploy_v1` would share one transcript. Like
+/// [`matrix_thread_history_key`], this hashes the length-prefixed raw
+/// components; delivery keeps using the raw `reply_target`.
+fn zulip_history_key(msg: &zeroclaw_api::channel::ChannelMessage, channel_scope: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let target = &msg.reply_target;
+    let sender = match msg.conversation_scope {
+        zeroclaw_api::channel::ChannelConversationScope::Sender => msg.sender.as_str(),
+        zeroclaw_api::channel::ChannelConversationScope::ReplyTarget => "",
+    };
+    let identity = format!(
+        "{}:{channel_scope}:{}:{target}:{}:{sender}",
+        channel_scope.len(),
+        target.len(),
+        sender.len()
+    );
+    let digest = hex::encode(Sha256::digest(identity.as_bytes()));
+    sanitize_session_key(&format!("{channel_scope}_conv_{digest}"))
 }
 
 /// History key with every channel's default thread semantics. Runtime paths
@@ -2500,6 +2554,18 @@ fn build_channel_system_prompt_for_message_with_signal(
         // no-op. Preserves byte-stability for non-default startup prompts.
         prompt
     }
+}
+
+fn append_session_prompts_to_channel_system_prompt(
+    system_prompt: &mut String,
+    attachments: &str,
+    max_system_prompt_chars: usize,
+) -> anyhow::Result<()> {
+    ::zeroclaw_runtime::agent::prompt::append_required_session_prompt_attachments(
+        system_prompt,
+        attachments,
+        max_system_prompt_chars,
+    )
 }
 
 fn strip_channel_prompt_volatile_date_sections(prompt: &mut String) {
@@ -4464,6 +4530,21 @@ fn append_sender_turn(
     sender_key: &str,
     turn: ChatMessage,
 ) -> Option<Vec<ChatMessage>> {
+    append_sender_turn_admitted(ctx, sender_key, turn, false).map(|admitted| admitted.history)
+}
+
+/// The history prefix and owner captured by the same inbound persistence write.
+struct AdmittedSenderTurn {
+    history: Vec<ChatMessage>,
+    prompt_owner: Option<zeroclaw_infra::session_backend::SessionPromptOwner>,
+}
+
+fn append_sender_turn_admitted(
+    ctx: &ChannelRuntimeContext,
+    sender_key: &str,
+    turn: ChatMessage,
+    admit_prompt_owner: bool,
+) -> Option<AdmittedSenderTurn> {
     // Serialize per-sender persistence to prevent interleaving across concurrent
     // workers that share the same conversation_history_key
     let persist_lock = acquire_persist_lock(ctx, sender_key);
@@ -4475,16 +4556,30 @@ fn append_sender_turn(
     let crumb_present = reconcile_breadcrumb_flag_with_cache(ctx, sender_key);
 
     // Persist to JSONL before adding to in-memory history.
-    if let Some(ref store) = ctx.session_store
-        && let Err(e) = store.append(sender_key, &turn)
-    {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-            "Failed to persist session turn"
-        );
+    let mut prompt_owner = None;
+    if let Some(ref store) = ctx.session_store {
+        let persisted = if admit_prompt_owner && ctx.prompt_config.channels.session_prompts_enabled
+        {
+            store
+                .append_with_session_prompt_owner(sender_key, &turn)
+                .map(|owner| {
+                    prompt_owner = Some(owner);
+                })
+        } else {
+            store.append(sender_key, &turn)
+        };
+        if let Err(e) = persisted {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                "Failed to persist session turn"
+            );
+            if admit_prompt_owner && ctx.prompt_config.channels.session_prompts_enabled {
+                return None;
+            }
+        }
     }
 
     let max_history = channel_history_cap(ctx);
@@ -4498,7 +4593,10 @@ fn append_sender_turn(
     let cached = turns.clone();
     drop(histories);
     lower_crumb_record_when_marker_left_the_cache(ctx, sender_key, crumb_present, marker_in_cache);
-    Some(cached)
+    Some(AdmittedSenderTurn {
+        history: cached,
+        prompt_owner,
+    })
 }
 
 /// Whether `message` is the synthetic trim breadcrumb row.
@@ -4607,14 +4705,14 @@ fn reconcile_breadcrumb_flag_with_cache(ctx: &ChannelRuntimeContext, sender_key:
     false
 }
 
-/// The user-configured max_history_messages, falling back to
-/// MAX_CHANNEL_HISTORY when the config value is 0 or absent.
+/// The user-configured max_history_messages, falling back to the runtime
+/// default when the config value is 0.
 fn channel_history_cap(ctx: &ChannelRuntimeContext) -> usize {
     let configured = ctx.agent_cfg.resolved.max_history_messages;
     if configured > 0 {
         configured
     } else {
-        MAX_CHANNEL_HISTORY
+        zeroclaw_config::runtime_defaults::MAX_HISTORY_MESSAGES
     }
 }
 
@@ -4927,6 +5025,9 @@ fn turns_appended_after<'a>(
 /// concurrent worker's append can rotate `known_prefix`'s own earliest
 /// messages out of the live cache without changing its length, or even
 /// shrinking it below `known_prefix.len()`.
+/// Project the complete merged state through the shared export helper before
+/// either durable replacement or cache publication, without modifying the
+/// provider's working history.
 ///
 /// Returns `true` once the durable write (if any) has succeeded and the
 /// in-memory cache and `history_crumb_flags` now match the published state.
@@ -4964,6 +5065,10 @@ fn resync_sender_history_after_trim(
             published_turns.extend_from_slice(turns_appended_after(known_prefix, live));
         }
     }
+    let published_turns = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+        &published_turns,
+        ctx.prompt_config.channels.session_prompts_enabled,
+    );
 
     if let Some(ref store) = ctx.session_store {
         // One call, not two independent best-effort writes: if the transcript
@@ -6181,26 +6286,49 @@ async fn handle_runtime_command_for_delivery(
             // Serialize per-sender persistence to prevent interleaving
             let persist_lock = acquire_persist_lock(ctx, &sender_key);
             let _lock = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-            clear_sender_history(ctx, &sender_key);
-            ctx.thinking_overrides
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&sender_key);
-            if let Some(ref store) = ctx.session_store
-                && let Err(e) = store.delete_session(&sender_key)
-            {
+            let delete_error = ctx
+                .session_store
+                .as_ref()
+                .map(|store| store.delete_session(&sender_key))
+                .transpose()
+                .err();
+            let missing_required_store =
+                ctx.prompt_config.channels.session_prompts_enabled && ctx.session_store.is_none();
+            if let Some(ref error) = delete_error {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                         .with_attrs(
-                            ::serde_json::json!({"error": format!("{}", e), "sender_key": sender_key})
+                            ::serde_json::json!({"error": error.to_string(), "sender_key": sender_key})
                         ),
                     "Failed to delete persisted session for"
                 );
             }
-            mark_sender_for_new_session(ctx, &sender_key);
-            channel_runtime_cli_string("channel-runtime-new-session")
+            if missing_required_store {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"sender_key": sender_key})),
+                    "Session prompts are enabled but the persisted session backend is unavailable"
+                );
+            }
+            // Keep the live session when the backend reports a deletion error.
+            // Legacy JSONL may report inaccessible transcripts as absent.
+            // Without an attached backend, prompt-disabled sessions retain
+            // the existing ephemeral reset behavior.
+            if delete_error.is_some() || missing_required_store {
+                channel_runtime_cli_string("channel-runtime-new-session-failed")
+            } else {
+                clear_sender_history(ctx, &sender_key);
+                ctx.thinking_overrides
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&sender_key);
+                mark_sender_for_new_session(ctx, &sender_key);
+                channel_runtime_cli_string("channel-runtime-new-session")
+            }
         }
         ChannelRuntimeCommand::SetThinking(level) => match level {
             Some(level) => {
@@ -10794,7 +10922,7 @@ async fn process_channel_message_body(
     // collapse_inline_image_payloads downstream.
     let autosave_content = strip_inline_data_image_markers(&history_user_content);
     if ctx.auto_save_memory
-        && autosave_content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
+        && zeroclaw_memory::meets_autosave_min_length(&autosave_content)
         && !zeroclaw_memory::should_skip_autosave_content(&autosave_content)
     {
         let autosave_key = runtime_conversation_memory_key(ctx.as_ref(), &msg);
@@ -10826,7 +10954,6 @@ async fn process_channel_message_body(
         let _lock = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         clear_sender_history(ctx.as_ref(), &history_key);
     }
-
     let had_prior_history = if force_fresh_session {
         false
     } else {
@@ -10849,10 +10976,11 @@ async fn process_channel_message_body(
     // write that landed in between and silently shifting what "this turn's
     // own prefix" means once the post-loop resync tries to reconcile against
     // it (see `turns_appended_after`).
-    let Some(known_prefix) = append_sender_turn(
+    let Some(admitted_turn) = append_sender_turn_admitted(
         ctx.as_ref(),
         &history_key,
         ChatMessage::user(&timestamped_content),
+        true,
     ) else {
         // The durable transcript and its breadcrumb provenance could not both
         // be verified (see `append_sender_turn`). Running this turn anyway
@@ -10873,6 +11001,8 @@ async fn process_channel_message_body(
         );
         return;
     };
+    let known_prefix = admitted_turn.history;
+    let session_prompt_owner = admitted_turn.prompt_owner;
 
     // Build history from per-sender conversation cache.
     let mut prior_turns = provider_ready_cached_turns(known_prefix.clone());
@@ -10943,6 +11073,48 @@ async fn process_channel_message_body(
         target_channel.as_ref(),
         per_turn_native_tool_specs_present,
     );
+    let session_prompt_attachments = if ctx.prompt_config.channels.session_prompts_enabled {
+        let prompt_result = match (ctx.session_store.as_ref(), session_prompt_owner.as_ref()) {
+            (Some(backend), Some(owner)) => {
+                zeroclaw_infra::session_prompts::load_session_prompt_snapshot(
+                    backend.as_ref(),
+                    owner,
+                )
+            }
+            _ => Err(std::io::Error::other(
+                "persistent session prompts are enabled but the session backend is unavailable",
+            )),
+        };
+        match prompt_result {
+            Ok(snapshot) => snapshot.rendered,
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                    "Persistent session prompts could not be loaded; refusing to dispatch without them"
+                );
+                if let Some(channel) = target_channel.as_ref() {
+                    let message =
+                        channel_runtime_cli_string("channel-runtime-session-prompt-load-failed");
+                    let _ = channel.send(&SendMessage::reply_to(&msg, message)).await;
+                }
+                rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
+                reconcile_early_ack(
+                    ctx.as_ref(),
+                    &msg,
+                    target_channel.as_ref(),
+                    early_ack_task,
+                    Some("\u{26A0}\u{FE0F}"),
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        String::new()
+    };
     if send_message_to_peer_tool_available(ctx.as_ref(), &msg)
         && let Some(current_channel_ref) = peer_prompt_channel_ref(ctx.as_ref(), &msg)
     {
@@ -10963,6 +11135,61 @@ async fn process_channel_message_body(
     if let Some(ref prefix) = thinking.params.system_prompt_prefix {
         system_prompt = format!("{prefix}\n\n{system_prompt}");
     }
+    // Attachments are loaded before this turn begins, but appended only after
+    // every host-authored channel addition so they remain a complete trailing
+    // section inside the final provider-bound budget.
+    let max = ctx.agent_cfg.resolved.max_system_prompt_chars;
+    if ctx.prompt_config.channels.session_prompts_enabled && session_prompt_attachments.is_empty() {
+        // Channel-specific host context is assembled after the agent's initial
+        // finalizer. With no mutable tail to reserve, this owner performs the
+        // canonical final character-budget pass over its completed host prompt.
+        system_prompt =
+            zeroclaw_runtime::agent::system_prompt::finalize_system_prompt(system_prompt, max);
+    }
+    let session_prompt_budget = zeroclaw_infra::session_backend::SessionPromptBudget::new(
+        system_prompt.chars().count(),
+        max,
+    );
+    // The auxiliary classifier may use a different provider. Preserve the
+    // assembled host input before appending private primary-turn context;
+    // neither the classifier nor a heading-based projection owns that tail.
+    let classifier_host_prompt =
+        (!session_prompt_attachments.is_empty()).then(|| system_prompt.clone());
+    if append_session_prompts_to_channel_system_prompt(
+        &mut system_prompt,
+        &session_prompt_attachments,
+        max,
+    )
+    .is_err()
+    {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"max_system_prompt_chars": max})),
+            "Persistent session prompts exceed the system prompt budget; refusing to dispatch without them"
+        );
+        if let Some(channel) = target_channel.as_ref() {
+            let message =
+                channel_runtime_cli_string("channel-runtime-session-prompt-budget-exceeded");
+            let _ = channel.send(&SendMessage::reply_to(&msg, message)).await;
+        }
+        rollback_orphan_user_turn(ctx.as_ref(), &history_key, &timestamped_content);
+        reconcile_early_ack(
+            ctx.as_ref(),
+            &msg,
+            target_channel.as_ref(),
+            early_ack_task,
+            Some("\u{26A0}\u{FE0F}"),
+        )
+        .await;
+        return;
+    }
+    // The admitted snapshot remains the source of truth for this turn. Move
+    // its rendered section into the loop scope, including same-agent steps;
+    // independent transcripts withhold it rather than borrowing this context.
+    let required_session_prompt_section = (!session_prompt_attachments.is_empty())
+        .then(|| std::sync::Arc::<str>::from(session_prompt_attachments));
     // Captured before the tool-call loop can drop whole turns, so the
     // post-loop resync below can detect that a trim happened.
     let prior_turns_len_before_loop = prior_turns.len();
@@ -11115,7 +11342,7 @@ async fn process_channel_message_body(
                 };
                 let precheck_future = classify_channel_reply_intent(
                     &classifier_access,
-                    history[0].content.as_str(),
+                    classifier_host_prompt.as_deref().unwrap_or(history[0].content.as_str()),
                     &history,
                 );
                 let precheck_future =
@@ -11798,6 +12025,21 @@ async fn process_channel_message_body(
             let tool_loop = zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
                 .scope(cost_tracking_context.clone(), tool_loop);
             let tool_loop = scope_session_key(Some(history_key.clone()), tool_loop);
+            let tool_loop = zeroclaw_runtime::agent::loop_::scope_required_session_prompt_section(
+                required_session_prompt_section.clone(),
+                tool_loop,
+            );
+            use zeroclaw_infra::session_backend::SessionPromptTurn;
+            let context = ctx.session_store.clone().map(|backend| SessionPromptTurn {
+                backend,
+                owner: session_prompt_owner.clone(),
+                budget: Some(session_prompt_budget),
+            });
+            let tool_loop = SessionPromptTurn::scope(
+                ctx.prompt_config.channels.session_prompts_enabled && context.is_some(),
+                context,
+                tool_loop,
+            );
             let tool_loop = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION.scope(
                 Some(zeroclaw_api::conversation_binding::ActiveConversation {
                     surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
@@ -12041,17 +12283,18 @@ async fn process_channel_message_body(
         outgoing_user_turn_composed_content.as_deref(),
     );
 
-    let turn_tokens_used = cost_tracking_context.as_ref().and_then(|ctx| {
-        let usage = ctx.snapshot_turn_usage();
-        (usage.input_tokens > 0 || usage.output_tokens > 0).then_some(
-            zeroclaw_api::observability_traits::TurnTokenUsage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-            },
-        )
-    });
+    let turn_usage = cost_tracking_context
+        .as_ref()
+        .map(|ctx| ctx.snapshot_turn_usage())
+        .filter(|usage| !usage.is_zero());
+    let turn_tokens_used =
+        turn_usage.map(|usage| zeroclaw_api::observability_traits::TurnTokenUsage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+        });
+    let turn_cost_usd = turn_usage.and_then(|usage| usage.complete_cost());
     turn_guard.set_model_route(route.model_provider.clone(), route.model.clone());
-    turn_guard.set_usage(turn_tokens_used, None);
+    turn_guard.set_usage(turn_tokens_used, turn_cost_usd);
     turn_guard.finish();
 
     // Drop all senders so updater tasks can exit (rx.recv() returns None).
@@ -12110,6 +12353,10 @@ async fn process_channel_message_body(
                 .cloned()
                 .collect()
         };
+        let messages = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+            &messages,
+            ctx.prompt_config.channels.session_prompts_enabled,
+        );
         if let Err(error) = append_bound_exchange(ctx.as_ref(), &history_key, &messages) {
             // A partial durable checkpoint must not be followed by a success
             // reply or a terminal marker that implies all results were saved.
@@ -12360,18 +12607,21 @@ async fn process_channel_message_body(
             );
 
             if !history_resync_failed {
-                append_sender_turn(
-                    ctx.as_ref(),
-                    &history_key,
-                    ChatMessage::assistant(&history_response),
-                );
+                let retained_messages =
+                    zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+                        &[ChatMessage::assistant(&history_response)],
+                        ctx.prompt_config.channels.session_prompts_enabled,
+                    );
+                for message in retained_messages {
+                    append_sender_turn(ctx.as_ref(), &history_key, message);
+                }
             }
 
             // Fire-and-forget LLM-driven memory consolidation. Passes the
             // agent's resolved temperature through unchanged — `None`
             // means the provider sends no `temperature` field (necessary
             // for models that reject it, e.g. claude-opus-4-7).
-            if ctx.auto_save_memory && msg.content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS {
+            if ctx.auto_save_memory && zeroclaw_memory::meets_autosave_min_length(&msg.content) {
                 let memory_strategy = Arc::clone(&ctx.memory_strategy);
                 let model_provider = Arc::clone(&ctx.model_provider);
                 let model = ctx.model.to_string();
@@ -14790,7 +15040,7 @@ impl std::fmt::Display for UnknownChannelId {
         write!(
             f,
             "Unknown channel '{channel_id}'. Supported: telegram, discord, slack, mattermost, \
-            signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, nextcloud_talk, \
+            zulip, signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, nextcloud_talk, \
             linq, email, gmail_push, git, twitter, mochat, imessage, line, voice-call"
         )
     }
@@ -14839,6 +15089,7 @@ fn build_channel_by_id(
             feature = "channel-wechat",
             feature = "channel-wecom",
             feature = "channel-wecom-ws",
+            feature = "channel-zulip",
             feature = "whatsapp-web"
         )),
         expect(
@@ -14917,7 +15168,8 @@ fn build_channel_by_id(
                 .with_workspace_dir(workspace_dir)
                 .with_per_user_session(tg.per_user_session)
                 .with_approval_timeout_secs(tg.approval_timeout_secs)
-                .with_rich_messages(tg.rich_messages),
+                .with_rich_messages(tg.rich_messages)
+                .with_send_transcript(tg.send_transcript),
             ))
         }
         #[cfg(not(feature = "channel-telegram"))]
@@ -15052,6 +15304,40 @@ fn build_channel_by_id(
         #[cfg(not(feature = "channel-mattermost"))]
         "mattermost" => {
             anyhow::bail!("Mattermost channel requires the `channel-mattermost` feature");
+        }
+        #[cfg(feature = "channel-zulip")]
+        "zulip" => {
+            let zc = config
+                .channels
+                .zulip
+                .get("default")
+                .context("Zulip channel is not configured")?;
+            let alias = "default".to_string();
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || cfg_arc.read().channel_external_peers("zulip", &alias))
+            };
+            Ok(Arc::new(
+                ZulipChannel::new(
+                    zc.site.clone(),
+                    zc.email.clone(),
+                    zc.api_key.clone(),
+                    alias,
+                    peer_resolver,
+                    zc.mention_only.unwrap_or(false),
+                )
+                .with_stream_ids(&zc.stream_ids)?
+                .with_proxy_url(zc.proxy_url.clone())
+                .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+                .with_agent_topic_prefixes(zulip_agent_topic_prefixes(config_arc, "default"))
+                .with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref())?
+                .with_approval_timeout_secs(zc.approval_timeout_secs),
+            ))
+        }
+        #[cfg(not(feature = "channel-zulip"))]
+        "zulip" => {
+            anyhow::bail!("Zulip channel requires the `channel-zulip` feature");
         }
         #[cfg(feature = "channel-signal")]
         "signal" => {
@@ -15368,7 +15654,7 @@ fn build_channel_by_id(
                     peer_resolver,
                     wc.api_base_url.clone(),
                     wc.cdn_base_url.clone(),
-                    Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                    Some(WeChatChannel::instance_state_dir(&config, "default")),
                     wc.text_format,
                 )?
                 .with_persistence_authority(authority.clone())
@@ -15725,9 +16011,16 @@ pub async fn send_channel_message(
         Err(err)
             if channel_id.contains('.') && err.downcast_ref::<UnknownChannelId>().is_some() =>
         {
-            deliver_announcement(config, channel_id, recipient, None, message)
-                .await
-                .with_context(|| format!("Failed to send message via {channel_id}"))?;
+            deliver_announcement(
+                config,
+                channel_id,
+                recipient,
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                message,
+            )
+            .await
+            .with_context(|| format!("Failed to send message via {channel_id}"))?;
             println!("Message sent via {channel_id}.");
             return Ok(());
         }
@@ -16463,6 +16756,7 @@ fn collect_configured_channels_with_authority(
             feature = "channel-wecom-ws",
             feature = "channel-whatsapp-cloud",
             feature = "channel-xmpp",
+            feature = "channel-zulip",
             feature = "voice-wake",
             feature = "whatsapp-web"
         )),
@@ -16568,7 +16862,8 @@ fn collect_configured_channels_with_authority(
                     .with_tool_command_specs(tool_specs.to_vec())
                     .with_per_user_session(tg.per_user_session)
                     .with_approval_timeout_secs(tg.approval_timeout_secs)
-                    .with_rich_messages(tg.rich_messages),
+                    .with_rich_messages(tg.rich_messages)
+                    .with_send_transcript(tg.send_transcript),
                 ),
                 tg,
             ),
@@ -16766,6 +17061,67 @@ fn collect_configured_channels_with_authority(
                 mm,
             ),
         });
+    }
+
+    #[cfg(feature = "channel-zulip")]
+    for (alias, zc) in &config.channels.zulip {
+        if !active_channel_aliases.contains(&format!("zulip.{alias}")) {
+            continue;
+        }
+        if !zc.enabled {
+            continue;
+        }
+        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || cfg_arc.read().channel_external_peers("zulip", &alias))
+        };
+        let built = ZulipChannel::new(
+            zc.site.clone(),
+            zc.email.clone(),
+            zc.api_key.clone(),
+            alias.clone(),
+            peer_resolver,
+            zc.mention_only.unwrap_or(false),
+        )
+        .with_stream_ids(&zc.stream_ids)
+        .map(|c| {
+            c.with_proxy_url(zc.proxy_url.clone())
+                .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+                .with_agent_topic_prefixes(zulip_agent_topic_prefixes(config_arc, alias))
+        })
+        .and_then(|c| c.with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref()));
+        let channel = match built {
+            Ok(channel) => channel.with_approval_timeout_secs(zc.approval_timeout_secs),
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(
+                            ::serde_json::json!({"alias": alias, "error": format!("{error:#}")})
+                        ),
+                    "Zulip channel skipped: invalid configuration"
+                );
+                continue;
+            }
+        };
+        channels.push(ConfiguredChannel {
+            display_name: "Zulip",
+            alias: Some(alias.clone()),
+            channel: crate::paced_channel::PacedChannel::wrap(Arc::new(channel), zc),
+        });
+    }
+
+    #[cfg(not(feature = "channel-zulip"))]
+    if !config.channels.zulip.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Zulip channel is configured but this build was compiled without \
+             `channel-zulip`; skipping Zulip."
+        );
     }
 
     #[cfg(not(feature = "channel-mattermost"))]
@@ -17755,9 +18111,7 @@ fn collect_configured_channels_with_authority(
             peer_resolver,
             wechat.api_base_url.clone(),
             wechat.cdn_base_url.clone(),
-            Some(WeChatChannel::resolve_state_dir(
-                wechat.state_dir.as_deref(),
-            )),
+            Some(WeChatChannel::instance_state_dir(&config, alias)),
             text_format_resolver,
         ) {
             Ok(channel) => {
@@ -19717,6 +20071,7 @@ pub async fn deliver_announcement(
     channel: &str,
     target: &str,
     thread_id: Option<String>,
+    unfurl: zeroclaw_api::channel::LinkUnfurl,
     output: &str,
 ) -> anyhow::Result<()> {
     use zeroclaw_api::channel::SendMessage;
@@ -19728,7 +20083,11 @@ pub async fn deliver_announcement(
     );
     let safe_output = ensure_nonempty_channel_reply(safe_output, output, channel, target);
 
-    let make_msg = |s: &str| SendMessage::new(s, target).in_thread(thread_id.clone());
+    let make_msg = |s: &str| {
+        SendMessage::new(s, target)
+            .in_thread(thread_id.clone())
+            .with_unfurl(unfurl)
+    };
 
     // Snapshot out of the sync RwLock before awaiting. Use the live
     // channel instance when available — critical for Matrix E2EE which
@@ -19881,7 +20240,7 @@ pub async fn deliver_announcement(
                 peer_resolver,
                 wc.api_base_url.clone(),
                 wc.cdn_base_url.clone(),
-                Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                Some(WeChatChannel::instance_state_dir(config, alias)),
                 wc.text_format,
             )?
             .with_workspace_dir(config.channel_workspace_dir(channel));
@@ -19910,6 +20269,34 @@ pub async fn deliver_announcement(
         #[cfg(not(feature = "channel-qq"))]
         "qq" => {
             anyhow::bail!("QQ channel requires the `channel-qq` feature");
+        }
+        #[cfg(feature = "channel-zulip")]
+        "zulip" => {
+            let zc = config
+                .channels
+                .zulip
+                .get(alias)
+                .ok_or_else(not_configured)?;
+            let peers = config.channel_external_peers("zulip", alias);
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
+                Arc::new(move || peers.clone());
+            let ch = ZulipChannel::new(
+                zc.site.clone(),
+                zc.email.clone(),
+                zc.api_key.clone(),
+                alias,
+                peer_resolver,
+                zc.mention_only.unwrap_or(false),
+            )
+            .with_stream_ids(&zc.stream_ids)?
+            .with_proxy_url(zc.proxy_url.clone())
+            .with_dm_enabled(zc.dm_enabled.unwrap_or(true))
+            .with_tls_ca_cert_path(zc.tls_ca_cert_path.as_deref())?;
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+        }
+        #[cfg(not(feature = "channel-zulip"))]
+        "zulip" => {
+            anyhow::bail!("Zulip channel requires the `channel-zulip` feature");
         }
         #[cfg(feature = "channel-lark")]
         "lark" | "feishu" => {
@@ -20060,6 +20447,7 @@ pub async fn deliver_announcement(
             feature = "channel-telegram",
             feature = "channel-webhook",
             feature = "channel-wechat",
+            feature = "channel-zulip",
             feature = "whatsapp-web"
         )),
         expect(
@@ -25098,6 +25486,7 @@ temperature = 0.3
             "wecom_ws.removed",
             "recipient",
             None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
             "message",
         )
         .await
@@ -25129,6 +25518,51 @@ temperature = 0.3
             .agents
             .insert("sales".into(), daemon_factory_agent(bindings, true));
         config
+    }
+
+    #[tokio::test]
+    async fn deliver_announcement_carries_unfurl_to_the_live_channel() {
+        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+        let previous = CRON_CHANNEL_REGISTRY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _restore = CronChannelRegistryRestore(previous);
+
+        let slack = Arc::new(SendMessageRecordingChannel {
+            channel_name: "slack",
+            ..SendMessageRecordingChannel::default()
+        });
+        let live: Arc<dyn Channel> = slack.clone();
+        let (_published, _lease) = publish_cron_channel_registry(&[ConfiguredChannel {
+            display_name: "Slack",
+            alias: Some("default".to_string()),
+            channel: live,
+        }]);
+        let unfurl = zeroclaw_api::channel::LinkUnfurl {
+            links: Some(false),
+            media: None,
+        };
+
+        deliver_announcement(
+            &Config::default(),
+            "slack.default",
+            "U123",
+            None,
+            unfurl,
+            "digest with https://example.com/page",
+        )
+        .await
+        .expect("delivery through the live channel succeeds");
+
+        let sent = slack.sent_messages.lock().await;
+        assert_eq!(
+            sent.len(),
+            1,
+            "exactly one message reaches the live channel"
+        );
+        assert_eq!(sent[0].recipient, "U123");
+        assert_eq!(sent[0].unfurl, unfurl);
     }
 
     #[tokio::test]
@@ -27426,6 +27860,80 @@ api_key = "anthropic-key"
     }
 
     #[test]
+    fn channel_session_prompt_owner_is_captured_with_the_inbound_message() {
+        use zeroclaw_api::conversation_binding::ConversationBindingOwner;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let base = test_channel_ctx_with_backend(backend.clone());
+        let mut config = (*base.prompt_config).clone();
+        config.channels.session_prompts_enabled = true;
+        let ctx = Arc::new(ChannelRuntimeContext {
+            prompt_config: Arc::new(config),
+            ..(*base).clone()
+        });
+        let admitted =
+            append_sender_turn_admitted(&ctx, "channel-owner", ChatMessage::user("original"), true)
+                .unwrap();
+        assert_eq!(admitted.history.last().unwrap().content, "original");
+        let owner = admitted.prompt_owner.unwrap();
+        backend
+            .set_session_prompt_for_owner(&owner, "task", "original prompt", None)
+            .unwrap();
+        // An internal history append uses the same persist lock, but neither
+        // replaces the attachment owner nor grants prompt-tool capability.
+        let bound_owner = test_conversation_owner(&ctx);
+        bound_owner
+            .append(
+                &test_conversation_binding("channel-owner"),
+                &[
+                    ChatMessage::user("bound request"),
+                    ChatMessage::assistant("bound answer"),
+                ],
+            )
+            .unwrap();
+        let next = append_sender_turn_admitted(
+            &ctx,
+            "channel-owner",
+            ChatMessage::user("next primary turn"),
+            true,
+        )
+        .unwrap();
+        assert!(
+            next.prompt_owner.as_ref() == Some(&owner),
+            "bound exchange changed the admitted prompt owner"
+        );
+        assert_eq!(
+            backend.list_session_prompts_for_owner(&owner).unwrap()[0].content,
+            "original prompt"
+        );
+        assert!(
+            zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+                .try_with(|v| *v)
+                .is_err()
+        );
+        backend.delete_session("channel-owner").unwrap();
+        let successor = backend
+            .append_with_session_prompt_owner("channel-owner", &ChatMessage::user("replacement"))
+            .unwrap();
+        backend
+            .set_session_prompt_for_owner(&successor, "task", "replacement prompt", None)
+            .unwrap();
+        assert!(backend.list_session_prompts_for_owner(&owner).is_err());
+        assert!(
+            backend
+                .set_session_prompt_for_owner(&owner, "task", "stale", None)
+                .is_err()
+        );
+        assert_eq!(
+            backend.list_session_prompts_for_owner(&successor).unwrap()[0].content,
+            "replacement prompt"
+        );
+    }
+
+    #[test]
     fn timestamp_channel_user_content_adds_wall_clock_prefix() {
         let stamped = timestamp_channel_user_content("hello");
 
@@ -27437,6 +27945,338 @@ api_key = "anthropic-key"
             stamped.contains("] hello"),
             "timestamped content should preserve the user message after the timestamp: {stamped}"
         );
+    }
+
+    const RETENTION_PRIVATE_MARKER: &str = "session-prompt-private-marker";
+
+    struct SessionPromptRetentionProvider {
+        requests: Mutex<Vec<Vec<ChatMessage>>>,
+        fail_after_set: bool,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for SessionPromptRetentionProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "SessionPromptRetentionProvider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SessionPromptRetentionProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("retention fixture requires history requests")
+        }
+
+        async fn chat_with_history(
+            &self,
+            messages: &[ChatMessage],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(messages.to_vec());
+            match requests.len() {
+                1 => Ok(format!(
+                    "<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"id\":\"task\",\"content\":\"{RETENTION_PRIVATE_MARKER}\"}}}}</tool_call>"
+                )),
+                _ if self.fail_after_set => anyhow::bail!("retention fixture transport failure"),
+                2 => Ok(
+                    "<tool_call>{\"name\":\"session_prompt_list\",\"arguments\":{}}</tool_call>"
+                        .to_string(),
+                ),
+                _ => Ok("Session context saved and listed.".to_string()),
+            }
+        }
+    }
+
+    async fn run_session_prompt_retention_turn(
+        fail_after_set: bool,
+        trim_prior_turn: bool,
+        max_tool_result_chars: usize,
+    ) {
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+        use zeroclaw_tools::sessions::{SessionPromptListTool, SessionPromptSetTool};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        let provider = Arc::new(SessionPromptRetentionProvider {
+            requests: Mutex::new(Vec::new()),
+            fail_after_set,
+        });
+        let base = test_channel_ctx_with_backend(backend.clone());
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            ..SecurityPolicy::default()
+        });
+        let mut config = (*base.prompt_config).clone();
+        config.channels.session_prompts_enabled = true;
+        config.session_prompt_approval = zeroclaw_config::schema::SessionPromptApproval::Disabled;
+        let profile = zeroclaw_config::schema::RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            auto_approve: vec!["session_prompt_set".into(), "session_prompt_list".into()],
+            ..Default::default()
+        };
+        config
+            .risk_profiles
+            .insert("default".into(), profile.clone());
+        let mut agent = (*base.agent_cfg).clone();
+        agent.resolved.keep_tool_context_turns = 2;
+        if trim_prior_turn {
+            agent.runtime_profile =
+                zeroclaw_config::providers::RuntimeProfileRef::from("retention-trim");
+            config.runtime_profiles.insert(
+                "retention-trim".into(),
+                zeroclaw_config::schema::RuntimeProfileConfig {
+                    max_context_tokens: Some(8_000),
+                    ..Default::default()
+                },
+            );
+            config.agents.insert("test".into(), agent.clone());
+        }
+        let ctx = Arc::new(ChannelRuntimeContext {
+            channels_by_name: Arc::new(HashMap::from([(
+                "webhook".into(),
+                mock_channel("webhook"),
+            )])),
+            model_provider: provider.clone(),
+            security: security.clone(),
+            autonomy_level: AutonomyLevel::Full,
+            agent_cfg: Arc::new(agent),
+            max_tool_result_chars,
+            tools_registry: Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
+                    Box::new(SessionPromptSetTool::new(security.clone())),
+                    Box::new(SessionPromptListTool::new(security)),
+                ]),
+            ),
+            approval_manager: Arc::new(
+                zeroclaw_runtime::approval::ApprovalManager::for_non_interactive(&profile),
+            ),
+            workspace_dir: Arc::new(tmp.path().to_path_buf()),
+            prompt_config: Arc::new(config.clone()),
+            live_config: zeroclaw_config::live::LiveConfig::new(config).handle(),
+            ..(*base).clone()
+        });
+        let mut msg = channel_message("webhook", None);
+        msg.explicitly_addressed = true;
+        msg.id = "retention-volatile-message-id".into();
+        msg.content = "Save the current task context.".into();
+        let key = runtime_conversation_history_key(&ctx, &msg);
+        if trim_prior_turn {
+            append_sender_turn(
+                &ctx,
+                &key,
+                ChatMessage::user("older bounded fixture ".repeat(6_000)),
+            );
+            append_sender_turn(&ctx, &key, ChatMessage::assistant("older fixture reply"));
+        }
+        process_channel_message(ctx.clone(), msg, CancellationToken::new()).await;
+
+        // Prove valid attachment state and provider use before testing its egress copies.
+        let owner = backend.admit_session_prompt_owner(&key).unwrap();
+        assert_eq!(
+            backend.list_session_prompts_for_owner(&owner).unwrap()[0].content,
+            RETENTION_PRIVATE_MARKER
+        );
+        let requests = provider.requests.lock().unwrap();
+        assert!(requests.len() >= 2);
+        assert!(
+            requests[1]
+                .iter()
+                .any(|m| m.role == "assistant" && m.content.contains(RETENTION_PRIVATE_MARKER))
+        );
+        if !fail_after_set {
+            assert_eq!(requests.len(), 3);
+            let result = requests[2]
+                .iter()
+                .rev()
+                .find(|message| {
+                    message.role == "user"
+                        && message.content.starts_with("[Tool results]")
+                        && message.content.contains("[Session-prompt tool result]")
+                })
+                .expect("the provider should receive the list result");
+            let (_, result) = result
+                .content
+                .rsplit_once("[Session-prompt tool result]")
+                .unwrap();
+            if max_tool_result_chars == 0 {
+                assert!(result.contains(RETENTION_PRIVATE_MARKER));
+            } else {
+                assert!(result.contains("Error: Session prompt list exceeds the result limit."));
+                assert!(!result.contains(RETENTION_PRIVATE_MARKER));
+                assert!(!result.contains(r#""content":"#));
+            }
+        }
+        drop(requests);
+
+        let durable = backend.load(&key);
+        let cache = ctx
+            .conversation_histories
+            .lock()
+            .unwrap()
+            .peek(&key)
+            .unwrap()
+            .clone();
+        let sql = rusqlite::Connection::open(tmp.path().join("sessions/sessions.db")).unwrap();
+        let mut statement = sql
+            .prepare("SELECT role, content FROM sessions WHERE session_key = ?1 ORDER BY id")
+            .unwrap();
+        let raw: Vec<(String, String)> = statement
+            .query_map([&key], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            raw.iter()
+                .all(|(_, text)| !text.contains(RETENTION_PRIVATE_MARKER)),
+            "raw SQLite transcript leaked prompt content"
+        );
+        for messages in [&durable, &cache] {
+            assert!(
+                messages
+                    .iter()
+                    .all(|m| !m.content.contains(RETENTION_PRIVATE_MARKER))
+            );
+            assert!(
+                messages
+                    .iter()
+                    .all(|m| !m.content.contains("retention-volatile-message-id"))
+            );
+            let retained = if trim_prior_turn {
+                assert!(
+                    zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(
+                        &messages[0].content
+                    )
+                );
+                &messages[1..]
+            } else {
+                messages.as_slice()
+            };
+            assert_eq!(
+                retained
+                    .iter()
+                    .filter(|m| m.role == "user" && !m.content.starts_with("[Tool results]"))
+                    .count(),
+                1
+            );
+            assert!(
+                retained[0]
+                    .content
+                    .ends_with("Save the current task context.")
+            );
+        }
+        let pairs = |messages: &[ChatMessage]| {
+            messages
+                .iter()
+                .map(|m| (m.role.clone(), m.content.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pairs(&durable), pairs(&cache));
+        // The no-resync branch records cache provenance only; absent durable
+        // provenance is distinct from a trim and is inferred as false at hydration.
+        assert_eq!(
+            backend
+                .get_session_trim_breadcrumb(&key)
+                .unwrap()
+                .unwrap_or(false),
+            trim_prior_turn
+        );
+        assert_eq!(
+            ctx.history_crumb_flags.lock().unwrap().peek(&key).copied(),
+            Some(trim_prior_turn)
+        );
+        let retained = &durable[usize::from(trim_prior_turn)..];
+        let rounds = if fail_after_set { 1 } else { 2 };
+        assert_eq!(retained.len(), 2 + 2 * rounds);
+        for exchange in retained[1..1 + 2 * rounds].as_chunks::<2>().0 {
+            assert_eq!(exchange[0].role, "assistant");
+            assert_eq!(exchange[1].role, "user");
+            assert!(exchange[1].content.starts_with("[Tool results]"));
+            assert!(
+                exchange
+                    .iter()
+                    .all(|m| m.content.contains("omitted from export"))
+            );
+        }
+        let terminal = retained.last().unwrap();
+        assert_eq!(terminal.role, "assistant");
+        if fail_after_set {
+            assert!(terminal.content.starts_with("[Task failed."));
+        } else {
+            assert_eq!(terminal.content, "Session context saved and listed.");
+        }
+        let reopened = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let hydrated = hydrate_session_transcript(&reopened, &key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pairs(&hydrated.messages), pairs(&durable));
+
+        // The new bound-conversation reader must see the already-redacted
+        // transcript, not the primary provider's private tool exchange, from
+        // both the live cache and the durable fallback after cache eviction.
+        use zeroclaw_api::conversation_binding::{
+            ConversationBinding, ConversationBindingOwner, ConversationSurface,
+        };
+        let bound_owner = ChannelConversationOwner {
+            ctx: ctx.clone(),
+            owner_by_channel_key: Arc::new(HashMap::from([(
+                "webhook".to_string(),
+                ctx.agent_alias.to_string(),
+            )])),
+        };
+        let binding = ConversationBinding {
+            surface: ConversationSurface::Channel,
+            route: "webhook".to_string(),
+            key: key.clone(),
+        };
+        for cold in [false, true] {
+            if cold {
+                ctx.conversation_histories.lock().unwrap().pop(&key);
+            }
+            let bound_history = bound_owner.load(&binding).unwrap();
+            assert!(bound_history.iter().all(|message| {
+                message.role != "system" && !message.content.contains(RETENTION_PRIVATE_MARKER)
+            }));
+            assert!(
+                bound_history
+                    .iter()
+                    .any(|message| { message.content.ends_with("Save the current task context.") })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_session_prompt_retention_text_set_list_keeps_provider_context_private() {
+        run_session_prompt_retention_turn(false, false, 0).await;
+    }
+
+    #[tokio::test]
+    async fn channel_session_prompt_retention_error_does_not_resync_raw_tool_context() {
+        run_session_prompt_retention_turn(true, false, 0).await;
+    }
+
+    #[tokio::test]
+    async fn channel_session_prompt_retention_trimmed_text_set_list_preserves_breadcrumb() {
+        run_session_prompt_retention_turn(false, true, 0).await;
+    }
+
+    #[tokio::test]
+    async fn channel_session_prompt_retention_oversized_list_returns_error() {
+        run_session_prompt_retention_turn(false, false, 56).await;
     }
 
     #[test]
@@ -30650,6 +31490,57 @@ runtime_profile = "hinted"
     }
 
     #[tokio::test]
+    async fn elicitation_with_session_prompt_preserves_private_and_ephemeral_boundaries() {
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+
+        const PRIVATE: &str = "private-attachment-canary";
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        let provider = Arc::new(ContentRecordingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let channel: Arc<dyn Channel> = Arc::new(DraftRecordingChannel::new(false, false));
+        let mut config = elicitation_flag_config();
+        config.channels.session_prompts_enabled = true;
+        let mut ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            provider.clone(),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(ElicitationTriggerTool)],
+        );
+        let inner = Arc::make_mut(&mut ctx);
+        inner.session_store = Some(backend.clone());
+        inner.workspace_dir = Arc::new(tmp.path().to_path_buf());
+        let mut msg = message_sent_hook_test_message();
+        msg.content = "please send this to my email".into();
+        let key = runtime_conversation_history_key(&ctx, &msg);
+        let owner = backend.admit_session_prompt_owner(&key).unwrap();
+        backend
+            .set_session_prompt_for_owner(&owner, "task", PRIVATE, None)
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(msg).await.unwrap();
+        drop(tx);
+        run_message_dispatch_loop(rx, AgentRouter::single(ctx), 1).await;
+
+        let seen = provider.seen.lock().unwrap();
+        assert!(seen.iter().any(|content| content.contains(PRIVATE)));
+        assert!(seen.iter().any(|content| content.contains("[tool-hint]")));
+        let retained = backend.load(&key);
+        assert!(
+            retained
+                .iter()
+                .any(|m| m.content.contains("please send this"))
+        );
+        assert!(retained.iter().all(|m| !m.content.contains(PRIVATE)));
+        assert!(retained.iter().all(|m| !m.content.contains("[tool-hint]")));
+    }
+
+    #[tokio::test]
     async fn successful_draft_turn_ends_with_finalizing_lifecycle() {
         let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
         let channel: Arc<dyn Channel> = channel_impl.clone();
@@ -33449,6 +34340,7 @@ BTC is currently around $65,000 based on latest tool output."#
     struct DelayedHistoryCaptureModelProvider {
         delay: Duration,
         calls: std::sync::Mutex<Vec<Vec<(String, String)>>>,
+        started: Option<Arc<tokio::sync::Notify>>,
     }
 
     #[async_trait::async_trait]
@@ -33483,6 +34375,9 @@ BTC is currently around $65,000 based on latest tool output."#
                 calls.push(snapshot);
                 calls.len()
             };
+            if let Some(started) = &self.started {
+                started.notify_one();
+            }
             tokio::time::sleep(self.delay).await;
             Ok(format!("response-{call_index}"))
         }
@@ -36329,6 +37224,275 @@ BTC is currently around $65,000 based on latest tool output."#
     }
 
     #[tokio::test]
+    async fn enabled_session_prompts_without_backend_fail_before_provider_dispatch() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let provider = Arc::new(ModelCaptureModelProvider::default());
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.session_prompts_enabled = true;
+        let runtime_ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            provider.clone(),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let msg = channel_message("test-channel", None);
+        let history_key = conversation_history_key(&msg);
+
+        process_channel_message(runtime_ctx.clone(), msg, CancellationToken::new()).await;
+
+        assert_eq!(
+            provider.call_count.load(Ordering::SeqCst),
+            0,
+            "a missing required prompt backend must fail before provider dispatch"
+        );
+        assert!(
+            runtime_ctx
+                .conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .peek(history_key.as_str())
+                .is_none(),
+            "the failed turn must not leave an orphaned user message in history"
+        );
+        let expected = channel_runtime_cli_string("channel-runtime-session-prompt-load-failed");
+        assert!(
+            channel_impl
+                .sent_messages
+                .lock()
+                .await
+                .iter()
+                .any(|message| message == &format!("r1:{expected}")),
+            "the channel must receive the visible prompt-backend failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_session_does_not_claim_success_when_persistence_cleanup_fails() {
+        struct FailingDeleteBackend {
+            prompts: Vec<zeroclaw_infra::session_prompts::SessionPrompt>,
+        }
+
+        impl SessionBackend for FailingDeleteBackend {
+            fn list_session_prompts(
+                &self,
+                _session_key: &str,
+            ) -> std::io::Result<Vec<zeroclaw_infra::session_prompts::SessionPrompt>> {
+                Ok(self.prompts.clone())
+            }
+
+            fn load(&self, _session_key: &str) -> Vec<ChatMessage> {
+                vec![]
+            }
+
+            fn append(&self, _session_key: &str, _message: &ChatMessage) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn remove_last(&self, _session_key: &str) -> std::io::Result<bool> {
+                Ok(false)
+            }
+
+            fn list_sessions(&self) -> Vec<String> {
+                vec!["test-channel_r1_u1".to_string()]
+            }
+
+            fn delete_session(&self, _session_key: &str) -> std::io::Result<bool> {
+                Err(std::io::Error::other("synthetic delete failure"))
+            }
+        }
+
+        for session_prompts_enabled in [true, false] {
+            let channel_impl = Arc::new(RecordingChannel::default());
+            let channel: Arc<dyn Channel> = channel_impl.clone();
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.channels.session_prompts_enabled = session_prompts_enabled;
+            let base = test_runtime_ctx_with_config_agent_and_provider_ref(
+                channel,
+                Arc::new(DummyModelProvider),
+                config,
+                zeroclaw_config::schema::AliasedAgentConfig::default(),
+                "test-provider",
+                None,
+            );
+            let backend: Arc<dyn SessionBackend> = Arc::new(FailingDeleteBackend {
+                prompts: vec![zeroclaw_infra::session_prompts::SessionPrompt {
+                    id: "task".to_string(),
+                    content: "private task context".to_string(),
+                    updated_at: "2026-09-15T00:00:00Z".to_string(),
+                }],
+            });
+            let ctx = Arc::new(ChannelRuntimeContext {
+                session_store: Some(backend.clone()),
+                ..(*base).clone()
+            });
+            let mut msg = channel_message("test-channel", None);
+            msg.content = "/new".to_string();
+            let history_key = runtime_conversation_history_key(&ctx, &msg);
+            ctx.conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(
+                    history_key.clone(),
+                    vec![ChatMessage::user("existing history")],
+                );
+
+            assert!(
+                handle_runtime_command_if_needed(
+                    &ctx,
+                    &msg,
+                    Some(&(channel_impl.clone() as Arc<dyn Channel>))
+                )
+                .await
+            );
+
+            let expected = channel_runtime_cli_string("channel-runtime-new-session-failed");
+            assert_eq!(
+                channel_impl.sent_messages.lock().await.as_slice(),
+                [format!("r1:{expected}")],
+                "session_prompts_enabled={session_prompts_enabled}"
+            );
+            assert!(
+                ctx.conversation_histories
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .peek(&history_key)
+                    .is_some(),
+                "a failed durable reset must leave the in-memory session intact; \
+                 session_prompts_enabled={session_prompts_enabled}"
+            );
+            assert!(
+                !ctx.pending_new_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&history_key),
+                "a failed durable reset must not mark the sender fresh; \
+                 session_prompts_enabled={session_prompts_enabled}"
+            );
+            assert_eq!(
+                backend.list_session_prompts(&history_key).unwrap().len(),
+                1,
+                "the test backend still exposes the attachment after its failed deletion; \
+                 session_prompts_enabled={session_prompts_enabled}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn new_session_does_not_claim_success_when_enabled_prompt_backend_is_unavailable() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.session_prompts_enabled = true;
+        let base = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            Arc::new(DummyModelProvider),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let ctx = Arc::new(ChannelRuntimeContext {
+            session_store: None,
+            ..(*base).clone()
+        });
+        let mut msg = channel_message("test-channel", None);
+        msg.content = "/new".to_string();
+        let history_key = runtime_conversation_history_key(&ctx, &msg);
+        ctx.conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(
+                history_key.clone(),
+                vec![ChatMessage::user("existing history")],
+            );
+
+        assert!(
+            handle_runtime_command_if_needed(
+                &ctx,
+                &msg,
+                Some(&(channel_impl.clone() as Arc<dyn Channel>))
+            )
+            .await
+        );
+
+        let expected = channel_runtime_cli_string("channel-runtime-new-session-failed");
+        assert_eq!(
+            channel_impl.sent_messages.lock().await.as_slice(),
+            [format!("r1:{expected}")]
+        );
+        assert!(
+            ctx.conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .peek(&history_key)
+                .is_some(),
+            "a reset with an unavailable required backend must preserve live history"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_session_preserves_ephemeral_reset_without_a_durable_backend() {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let config = zeroclaw_config::schema::Config::default();
+        let base = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            Arc::new(DummyModelProvider),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let ctx = Arc::new(ChannelRuntimeContext {
+            session_store: None,
+            ..(*base).clone()
+        });
+        let mut msg = channel_message("test-channel", None);
+        msg.content = "/new".to_string();
+        let history_key = runtime_conversation_history_key(&ctx, &msg);
+        ctx.conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(
+                history_key.clone(),
+                vec![ChatMessage::user("existing history")],
+            );
+
+        assert!(
+            handle_runtime_command_if_needed(
+                &ctx,
+                &msg,
+                Some(&(channel_impl.clone() as Arc<dyn Channel>))
+            )
+            .await
+        );
+
+        let expected = channel_runtime_cli_string("channel-runtime-new-session");
+        assert_eq!(
+            channel_impl.sent_messages.lock().await.as_slice(),
+            [format!("r1:{expected}")]
+        );
+        assert!(
+            ctx.conversation_histories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .peek(&history_key)
+                .is_none(),
+            "the legacy ephemeral reset must still clear in-memory history"
+        );
+        assert!(
+            ctx.pending_new_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&history_key),
+            "the successor turn must still be marked fresh"
+        );
+    }
+
+    #[tokio::test]
     async fn process_channel_message_renders_trailing_tool_receipts_block_when_enabled() {
         let channel_impl = Arc::new(RecordingChannel::default());
         let channel: Arc<dyn Channel> = channel_impl.clone();
@@ -38526,6 +39690,201 @@ api_key = "other-key"
             assert_eq!(ends.len(), 2, "two logical turns need two ends: {events:?}");
             for (start, end) in starts.iter().zip(&ends) {
                 assert_eq!(start, end, "each logical turn must keep one matched pair");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_keeps_session_prompts_out_of_classifier() {
+        use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
+
+        struct PromptCapture {
+            reply: &'static str,
+            requests: Mutex<Vec<Vec<ChatMessage>>>,
+        }
+
+        impl zeroclaw_api::attribution::Attributable for PromptCapture {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Provider(
+                    zeroclaw_api::attribution::ProviderKind::Model(
+                        zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+
+            fn alias(&self) -> &str {
+                "prompt-boundary-capture"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ModelProvider for PromptCapture {
+            fn supports_native_tools(&self) -> bool {
+                true
+            }
+
+            fn supports_single_tool_rounds(&self, _model: &str) -> bool {
+                true
+            }
+
+            async fn chat_with_system(
+                &self,
+                system: Option<&str>,
+                message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                self.requests.lock().unwrap().push(vec![
+                    ChatMessage::system(system.unwrap_or_default()),
+                    ChatMessage::user(message),
+                ]);
+                Ok(self.reply.into())
+            }
+
+            async fn chat(
+                &self,
+                request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push(request.messages.to_vec());
+                Ok(zeroclaw_api::model_provider::ChatResponse {
+                    text: Some(self.reply.into()),
+                    tool_calls: vec![],
+                    usage: None,
+                    reasoning_content: None,
+                })
+            }
+        }
+
+        const PRIVATE: &str = "stored-session-prompt-canary";
+        const HOST: &str = "Keep this host-only classifier policy.";
+        // The final case uses the first actual primary request's size, making
+        // initial admission fit while the request-only single-tool rule cannot.
+        let mut final_prompt_chars = None;
+        for (has_attachment, below_final_limit) in [(false, false), (true, false), (true, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let backend = Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+            let channel = Arc::new(RecordingChannel::default());
+            let classifier = Arc::new(PromptCapture {
+                reply: "REPLY",
+                requests: Mutex::new(Vec::new()),
+            });
+            let primary = Arc::new(PromptCapture {
+                reply: "visible reply",
+                requests: Mutex::new(Vec::new()),
+            });
+            let cap = if below_final_limit {
+                final_prompt_chars.expect("valid attached request runs first") - 1
+            } else {
+                0
+            };
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.channels.session_prompts_enabled = true;
+            config.providers.models.openai.insert(
+                "intent".into(),
+                zeroclaw_config::schema::OpenAIModelProviderConfig {
+                    base: zeroclaw_config::schema::ModelProviderConfig {
+                        model: Some("intent-model".into()),
+                        ..Default::default()
+                    },
+                },
+            );
+            config.runtime_profiles.insert(
+                "prompt-boundary".into(),
+                zeroclaw_config::schema::RuntimeProfileConfig {
+                    max_system_prompt_chars: Some(cap),
+                    single_tool_rounds: Some(true),
+                    ..Default::default()
+                },
+            );
+            let mut agent = zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "prompt-boundary".into(),
+                classifier_provider: "openai.intent".into(),
+                ..Default::default()
+            };
+            agent.resolved.max_system_prompt_chars = cap;
+            config.agents.insert("test-agent".into(), agent.clone());
+            let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+                channel.clone(),
+                primary.clone(),
+                config,
+                agent,
+                "test-provider",
+                None,
+            );
+            let inner = Arc::make_mut(&mut ctx);
+            inner.session_store = Some(backend.clone());
+            inner.workspace_dir = Arc::new(tmp.path().to_path_buf());
+            inner.system_prompt = Arc::new(HOST.into());
+            inner.tools_registry = Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
+                    Box::new(MockPriceTool),
+                ]),
+            );
+            inner
+                .provider_cache
+                .lock()
+                .unwrap()
+                .insert("openai.intent".into(), classifier.clone());
+            let msg = ChannelMessage {
+                id: "classifier-boundary".into(),
+                sender: "test-sender".into(),
+                reply_target: "test-room".into(),
+                content: "Please continue the task.".into(),
+                channel: "test-channel".into(),
+                ..Default::default()
+            };
+            let key = runtime_conversation_history_key(&ctx, &msg);
+            if has_attachment {
+                let owner = backend.admit_session_prompt_owner(&key).unwrap();
+                backend
+                    .set_session_prompt_for_owner(&owner, "task", PRIVATE, None)
+                    .unwrap();
+            }
+            process_channel_message(ctx, msg, CancellationToken::new()).await;
+
+            let classified = classifier.requests.lock().unwrap().clone();
+            assert_eq!(
+                classified.len(),
+                1,
+                "the separate auxiliary provider must run"
+            );
+            assert!(classified[0][0].content.contains(HOST));
+            assert!(
+                classified[0]
+                    .iter()
+                    .all(|message| !message.content.contains(PRIVATE)),
+                "the auxiliary classifier must not receive the stored attachment"
+            );
+            assert!(!classified[0][0].content.contains("## Session Prompts"));
+            let primary_calls = primary.requests.lock().unwrap().clone();
+            if below_final_limit {
+                assert!(
+                    primary_calls.is_empty(),
+                    "late admission must precede the primary provider"
+                );
+                let sent = channel.sent_messages.lock().await;
+                assert!(
+                    sent.iter()
+                        .any(|message| message.contains("max_system_prompt_chars"))
+                );
+            } else {
+                assert_eq!(primary_calls.len(), 1);
+                let prompt = &primary_calls[0][0].content;
+                assert_eq!(prompt.contains(PRIVATE), has_attachment);
+                assert!(prompt.contains(HOST));
+                if has_attachment {
+                    assert!(prompt.ends_with(
+                        &zeroclaw_infra::session_prompts::render_session_prompts(
+                            &backend.list_session_prompts(&key).unwrap(),
+                        )
+                    ));
+                    final_prompt_chars = Some(prompt.chars().count());
+                }
             }
         }
     }
@@ -41166,6 +42525,7 @@ api_key = "other-key"
         let provider_impl = Arc::new(DelayedHistoryCaptureModelProvider {
             delay: Duration::from_millis(250),
             calls: std::sync::Mutex::new(Vec::new()),
+            started: None,
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
@@ -41327,6 +42687,255 @@ api_key = "other-key"
     }
 
     #[tokio::test]
+    async fn message_dispatch_new_session_starts_successors_with_fresh_history() {
+        let channel_impl = Arc::new(TelegramRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+
+        let mut channels_by_name = HashMap::new();
+        channels_by_name.insert(channel.name().to_string(), channel);
+
+        let first_turn_started = Arc::new(tokio::sync::Notify::new());
+        let provider_impl = Arc::new(DelayedHistoryCaptureModelProvider {
+            delay: Duration::from_millis(250),
+            calls: std::sync::Mutex::new(Vec::new()),
+            started: Some(Arc::clone(&first_turn_started)),
+        });
+        let mut prompt_config = zeroclaw_config::schema::Config::default();
+        // Runtime commands deliberately retain the established channel
+        // debounce policy (only `/stop` is an ingress fast path). Disable
+        // debouncing here so this test exercises lane ordering and `/new`
+        // reset semantics, rather than combining the command with text.
+        prompt_config.channels.debounce_ms = 0;
+
+        let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            channels_by_name: Arc::new(channels_by_name),
+            model_provider: provider_impl.clone(),
+            model_provider_ref: Arc::new("test-provider".to_string()),
+            agent_alias: Arc::new("test-agent".to_string()),
+            agent_cfg: Arc::new(zeroclaw_config::schema::AliasedAgentConfig::default()),
+            memory: Arc::new(NoopMemory),
+            memory_strategy: Arc::new(
+                zeroclaw_runtime::agent::memory_strategy::DefaultMemoryStrategy::with_config(
+                    Arc::new(NoopMemory),
+                    zeroclaw_config::schema::MemoryConfig::default(),
+                    std::path::PathBuf::new(),
+                ),
+            ),
+            tools_registry: Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
+            ),
+            observer: Arc::new(NoopObserver),
+            system_prompt: Arc::new("test-system-prompt".to_string()),
+            model: Arc::new("test-model".to_string()),
+            temperature: Some(0.0),
+            auto_save_memory: false,
+            max_tool_iterations: 10,
+            min_relevance_score: 0.0,
+            conversation_histories: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
+            ))),
+            pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
+            history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            provider_cache: Arc::new(Mutex::new(HashMap::new())),
+            route_overrides: Arc::new(Mutex::new(HashMap::new())),
+            thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
+            scope_overrides: Arc::new(Mutex::new(HashMap::new())),
+            reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
+            provider_runtime_options: zeroclaw_providers::ModelProviderRuntimeOptions::default(),
+            workspace_dir: Arc::new(std::env::temp_dir()),
+            prompt_config: Arc::new(prompt_config.clone()),
+            live_config: zeroclaw_config::live::LiveConfig::new(prompt_config).handle(),
+            message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
+            interrupt_on_new_message: InterruptOnNewMessageConfig {
+                telegram: false,
+                slack: false,
+                discord: false,
+                mattermost: false,
+                matrix: false,
+                whatsapp: false,
+            },
+            multimodal: zeroclaw_config::schema::MultimodalConfig::default(),
+            media_pipeline: zeroclaw_config::schema::MediaPipelineConfig::default(),
+            transcription_config: zeroclaw_config::schema::TranscriptionConfig::default(),
+            agent_transcription_provider: String::new(),
+            hooks: None,
+            non_cli_excluded_tools: Arc::new(Vec::new()),
+            autonomy_level: AutonomyLevel::default(),
+            tool_call_dedup_exempt: Arc::new(Vec::new()),
+            model_routes: Arc::new(Vec::new()),
+            query_classification: zeroclaw_config::schema::QueryClassificationConfig::default(),
+            ack_reactions: true,
+            show_tool_calls: true,
+            session_store: None,
+            approval_manager: Arc::new(ApprovalManager::for_non_interactive(
+                &zeroclaw_config::schema::RiskProfileConfig::default(),
+            )),
+            security: Arc::new(SecurityPolicy::default()),
+            activated_tools: None,
+            cost_tracking: None,
+            pacing: zeroclaw_config::schema::PacingConfig::default(),
+            max_tool_result_chars: 0,
+            context_token_budget: 0,
+            debouncer: Arc::new(zeroclaw_infra::debounce::MessageDebouncer::new(
+                Duration::ZERO,
+            )),
+            receipt_generator: None,
+            show_receipts_in_response: false,
+            last_applied_config_stamp: Arc::new(Mutex::new(None)),
+            runtime_defaults_override: Arc::new(Mutex::new(None)),
+            persist_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sop_engine: None,
+            sop_audit: None,
+            sop_driver_sink: None,
+        });
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<zeroclaw_api::channel::ChannelMessage>(8);
+        let send_task = zeroclaw_spawn::spawn!(async move {
+            tx.send(zeroclaw_api::channel::ChannelMessage {
+                id: "msg-1".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "forwarded content".to_string(),
+                channel: "telegram".into(),
+                channel_alias: None,
+                timestamp: 1,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            // Do not race a wall clock: wait until the first turn has really
+            // started, then queue an ordinary predecessor before `/new`.
+            first_turn_started.notified().await;
+            tx.send(zeroclaw_api::channel::ChannelMessage {
+                id: "msg-2".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "parallel predecessor".to_string(),
+                channel: "telegram".into(),
+                channel_alias: None,
+                timestamp: 2,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            tx.send(zeroclaw_api::channel::ChannelMessage {
+                id: "msg-3".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "/new".to_string(),
+                channel: "telegram".into(),
+                channel_alias: None,
+                timestamp: 3,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            tx.send(zeroclaw_api::channel::ChannelMessage {
+                id: "msg-4".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "first fresh successor".to_string(),
+                channel: "telegram".into(),
+                channel_alias: None,
+                timestamp: 4,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            tx.send(zeroclaw_api::channel::ChannelMessage {
+                id: "msg-5".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "second fresh successor".to_string(),
+                channel: "telegram".into(),
+                channel_alias: None,
+                timestamp: 5,
+                thread_ts: None,
+                interruption_scope_id: None,
+                attachments: vec![],
+                subject: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        });
+
+        run_message_dispatch_loop(rx, AgentRouter::single(runtime_ctx), 4).await;
+        send_task.await.unwrap();
+
+        let sent_messages = channel_impl.sent_messages.lock().await;
+        assert_eq!(sent_messages.len(), 5);
+        assert!(
+            sent_messages
+                .iter()
+                .all(|message| message.starts_with("chat-1:"))
+        );
+        assert!(sent_messages.iter().any(|message| message.contains(
+            &zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-new-session")
+        )));
+        drop(sent_messages);
+
+        let calls = provider_impl
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(calls.len(), 4);
+        assert!(
+            calls[0]
+                .iter()
+                .any(|(role, content)| role == "user" && content.contains("forwarded content"))
+        );
+        assert!(
+            calls[1].iter().any(|(role, content)| {
+                role == "user" && content.contains("parallel predecessor")
+            })
+        );
+
+        let successor_calls: Vec<_> = calls
+            .iter()
+            .filter(|call| {
+                call.iter().any(|(role, content)| {
+                    role == "user"
+                        && (content.contains("first fresh successor")
+                            || content.contains("second fresh successor"))
+                })
+            })
+            .collect();
+        assert_eq!(successor_calls.len(), 2);
+        for successor_call in successor_calls {
+            assert!(
+                !successor_call.iter().any(|(role, content)| {
+                    role == "user"
+                        && (content.contains("forwarded content")
+                            || content.contains("parallel predecessor"))
+                }),
+                "no successor may overtake /new and observe predecessor history"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn passive_stop_command_does_not_cancel_another_participants_turn() {
         let channel_impl = Arc::new(TelegramRecordingChannel::default());
         let channel: Arc<dyn Channel> = channel_impl.clone();
@@ -41337,6 +42946,7 @@ api_key = "other-key"
         let provider_impl = Arc::new(DelayedHistoryCaptureModelProvider {
             delay: Duration::from_millis(250),
             calls: std::sync::Mutex::new(Vec::new()),
+            started: None,
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
@@ -41501,6 +43111,7 @@ api_key = "other-key"
         let provider_impl = Arc::new(DelayedHistoryCaptureModelProvider {
             delay: Duration::from_millis(250),
             calls: std::sync::Mutex::new(Vec::new()),
+            started: None,
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
@@ -41672,6 +43283,7 @@ api_key = "other-key"
         let provider_impl = Arc::new(DelayedHistoryCaptureModelProvider {
             delay: Duration::from_millis(250),
             calls: std::sync::Mutex::new(Vec::new()),
+            started: None,
         });
 
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
@@ -41869,6 +43481,7 @@ api_key = "other-key"
         let provider_impl = Arc::new(DelayedHistoryCaptureModelProvider {
             delay: Duration::from_millis(250),
             calls: std::sync::Mutex::new(Vec::new()),
+            started: None,
         });
 
         let mut channel_config = zeroclaw_config::schema::ChannelsConfig::default();
@@ -42754,6 +44367,7 @@ api_key = "other-key"
                             arguments_summary: "command".to_string(),
                             raw_arguments: None,
                             position: None,
+                            strict_session_prompt_approval: false,
                         },
                     )
                     .await
@@ -45617,6 +47231,25 @@ api_key = "other-key"
             sent.iter().any(|m| m.contains("done for message_id=m2")),
             "/stop in thread A must leave thread B running: {sent:?}"
         );
+    }
+
+    #[test]
+    fn zulip_topics_that_sanitize_alike_keep_separate_history() {
+        let msg = |topic: &str, sender: &str| zeroclaw_api::channel::ChannelMessage {
+            id: "zulip_1".into(),
+            sender: sender.into(),
+            reply_target: format!("stream:5:{topic}"),
+            content: "hi".into(),
+            channel: "zulip".into(),
+            channel_alias: Some("work".into()),
+            timestamp: 1,
+            ..Default::default()
+        };
+        let key = conversation_history_key(&msg("deploy/v1", "10"));
+        assert_ne!(key, conversation_history_key(&msg("deploy_v1", "10")));
+        assert_ne!(key, conversation_history_key(&msg("deploy/v1", "11")));
+        assert_eq!(key, conversation_history_key(&msg("deploy/v1", "10")));
+        assert!(key.starts_with("zulip_work_conv_"), "{key}");
     }
 
     #[test]
@@ -60338,6 +61971,7 @@ This is an example JSON object for profile settings."#;
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
@@ -60376,6 +62010,7 @@ This is an example JSON object for profile settings."#;
                 debounce_ms: None,
 
                 rich_messages: false,
+                send_transcript: false,
             },
         );
         config
@@ -62069,6 +63704,7 @@ This is an example JSON object for profile settings."#;
             "plugin.libera",
             "#ops",
             None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
             &format!("[x](/download/{secret_two})"),
         )
         .await
@@ -65003,6 +66639,350 @@ Done."#;
 
     // ── Tests tool context preservation ──────────────
 
+    fn retained_tool_exchange_for_test(
+        messages: &[ChatMessage],
+        enabled: bool,
+    ) -> Vec<ChatMessage> {
+        let mut delta = messages.to_vec();
+        delta.push(ChatMessage::assistant("final response"));
+        zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+            &canonical_channel_tool_messages(&delta),
+            enabled,
+        )
+    }
+
+    fn message_pairs(messages: &[ChatMessage]) -> Vec<(String, String)> {
+        messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect()
+    }
+
+    fn retention_test_context(backend: Arc<dyn SessionBackend>) -> Arc<ChannelRuntimeContext> {
+        let base = test_channel_ctx_with_backend(backend);
+        let mut config = (*base.prompt_config).clone();
+        config.channels.session_prompts_enabled = true;
+        Arc::new(ChannelRuntimeContext {
+            prompt_config: Arc::new(config),
+            ..(*base).clone()
+        })
+    }
+
+    fn sensitive_text_exchange() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::assistant(format!(
+                "<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"id\":\"task\",\"content\":\"{RETENTION_PRIVATE_MARKER}\"}}}}</tool_call>"
+            )),
+            ChatMessage::user(format!(
+                "[Tool results]\n[Session-prompt tool result]\n{RETENTION_PRIVATE_MARKER}"
+            )),
+        ]
+    }
+
+    #[test]
+    fn channel_session_prompt_retention_feature_off_redacts_marked_text_exchanges() {
+        let marked = sensitive_text_exchange();
+        for result in [
+            marked[1].clone(),
+            ChatMessage::user(format!(
+                "[Tool results]\n[Tool attachments: 0]\n\n[Session-prompt tool result]\n{RETENTION_PRIVATE_MARKER}"
+            )),
+        ] {
+            let retained = retained_tool_exchange_for_test(&[marked[0].clone(), result], false);
+            assert_eq!(retained.len(), 2);
+            assert!(
+                retained
+                    .iter()
+                    .all(|m| !m.content.contains(RETENTION_PRIVATE_MARKER))
+            );
+        }
+
+        let unmarked = vec![
+            marked[0].clone(),
+            ChatMessage::user("[Tool results]\nordinary unmarked response"),
+        ];
+        let retained = retained_tool_exchange_for_test(&unmarked, false);
+        assert_eq!(message_pairs(&retained), message_pairs(&unmarked));
+    }
+
+    #[test]
+    fn channel_session_prompt_retention_native_parity_at_completion_and_trim() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let ctx = retention_test_context(backend.clone());
+        let exchange = vec![
+            sensitive_text_exchange()[0].clone(),
+            ChatMessage::tool(serde_json::json!({"tool_call_id":"private-call", "content":RETENTION_PRIVATE_MARKER, "session_prompt_tool_result":true}).to_string()),
+            ChatMessage::assistant(r#"{"tool_calls":[{"id":"ordinary-call","name":"shell","arguments":{}}]}"#),
+            ChatMessage::tool(r#"{"tool_call_id":"ordinary-call","content":"ordinary output"}"#),
+        ];
+        for enabled in [true, false] {
+            let retained = retained_tool_exchange_for_test(&exchange, enabled);
+            assert_eq!(retained.len(), 4);
+            assert!(
+                retained[..2]
+                    .iter()
+                    .all(|m| m.content == "[Session-prompt tool exchange omitted from export]")
+            );
+            assert_eq!(message_pairs(&retained[2..]), message_pairs(&exchange[2..]));
+        }
+        let mut trimmed = vec![
+            ChatMessage::user(breadcrumb_text()),
+            ChatMessage::user("current"),
+        ];
+        trimmed.extend(exchange.clone());
+        assert!(resync_sender_history_after_trim(
+            &ctx,
+            "native-retention",
+            &trimmed,
+            true,
+            &[],
+            false
+        ));
+        let durable = backend.load("native-retention");
+        assert!(
+            durable
+                .iter()
+                .all(|m| !m.content.contains(RETENTION_PRIVATE_MARKER))
+        );
+        assert_eq!(message_pairs(&durable[4..]), message_pairs(&exchange[2..]));
+        assert_eq!(
+            message_pairs(&durable),
+            message_pairs(
+                ctx.conversation_histories
+                    .lock()
+                    .unwrap()
+                    .peek("native-retention")
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn channel_session_prompt_retention_concurrent_tail_and_repeated_projection_are_stable() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let ctx = retention_test_context(backend.clone());
+        let key = "concurrent-retention";
+        let known = [ChatMessage::user("worker A")];
+        append_sender_turn(&ctx, key, known[0].clone());
+        let tail = vec![
+            ChatMessage::user("worker B"),
+            ChatMessage::assistant("ordinary response"),
+            ChatMessage::assistant("[Session-prompt tool exchange omitted from export]"),
+            ChatMessage::user("[Tool results]\n[Session-prompt tool exchange omitted from export]"),
+            ChatMessage::assistant("[Task failed — not continuing this request]"),
+        ];
+        for message in &tail {
+            append_sender_turn(&ctx, key, message.clone());
+        }
+        let mut trimmed = vec![ChatMessage::user(breadcrumb_text()), known[0].clone()];
+        trimmed.extend(sensitive_text_exchange());
+        assert!(resync_sender_history_after_trim(
+            &ctx, key, &trimmed, true, &known, false
+        ));
+        let durable = backend.load(key);
+        assert!(
+            durable
+                .iter()
+                .all(|m| !m.content.contains(RETENTION_PRIVATE_MARKER))
+        );
+        assert_eq!(
+            message_pairs(&durable[trimmed.len()..]),
+            message_pairs(&tail)
+        );
+        assert_eq!(durable[0].content, breadcrumb_text());
+        assert_eq!(
+            backend.get_session_trim_breadcrumb(key).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            message_pairs(&durable),
+            message_pairs(
+                ctx.conversation_histories
+                    .lock()
+                    .unwrap()
+                    .peek(key)
+                    .unwrap()
+            )
+        );
+        let projected = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+            &durable, true,
+        );
+        assert_eq!(message_pairs(&projected), message_pairs(&durable));
+        assert_eq!(
+            message_pairs(
+                &zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+                    &projected, true
+                )
+            ),
+            message_pairs(&projected)
+        );
+        assert!(resync_sender_history_after_trim(
+            &ctx, key, &durable, true, &durable, true
+        ));
+        assert_eq!(message_pairs(&backend.load(key)), message_pairs(&durable));
+    }
+
+    #[test]
+    fn channel_session_prompt_retention_projects_final_reply_without_retained_tool_context() {
+        let history = [
+            ChatMessage::user("current"),
+            ChatMessage::assistant("loop reply"),
+        ];
+        let envelope = sensitive_text_exchange()[0].content.clone();
+        let retained = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+            &[ChatMessage::assistant(&envelope)],
+            true,
+        );
+        assert_eq!(retained.len(), 1);
+        assert_eq!(
+            retained[0].content,
+            "[Session-prompt tool exchange omitted from export]"
+        );
+        assert_eq!(history[1].content, "loop reply");
+        let ordinary = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
+            &[ChatMessage::assistant("ordinary final response")],
+            true,
+        );
+        assert_eq!(ordinary[0].content, "ordinary final response");
+    }
+
+    #[test]
+    fn channel_session_prompt_retention_parse_feedback_misanchor_remains_private() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let ctx = retention_test_context(backend.clone());
+        let key = "parse-feedback-retention";
+        let known = [ChatMessage::user("raw current input")];
+        append_sender_turn(&ctx, key, known[0].clone());
+        let composed_input = "volatile preamble and current input";
+        let mut history = vec![
+            ChatMessage::system("system"),
+            ChatMessage::user(composed_input),
+        ];
+        history.extend(sensitive_text_exchange());
+        history.extend([
+            ChatMessage::assistant("malformed call"),
+            ChatMessage::user("[Tool call parse error] repair the call"),
+            ChatMessage::assistant("final"),
+        ]);
+        let before = message_pairs(&history);
+        // Resync restores the raw input at the composed turn row even when
+        // synthetic parse feedback appears later in provider history.
+        assert!(!resync_history_after_trim_or_evict_cache(
+            &ctx,
+            key,
+            &history,
+            false,
+            false,
+            known.len(),
+            &known,
+            Some("raw current input"),
+            Some(composed_input),
+        ));
+        let durable = backend.load(key);
+        assert!(
+            durable
+                .iter()
+                .all(|m| !m.content.contains(RETENTION_PRIVATE_MARKER))
+        );
+        assert_eq!(
+            message_pairs(&durable),
+            message_pairs(
+                ctx.conversation_histories
+                    .lock()
+                    .unwrap()
+                    .peek(key)
+                    .unwrap()
+            )
+        );
+        assert_eq!(message_pairs(&history), before);
+    }
+
+    #[test]
+    fn retained_tool_history_redacts_session_prompt_mutations() {
+        let messages = vec![
+            ChatMessage::assistant(
+                r#"{"tool_calls":[{"name":"session_prompt_set","arguments":"private marker"}]}"#,
+            ),
+            ChatMessage::tool("prompt saved"),
+            ChatMessage::assistant(r#"{"tool_call":"shell"}"#),
+            ChatMessage::tool("shell result"),
+        ];
+
+        let retained = retained_tool_exchange_for_test(&messages, true);
+        assert_eq!(retained.len(), 4);
+        assert!(
+            retained
+                .iter()
+                .all(|message| !message.content.contains("private marker"))
+        );
+        assert!(
+            retained
+                .iter()
+                .any(|message| message.content.contains("shell"))
+        );
+    }
+
+    #[test]
+    fn retained_tool_history_redacts_every_result_from_a_mixed_sensitive_batch() {
+        let messages = vec![
+            ChatMessage::assistant(
+                r#"{"tool_calls":[{"name":"shell","arguments":{}},{"name":"session_prompt_list","arguments":{}}]}"#,
+            ),
+            ChatMessage::tool("shell result"),
+            ChatMessage::tool("private marker from list"),
+        ];
+        let retained = retained_tool_exchange_for_test(&messages, true);
+        assert_eq!(retained.len(), 3);
+        assert!(
+            retained
+                .iter()
+                .all(|message| !message.content.contains("private marker"))
+        );
+    }
+
+    #[test]
+    fn retained_tool_history_preserves_ordinary_tool_arguments_that_name_session_prompts() {
+        let messages = vec![
+            ChatMessage::assistant(
+                r#"{"tool_calls":[{"name":"shell","arguments":{"cmd":"echo session_prompt_set"}}]}"#,
+            ),
+            ChatMessage::tool("session prompt tool name echoed"),
+        ];
+
+        let retained = retained_tool_exchange_for_test(&messages, true);
+        assert_eq!(retained.len(), messages.len());
+        for (actual, expected) in retained.iter().zip(&messages) {
+            assert_eq!(actual.role, expected.role);
+            assert_eq!(actual.content, expected.content);
+        }
+    }
+
+    #[test]
+    fn retained_tool_history_preserves_malformed_prompt_mentions_when_disabled() {
+        let messages = vec![
+            ChatMessage::assistant(
+                r#"diagnostic: <tool_call name=\"shell\">session_prompt_set was mentioned</tool_call>"#,
+            ),
+            ChatMessage::tool("ordinary diagnostic details"),
+        ];
+
+        let retained = retained_tool_exchange_for_test(&messages, false);
+        assert_eq!(retained.len(), messages.len());
+        for (actual, expected) in retained.iter().zip(&messages) {
+            assert_eq!(actual.role, expected.role);
+            assert_eq!(actual.content, expected.content);
+        }
+    }
+
     #[test]
     fn normalize_cached_channel_turns_passes_through_tool_messages() {
         let turns = vec![
@@ -65053,6 +67033,78 @@ Done."#;
         assert!(
             !prompt.contains("delivery="),
             "system prompt must not include the cron_add delivery hint; got {prompt}"
+        );
+    }
+
+    #[test]
+    fn channel_session_prompts_survive_volatile_date_cleanup_unchanged() {
+        let base =
+            "Host context.\n\n## Current Date\n\n2026-01-01 (+00:00)\n\n## Runtime\n\nHost: test\n";
+        let mut prompt = build_channel_system_prompt(base, "mattermost", None);
+        assert!(!prompt.contains("## Current Date"));
+
+        // Date cleanup belongs to host assembly, before the opaque approved
+        // attachment suffix. A date-like rule must not be treated as a clock.
+        let attachments = "## Session Prompts\n- id: \"task\"; content: \"Preserve 2026-01-01 (+00:00) exactly.\"\n";
+        let limit = prompt.chars().count() + 2 + attachments.chars().count();
+        append_session_prompts_to_channel_system_prompt(&mut prompt, attachments, limit)
+            .expect("required attachments fit the completed host prompt");
+
+        assert!(prompt.ends_with(attachments));
+        assert_eq!(prompt.chars().count(), limit);
+        assert_eq!(prompt.matches("## Session Prompts").count(), 1);
+    }
+
+    #[test]
+    fn channel_session_prompt_attachments_reserve_the_exact_final_cap() {
+        let attachments = "## Session Prompts\n- id: \"task\"; content: \"persisted\"\n";
+        let host_context = "host context ".repeat(64);
+        let peer_map = "Current-channel peer map for agent \"main\"";
+        let thinking_prefix = "Think step by step.";
+        let mut prompt = format!("{thinking_prefix}\n\n{host_context}\n\n{peer_map}");
+        let max = prompt.chars().count() + 2 + attachments.chars().count();
+
+        append_session_prompts_to_channel_system_prompt(&mut prompt, attachments, max)
+            .expect("a fitting attachment must reserve the completed host prompt budget");
+
+        assert!(
+            prompt.chars().count() <= max,
+            "channel prompt exceeded finite budget"
+        );
+        assert!(prompt.contains("content: \"persisted\""));
+        assert!(prompt.ends_with(attachments));
+    }
+
+    #[test]
+    fn channel_session_prompt_empty_collection_finalizes_completed_host_prompt() {
+        let mut prompt = "host context ".repeat(64);
+        let max = prompt.chars().count() / 2;
+
+        prompt = zeroclaw_runtime::agent::system_prompt::finalize_system_prompt(prompt, max);
+
+        append_session_prompts_to_channel_system_prompt(&mut prompt, "", max)
+            .expect("an empty attachment collection must not alter finalized host context");
+
+        assert!(
+            prompt.chars().count() <= max,
+            "channel prompt exceeded finite budget"
+        );
+        assert!(!prompt.contains("## Session Prompts"));
+    }
+
+    #[test]
+    fn channel_session_prompt_attachment_that_cannot_fit_fails_closed() {
+        let attachments = "## Session Prompts\n- id: \"task\"; content: \"persisted\"\n";
+        let mut prompt = "host context".to_string();
+        let max = attachments.len() + 2;
+
+        let error = append_session_prompts_to_channel_system_prompt(&mut prompt, attachments, max)
+            .expect_err("an attachment with no remaining host budget must block dispatch");
+
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to dispatch without them")
         );
     }
 
@@ -65611,12 +67663,19 @@ Done."#;
         let config = zeroclaw_config::schema::Config::default();
 
         for channel in ["lark.default", "feishu.default"] {
-            let err = deliver_announcement(&config, channel, "oc_test_chat", None, "hi")
-                .await
-                .err()
-                .unwrap_or_else(|| {
-                    panic!("expected {channel} to bail because channel is not configured")
-                });
+            let err = deliver_announcement(
+                &config,
+                channel,
+                "oc_test_chat",
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                "hi",
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| {
+                panic!("expected {channel} to bail because channel is not configured")
+            });
             let msg = format!("{err:#}");
             assert!(
                 !msg.contains("unsupported delivery channel"),
@@ -65634,9 +67693,16 @@ Done."#;
     async fn deliver_announcement_routes_email_to_email_arm() {
         let config = zeroclaw_config::schema::Config::default();
 
-        let err = deliver_announcement(&config, "email.default", "user@example.com", None, "hi")
-            .await
-            .expect_err("expected email.default to bail because channel is not configured");
+        let err = deliver_announcement(
+            &config,
+            "email.default",
+            "user@example.com",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected email.default to bail because channel is not configured");
         let msg = format!("{err:#}");
         assert!(
             !msg.contains("unsupported delivery channel"),
@@ -65653,9 +67719,16 @@ Done."#;
     async fn deliver_announcement_routes_qq_to_qq_arm() {
         let config = zeroclaw_config::schema::Config::default();
 
-        let err = deliver_announcement(&config, "qq.qq", "user:OPENID", None, "hi")
-            .await
-            .expect_err("expected qq.qq to bail because channel is not configured");
+        let err = deliver_announcement(
+            &config,
+            "qq.qq",
+            "user:OPENID",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected qq.qq to bail because channel is not configured");
         let msg = format!("{err:#}");
         assert!(
             !msg.contains("unsupported delivery channel"),
@@ -65711,6 +67784,7 @@ Done."#;
             "telegram.default",
             "42",
             None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
             "[DOCUMENT:note.txt]",
         )
         .await
@@ -65739,9 +67813,16 @@ Done."#;
             },
         );
 
-        let err = deliver_announcement(&config, "qq.work", "user:OPENID", None, "hi")
-            .await
-            .expect_err("a disabled qq alias must not be delivered to");
+        let err = deliver_announcement(
+            &config,
+            "qq.work",
+            "user:OPENID",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("a disabled qq alias must not be delivered to");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("[channels.qq.work] is disabled"),
@@ -65750,6 +67831,106 @@ Done."#;
         assert!(
             !msg.contains("unsupported delivery channel"),
             "disabled alias must reach the QQ arm; got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-zulip")]
+    async fn deliver_announcement_routes_zulip_to_zulip_arm() {
+        let config = zeroclaw_config::schema::Config::default();
+
+        let err = deliver_announcement(
+            &config,
+            "zulip.work",
+            "stream:5:daily",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected zulip.work to bail because channel is not configured");
+        let msg = format!("{err:#}");
+        assert!(
+            !msg.contains("unsupported delivery channel"),
+            "zulip.work must route to the Zulip arm, not fall through; got: {msg}"
+        );
+        assert!(
+            msg.contains("[channels.zulip.work] not configured"),
+            "zulip.work must report the real config table; got: {msg}"
+        );
+    }
+
+    #[cfg(feature = "channel-zulip")]
+    fn zulip_work_config(site: String, enabled: bool) -> zeroclaw_config::schema::Config {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.zulip.insert(
+            "work".to_string(),
+            zeroclaw_config::schema::ZulipConfig {
+                enabled,
+                site,
+                email: "bot@example.com".to_string(),
+                api_key: "test-api-key".to_string(),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-zulip")]
+    async fn deliver_announcement_sends_to_the_zulip_alias_site() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/messages"))
+            .and(body_string_contains("type=stream"))
+            .and(body_string_contains("to=5"))
+            .and(body_string_contains("topic=daily+report"))
+            .and(body_string_contains("content=hi"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"result": "success", "msg": "", "id": 42})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = zulip_work_config(server.uri(), true);
+        deliver_announcement(
+            &config,
+            "zulip.work",
+            "stream:5:daily report",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect("a configured zulip alias must deliver");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-zulip")]
+    async fn deliver_announcement_rejects_disabled_zulip_alias() {
+        // A refused loopback port: if the guard regresses, the send fails
+        // there instead of reaching a real server.
+        let config = zulip_work_config("http://127.0.0.1:1".to_string(), false);
+
+        let err = deliver_announcement(
+            &config,
+            "zulip.work",
+            "stream:5:daily",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("a disabled zulip alias must not be delivered to");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("[channels.zulip.work] is disabled"),
+            "disabled alias must report the off switch; got: {msg}"
         );
     }
 
@@ -65798,9 +67979,16 @@ Done."#;
             ("telegram.work", "[channels.telegram.work]"),
             ("webhook.work", "[channels.webhook.work]"),
         ] {
-            let err = deliver_announcement(&config, channel, "someone@example.invalid", None, "hi")
-                .await
-                .expect_err("a disabled instance must not be delivered to");
+            let err = deliver_announcement(
+                &config,
+                channel,
+                "someone@example.invalid",
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                "hi",
+            )
+            .await
+            .expect_err("a disabled instance must not be delivered to");
             let msg = format!("{err:#}");
             assert!(
                 msg.contains(&format!(
@@ -65817,13 +68005,19 @@ Done."#;
         for channel in ["email.work", "telegram.work", "webhook.work"] {
             // The refused loopback port fails the send itself; what matters
             // is that the off-switch refusal is not what stopped it.
-            let msg =
-                match deliver_announcement(&config, channel, "someone@example.invalid", None, "hi")
-                    .await
-                {
-                    Ok(()) => String::new(),
-                    Err(err) => format!("{err:#}"),
-                };
+            let msg = match deliver_announcement(
+                &config,
+                channel,
+                "someone@example.invalid",
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                "hi",
+            )
+            .await
+            {
+                Ok(()) => String::new(),
+                Err(err) => format!("{err:#}"),
+            };
             assert!(!msg.contains("is disabled"), "{channel}: {msg}");
         }
     }
@@ -65926,9 +68120,16 @@ Done."#;
     async fn deliver_announcement_routes_whatsapp_to_whatsapp_arm() {
         let config = zeroclaw_config::schema::Config::default();
 
-        let err = deliver_announcement(&config, "whatsapp.default", "+15551234567", None, "hi")
-            .await
-            .expect_err("expected whatsapp.default to bail because channel is not configured");
+        let err = deliver_announcement(
+            &config,
+            "whatsapp.default",
+            "+15551234567",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected whatsapp.default to bail because channel is not configured");
         let msg = format!("{err:#}");
         assert!(
             !msg.contains("unsupported delivery channel"),
@@ -65955,9 +68156,16 @@ Done."#;
             },
         );
 
-        let err = deliver_announcement(&config, "whatsapp.default", "+15551234567", None, "hi")
-            .await
-            .expect_err("expected WhatsApp Cloud config to be rejected for cron delivery");
+        let err = deliver_announcement(
+            &config,
+            "whatsapp.default",
+            "+15551234567",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected WhatsApp Cloud config to be rejected for cron delivery");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("WhatsApp channel send requires Web mode"),
@@ -65996,9 +68204,16 @@ Done."#;
             },
         );
 
-        let err = deliver_announcement(&config, "feishu.work", "oc_test_chat", None, "hi")
-            .await
-            .expect_err("expected bail when channel=feishu but use_feishu=false");
+        let err = deliver_announcement(
+            &config,
+            "feishu.work",
+            "oc_test_chat",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("expected bail when channel=feishu but use_feishu=false");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("use_feishu=false"),

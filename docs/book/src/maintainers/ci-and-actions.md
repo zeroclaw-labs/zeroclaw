@@ -262,6 +262,56 @@ Docs are built and published as part of the release pipeline rather than on ever
 
 ## Manual and Advisory Workflows
 
+### Core benchmarks (`benchmark.yml`)
+
+Use **Actions → Core benchmarks → Run workflow** on `master`. Select one suite
+and two different, full lowercase commit IDs. Use an upstream branch tip or an
+ancestor of master. The baseline can also be an ancestor of the candidate.
+Review both commits, their build scripts and the pinned
+[zeroclaw-ab harness](https://github.com/zeroclaw-labs/zeroclaw-ab) before approval.
+Only use trusted revisions. This job runs their code.
+
+For example, to reproduce the [V4 switch review](https://github.com/zeroclaw-labs/zeroclaw/issues/13258)
+while the candidate is an upstream tip, run the following command.
+
+```sh
+gh workflow run benchmark.yml --repo zeroclaw-labs/zeroclaw --ref master \
+  -f suite=models -f runner=macos-15 \
+  -f baseline=e4cf0da262d5958b495ad84c0f73bf25a66f04cc \
+  -f candidate=07219f4f2c36216027ea3fabe0f13812b9fa971b
+```
+
+Use `macos-15` for all six suites. The `resources`, `listeners` and `endurance`
+probes require Darwin process counters. The `models`, `size` and `permissions`
+suites also accept `ubuntu-24.04`. Both model builds must read the V4 fixture.
+Listener and model candidates must support the requested live operation.
+For permissions, both commits must expose `NativeToolPolicy`. The harness
+builds its policy probe against each config crate without applying prototype
+patches. A failed correctness assertion stops publication.
+
+The protected `core-benchmarks` environment is the operator list. Configure
+individual human reviewers from the [Core membership decisions](../foundations/fnd-003-governance.md#53-recording-team-membership).
+Maintain at least two operators and remove access when someone leaves Core.
+Use a single custom deployment branch rule for `master`, prevent self-review
+and disallow administrator bypass. Leave the environment free of secrets.
+The requester must be a listed reviewer. A different listed reviewer must
+approve the run. Write access alone is insufficient. Submit a fresh request
+instead of re-running jobs. Missing policy, changed inputs or unverified
+approval stop the run before either source tree is built.
+
+The job builds the revisions in separate temporary checkouts with locked
+dependencies, using a single hosted machine. Compare paired measurements
+within each run. Treat different runner types and different runs separately.
+Read the job summary and download `benchmark-RUN_ID-1` before retention expires.
+The measurement job has read-only repository access. To preserve a public
+result, import it in a trusted zeroclaw-ab checkout with `python3 -B ci/archive.py RUN_ID`,
+regenerate the dashboard and review the five evidence files in a results PR.
+The dashboard updates when that PR lands on the benchmark repository's main
+branch. Never use a local session directory as the upload path.
+
+Run `python3 -IB scripts/github/benchmark_test.py` and
+`actionlint .github/workflows/benchmark.yml` after changing this workflow.
+
 ### Docker dist rehearsal (`docker-dist-rehearsal.yml`)
 
 Dispatch **Docker dist rehearsal** on protected `master` after the release
@@ -587,11 +637,12 @@ All third-party refs are pinned to a full commit SHA with a trailing version com
 | `dtolnay/rust-toolchain` (`stable`) | `validate-translations-pin.yml` | Build the release example checker only for a changed translation pin |
 | `actions/cache` (`v4.2.3`, `v5.0.5`) | `docker-image-pr.yml`, `tweet-release.yml` | Generic dependency and Trivy database caching |
 | `actions/setup-node` (`v7.0.0`) | `ci-sbom.yml`, `ci.yml`, `cross-platform-build-manual.yml`, `daily-npm-audit.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml` | Node toolchain for npm SBOM generation, web tests/audit, and web/desktop builds |
-| `actions/upload-artifact` (`v7.0.1`) | `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Upload build artifacts and Trivy SARIF handoff artifacts |
+| `actions/setup-python` (`v7.1.0`) | `benchmark.yml` | Install Python 3.12 for the benchmark CLI |
+| `actions/upload-artifact` (`v7.0.1`) | `benchmark.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Upload benchmark evidence, build artifacts and Trivy SARIF handoff artifacts |
 | `actions/download-artifact` (`v8.0.1`) | `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml` | Download build artifacts and Trivy SARIF handoff artifacts |
 | `actions/attest` (`v4.2.2`) | `release-stable-manual.yml` | Generate GitHub-hosted Build Level 2 provenance for release assets |
 | `actions/labeler` (`v6.1.0`) | `pr-path-labeler.yml` | Apply path/scope labels from `.github/labeler.yml` |
-| `dtolnay/rust-toolchain` (`stable`, `v1`) | `ci.yml`, `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `daily-audit.yml`, `desktop-check.yml`, `docs-deploy.yml`, `codeql.yml` | Install Rust toolchain |
+| `dtolnay/rust-toolchain` (`stable`, `v1`) | `benchmark.yml`, `ci.yml`, `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `daily-audit.yml`, `desktop-check.yml`, `docs-deploy.yml`, `codeql.yml` | Install Rust toolchain |
 | `Swatinem/rust-cache` (`v2.9.2`) | `ci.yml` (GitHub-hosted composite path and direct Blacksmith Windows recovery), `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `desktop-check.yml`, `docs-deploy.yml` | Cargo build/dependency caching on GitHub-hosted runners and Blacksmith Windows recovery |
 | `useblacksmith/rust-cache` (`v3.0.1`) | `ci.yml` (Blacksmith path of `./.github/actions/rust-cache`) | Cargo build/dependency caching on Blacksmith sticky disk; selected by the `use-blacksmith: 'true'` input each Blacksmith compile job passes to the composite (a checked-in constant) |
 | `docker/setup-buildx-action` (`v3.11.1`, `v4.0.0`, `v4.3.0`) | `release-stable-manual.yml`, `docker-publish.yml`, `docker-dist-rehearsal.yml` | Docker Buildx setup |
