@@ -21,6 +21,7 @@ use tokio::{
 const SSH: &str = "/usr/bin/ssh";
 const FOREGROUND: [&str; 2] = ["-o", "ForkAfterAuthentication=no"];
 const FRAME_LIMIT: u64 = 16_384;
+const CLIENT_LIMIT: usize = 64;
 
 const STDERR_LIMIT: usize = 8192;
 
@@ -31,6 +32,7 @@ const SAFE_PUBLIC_ERROR_KEYS: &[&str] = &[
     "tool-native-ssh-host-key",
     "tool-native-ssh-latched",
     "tool-native-ssh-exit-255",
+    "tool-native-ssh-capacity",
 ];
 
 fn public_failure_message(display: &str) -> String {
@@ -738,8 +740,22 @@ async fn serve_inner(
             _ = ticks.tick() => {
                 retire_idle(&pool, idle).await;
             },
-            incoming = listener.accept(), if jobs.len() < 64 => {
+            incoming = listener.accept() => {
                 let (mut stream, _) = incoming?;
+                if jobs.len() >= CLIENT_LIMIT {
+                    // Keep accepting so excess clients receive an explicit refusal
+                    // instead of waiting in the socket backlog until their deadline.
+                    let _ = timeout(Duration::from_secs(1), async {
+                        // Consume the bounded request before closing, so the
+                        // client's write cannot race an unread-socket shutdown.
+                        let _: Request = read(&mut stream).await?;
+                        write(&mut stream, &Reply {
+                            path: None,
+                            error: Some("tool-native-ssh-capacity".into()),
+                        }).await
+                    }).await;
+                    continue;
+                }
                 let (dir, pool) = (dir.to_owned(), pool.clone());
                 jobs.spawn(async move {
                     match lease(&mut stream, &dir, &pool).await {
@@ -784,6 +800,7 @@ async fn client(args: Vec<String>) -> Result<i32> {
             matches!(
                 *key,
                 "tool-native-ssh-connection"
+                    | "tool-native-ssh-capacity"
                     | "tool-native-ssh-latched"
                     | "tool-native-ssh-host-key"
                     | "tool-native-ssh-authentication"
@@ -1286,6 +1303,101 @@ mod tests {
             assert_eq!(socket.exists(), leases != 0);
             drop(listener);
         }
+    }
+
+    #[tokio::test]
+    async fn full_broker_refuses_promptly_and_recovers_after_a_lease_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::default();
+        let options = ["-F", "/dev/null"].map(String::from);
+        let effective = super::output(
+            Command::new(super::SSH)
+                .env("PATH", super::openssh_path().unwrap())
+                .arg("-G")
+                .args(super::FOREGROUND)
+                .args(&options)
+                .args(["--", "capacity-fixture"]),
+            65_536,
+        )
+        .await
+        .unwrap();
+        let path = super::transport_socket(
+            dir.path(),
+            "capacity-fixture",
+            std::str::from_utf8(&effective).unwrap(),
+        )
+        .unwrap();
+        let entry = Arc::new(Mutex::new(Entry {
+            master: Some(OwnedMaster::spawn(Command::new("/usr/bin/sleep").arg("60")).unwrap()),
+            ..Entry::default()
+        }));
+        pool.lock().await.insert(path.clone(), entry.clone());
+        let (input, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = dir.path().join("broker");
+        let clients = async {
+            while !socket.exists() {
+                tokio::task::yield_now().await;
+            }
+            let request = super::Request {
+                argv: ["-F", "/dev/null", "capacity-fixture", "true"]
+                    .map(String::from)
+                    .to_vec(),
+            };
+            let mut active = Vec::new();
+            for _ in 0..super::CLIENT_LIMIT {
+                let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+                super::write(&mut stream, &request).await.unwrap();
+                let reply: super::Reply = super::read(&mut stream).await.unwrap();
+                assert_eq!(reply.path.as_ref(), Some(&path));
+                assert!(reply.error.is_none());
+                active.push(stream);
+            }
+            assert_eq!(entry.lock().await.leases, super::CLIENT_LIMIT);
+            // Capacity is task-wide, including a request for a different host.
+            let mut extra = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let other = super::Request {
+                argv: ["-F", "/dev/null", "other-host", "true"]
+                    .map(String::from)
+                    .to_vec(),
+            };
+            super::write(&mut extra, &other).await.unwrap();
+            let reply: super::Reply =
+                tokio::time::timeout(Duration::from_secs(2), super::read(&mut extra))
+                    .await
+                    .expect("capacity must not wait for the 48-second client deadline")
+                    .unwrap();
+            assert!(reply.path.is_none());
+            assert_eq!(reply.error.as_deref(), Some("tool-native-ssh-capacity"));
+            assert_eq!(entry.lock().await.leases, super::CLIENT_LIMIT);
+            drop(active.pop());
+            while entry.lock().await.leases == super::CLIENT_LIMIT {
+                tokio::task::yield_now().await;
+            }
+            let mut replacement = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            super::write(&mut replacement, &request).await.unwrap();
+            let reply: super::Reply = super::read(&mut replacement).await.unwrap();
+            assert_eq!(reply.path.as_ref(), Some(&path));
+            assert!(reply.error.is_none());
+            assert_eq!(entry.lock().await.leases, super::CLIENT_LIMIT);
+            drop(writer);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                serve_inner(
+                    dir.path(),
+                    dir.path(),
+                    Duration::from_secs(60),
+                    pool.clone(),
+                    input
+                ),
+                clients
+            )
+        })
+        .await
+        .expect("broker capacity and EOF cleanup must remain bounded");
+        result.unwrap();
+        assert!(entry.lock().await.master.is_none());
+        assert!(!socket.exists());
     }
 
     #[tokio::test]

@@ -7,6 +7,11 @@ connection failure is latched until the task ends; there is no reconnect or
 unmanaged TCP fallback. Idle retirement permits a new transport after the idle
 interval, but never expires an active lease.
 
+Each task admits up to 64 active or pending commands. Additional requests receive
+an immediate capacity error without starting their command, including requests
+for other hosts. Wait for a command to finish before retrying. Existing commands
+continue running; the broker does not queue excess requests for the client timeout.
+
 ## Requirements and installation
 
 Requires Linux, OpenSSH 8.7 or later, util-linux `setpriv`, and an operator-owned
