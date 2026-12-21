@@ -65,6 +65,12 @@ fn full_width(c: char) -> char {
 
 /// WhatsApp uses `*`, `_` and `~` as inline formatting markers, so plain-text
 /// approval arguments must not leave them active.
+#[cfg(any(
+    feature = "channel-slack",
+    feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
+    test
+))]
 fn full_width_plain(c: char) -> char {
     match c {
         '*' => '＊',
@@ -78,6 +84,13 @@ fn full_width_plain(c: char) -> char {
 /// limits (Slack's 3,000-character section, Discord's 2,000-character message,
 /// even after entity escaping) always split before wrapping and never inside a
 /// span.
+#[cfg(any(
+    feature = "channel-slack",
+    feature = "channel-lark",
+    feature = "channel-mattermost",
+    feature = "channel-signal",
+    test
+))]
 const INERT_CODE_LINE_MAX_CHARS: usize = 400;
 
 /// `text` with markup delimiters neutralized, links defanged, and invisible
