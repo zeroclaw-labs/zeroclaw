@@ -2875,7 +2875,7 @@ async fn run_heartbeat_worker(
                             )
                             .with_outcome(::zeroclaw_log::EventOutcome::Success)
                             .with_attrs(::serde_json::json!({"task": task.text})),
-                            "Heartbeat task returned NO_REPLY sentinel — skipping delivery"
+                            "Heartbeat task returned a quiet acknowledgement — skipping delivery"
                         );
                     }
                     if let Some((channel, target)) = &delivery
