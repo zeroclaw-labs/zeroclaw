@@ -566,6 +566,29 @@ mod tests {
     }
 
     #[test]
+    fn cron_runs_strings_format_in_every_builtin_locale() {
+        // The header interpolates the shown count, so it must format with
+        // the same argument the CLI passes; the none message takes none.
+        let keys: [(&str, &[(&str, &str)]); 2] = [
+            ("cli-cron-runs-header", &[("count", "2")][..]),
+            ("cli-cron-runs-none", &[][..]),
+        ];
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            for (key, args) in keys {
+                let value = format_ftl_message(source, locale, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                assert!(!value.trim().is_empty(), "{key} is empty in {locale}");
+            }
+        }
+    }
+
+    #[test]
     fn status_cli_strings_format_dynamic_entries() {
         let keys = [
             (
@@ -1823,6 +1846,76 @@ mod tests {
     }
 
     #[test]
+    fn zulip_channel_strings_keep_commands_and_emoji_in_all_locales() {
+        // The commands and emoji names are what the Zulip channel matches on
+        // replies and reactions, so a translation must carry them verbatim.
+        let cases = [
+            ("channel-zulip-approval-approved", &[][..], &["✅"][..]),
+            (
+                "channel-zulip-approval-approved-session",
+                &[][..],
+                &["✅"][..],
+            ),
+            ("channel-zulip-approval-denied", &[][..], &["❌"][..]),
+            ("channel-zulip-approval-expired", &[][..], &["⏱"][..]),
+            ("channel-zulip-approval-unreachable", &[][..], &["❌"][..]),
+            (
+                "channel-zulip-approval-reminder",
+                &[
+                    ("tokens", "`ab12`"),
+                    ("approve_emoji", "check"),
+                    ("deny_emoji", "cross_mark"),
+                    ("yes_command", "ab12 yes"),
+                    ("no_command", "ab12 no"),
+                ][..],
+                &[
+                    "`ab12`",
+                    ":check:",
+                    ":cross_mark:",
+                    "`ab12 yes`",
+                    "`ab12 no`",
+                ][..],
+            ),
+            ("channel-zulip-gate-choice-approve", &[][..], &[][..]),
+            ("channel-zulip-gate-choice-deny", &[][..], &[][..]),
+            ("channel-zulip-gate-details", &[][..], &[][..]),
+            (
+                "channel-zulip-gate-reply-hint",
+                &[
+                    ("approve_command", "approve run-1"),
+                    ("deny_command", "deny run-1"),
+                ][..],
+                &["`approve run-1`", "`deny run-1`"][..],
+            ),
+            (
+                "channel-zulip-unknown-user",
+                &[("id", "42")][..],
+                &["42"][..],
+            ),
+        ];
+
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            for &(key, args, expected_parts) in &cases {
+                let value = format_ftl_message(source, locale, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                assert!(!value.trim().is_empty(), "{key} is empty in {locale}");
+                for &expected in expected_parts {
+                    assert!(
+                        value.contains(expected),
+                        "{key} in {locale} should preserve {expected:?}; got: {value:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn daemon_startup_cli_strings_format_in_all_locales() {
         let url = "http://127.0.0.1:42617";
         let path = "/tmp/zeroclaw-test/daemon.sock";
@@ -2916,6 +3009,38 @@ mod tests {
     /// catalogue must say so in its own language, name the command in the
     /// refusal, and carry the `--help` and status wording that matches it. A
     /// catalogue that copies English fails as untranslated.
+    #[test]
+    fn cron_session_target_descriptions_are_translated_in_every_locale() {
+        let english_source = include_str!("../locales/en/cli.ftl");
+        for key in [
+            "tool-cron-add-param-session-target",
+            "tool-cron-update-param-session-target",
+        ] {
+            let english = format_ftl_message(english_source, "en", key, &[])
+                .unwrap_or_else(|| panic!("{key} should format in en"));
+            for (source, locale) in [
+                (include_str!("../locales/en/cli.ftl"), "en"),
+                (include_str!("../locales/es/cli.ftl"), "es"),
+                (include_str!("../locales/fr/cli.ftl"), "fr"),
+                (include_str!("../locales/ja/cli.ftl"), "ja"),
+                (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+            ] {
+                let value = format_ftl_message(source, locale, key, &[])
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                // The two values are wire names the model must send as written.
+                for wire in ["'isolated'", "'main'"] {
+                    assert!(
+                        value.contains(wire),
+                        "{key} in {locale} should keep {wire}; got: {value:?}"
+                    );
+                }
+                if locale != "en" {
+                    assert_ne!(value, english, "{key} should be translated in {locale}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn estop_not_enforced_strings_are_translated_in_every_locale() {
         let cases: [(&str, &[(&str, &str)]); 5] = [

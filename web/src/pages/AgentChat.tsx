@@ -10,6 +10,7 @@ import { ApiError, uploadChatImage } from '@/lib/api';
 import { useDraft } from '@/hooks/useDraft';
 import { useAvailableAgents, useNavAccess } from '@/hooks/useNavAccess';
 import { t } from '@/lib/i18n';
+import { visibleStreamText } from '@/contexts/turnStream.logic';
 import {
   commandsFor,
   helpText,
@@ -256,6 +257,9 @@ export function AgentChatInner({
   // Nothing can be typed while the conversation is connecting, still loading,
   // or mid-turn.
   const composerDisabled = !canSend || typing || !hydrated;
+  // The live bubble shows only visible prose. A model can stream blank lines
+  // (or nothing but blank lines) around a tool call.
+  const liveContent = visibleStreamText(streamingContent);
 
   // Keyed by conversation, not just alias: with the same agent open in two
   // panes an alias-only key would make both share one draft, so typing in one
@@ -1033,7 +1037,7 @@ export function AgentChatInner({
       <div
         ref={messagesContainerRef}
         onScroll={handleMessagesScroll}
-        className={`flex-1 overflow-y-auto p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
+        className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
       >
         {messages.length === 0 && (
           <div className="flex flex-col items-center justify-center h-full text-center animate-fade-in text-pc-text-muted">
@@ -1079,15 +1083,15 @@ export function AgentChatInner({
             <div className="flex-shrink-0 w-8 h-8 rounded-[var(--radius-md)] flex items-center justify-center border border-pc-border bg-pc-elevated">
               <Bot className="h-4 w-4 text-pc-accent" />
             </div>
-            {streamingContent || streamingThinking ? (
+            {liveContent || streamingThinking ? (
               <div className="rounded-[var(--radius-lg)] px-4 py-3 border border-pc-border bg-pc-elevated text-pc-text max-w-[75%]">
                 {streamingThinking && (
-                  <details className="mb-2" open={keepThinkingCollapsed ? undefined : !streamingContent}>
-                    <summary className="text-xs cursor-pointer select-none text-pc-text-muted">{t('agentchat.thinking')}{!streamingContent && '...'}</summary>
+                  <details className="mb-2" open={keepThinkingCollapsed ? undefined : !liveContent}>
+                    <summary className="text-xs cursor-pointer select-none text-pc-text-muted">{t('agentchat.thinking')}{!liveContent && '...'}</summary>
                     <pre className="text-xs mt-1 whitespace-pre-wrap break-words leading-relaxed overflow-auto max-h-60 p-2 rounded-[var(--radius-sm)] text-pc-text-muted bg-pc-code">{streamingThinking}</pre>
                   </details>
                 )}
-                {streamingContent && <p className="text-sm whitespace-pre-wrap break-words leading-relaxed">{streamingContent}</p>}
+                {liveContent && <p className="text-sm whitespace-pre-wrap break-words leading-relaxed">{liveContent}</p>}
               </div>
             ) : (
               <div className="rounded-[var(--radius-lg)] px-4 py-3 border border-pc-border bg-pc-elevated flex items-center gap-1.5">
@@ -1105,7 +1109,7 @@ export function AgentChatInner({
         <ApprovalBanner pending={pendingApproval} onRespond={respondToApproval} />
       )}
 
-      <div className="border-t border-pc-border bg-pc-surface p-4">
+      <div className="shrink-0 border-t border-pc-border bg-pc-surface p-4">
         {/* Slash-command autocomplete popover */}
         {showCommandHint && matchedCommands.length > 0 && (
           <div className="relative max-w-4xl mx-auto">

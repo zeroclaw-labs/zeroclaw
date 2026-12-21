@@ -2,7 +2,6 @@
 
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
-pub mod a2a_wire;
 pub mod agent;
 pub mod asr;
 pub mod attribution;
@@ -34,6 +33,7 @@ pub mod runtime_traits;
 pub mod schema;
 pub mod session_events;
 pub mod session_keys;
+pub mod task;
 pub mod tool;
 pub mod tool_carrier;
 pub mod tts;

@@ -482,6 +482,31 @@ pub(crate) fn parse_attachment_markers_of_kinds(
     (cleaned.trim().to_string(), attachments)
 }
 
+/// Longest caption WhatsApp and Telegram accept on an outbound media message.
+/// Both APIs reject a longer caption rather than truncating it, so a message
+/// above the limit keeps its text in a separate message instead of losing the
+/// media message to a rejection.
+#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
+pub(crate) const MAX_MEDIA_CAPTION_CHARS: usize = 1024;
+
+/// The caption `text` can be sent as on a media message, or `None` when it
+/// cannot ride as one.
+///
+/// Surrounding blank lines belong to the message layout rather than to the
+/// caption the recipient reads, so the returned caption is trimmed.
+///
+/// The limit is measured in UTF-16 code units: Telegram counts astral
+/// characters (emoji) as two units, so a scalar-value count would let a
+/// caption just under the limit be rejected after upload. Markdown formatting
+/// is stripped by Telegram's entity parsing, so the raw text is an upper bound
+/// on the caption Telegram actually counts.
+#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
+pub(crate) fn media_caption(text: &str) -> Option<&str> {
+    let caption = text.trim();
+    (!caption.is_empty() && caption.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS)
+        .then_some(caption)
+}
+
 /// Minimum reply size, in bytes, that earns a voice note. Byte-measured, so a
 /// non-ASCII reply clears the floor with fewer characters than an ASCII one.
 #[cfg(any(feature = "channel-telegram", feature = "whatsapp-web", test))]
@@ -640,6 +665,7 @@ pub(crate) fn format_location_content(lat: f64, lng: f64, name: Option<&str>) ->
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
@@ -692,6 +718,7 @@ pub fn parse_approval_reply(
     test,
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-whatsapp-cloud",
     feature = "whatsapp-web"
 ))]
@@ -715,6 +742,7 @@ pub(crate) fn build_yesno_approval_prompt(
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
@@ -766,6 +794,7 @@ pub(crate) fn build_yesno_approval_prompt_with_policy(
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
