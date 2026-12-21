@@ -38,7 +38,7 @@ use axum::{
     routing::post,
 };
 use conversation::{ConversationReference, ConversationStore};
-use portable_atomic::{AtomicBool, AtomicU64, Ordering};
+use portable_atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
@@ -276,7 +276,6 @@ pub struct MsTeamsChannel {
     conversations: Arc<ConversationStore>,
     accepted: Arc<AcceptedActivities>,
     bot_identity: Arc<OnceLock<BotIdentity>>,
-    listener_ready: Arc<AtomicBool>,
     connector: tokio::sync::RwLock<Option<ConnectorHandle>>,
     #[cfg(test)]
     token_url_override: Option<String>,
@@ -301,7 +300,6 @@ impl MsTeamsChannel {
             conversations: Arc::new(ConversationStore::default()),
             accepted: Arc::new(AcceptedActivities::default()),
             bot_identity: Arc::new(OnceLock::new()),
-            listener_ready: Arc::new(AtomicBool::new(false)),
             connector: tokio::sync::RwLock::new(None),
             #[cfg(test)]
             token_url_override: None,
@@ -1066,7 +1064,6 @@ impl Channel for MsTeamsChannel {
 
         let addr = std::net::SocketAddr::from(([0, 0, 0, 0], cfg.port));
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        self.listener_ready.store(true, Ordering::Release);
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -1082,8 +1079,39 @@ impl Channel for MsTeamsChannel {
         Ok(())
     }
 
+    /// Verify the credentials by minting a Connector token from Entra, the
+    /// exchange every reply depends on. This checks configuration and the
+    /// app registration, not whether this process's listener is bound.
     async fn health_check(&self) -> bool {
-        self.listener_ready.load(Ordering::Acquire)
+        let Some(cfg) = self.config() else {
+            return false;
+        };
+        if cfg.app_id.trim().is_empty()
+            || cfg.tenant_id.trim().is_empty()
+            || cfg.app_password.trim().is_empty()
+        {
+            return false;
+        }
+        match self
+            .connector_provider(&cfg.tenant_id)
+            .await
+            .token(&cfg.app_id, &cfg.app_password)
+            .await
+        {
+            Ok(_) => true,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    &format!(
+                        "Microsoft Teams channel '{}' health check: Connector token request failed: {e}",
+                        self.alias
+                    )
+                );
+                false
+            }
+        }
     }
 
     fn self_handle(&self) -> Option<String> {
@@ -2078,6 +2106,40 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no conversation reference"));
+    }
+
+    /// The health check exercises the credentials, not this process's
+    /// listener: `channel doctor` runs with no listener bound.
+    #[tokio::test]
+    async fn health_check_passes_when_entra_issues_a_connector_token() {
+        let connector = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "connector-tok",
+                "expires_in": 3600,
+            })))
+            .expect(1)
+            .mount(&connector)
+            .await;
+
+        let ch = connected_channel(test_config(), &connector);
+        assert!(ch.health_check().await);
+    }
+
+    #[tokio::test]
+    async fn health_check_fails_when_entra_rejects_the_credentials() {
+        let connector = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": "invalid_client",
+            })))
+            .mount(&connector)
+            .await;
+
+        let ch = connected_channel(test_config(), &connector);
+        assert!(!ch.health_check().await);
     }
 
     #[tokio::test]
