@@ -456,7 +456,8 @@ async fn characterize_tool_description_source_per_entry_point() {
         [
             Some(
                 "Read file contents. Use when: inspecting project files, configs, logs. \
-                 Don't use when: a targeted search is enough."
+                 Don't use when: a targeted search is enough, or the file is an image \
+                 (use read_image to view png, jpeg, webp, gif, and tiff)."
                     .to_string()
             ),
             Some("Read file contents.".to_string()),

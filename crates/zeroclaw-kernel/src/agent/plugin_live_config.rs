@@ -427,19 +427,11 @@ async fn live_delegated_plugin_tool_observes_config_reload_after_construction() 
     );
 }
 
-/// A bounded delegate lends its child the parent's own tool objects. A plugin
-/// tool is bound to the agent whose registry built it (`caller_alias`), and
-/// `dispatch.wake` attributes the woken turn to that alias. If the parent's
-/// plugin tools were lent to a bounded child, the child's wakes would be
-/// recorded as the parent's.
-///
-/// Production assembly registers plugin tools after the delegate snapshots its
-/// parent tools, so a bounded child never inherits them; only the parent's own
-/// turn runs them. This pins that: a change that starts lending plugin tools to
-/// bounded children must rebind each one to the child's alias, as the bounded
-/// path already rebinds the delegate tool itself.
+/// Production assembly registers these plugin tools after the delegate's
+/// parent-tool snapshot. Executing-agent identity is now supplied per call,
+/// but that must not widen the existing bounded registry.
 #[tokio::test]
-async fn bounded_delegate_does_not_lend_caller_bound_plugin_tools() {
+async fn bounded_delegate_does_not_lend_late_registered_plugin_tools() {
     let tmp = TempDir::new().expect("temp dir");
     let plugins_root = tmp.path().join("plugins");
     let instance_key = install_fixture_plugin(&plugins_root);
@@ -485,7 +477,6 @@ async fn bounded_delegate_does_not_lend_caller_bound_plugin_tools() {
     );
     assert!(
         !lent.iter().any(|name| name == "config-echo"),
-        "a bounded child must not inherit the parent's caller-bound plugin tools, or its \
-         plugin wakes would be attributed to the parent: {lent:?}"
+        "caller identity support must not widen the bounded registry: {lent:?}"
     );
 }
