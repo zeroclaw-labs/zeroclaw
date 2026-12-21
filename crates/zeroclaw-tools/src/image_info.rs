@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::fmt::Write;
 use std::sync::Arc;
+use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 
@@ -85,6 +86,41 @@ impl ImageInfoTool {
                 }
             }
             "jpeg" => Self::jpeg_dimensions(bytes),
+            "webp" => Self::webp_dimensions(bytes),
+            _ => None,
+        }
+    }
+
+    /// Read the canvas size from the first chunk of a WebP file, which is
+    /// `VP8 ` (lossy), `VP8L` (lossless) or `VP8X` (extended).
+    fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+        match bytes.get(12..16)? {
+            b"VP8 " => {
+                // Frame tag (3 bytes), then the start code 9d 01 2a, then
+                // 14-bit width and height (little-endian, top 2 bits scale).
+                if bytes.get(23..26)? != [0x9D, 0x01, 0x2A] {
+                    return None;
+                }
+                let w = u16::from_le_bytes([*bytes.get(26)?, *bytes.get(27)?]) & 0x3FFF;
+                let h = u16::from_le_bytes([*bytes.get(28)?, *bytes.get(29)?]) & 0x3FFF;
+                Some((u32::from(w), u32::from(h)))
+            }
+            b"VP8L" => {
+                // Signature 0x2f, then 14-bit width-1 and 14-bit height-1.
+                if *bytes.get(20)? != 0x2F {
+                    return None;
+                }
+                let b = bytes.get(21..25)?;
+                let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+            }
+            b"VP8X" => {
+                // Flags (4 bytes), then 24-bit canvas width-1 and height-1.
+                let b = bytes.get(24..30)?;
+                let w = u32::from_le_bytes([b[0], b[1], b[2], 0]) + 1;
+                let h = u32::from_le_bytes([b[3], b[4], b[5], 0]) + 1;
+                Some((w, h))
+            }
             _ => None,
         }
     }
@@ -237,13 +273,19 @@ impl Tool for ImageInfoTool {
             let _ = write!(output, "\nDimensions: {w}x{h}");
         }
 
-        let _ = write!(output, "\n[IMAGE:{marker_path}]");
-
+        // The image is declared as an attachment rather than written into the
+        // text: marker syntax in a tool body is text, so an inline marker
+        // would never be promoted under the attachment-identity contract.
+        // The `File:` line above keeps the path visible to the model.
         Ok(ToolResult {
             success: true,
             output: output.into(),
             error: None,
-        })
+        }
+        .with_attachment(RenderedMarker {
+            target: marker_path.into_owned(),
+            kind: MarkerKind::Image,
+        }))
     }
 }
 
@@ -481,6 +523,46 @@ mod tests {
         assert_eq!(dims, Some((1024, 768)));
     }
 
+    // The first 30 bytes of WebP files written by libwebp (through Pillow).
+    const WEBP_LOSSY_640X480: [u8; 30] = [
+        0x52, 0x49, 0x46, 0x46, 0x74, 0x02, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x20, 0x68, 0x02, 0x00, 0x00, 0x30, 0x44, 0x00, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0xE0, 0x01,
+    ];
+    const WEBP_LOSSLESS_1000X750: [u8; 30] = [
+        0x52, 0x49, 0x46, 0x46, 0x40, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4C, 0x33, 0x00, 0x00, 0x00, 0x2F, 0xE7, 0x43, 0xBB, 0x00, 0x07, 0x10, 0xFD, 0x8F, 0xFE,
+    ];
+    const WEBP_EXTENDED_2000X1200: [u8; 30] = [
+        0x52, 0x49, 0x46, 0x46, 0x7E, 0x11, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x58, 0x0A, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0xCF, 0x07, 0x00, 0xAF, 0x04, 0x00,
+    ];
+
+    #[test]
+    fn webp_dimensions() {
+        for (bytes, expected) in [
+            (&WEBP_LOSSY_640X480, (640, 480)),
+            (&WEBP_LOSSLESS_1000X750, (1000, 750)),
+            (&WEBP_EXTENDED_2000X1200, (2000, 1200)),
+        ] {
+            assert_eq!(ImageInfoTool::detect_format(bytes), "webp");
+            assert_eq!(
+                ImageInfoTool::extract_dimensions(bytes, "webp"),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn webp_truncated_header_has_no_dimensions() {
+        for bytes in [
+            &WEBP_LOSSY_640X480[..28],
+            &WEBP_LOSSLESS_1000X750[..23],
+            &WEBP_EXTENDED_2000X1200[..27],
+        ] {
+            assert!(ImageInfoTool::extract_dimensions(bytes, "webp").is_none());
+        }
+    }
+
     #[test]
     fn jpeg_dimensions() {
         // Minimal JPEG-like byte sequence with SOF0 marker
@@ -555,12 +637,23 @@ mod tests {
         assert!(result.output.contains("Format: png"));
         assert!(result.output.contains("Dimensions: 1x1"));
         assert!(!result.output.contains("data:"));
-        // The output carries an absolute-path [IMAGE:] marker so the
-        // multimodal pipeline can inline the image for vision models.
+        // The image is declared as an attachment carrying the canonical
+        // absolute path; the body keeps the File: line instead of marker
+        // syntax, which is text under the attachment-identity contract.
         let marker_path = expected_marker_path(&png_path).await;
+        assert_eq!(
+            result.output.attachments(),
+            &[RenderedMarker {
+                target: marker_path.clone(),
+                kind: MarkerKind::Image,
+            }],
+            "expected exactly one absolute-path image attachment, got: {}",
+            result.output
+        );
+        assert!(!result.output.contains("[IMAGE:"));
         assert!(
-            result.output.contains(&format!("[IMAGE:{marker_path}]")),
-            "expected absolute-path image marker, got: {}",
+            result.output.contains(&marker_path),
+            "the File: line must keep the absolute path: {}",
             result.output
         );
     }
@@ -643,19 +736,23 @@ mod tests {
             result.error
         );
         assert!(result.output.contains("Format: png"));
-        // Regression for a workspace-relative path must still be
-        // emitted as an absolute-path [IMAGE:] marker. Before the fix the tool
-        // echoed the relative input, which the marker promoter (anchored on a
-        // leading `/`) silently dropped, so the image never reached the model.
+        // Regression for a workspace-relative path: the attachment must still
+        // carry the canonical absolute path. Before the fix the tool echoed
+        // the relative input, which the promoter (anchored on a leading `/`)
+        // silently dropped, so the image never reached the model.
         let marker_path = expected_marker_path(&png_path).await;
-        assert!(
-            result.output.contains(&format!("[IMAGE:{marker_path}]")),
-            "expected absolute-path image marker, got: {}",
+        assert_eq!(
+            result.output.attachments(),
+            &[RenderedMarker {
+                target: marker_path.clone(),
+                kind: MarkerKind::Image,
+            }],
+            "expected absolute-path image attachment, got: {}",
             result.output
         );
         assert!(
             Path::new(&marker_path).is_absolute(),
-            "marker path must be absolute so the multimodal pipeline can load it"
+            "attachment target must be absolute so the multimodal pipeline can load it"
         );
     }
 
@@ -749,8 +846,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn emits_inline_image_marker_with_absolute_path() {
-        // The image must be exposed to vision models via an [IMAGE:] marker
+    async fn declares_absolute_path_image_attachment() {
+        // The image must be exposed to vision models via an attachment
         // carrying the canonical absolute path, regardless of how the caller
         // spelled the input path
         let dir = TempDir::new().unwrap();
@@ -765,11 +862,16 @@ mod tests {
 
         assert!(result.success);
         let marker_path = expected_marker_path(&png_path).await;
-        assert!(
-            result.output.contains(&format!("[IMAGE:{marker_path}]")),
-            "expected absolute-path image marker, got: {}",
+        assert_eq!(
+            result.output.attachments(),
+            &[RenderedMarker {
+                target: marker_path,
+                kind: MarkerKind::Image,
+            }],
+            "expected absolute-path image attachment, got: {}",
             result.output
         );
+        assert!(!result.output.contains("[IMAGE:"));
         // No bare base64 blob should leak into the text output anymore.
         assert!(!result.output.contains("base64,"));
     }

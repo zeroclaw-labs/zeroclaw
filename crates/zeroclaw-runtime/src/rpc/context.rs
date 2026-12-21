@@ -4,12 +4,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use parking_lot::RwLock;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
 use zeroclaw_api::channel::ChannelApprovalResponse;
 use zeroclaw_config::cost::tracker::CostTracker;
+use zeroclaw_config::live::LiveConfigHandle;
 use zeroclaw_config::schema::Config;
 use zeroclaw_infra::acp_session_store::AcpSessionStore;
 use zeroclaw_infra::session_backend::SessionBackend;
@@ -18,20 +18,34 @@ use super::session::SessionStore;
 use super::tui_identity::TuiRegistry;
 use crate::LiveConfigAuthority;
 use crate::daemon::ChannelGenerationControl;
+use crate::live_config_authority::{ConfigCommit, ConfigCommitError};
 
 #[derive(Default)]
 pub struct ApprovalPendingMap {
-    /// `request_id -> (originating session_id, responder)`. The session ID
-    /// binds each in-flight approval to the session it was raised for, so
+    /// The originating session ID and strict policy travel with each request.
+    /// The binding ties each in-flight approval to its session, so
     /// `session/approve` authorizes against that session's owner instead
     /// of trusting a client-supplied `session_id` or the bare
     /// `request_id`.
     inner: std::sync::Mutex<HashMap<String, PendingApprovalEntry>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalResolution {
+    /// No pending request belongs to the supplied session and request IDs.
+    Unknown,
+    /// A known strict request rejected an unsupported persistent action and
+    /// remains parked for a valid one-time answer.
+    Rejected,
+    /// The request was consumed and its response was delivered (or its
+    /// receiver had already gone away).
+    Resolved,
+}
+
 struct PendingApprovalEntry {
     session_id: String,
     tx: oneshot::Sender<ChannelApprovalResponse>,
+    strict_session_prompt_approval: bool,
 }
 
 pub struct PendingApproval {
@@ -60,8 +74,14 @@ impl ApprovalPendingMap {
         request_id: String,
         session_id: String,
         tx: oneshot::Sender<ChannelApprovalResponse>,
+        strict_session_prompt_approval: bool,
     ) -> PendingApproval {
-        self.insert(request_id.clone(), session_id, tx);
+        self.insert_with_policy(
+            request_id.clone(),
+            session_id,
+            tx,
+            strict_session_prompt_approval,
+        );
         PendingApproval {
             map: Arc::clone(self),
             request_id,
@@ -69,16 +89,75 @@ impl ApprovalPendingMap {
         }
     }
 
+    /// Test-only compatibility helper for ordinary approvals. Production
+    /// callers must use [`Self::register`] or [`Self::insert_with_policy`] so
+    /// strict session-prompt policy is always explicit at the insertion site.
+    #[cfg(test)]
     pub fn insert(
         &self,
         request_id: String,
         session_id: String,
         tx: oneshot::Sender<ChannelApprovalResponse>,
     ) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(request_id, PendingApprovalEntry { session_id, tx });
+        self.insert_with_policy(request_id, session_id, tx, false);
+    }
+
+    pub fn insert_with_policy(
+        &self,
+        request_id: String,
+        session_id: String,
+        tx: oneshot::Sender<ChannelApprovalResponse>,
+        strict_session_prompt_approval: bool,
+    ) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            request_id,
+            PendingApprovalEntry {
+                session_id,
+                tx,
+                strict_session_prompt_approval,
+            },
+        );
+    }
+
+    pub(crate) fn resolve_status(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        response: ChannelApprovalResponse,
+    ) -> ApprovalResolution {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(request_id)
+            .is_none_or(|entry| entry.session_id != session_id)
+        {
+            return ApprovalResolution::Unknown;
+        }
+        if guard.get(request_id).is_some_and(|entry| {
+            entry.strict_session_prompt_approval
+                && matches!(response, ChannelApprovalResponse::AlwaysApprove)
+        }) {
+            // A timed-out receiver can close before its registration guard
+            // removes the entry. It cannot accept a later one-time answer.
+            if guard
+                .get(request_id)
+                .is_some_and(|entry| entry.tx.is_closed())
+            {
+                guard.remove(request_id);
+                return ApprovalResolution::Unknown;
+            }
+            return ApprovalResolution::Rejected;
+        }
+        let entry = guard.remove(request_id);
+        drop(guard);
+        if let Some(entry) = entry {
+            let _ = entry.tx.send(response);
+            return ApprovalResolution::Resolved;
+        }
+        // The entry was observed while holding the same lock, so this branch
+        // is unreachable unless the implementation above changes. Keep the
+        // fallback explicit rather than turning an impossible state into an
+        // acknowledged approval.
+        ApprovalResolution::Unknown
     }
 
     pub fn resolve(
@@ -87,18 +166,10 @@ impl ApprovalPendingMap {
         session_id: &str,
         response: ChannelApprovalResponse,
     ) -> bool {
-        let mut pending = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if pending
-            .get(request_id)
-            .is_none_or(|entry| entry.session_id != session_id)
-        {
-            return false;
-        }
-        if let Some(entry) = pending.remove(request_id) {
-            let _ = entry.tx.send(response);
-            return true;
-        }
-        false
+        matches!(
+            self.resolve_status(request_id, session_id, response),
+            ApprovalResolution::Resolved
+        )
     }
 
     /// The session id an in-flight approval was raised for, if still
@@ -120,6 +191,16 @@ impl ApprovalPendingMap {
             .is_some()
     }
 
+    /// Whether any approval raised for `session_id` is still waiting for an
+    /// answer.
+    pub fn has_pending_for_session(&self, session_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|entry| entry.session_id == session_id)
+    }
+
     #[cfg(test)]
     pub fn contains(&self, request_id: &str) -> bool {
         self.inner
@@ -129,34 +210,25 @@ impl ApprovalPendingMap {
     }
 }
 
-/// Owned guard for [`RpcContext::config_write_lock`]. Owned (not
-/// borrowed) so a handler can release it explicitly at its commit point
-/// — letting post-commit side effects run unlocked — and pass it by
-/// value into delegated handlers without lifetime coupling.
-pub(crate) type ConfigWriteGuard = tokio::sync::OwnedMutexGuard<()>;
-
 /// Daemon-wide state shared across all RPC connections.
 pub struct RpcContext {
-    /// Live config behind a read-write lock so `config/set` can mutate
-    /// without a full daemon reload. Mirrors the gateway's
-    /// `Arc<RwLock<Config>>` pattern.
-    pub config: Arc<RwLock<Config>>,
+    /// Gateway lifecycle authority shared by this daemon generation. `None`
+    /// means this context runs without a supervised gateway.
+    pub gateway_sessions: Option<zeroclaw_infra::gateway_session::GatewaySessionCoordination>,
+    /// Read-only live config handle: RPC readers observe the published
+    /// config and its revision as one pair and cannot bypass publication
+    /// with a raw write. Mutating handlers admit through
+    /// `RpcContext::begin_config_commit` instead.
+    pub config: LiveConfigHandle,
 
-    /// Serializes the read-mutate-flush critical section of every RPC
-    /// handler that mutates `config` (config/set, config/delete, map-key
-    /// create/delete/rename, alias rename, quickstart/apply). A tokio
-    /// mutex, not `parking_lot`, because the guard must survive the
-    /// `.await` on config-save I/O.
-    ///
-    /// Invariant: every mutation of `config` must happen while holding
-    /// this mutex, acquired before the first `config` read-for-modify or
-    /// write and held through the flush that persists it. Never acquire
-    /// it while holding a `config` guard — lock order is this mutex
-    /// first, `config` second, always. A writer that bypasses this lock
-    /// and re-dirties a just-saved path while a flush is mid-save loses
-    /// disk persistence for that write (memory keeps it, but the dirty
-    /// flag is cleared by the concurrent flush).
-    pub config_write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The live-config authority that owns this context's publication
+    /// transaction: the process-wide writer mutex, the parent config-write
+    /// lifecycle lease, and the published pair. Every RPC config writer
+    /// serializes through it before cloning the current config, and the
+    /// irreversible save-and-publish phase of each commit runs retained
+    /// (see `save_and_publish_config` in `dispatch.rs`), so request
+    /// cancellation cannot abandon a dispatched commit.
+    pub config_authority: LiveConfigAuthority,
 
     /// Alias-scoped admission and destructive lifecycle authority paired with
     /// this context's live config identity.
@@ -211,6 +283,10 @@ pub struct RpcContext {
     /// when the store could not be opened (read-only FS, bad perms) —
     /// callers must treat persistence as best-effort.
     pub acp_session_store: Option<Arc<AcpSessionStore>>,
+
+    /// Daemon startup configures both durable domains. A missing handle in
+    /// that context is an unavailable store and cannot establish absence.
+    pub expect_both_session_stores: bool,
 
     /// Shared SOP engine from the daemon (for RPC/TUI agent sessions).
     /// `None` when standalone — sessions build their own.
@@ -269,18 +345,75 @@ pub struct ConfigCommitPause {
 }
 
 impl RpcContext {
-    pub(crate) fn config_handles_for_authority(
+    /// Admit one serialized config write on this context's authority.
+    /// Fails closed once the daemon generation is closing.
+    pub(crate) async fn begin_config_commit(&self) -> Result<ConfigCommit, ConfigCommitError> {
+        self.config_authority.begin_config_commit().await
+    }
+
+    /// Build a minimal context sharing `authority`'s publication domain —
+    /// the cross-surface shape the daemon wires and the mixed
+    /// HTTP/RPC writer tests exercise.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn for_authority(
         authority: &LiveConfigAuthority,
-    ) -> (Arc<RwLock<Config>>, Arc<tokio::sync::Mutex<()>>) {
-        (authority.config(), authority.config_write_lock())
+        sessions: Arc<SessionStore>,
+    ) -> Arc<Self> {
+        Self::for_authority_inner(authority, sessions, None, None)
+    }
+
+    /// Build a cross-surface fixture using the real shared persistence owner.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn for_authority_with_session_backend(
+        authority: &LiveConfigAuthority,
+        sessions: Arc<SessionStore>,
+        backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend>,
+        gateway_sessions: Option<zeroclaw_infra::gateway_session::GatewaySessionCoordination>,
+    ) -> Arc<Self> {
+        Self::for_authority_inner(authority, sessions, Some(backend), gateway_sessions)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn for_authority_inner(
+        authority: &LiveConfigAuthority,
+        sessions: Arc<SessionStore>,
+        session_backend: Option<Arc<dyn zeroclaw_infra::session_backend::SessionBackend>>,
+        gateway_sessions: Option<zeroclaw_infra::gateway_session::GatewaySessionCoordination>,
+    ) -> Arc<Self> {
+        let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&authority.live_handle().read());
+        Arc::new(Self {
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
+            agent_lifecycle: authority.agent_lifecycle(),
+            channel_generation_control: None,
+            sessions,
+            session_backend,
+            gateway_sessions,
+            memory: None,
+            cost_tracker: None,
+            event_tx: None,
+            event_history: None,
+            subscriptions: Arc::new(crate::rpc::subscription::SubscriptionHub::new()),
+            reload_tx: None,
+            gateway_shutdown_tx: None,
+            approval_pending: Arc::new(ApprovalPendingMap::default()),
+            tui_registry: Arc::new(TuiRegistry::new_unsigned()),
+            acp_session_store: None,
+            expect_both_session_stores: false,
+            sop_engine: None,
+            sop_driver_handles: None,
+            sop_audit: None,
+            hooks: None,
+            cert_audit: None,
+            auth,
+            #[cfg(test)]
+            config_commit_pause: None,
+        })
     }
 
     pub fn for_live_test(config: Config, sessions: Arc<SessionStore>) -> Arc<Self> {
-        let tui_dir = config
-            .config_path
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| config.data_dir.clone());
+        // Same resolver as the daemon, so this harness signs as production does.
+        let tui_registry = Arc::new(TuiRegistry::for_config(&config));
         let data_dir = config.data_dir.clone();
         // Mirrors the daemon: one shared certificate audit logger for the
         // whole context, best-effort like the ACP store above.
@@ -292,12 +425,13 @@ impl RpcContext {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
         let authority = LiveConfigAuthority::new(config);
         Arc::new(Self {
-            config: authority.config(),
-            config_write_lock: authority.config_write_lock(),
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
             session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -306,8 +440,9 @@ impl RpcContext {
             reload_tx: None,
             gateway_shutdown_tx: None,
             approval_pending: Arc::new(ApprovalPendingMap::default()),
-            tui_registry: Arc::new(TuiRegistry::new(&tui_dir)),
+            tui_registry,
             acp_session_store: AcpSessionStore::new(data_dir.as_path()).ok().map(Arc::new),
+            expect_both_session_stores: false,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -322,14 +457,15 @@ impl RpcContext {
     #[cfg(test)]
     pub fn minimal(config: Config, sessions: Arc<SessionStore>) -> Arc<Self> {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
-        let authority = LiveConfigAuthority::new(config);
+        let authority = LiveConfigAuthority::for_tests(config);
         Arc::new(Self {
-            config: authority.config(),
-            config_write_lock: authority.config_write_lock(),
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
             session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -340,6 +476,7 @@ impl RpcContext {
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
             acp_session_store: None,
+            expect_both_session_stores: false,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -363,13 +500,15 @@ impl RpcContext {
         )
         .ok();
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
+        let authority = LiveConfigAuthority::for_tests(config);
         Arc::new(Self {
-            config: Arc::new(RwLock::new(config)),
-            config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-            agent_lifecycle: Default::default(),
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
+            agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
             session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -380,6 +519,7 @@ impl RpcContext {
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
             acp_session_store: None,
+            expect_both_session_stores: false,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -444,14 +584,15 @@ impl RpcContext {
         subscriptions: Arc<crate::rpc::subscription::SubscriptionHub>,
     ) -> Arc<Self> {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
-        let authority = LiveConfigAuthority::new(config);
+        let authority = LiveConfigAuthority::for_tests(config);
         Arc::new(Self {
-            config: authority.config(),
-            config_write_lock: authority.config_write_lock(),
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
             session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: Some(event_tx),
@@ -462,6 +603,7 @@ impl RpcContext {
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
             acp_session_store: None,
+            expect_both_session_stores: false,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -480,14 +622,15 @@ impl RpcContext {
         sop_engine: Arc<std::sync::Mutex<crate::sop::SopEngine>>,
     ) -> Arc<Self> {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
-        let authority = LiveConfigAuthority::new(config);
+        let authority = LiveConfigAuthority::for_tests(config);
         Arc::new(Self {
-            config: authority.config(),
-            config_write_lock: authority.config_write_lock(),
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
             session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -498,6 +641,7 @@ impl RpcContext {
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
             acp_session_store: None,
+            expect_both_session_stores: false,
             sop_engine: Some(sop_engine),
             sop_driver_handles: Some(crate::sop::SopDriverHandles::default()),
             sop_audit: None,
@@ -522,14 +666,15 @@ impl RpcContext {
         sop_driver_handles: Option<crate::sop::SopDriverHandles>,
     ) -> Arc<Self> {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
-        let authority = LiveConfigAuthority::new(config);
+        let authority = LiveConfigAuthority::for_tests(config);
         Arc::new(Self {
-            config: authority.config(),
-            config_write_lock: authority.config_write_lock(),
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
             session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -540,6 +685,7 @@ impl RpcContext {
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
             acp_session_store: None,
+            expect_both_session_stores: false,
             sop_engine: Some(sop_engine),
             sop_driver_handles,
             sop_audit: Some(sop_audit),
@@ -557,14 +703,15 @@ impl RpcContext {
         memory: Arc<dyn zeroclaw_api::memory_traits::Memory>,
     ) -> Arc<Self> {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
-        let authority = LiveConfigAuthority::new(config);
+        let authority = LiveConfigAuthority::for_tests(config);
         Arc::new(Self {
-            config: authority.config(),
-            config_write_lock: authority.config_write_lock(),
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
             session_backend: None,
+            gateway_sessions: None,
             memory: Some(memory),
             cost_tracker: None,
             event_tx: None,
@@ -575,6 +722,7 @@ impl RpcContext {
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
             acp_session_store: None,
+            expect_both_session_stores: false,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -593,14 +741,15 @@ impl RpcContext {
         cost_tracker: Arc<CostTracker>,
     ) -> Arc<Self> {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
-        let authority = LiveConfigAuthority::new(config);
+        let authority = LiveConfigAuthority::for_tests(config);
         Arc::new(Self {
-            config: authority.config(),
-            config_write_lock: authority.config_write_lock(),
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
             session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: Some(cost_tracker),
             event_tx: None,
@@ -611,6 +760,7 @@ impl RpcContext {
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
             acp_session_store: None,
+            expect_both_session_stores: false,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -630,15 +780,16 @@ impl RpcContext {
         acp_session_store: Option<Arc<AcpSessionStore>>,
     ) -> Arc<Self> {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
-        let authority = LiveConfigAuthority::new(config);
+        let authority = LiveConfigAuthority::for_tests(config);
         Arc::new(Self {
-            config: authority.config(),
-            config_write_lock: authority.config_write_lock(),
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
             session_backend,
             memory: None,
+            gateway_sessions: None,
             cost_tracker: None,
             event_tx: None,
             event_history: None,
@@ -648,6 +799,7 @@ impl RpcContext {
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
             acp_session_store,
+            expect_both_session_stores: false,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -667,14 +819,15 @@ impl RpcContext {
         reload_tx: Option<tokio::sync::watch::Sender<bool>>,
     ) -> Arc<Self> {
         let auth = crate::rpc::auth::RpcInboundAuth::for_tests(&config);
-        let authority = LiveConfigAuthority::new(config);
+        let authority = LiveConfigAuthority::for_tests(config);
         Arc::new(Self {
-            config: authority.config(),
-            config_write_lock: authority.config_write_lock(),
+            config: authority.live_handle(),
+            config_authority: authority.clone(),
             agent_lifecycle: authority.agent_lifecycle(),
             channel_generation_control: None,
             sessions,
             session_backend: None,
+            gateway_sessions: None,
             memory: None,
             cost_tracker: None,
             event_tx: None,
@@ -685,6 +838,7 @@ impl RpcContext {
             approval_pending: Arc::new(ApprovalPendingMap::default()),
             tui_registry: Arc::new(TuiRegistry::new_unsigned()),
             acp_session_store: None,
+            expect_both_session_stores: false,
             sop_engine: None,
             sop_driver_handles: None,
             sop_audit: None,
@@ -704,12 +858,44 @@ mod tests {
     use zeroclaw_api::channel::ChannelApprovalResponse;
 
     #[test]
-    fn config_handles_for_authority_preserve_identity() {
+    fn context_for_authority_shares_the_publication_domain() {
         let authority = LiveConfigAuthority::new(Config::default());
-        let (config, write_lock) = RpcContext::config_handles_for_authority(&authority);
+        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+            8, 30, 600,
+        ));
+        let sessions = Arc::new(SessionStore::new(16, queue));
+        let ctx = RpcContext::for_authority(&authority, sessions);
 
-        assert!(Arc::ptr_eq(&config, &authority.config()));
-        assert!(Arc::ptr_eq(&write_lock, &authority.config_write_lock()));
+        assert!(ctx.config.same_storage(&authority.live_handle()));
+        assert!(
+            ctx.config_authority
+                .live_handle()
+                .same_storage(&authority.live_handle())
+        );
+        assert_eq!(ctx.config.revision(), authority.published_revision());
+    }
+
+    /// A commit one test holds on its context must not stall another test's
+    /// config writers in the same binary.
+    #[tokio::test]
+    async fn test_contexts_do_not_share_a_config_write_lock() {
+        let sessions = || {
+            Arc::new(SessionStore::new(
+                16,
+                Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+                    4, 10, 60,
+                )),
+            ))
+        };
+        let first = RpcContext::minimal(Config::default(), sessions());
+        let second = RpcContext::for_persistence_tests(Config::default(), sessions(), None, None);
+
+        let _held = first
+            .begin_config_commit()
+            .await
+            .expect("a fresh context admits a commit");
+        assert!(first.config_authority.config_write_lock_is_held());
+        assert!(!second.config_authority.config_write_lock_is_held());
     }
 
     #[test]
@@ -741,6 +927,67 @@ mod tests {
     fn pending_map_resolve_unknown_key_is_noop() {
         let map = ApprovalPendingMap::default();
         assert!(!map.resolve("nonexistent", "sess-1", ChannelApprovalResponse::Deny));
+        assert_eq!(
+            map.resolve_status("nonexistent", "sess-1", ChannelApprovalResponse::Deny),
+            ApprovalResolution::Unknown
+        );
+    }
+
+    #[test]
+    fn closed_strict_approval_is_not_retryable() {
+        let map = ApprovalPendingMap::default();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        map.insert_with_policy("expired".into(), "session".into(), tx, true);
+        drop(rx);
+        assert_eq!(
+            map.resolve_status("expired", "session", ChannelApprovalResponse::AlwaysApprove),
+            ApprovalResolution::Unknown
+        );
+        assert!(!map.contains("expired"));
+    }
+
+    #[test]
+    fn strict_session_prompt_rejects_always_without_consuming_request() {
+        let map = ApprovalPendingMap::default();
+        let (tx, mut rx) = oneshot::channel::<ChannelApprovalResponse>();
+        map.insert_with_policy(
+            "req-strict".to_string(),
+            "test-session".to_string(),
+            tx,
+            true,
+        );
+
+        // Session binding is checked before either strict-policy rejection
+        // or consumption, so even a one-time foreign answer leaves it parked.
+        assert!(!map.resolve(
+            "req-strict",
+            "foreign-session",
+            ChannelApprovalResponse::Approve
+        ));
+        assert!(map.contains("req-strict"));
+        assert!(rx.try_recv().is_err());
+
+        assert_eq!(
+            map.resolve_status(
+                "req-strict",
+                "test-session",
+                ChannelApprovalResponse::AlwaysApprove
+            ),
+            ApprovalResolution::Rejected
+        );
+        assert!(map.contains("req-strict"));
+        assert!(rx.try_recv().is_err());
+
+        assert_eq!(
+            map.resolve_status(
+                "req-strict",
+                "test-session",
+                ChannelApprovalResponse::Approve
+            ),
+            ApprovalResolution::Resolved
+        );
+        assert_eq!(rx.try_recv().unwrap(), ChannelApprovalResponse::Approve);
+        assert!(!map.contains("req-strict"));
     }
 
     #[test]
@@ -768,7 +1015,7 @@ mod tests {
     fn pending_guard_drop_removes_registered_request() {
         let map = Arc::new(ApprovalPendingMap::default());
         let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
-        let guard = map.register("req-4".to_string(), "sess-4".to_string(), tx);
+        let guard = map.register("req-4".to_string(), "sess-4".to_string(), tx, false);
         assert!(map.contains("req-4"));
         drop(guard);
         assert!(!map.contains("req-4"));
@@ -778,7 +1025,7 @@ mod tests {
     fn pending_guard_can_be_disarmed_after_resolution() {
         let map = Arc::new(ApprovalPendingMap::default());
         let (tx, _rx) = oneshot::channel::<ChannelApprovalResponse>();
-        let mut guard = map.register("req-5".to_string(), "sess-5".to_string(), tx);
+        let mut guard = map.register("req-5".to_string(), "sess-5".to_string(), tx, false);
         assert!(map.resolve("req-5", "sess-5", ChannelApprovalResponse::Approve));
         guard.disarm();
         drop(guard);

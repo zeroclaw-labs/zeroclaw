@@ -874,9 +874,11 @@ pub fn verify_sendblue_secret(
         return false;
     }
 
-    if let Some(header) = headers.get(SIGNATURE_HEADER).and_then(|v| v.to_str().ok()) {
+    if let Some(header) = headers.get(SIGNATURE_HEADER) {
         // Present means it is the contract for this delivery. Do not fall back.
-        return verify_sendblue_signature(secret, header, body);
+        return header
+            .to_str()
+            .is_ok_and(|value| verify_sendblue_signature(secret, value, body));
     }
 
     // `sb-signing-secret` must stay first and must stay the name in
@@ -1266,6 +1268,12 @@ mod tests {
         let mut headers = headers_with("x-sendblue-signature", "t=1,v1=deadbeef");
         headers.insert("sb-signing-secret", "s3cret".parse().unwrap());
 
+        assert!(!verify_sendblue_secret("s3cret", &headers, body));
+
+        headers.insert(
+            SIGNATURE_HEADER,
+            reqwest::header::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
         assert!(!verify_sendblue_secret("s3cret", &headers, body));
     }
 

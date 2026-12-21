@@ -531,7 +531,7 @@ impl HailoOllamaModelProvider {
     }
 
     fn convert_user_message_content(content: &str) -> (Option<String>, Option<Vec<String>>) {
-        let (cleaned, image_refs) = multimodal::parse_image_markers(content);
+        let (cleaned, image_refs) = multimodal::parse_user_message_image_refs(content);
         if image_refs.is_empty() {
             return (Some(content.to_string()), None);
         }
@@ -746,7 +746,7 @@ impl HailoOllamaModelProvider {
             }
 
             let (kind, content) = match message.role.as_str() {
-                "user" if multimodal::is_prompt_tool_result_content(&content) => {
+                "user" if zeroclaw_api::tool_carrier::is_tool_result_carrier("user", &content) => {
                     (MessageKind::ToolResult, content)
                 }
                 "user" => (MessageKind::User, content),
@@ -1177,13 +1177,12 @@ impl HailoOllamaModelProvider {
     fn strip_think_tags(content: &str) -> String {
         let mut result = String::new();
         let mut remaining = content;
-        while let Some(start) = remaining.find("<think>") {
-            result.push_str(&remaining[..start]);
-            let after_start = &remaining[start + "<think>".len()..];
-            let Some(end) = after_start.find("</think>") else {
+        while let Some((before, after_start)) = remaining.split_once("<think>") {
+            result.push_str(before);
+            let Some((_, after_end)) = after_start.split_once("</think>") else {
                 return result;
             };
-            remaining = &after_start[end + "</think>".len()..];
+            remaining = after_end;
         }
         result.push_str(remaining);
         result

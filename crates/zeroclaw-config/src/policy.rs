@@ -1,6 +1,8 @@
 use anyhow::Context as _;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroclaw_api::runtime_traits::ShellDialect;
@@ -352,6 +354,9 @@ pub struct SecurityPolicy {
     pub block_high_risk_commands: bool,
     pub shell_env_passthrough: Vec<String>,
     pub shell_timeout_secs: u64,
+    /// Native subprocess resident-memory threshold in MiB; zero disables it.
+    /// Carried from the runtime profile alongside the shell timeout.
+    pub shell_max_memory_mb: u64,
     /// Tool name allowlist. `None` is unrestricted (default for agents
     /// without an explicit `risk_profile.allowed_tools` setting).
     /// `Some(vec![])` denies every tool. `Some(list)` admits only the
@@ -376,6 +381,11 @@ pub struct SecurityPolicy {
     /// Extra arguments forwarded to firejail when `sandbox_backend`
     /// resolves to `"firejail"`.
     pub firejail_args: Vec<String>,
+    /// Glob patterns that `file_read` paths must match (against the
+    /// canonicalized absolute path). Empty list disables glob filtering
+    /// (backward-compatible). Patterns are ANDed with the directory-level
+    /// `is_resolved_path_readable` check.
+    pub file_read_allowed_patterns: Vec<String>,
     /// Container image for the docker sandbox backend. `None` inherits the
     /// built-in default; carried here so status surfaces report the image the
     /// sandbox will actually run rather than assuming the default.
@@ -405,7 +415,13 @@ impl SecurityPolicy {
 /// Default allowed commands for Unix platforms.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn default_allowed_commands() -> Vec<String> {
-    #[allow(unused_mut)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            unused_mut,
+            reason = "only the Linux build pushes `free` onto the list"
+        )
+    )]
     let mut cmds = vec![
         "git".into(),
         "npm".into(),
@@ -497,23 +513,152 @@ pub(crate) fn default_forbidden_paths() -> Vec<String> {
         "~/.gnupg".into(),
         "~/.aws".into(),
         "~/.config".into(),
+        "~/Library/Keychains".into(),
+        "~/Library/Cookies".into(),
+        "~/Library/Application Support".into(),
+        "~/Library/Group Containers".into(),
+        "~/Library/Containers".into(),
+        "~/Library/Messages".into(),
+        "~/Library/Safari".into(),
+        "~/Library/Mail".into(),
+        "~/Library/LaunchAgents".into(),
+        "~/.netrc".into(),
+        "~/.git-credentials".into(),
+        "~/.npmrc".into(),
+        "~/.docker".into(),
+        "~/.kube".into(),
+        "~/.cargo/credentials.toml".into(),
+        "~/.cargo/credentials".into(),
+        "~/.pypirc".into(),
+        "~/.gem".into(),
+        "~/.terraform.d".into(),
+        "~/.azure".into(),
+        "~/.zshenv".into(),
+        "~/.zprofile".into(),
+        "~/.zshrc".into(),
+        "~/.zlogin".into(),
+        "~/.bash_profile".into(),
+        "~/.bashrc".into(),
+        "~/.bash_login".into(),
+        "~/.profile".into(),
+        "~/.zsh_history".into(),
+        "~/.bash_history".into(),
     ]
+}
+
+/// Default forbidden paths for Windows platforms.
+///
+/// System roots come from the environment (`SYSTEMROOT`, `ProgramFiles`, …)
+/// with English `C:\…` fallbacks so relocated installs stay covered. Secret
+/// trees that Unix defaults protect via `~/.gnupg` / `~/.config` are named
+/// under `%APPDATA%` / `%LOCALAPPDATA%` (or `~/AppData/…` when those vars are
+/// unset). The Unix `~/.gnupg` / `~/.config` spellings are retained as well so
+/// a Windows operator who still keeps credentials there does not lose those
+/// default denies when `workspace_only = false`.
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn windows_default_forbidden_paths_with(
+    getenv: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+
+    let push_unique = |paths: &mut Vec<String>, value: String| {
+        if !value.is_empty()
+            && !paths
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&value))
+        {
+            paths.push(value);
+        }
+    };
+
+    let env_or = |key: &str, fallback: &str| -> String {
+        getenv(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+
+    let system_root = env_or("SYSTEMROOT", r"C:\Windows");
+    push_unique(&mut paths, system_root.clone());
+    push_unique(&mut paths, format!(r"{system_root}\System32"));
+
+    for (key, fallback) in [
+        ("ProgramFiles", r"C:\Program Files"),
+        ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ("ProgramW6432", r"C:\Program Files"),
+        ("ProgramData", r"C:\ProgramData"),
+    ] {
+        push_unique(&mut paths, env_or(key, fallback));
+    }
+    // ARM64 native Program Files directory when present.
+    if let Some(arm) = getenv("ProgramFiles(Arm)") {
+        let trimmed = arm.trim();
+        if !trimmed.is_empty() {
+            push_unique(&mut paths, trimmed.to_string());
+        }
+    } else {
+        push_unique(&mut paths, r"C:\Program Files (Arm)".into());
+    }
+
+    // Portable Unix-style homes that also exist under the Windows user profile.
+    // Keep ~/.gnupg and ~/.config: operators may still store credentials there
+    // (WSL/Git Bash layouts, relocated tools) even when AppData roots are set.
+    for homeish in [
+        "~/.ssh",
+        "~/.aws",
+        "~/.gnupg",
+        "~/.config",
+        "~/.zshenv",
+        "~/.zprofile",
+        "~/.zshrc",
+        "~/.zlogin",
+        "~/.bash_profile",
+        "~/.bashrc",
+        "~/.bash_login",
+        "~/.profile",
+    ] {
+        push_unique(&mut paths, homeish.into());
+    }
+
+    let appdata = getenv("APPDATA")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let local = getenv("LOCALAPPDATA")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    let appdata_base = appdata
+        .clone()
+        .unwrap_or_else(|| r"~/AppData/Roaming".into());
+    let local_base = local.clone().unwrap_or_else(|| r"~/AppData/Local".into());
+
+    for sub in [
+        "gnupg",
+        r"GitHub CLI",
+        r"Microsoft\Protect",
+        r"Microsoft\Credentials",
+    ] {
+        push_unique(&mut paths, format!(r"{appdata_base}\{sub}"));
+    }
+    // Broad config root equivalent to Unix `~/.config`.
+    push_unique(&mut paths, appdata_base);
+
+    for sub in [
+        r"Microsoft\Credentials",
+        r"Google\Chrome\User Data",
+        r"Microsoft\Edge\User Data",
+    ] {
+        push_unique(&mut paths, format!(r"{local_base}\{sub}"));
+    }
+    push_unique(&mut paths, local_base);
+
+    paths
 }
 
 /// Default forbidden paths for Windows platforms.
 #[cfg(target_os = "windows")]
 pub(crate) fn default_forbidden_paths() -> Vec<String> {
-    vec![
-        "C:\\Windows".into(),
-        "C:\\Windows\\System32".into(),
-        "C:\\Program Files".into(),
-        "C:\\Program Files (x86)".into(),
-        "C:\\ProgramData".into(),
-        "~/.ssh".into(),
-        "~/.gnupg".into(),
-        "~/.aws".into(),
-        "~/.config".into(),
-    ]
+    windows_default_forbidden_paths_with(&|key| std::env::var(key).ok())
 }
 
 fn roots_contain(roots: &[PathBuf], expanded: &Path) -> bool {
@@ -680,6 +825,8 @@ pub enum EscalationViolation {
     /// ceiling. The shell budget is a runaway-process guard; raising
     /// it on the child side defeats the parent's intent.
     ShellTimeoutExceeded { child: u64, parent: u64 },
+    /// Child raises or disables an enabled subprocess memory threshold.
+    ShellMemoryExceeded { child: u64, parent: u64 },
     /// Child flips `block_high_risk_commands` from `true` (parent) to
     /// `false`, opening the high-risk command surface the parent
     /// closed.
@@ -736,6 +883,10 @@ impl std::fmt::Display for EscalationViolation {
                 f,
                 "subagent shell_timeout_secs={child} exceeds parent's {parent}"
             ),
+            Self::ShellMemoryExceeded { child, parent } => write!(
+                f,
+                "subagent shell_max_memory_mb={child} raises or disables parent's {parent} MiB threshold"
+            ),
             Self::BlockHighRiskCommandsDisabledByChild => write!(
                 f,
                 "subagent attempts to set block_high_risk_commands=false but the parent enforces it"
@@ -771,6 +922,7 @@ impl Default for SecurityPolicy {
             block_high_risk_commands: true,
             shell_env_passthrough: vec![],
             shell_timeout_secs: 60,
+            shell_max_memory_mb: 0,
             allowed_tools: None,
             excluded_tools: None,
             auto_approve: vec![],
@@ -778,6 +930,7 @@ impl Default for SecurityPolicy {
             sandbox_enabled: None,
             sandbox_backend: None,
             firejail_args: vec![],
+            file_read_allowed_patterns: Vec::new(),
             sandbox_image: None,
             tracker: PerSenderTracker::new(),
         }
@@ -797,17 +950,23 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
-fn expand_user_path(path: &str) -> PathBuf {
-    if path == "~"
-        && let Some(home) = home_dir()
-    {
-        return home;
+fn expand_user_path_with_home(path: &str, home: &Path) -> PathBuf {
+    if path == "~" {
+        return home.to_path_buf();
     }
 
-    if let Some(stripped) = path.strip_prefix("~/")
+    if let Some(stripped) = path.strip_prefix("~/") {
+        return home.join(stripped);
+    }
+
+    PathBuf::from(path)
+}
+
+fn expand_user_path(path: &str) -> PathBuf {
+    if (path == "~" || path.starts_with("~/"))
         && let Some(home) = home_dir()
     {
-        return home.join(stripped);
+        return expand_user_path_with_home(path, &home);
     }
 
     PathBuf::from(path)
@@ -885,6 +1044,29 @@ fn resolve_symlinked_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether `path` is the host's discard-only null device.
+///
+/// This helper short-circuits filesystem authorization (`is_path_allowed`,
+/// `is_resolved_path_*`, `resolve_policy_target`), so it recognizes only the
+/// spelling that names the null device on the host evaluating policy:
+///
+/// - Unix: `/dev/null` is always allowed, before filesystem resolution and
+///   regardless of workspace or `forbidden_paths` config (including a
+///   forbidden `/dev`). The exception does not depend on the device node
+///   resolving where policy is evaluated.
+/// - Windows: `nul` / `\\.\nul`, case-insensitive. Here `/dev/null` is an
+///   ordinary file at `\dev\null` on the current drive, so it gets normal
+///   forbidden-path checks.
+///
+/// Each host's foreign spelling is an ordinary filename on that host and may be
+/// a regular file or a symlink to a forbidden target, so it must go through
+/// normal resolution and policy checks. Whether a *shell* treats a redirect
+/// target as discard-only is a separate, dialect-aware decision
+/// (`is_safe_device_redirect_target`): a POSIX `2>/dev/null` redirect is still
+/// accepted on a Windows host, and a `cmd.exe` `2>nul` redirect on a Unix host.
+///
+/// Matching is exact. `nul.txt`, `/dev/null/extra`, and `/dev/zero` are not the
+/// null device.
 fn is_null_device(path: &Path) -> bool {
     #[cfg(not(target_os = "windows"))]
     {
@@ -1020,31 +1202,1131 @@ enum QuoteState {
     Double,
 }
 
-fn split_unquoted_segments(command: &str, dialect: ShellDialect) -> Vec<String> {
+/// Which POSIX shell will parse a command, when that is known.
+///
+/// POSIX shells disagree on a few forms that decide where a heredoc body ends
+/// or whether text runs as a command at all: bash expands `<<$'EOF'` and reads
+/// `((x << 1))` as arithmetic, while dash ends that heredoc at a literal
+/// `$EOF` line and runs `((...))` as nested subshells. The splitter refuses
+/// those forms for [`PosixShell::Unknown`] and follows bash for
+/// [`PosixShell::Bash`]. See [`SecurityPolicy::command_shell`] for how a
+/// shell is identified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PosixShell {
+    /// Any POSIX shell. Forms the shells read differently are refused.
+    #[default]
+    Unknown,
+    /// GNU bash, in normal or POSIX mode (invoked as `sh`). The modeled forms
+    /// read the same in bash 3.2 through 5.3, in either mode.
+    Bash,
+}
+
+/// The language a command is checked in: the dialect, plus which POSIX shell
+/// when the dialect is POSIX and the shell is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShellGrammar {
+    dialect: ShellDialect,
+    /// Ignored unless `dialect` is [`ShellDialect::Posix`].
+    posix_shell: PosixShell,
+}
+
+/// A dialect alone says nothing about which POSIX shell runs, so it converts
+/// to the portable grammar.
+impl From<ShellDialect> for ShellGrammar {
+    fn from(dialect: ShellDialect) -> Self {
+        Self {
+            dialect,
+            posix_shell: PosixShell::Unknown,
+        }
+    }
+}
+
+/// The shell a runtime will run a command with, as the runtime reports it
+/// before building the command. Pass it to [`SecurityPolicy::command_shell`].
+#[derive(Debug, Clone, Copy)]
+pub struct ShellTarget<'a> {
+    /// The runtime's shell language.
+    pub dialect: ShellDialect,
+    /// The runtime's [`RuntimeAdapter::shell_program`]: the configured
+    /// program before host resolution. `None` when the host cannot inspect
+    /// the program that runs (a container or WASM runtime).
+    ///
+    /// [`RuntimeAdapter::shell_program`]: crate::platform::RuntimeAdapter::shell_program
+    pub program: Option<&'a std::ffi::OsStr>,
+    /// The `PATH` the runtime will resolve a bare `program` on: a connected
+    /// TUI's forwarded `PATH`, or `None` for the daemon's own.
+    pub effective_path: Option<&'a std::ffi::OsStr>,
+}
+
+impl<'a> ShellTarget<'a> {
+    /// What `runtime` reports, for a command built with `effective_path`.
+    pub fn of(
+        runtime: &'a dyn crate::platform::RuntimeAdapter,
+        effective_path: Option<&'a std::ffi::OsStr>,
+    ) -> Self {
+        Self {
+            dialect: runtime.shell_dialect(),
+            program: runtime.shell_program(),
+            effective_path,
+        }
+    }
+}
+
+/// The grammar a command is checked in, chosen once by
+/// [`SecurityPolicy::command_shell`] and carried through the checks to
+/// [`SecurityPolicy::confirm_built_shell`], so every check reads the command
+/// the same way and the program that runs is held to that reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandShell {
+    grammar: ShellGrammar,
+}
+
+/// Identify the POSIX shell a runtime will run, from the program it reports
+/// and the `PATH` it will resolve that program on (see
+/// [`SecurityPolicy::command_shell`]).
+///
+/// The program is resolved as the native runtime resolves it, on the same
+/// `PATH`, to its canonical file; nothing is built. It is bash only when:
+/// - The runtime reports a program. A container or WASM runtime runs a
+///   program the host cannot inspect.
+/// - No container sandbox can run the command. A container runs the
+///   configured name or path inside its image, where it can be any shell.
+///   Host sandboxes run the canonical host file.
+/// - The program resolves to an executable named exactly `bash`. A bare name
+///   counts when it resolves to bash on that `PATH`.
+///
+/// Everything else, including a `bash` link to another shell, is `Unknown`.
+/// The runtime may still build a different program than this predicts, so a
+/// command read as bash is checked again against the built program
+/// ([`SecurityPolicy::confirm_built_shell`]).
+fn resolve_posix_shell(
+    program: Option<&std::ffi::OsStr>,
+    effective_path: Option<&std::ffi::OsStr>,
+    container_sandbox_possible: bool,
+) -> PosixShell {
+    #[cfg(unix)]
+    {
+        let Some(program) = program else {
+            return PosixShell::Unknown;
+        };
+        if container_sandbox_possible {
+            return PosixShell::Unknown;
+        }
+        let resolved = match effective_path {
+            Some(path) => {
+                crate::platform::resolve_executable_with_path(program, std::env::split_paths(path))
+            }
+            None => crate::platform::resolve_executable(program),
+        };
+        match resolved {
+            Ok(canonical) if is_bash(&canonical) => PosixShell::Bash,
+            _ => PosixShell::Unknown,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (program, effective_path, container_sandbox_possible);
+        PosixShell::Unknown
+    }
+}
+
+/// Whether a canonical executable path names bash.
+#[cfg(unix)]
+fn is_bash(canonical: &Path) -> bool {
+    canonical.file_name() == Some(std::ffi::OsStr::new("bash"))
+}
+
+/// A heredoc queued on a command line, waiting for its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeredocDelimiter {
+    /// The terminator line as bytes, or `None` when it cannot be proven.
+    /// Bash compares terminator lines bytewise, and `$'\xc3'` can name bytes
+    /// that are not UTF-8 on their own, so the terminator is not a `String`.
+    terminator: Option<Vec<u8>>,
+    /// `<<-`: leading tabs are removed from the start of each logical line
+    /// before it is compared.
+    strip_tabs: bool,
+    /// The delimiter word was unquoted, so the body is expanded: a line
+    /// ending in an odd number of backslashes continues onto the next one.
+    joins_lines: bool,
+}
+
+/// Whether a heredoc body line ends in a backslash that continues it onto the
+/// next line: an odd number of trailing backslashes (`\\` is an escaped one).
+fn ends_with_line_continuation(line: &str) -> bool {
+    line.bytes().rev().take_while(|&byte| byte == b'\\').count() % 2 == 1
+}
+
+/// What closes an open [`SegmentFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentFrameKind {
+    /// `$(`, `<(`, `>(`, or a grouping `(`; closed by an unquoted `)`.
+    Paren,
+    /// Old-style command substitution; closed by the next unescaped backtick.
+    Backtick,
+}
+
+/// A POSIX substitution or subshell that is open while splitting segments.
+struct SegmentFrame {
+    kind: SegmentFrameKind,
+    /// The enclosing segment to resume when this frame closes, with a
+    /// placeholder (`$()`, `<()`, `>()`, or ``` `` ```) standing in for the
+    /// inner command. `None` for a grouping subshell, which is itself a segment
+    /// boundary.
+    resume: Option<String>,
+    /// Quote state of the enclosing word: command substitution also opens
+    /// inside double quotes.
+    resume_quote: QuoteState,
+    /// Inside `$((...))`, where `<<` is a shift rather than a heredoc.
+    arithmetic: bool,
+    /// Syntax state of the commands inside this frame.
+    nest: SegmentNest,
+    /// The enclosing heredoc queue, set aside while a substitution is open.
+    /// Bash and dash parse `$(...)` and backticks (and Bash `<(...)`) with
+    /// their own heredoc list: a newline inside starts only heredocs opened
+    /// inside, and the enclosing ones start at the first newline after the
+    /// substitution closes. A newline inside `$((...))` starts none either. A shared queue started the outer heredoc at the inner newline,
+    /// swallowed the inner terminator, and then skipped the commands after the
+    /// real outer terminator as the inner body. `None` for a grouping
+    /// subshell, which shares the enclosing queue just as both shells do.
+    outer_heredocs: Option<VecDeque<HeredocDelimiter>>,
+    /// The outer frame of `$((`, or of a bare `((` when the shell is bash:
+    /// the frame that holds the expression's text until it is confirmed.
+    arithmetic_root: bool,
+    /// For an arithmetic root: text of the expression, held back until the
+    /// frame closes. It runs no command only if the expression is confirmed.
+    arithmetic_text: Vec<String>,
+    /// For an arithmetic root: whether its first inner group has closed yet.
+    first_group_closed: bool,
+    /// For an arithmetic root: the second `(` closed with `)` right after it.
+    /// Bash then reads arithmetic, and dash reads `$((` as arithmetic always,
+    /// so neither runs the text as commands.
+    arithmetic_confirmed: bool,
+    /// A bare `((` when the shell is not known to be bash. Bash reads
+    /// `((...))` as an arithmetic command and dash as nested subshells, so a
+    /// `<<` inside is a shift to one and a heredoc to the other.
+    double_paren: bool,
+}
+
+/// Per-frame syntax that changes what a `)` means. Bash parses a whole
+/// substitution before running it, so a `case` pattern's `)` or a `)` inside
+/// `${...}` does not close `$(...)`. Treating either as the closer would
+/// restore the enclosing quote state and hide the rest of the inner command
+/// inside one quoted argument.
+#[derive(Debug, Default, Clone, Copy)]
+struct SegmentNest {
+    /// Open `case` statements, whose pattern terminators are `)`.
+    case_depth: usize,
+    /// Open `${...}` parameter expansions, where `(` and `)` are literal.
+    param_depth: usize,
+}
+
+fn segment_nest_mut<'a>(
+    frames: &'a mut [SegmentFrame],
+    top: &'a mut SegmentNest,
+) -> &'a mut SegmentNest {
+    match frames.last_mut() {
+        Some(frame) => &mut frame.nest,
+        None => top,
+    }
+}
+
+/// Track `case`/`esac` keywords as the word in `current` ends. A keyword only
+/// counts in command position: first in the simple command, or after words
+/// that can precede a command (`then case`, `coproc case`, `time -p case`).
+/// A lone `&` ends a command without ending the segment, so the word after it
+/// is in command position too (`true & case`). `esac` also closes an empty
+/// `case x in esac`. Missing a `case` lets its pattern `)` close the
+/// substitution early, and missing an `esac` hides the real closer. Either
+/// restores the enclosing quote over commands the shell runs.
+fn note_case_keyword(current: &str, nest: &mut SegmentNest) {
+    if !current.ends_with(|c: char| !c.is_whitespace()) {
+        return;
+    }
+    let words: Vec<&str> = current[background_command_start(current)..]
+        .split_whitespace()
+        .collect();
+    let Some((&last, before)) = words.split_last() else {
+        return;
+    };
+    let prefix = match (last, before) {
+        ("esac", [prefix @ .., "case", _, "in"]) => prefix,
+        _ => before,
+    };
+    if !is_command_prefix(prefix) {
+        return;
+    }
+    match last {
+        "case" => nest.case_depth += 1,
+        "esac" => nest.case_depth = nest.case_depth.saturating_sub(1),
+        _ => {}
+    }
+}
+
+/// Whether every word is a reserved word or prefix after which the next word
+/// is still in command position.
+fn is_command_prefix(words: &[&str]) -> bool {
+    let mut previous = None;
+    words.iter().all(|&word| {
+        let prefix = match word {
+            "!" | "{" | "coproc" | "do" | "elif" | "else" | "if" | "then" | "time" | "until"
+            | "while" => true,
+            // `time -p` and `time -p --` still time a pipeline.
+            "-p" | "--" => matches!(previous, Some("time" | "-p")),
+            _ => false,
+        };
+        previous = Some(word);
+        prefix
+    })
+}
+
+/// Byte offset just past the last `&` in `current` that ends a command,
+/// rather than one in a redirection (`>&`, `<&`, `&>`) or escaped. A quoted
+/// `&` can be mistaken for one, but its closing quote then sits in a word
+/// before the keyword, and no command prefix contains a quote.
+fn background_command_start(current: &str) -> usize {
+    let bytes = current.as_bytes();
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte != b'&' {
+            continue;
+        }
+        let before = index.checked_sub(1).and_then(|i| bytes.get(i));
+        let backslashes = bytes[..index]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if matches!(before, Some(b'>' | b'<'))
+            || bytes.get(index + 1) == Some(&b'>')
+            || backslashes % 2 == 1
+        {
+            continue;
+        }
+        start = index + 1;
+    }
+    start
+}
+
+fn push_segment(segments: &mut Vec<String>, current: &mut String) {
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        segments.push(trimmed.to_string());
+    }
+    current.clear();
+}
+
+fn open_segment_frame(
+    frames: &mut Vec<SegmentFrame>,
+    segments: &mut Vec<String>,
+    current: &mut String,
+    quote: &mut QuoteState,
+    pending_heredocs: &mut VecDeque<HeredocDelimiter>,
+    kind: SegmentFrameKind,
+    placeholder: Option<&str>,
+    arithmetic: bool,
+) {
+    let resume = match placeholder {
+        Some(placeholder) => {
+            let mut resume = std::mem::take(current);
+            resume.push_str(placeholder);
+            Some(resume)
+        }
+        None => {
+            emit_segment(frames, segments, current);
+            None
+        }
+    };
+    // Arithmetic carries into the parentheses of an arithmetic expression,
+    // but a command substitution or backtick inside it is ordinary shell
+    // syntax again (heredocs included).
+    let arithmetic_root = arithmetic;
+    let arithmetic = arithmetic
+        || (placeholder.is_none() && frames.last().is_some_and(|frame| frame.arithmetic));
+    frames.push(SegmentFrame {
+        kind,
+        resume,
+        resume_quote: *quote,
+        arithmetic,
+        arithmetic_root,
+        nest: SegmentNest::default(),
+        outer_heredocs: placeholder
+            .is_some()
+            .then(|| std::mem::take(pending_heredocs)),
+        arithmetic_text: Vec::new(),
+        first_group_closed: false,
+        arithmetic_confirmed: false,
+        double_paren: false,
+    });
+    *quote = QuoteState::None;
+}
+
+/// End a segment of text. Inside a `$((` expression the text is held on that
+/// frame until the expression is confirmed (see
+/// [`SegmentFrame::arithmetic_confirmed`]); everywhere else it is a segment.
+fn emit_segment(frames: &mut [SegmentFrame], segments: &mut Vec<String>, current: &mut String) {
+    let root = if frames.last().is_some_and(|frame| frame.arithmetic) {
+        frames.iter_mut().rev().find(|frame| frame.arithmetic_root)
+    } else {
+        None
+    };
+    match root {
+        Some(root) => push_segment(&mut root.arithmetic_text, current),
+        None => push_segment(segments, current),
+    }
+}
+
+/// Pop the innermost frame. A `$((` frame's held text becomes segments unless
+/// the expression was confirmed as arithmetic.
+fn pop_segment_frame(
+    frames: &mut Vec<SegmentFrame>,
+    segments: &mut Vec<String>,
+) -> Option<SegmentFrame> {
+    let mut frame = frames.pop()?;
+    if !frame.arithmetic_confirmed {
+        segments.append(&mut frame.arithmetic_text);
+    }
+    Some(frame)
+}
+
+fn close_segment_frame(
+    frames: &mut Vec<SegmentFrame>,
+    segments: &mut Vec<String>,
+    current: &mut String,
+    quote: &mut QuoteState,
+    pending_heredocs: &mut VecDeque<HeredocDelimiter>,
+) {
+    emit_segment(frames, segments, current);
+    if let Some(frame) = pop_segment_frame(frames, segments) {
+        *current = frame.resume.unwrap_or_default();
+        *quote = frame.resume_quote;
+        // Heredocs still pending here were opened inside the substitution with
+        // no newline after them before it closed, so they have no body. Dash
+        // reads them as empty and drops them. Bash carries them out to the
+        // next line, so dropping them can only scan lines Bash treats as body,
+        // never skip lines it runs.
+        if let Some(outer) = frame.outer_heredocs {
+            *pending_heredocs = outer;
+        }
+    }
+}
+
+/// Open a backtick substitution. Closing one is handled before quote and
+/// comment state, because the shell finds the closer first (see the backtick
+/// check in [`split_unquoted_segments_checked`]).
+fn open_backtick_frame(
+    frames: &mut Vec<SegmentFrame>,
+    segments: &mut Vec<String>,
+    current: &mut String,
+    quote: &mut QuoteState,
+    pending_heredocs: &mut VecDeque<HeredocDelimiter>,
+) {
+    open_segment_frame(
+        frames,
+        segments,
+        current,
+        quote,
+        pending_heredocs,
+        SegmentFrameKind::Backtick,
+        Some("``"),
+        false,
+    );
+}
+
+/// Read the delimiter word after `<<` (or `<<-`), copying its raw text into
+/// `current` and returning it with quotes and escapes removed.
+///
+/// The delimiter is one shell word: it ends at unquoted whitespace or a
+/// metacharacter, and the rest of the line (`| wc -l`, more redirects, a
+/// second `<<B`) is scanned as ordinary command text. Reading to the end of the
+/// line instead made a delimiter like `EOF | wc -l` that never matches, so every
+/// later command was skipped as heredoc body.
+///
+/// `None` means this is not a heredoc (`<<$(cmd)`). `Some(Err(()))` means it is
+/// a heredoc whose delimiter this scanner cannot prove. Callers must not skip
+/// lines in that case: a wrong terminator hides every command after the body.
+/// `Some(Ok(delimiter))` is a one-line terminator the body matcher can compare
+/// exactly. `strip_tabs` is the `<<-` operator: bash removes leading
+/// tabs from the body and from the terminator line before comparing it.
+///
+/// `in_backtick` means a backtick substitution is open. The shell cuts its
+/// text at the next unescaped backtick before parsing it, so that backtick
+/// ends the delimiter word. The backslash removal done while cutting is not
+/// modeled, so a delimiter with a backslash or backtick there is unproven.
+fn read_heredoc_delimiter(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = char>>,
+    current: &mut String,
+    backslash_is_literal: bool,
+    in_backtick: bool,
+    posix_shell: PosixShell,
+) -> Option<Result<HeredocDelimiter, ()>> {
+    let strip_tabs = if let Some(dash) = chars.next_if_eq(&'-') {
+        current.push(dash);
+        true
+    } else {
+        false
+    };
+    while let Some(blank) = chars.next_if(|ch| matches!(ch, ' ' | '\t')) {
+        current.push(blank);
+    }
+    let mut raw = String::new();
+    let mut quote = QuoteState::None;
+    let mut ansi_c = false;
+    while let Some(&ch) = chars.peek() {
+        // Leave the closing backtick to the caller. A quote still open here is
+        // reported below as an unfinished delimiter.
+        if in_backtick && ch == '`' {
+            break;
+        }
+        // An escape is part of the word, including when the escaped character
+        // is itself a word boundary. Checking the boundary first turned
+        // `<<E\ OF` into the delimiter `E\` (the space ended the word), which
+        // never matches the terminator `E OF` and hides every later command.
+        // Inside `$'...'` the backslash is an ANSI-C escape, not a shell
+        // escape, so it does not protect the following character from ending
+        // the quote.
+        if quote == QuoteState::None && ch == '\\' && !backslash_is_literal && !ansi_c {
+            chars.next();
+            current.push(ch);
+            raw.push(ch);
+            match chars.peek() {
+                // A backslash-newline joins the delimiter (`<<E\<newline>OF`
+                // is `EOF`). Record the newline and keep reading the word.
+                Some('\n') => {
+                    let newline = chars.next().expect("peeked newline");
+                    current.push(newline);
+                    raw.push(newline);
+                }
+                // Any other escaped character is part of the word, even when
+                // it would otherwise end it (`<<E\ OF` is `E OF`).
+                Some(_) => {
+                    let escaped = chars.next().expect("peeked escape");
+                    current.push(escaped);
+                    raw.push(escaped);
+                }
+                // A backslash at the end of the input is not a join. Leave it
+                // in the word so the body scanner does not treat the following
+                // line as part of the delimiter.
+                None => {}
+            }
+            continue;
+        }
+        if quote == QuoteState::None
+            && (ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '<' | '>' | '(' | ')'))
+        {
+            break;
+        }
+        chars.next();
+        current.push(ch);
+        raw.push(ch);
+        match (quote, ch) {
+            // Recognize `$'...'` / `$"..."` to find where the word ends, even
+            // though such a delimiter is refused afterwards. Otherwise
+            // `<<$'E\'OF'` is read as an ordinary single-quoted word whose `\'`
+            // closes it, and the rest of the command is swallowed into it.
+            (QuoteState::None, '$') if matches!(chars.peek(), Some('\'' | '"')) => {
+                let opener = chars.next().expect("peeked quote");
+                current.push(opener);
+                raw.push(opener);
+                quote = if opener == '\'' {
+                    ansi_c = true;
+                    QuoteState::Single
+                } else {
+                    QuoteState::Double
+                };
+            }
+            (QuoteState::Single, '\'') if !ansi_c => quote = QuoteState::None,
+            (QuoteState::Single, '\'') => {
+                quote = QuoteState::None;
+                ansi_c = false;
+            }
+            // An escaped `"`, `$`, `` ` ``, or `\` inside double quotes is part
+            // of the word, not its closer. Stopping at `\"` turned `<<"E\" F"`
+            // into the delimiter `E"`, which never matches `E" F`.
+            (QuoteState::Double, '\\') if !backslash_is_literal => {
+                if let Some(escaped) = chars.next_if(|next| matches!(next, '$' | '`' | '"' | '\\'))
+                {
+                    current.push(escaped);
+                    raw.push(escaped);
+                }
+            }
+            (QuoteState::Double, '"') => quote = QuoteState::None,
+            (QuoteState::None, '\'') => quote = QuoteState::Single,
+            (QuoteState::None, '"') => quote = QuoteState::Double,
+            // Inside `$'...'`, `\'` is an escaped apostrophe, not the closer.
+            (QuoteState::Single, '\\') if ansi_c => {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                    raw.push(escaped);
+                }
+            }
+            // A backslash-newline joins the delimiter word before quote removal,
+            // quoted or not. Other escapes stay in the raw word for quote
+            // removal afterwards.
+            (QuoteState::None | QuoteState::Double, '\\')
+                if !backslash_is_literal && chars.next_if_eq(&'\n').is_some() =>
+            {
+                current.push('\n');
+                raw.push('\n');
+            }
+            _ => {}
+        }
+    }
+    if chars.peek() == Some(&'(') {
+        // `<<$(cmd)` is a command substitution, not a heredoc.
+        return None;
+    }
+    if quote != QuoteState::None {
+        // The opener is a heredoc, but its quote never closed. Do not skip a
+        // body against a delimiter this scanner did not finish reading.
+        return Some(Err(()));
+    }
+    if in_backtick && raw.contains(['\\', '`']) {
+        return Some(Err(()));
+    }
+    let Some(delimiter) = remove_heredoc_delimiter_quotes(&raw, posix_shell) else {
+        // `$'...'`, `$"..."`, and any other form whose terminator depends on
+        // the shell. The opener is still a heredoc. Skipping its lines against a guessed
+        // terminator is the bypass, so the caller scans them instead.
+        return Some(Err(()));
+    };
+    // A newline in the delimiter is not a one-line terminator. An empty delimiter is the blank line after `<<''`, and a
+    // carriage return can end a physical line. Both are matched before the
+    // body line is trimmed.
+    if delimiter.contains(&b'\n') {
+        return Some(Err(()));
+    }
+    // A backslash-newline is removed before the word is read, so it is not
+    // quoting. `<<E\<newline>OF` is the unquoted delimiter `EOF`, and its body
+    // still joins continued lines. Counting that backslash as quoting left the
+    // body literal: the scanner waited for a later physical `EOF` and skipped
+    // the command bash runs after the joined terminator. A quote, or a
+    // backslash that survives the removal, still leaves the body literal.
+    let without_continuations = raw.replace("\\\n", "");
+    let joins_lines = !without_continuations.contains(['\'', '"', '\\']);
+    Some(Ok(HeredocDelimiter {
+        terminator: Some(delimiter),
+        strip_tabs,
+        joins_lines,
+    }))
+}
+
+/// Apply shell quote removal to a heredoc delimiter word, returning the
+/// terminator line's bytes. `None` means the terminator depends on the shell
+/// or is not modeled, so no body may be skipped against it.
+///
+/// `$"..."` is always refused: bash translates it through the locale catalog.
+/// `$'...'` depends on the shell. Bash expands it before matching the
+/// terminator, while dash (the usual `sh`) has no `$'...'` and ends `<<$'EOF'`
+/// at a literal `$EOF` line. Modeling either one hides the commands after the
+/// body from the other, so it is refused unless the shell is known to be
+/// bash, and then expanded as bash does (see [`expand_bash_ansi_c_quote`]).
+fn remove_heredoc_delimiter_quotes(raw: &str, posix_shell: PosixShell) -> Option<Vec<u8>> {
+    let mut delimiter = Vec::new();
+    let push = |delimiter: &mut Vec<u8>, ch: char| {
+        delimiter.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+    };
+    let mut chars = raw.chars().peekable();
+    let mut quote = QuoteState::None;
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (QuoteState::Single, '\'') | (QuoteState::Double, '"') => quote = QuoteState::None,
+            (QuoteState::None, '\'') => quote = QuoteState::Single,
+            (QuoteState::None, '"') => quote = QuoteState::Double,
+            (QuoteState::None, '$') if chars.next_if_eq(&'\'').is_some() => {
+                if posix_shell != PosixShell::Bash {
+                    return None;
+                }
+                expand_bash_ansi_c_quote(&mut chars, &mut delimiter)?;
+            }
+            (QuoteState::None, '$') if chars.peek() == Some(&'"') => return None,
+            // A bare `$` or backtick in a heredoc delimiter is literal. Neither
+            // shell expands `<<$EOF`, `<<"$EOF"`, or `<<`echo EOF``. Treating
+            // every `$` as an unsupported expansion opened no heredoc, so a
+            // quote in the body swallowed the following command.
+            (QuoteState::None | QuoteState::Double, '\\') => match chars.next() {
+                Some('\n') => {}
+                Some(escaped)
+                    if quote == QuoteState::None || matches!(escaped, '$' | '`' | '"' | '\\') =>
+                {
+                    push(&mut delimiter, escaped);
+                }
+                Some(escaped) => {
+                    push(&mut delimiter, '\\');
+                    push(&mut delimiter, escaped);
+                }
+                None => push(&mut delimiter, '\\'),
+            },
+            _ => push(&mut delimiter, ch),
+        }
+    }
+    Some(delimiter)
+}
+
+/// Expand the body of a bash `$'...'` quote in a heredoc delimiter, after the
+/// opening `$'`, through its closing `'`. Returns `None` for an escape whose
+/// meaning varies, or an unclosed quote.
+///
+/// Every rule here reads the same in bash 3.2 through 5.3, in normal and
+/// POSIX mode, as a heredoc delimiter:
+/// - `\a \b \e \E \f \n \r \t \v` are control bytes, and `\\ \' \" \?` the
+///   character itself.
+/// - `\xH` and `\xHH` are one byte. `\x` with no hex digit stays `\x`.
+/// - One to three octal digits are one byte, masked to eight bits (`\777` is
+///   `0xff`, `\400` is NUL).
+/// - Any other escape (`\q`, `\8`) keeps its backslash.
+/// - A NUL byte ends the quoted part: the rest of it is dropped, escapes
+///   still apply while finding its end, and text after the quote stays in the
+///   delimiter (`$'E\0F'X` is `EX`).
+///
+/// `\c`, `\u`, and `\U` are refused: `\c?`, `\c\\`, and the Unicode escapes
+/// changed meaning between bash 3.2 and 4.x, and `\cA` in a delimiter does
+/// not match its expansion as a word. A backslash-newline is refused too.
+fn expand_bash_ansi_c_quote(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    delimiter: &mut Vec<u8>,
+) -> Option<()> {
+    let mut truncated = false;
+    loop {
+        let ch = chars.next()?;
+        let byte = match ch {
+            '\'' => return Some(()),
+            '\\' => {
+                let escaped = chars.next()?;
+                match escaped {
+                    'a' => Some(0x07),
+                    'b' => Some(0x08),
+                    'e' | 'E' => Some(0x1b),
+                    'f' => Some(0x0c),
+                    'n' => Some(b'\n'),
+                    'r' => Some(b'\r'),
+                    't' => Some(b'\t'),
+                    'v' => Some(0x0b),
+                    '\\' | '\'' | '"' | '?' => Some(escaped as u8),
+                    'x' => {
+                        let mut value: u32 = 0;
+                        let mut digits = 0;
+                        while digits < 2 {
+                            let Some(digit) = chars.next_if(char::is_ascii_hexdigit) else {
+                                break;
+                            };
+                            value = value * 16 + digit.to_digit(16)?;
+                            digits += 1;
+                        }
+                        if digits == 0 {
+                            if !truncated {
+                                delimiter.extend_from_slice(b"\\x");
+                            }
+                            None
+                        } else {
+                            u8::try_from(value).ok()
+                        }
+                    }
+                    '0'..='7' => {
+                        let mut value = escaped.to_digit(8)?;
+                        let mut digits = 1;
+                        while digits < 3 {
+                            let Some(digit) = chars.next_if(|next| matches!(next, '0'..='7'))
+                            else {
+                                break;
+                            };
+                            value = value * 8 + digit.to_digit(8)?;
+                            digits += 1;
+                        }
+                        u8::try_from(value & 0xff).ok()
+                    }
+                    'c' | 'u' | 'U' | '\n' => return None,
+                    other => {
+                        if !truncated {
+                            delimiter.push(b'\\');
+                            delimiter.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes());
+                        }
+                        None
+                    }
+                }
+            }
+            other => {
+                if !truncated {
+                    delimiter.extend_from_slice(other.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                None
+            }
+        };
+        match byte {
+            Some(0) => truncated = true,
+            Some(byte) if !truncated => delimiter.push(byte),
+            _ => {}
+        }
+    }
+}
+
+/// Split a command into the simple commands a shell would run, so each one
+/// can be checked on its own.
+///
+/// Segments end at unquoted `;`, newlines, `|`, `||`, and `&&`. Under the
+/// POSIX dialect, command substitution (`$(...)`, `` `...` ``), process
+/// substitution (`<(...)`, `>(...)`), and subshells (`(...)`) are boundaries
+/// too: the inner command becomes its own segment, and the enclosing word keeps
+/// a `$()`-style placeholder. Otherwise the closing `)` or backtick sticks to
+/// the last inner word (`$(ls 2>/dev/null)` yields a `/dev/null)` redirect
+/// target), and the inner command hides behind the outer one.
+///
+/// Every character other than those delimiters lands in a segment, except
+/// heredoc bodies and confirmed `$((...))` arithmetic, which both bash and
+/// dash read as data. That alone does not mean the checks see the rest. If the
+/// scanner closes a substitution where the shell does not, it restores the
+/// enclosing quote state, and commands the shell runs end up inside one quoted
+/// argument that the checks never look into. The scanner therefore follows
+/// the shell where a `)` or backtick is ambiguous (`case` patterns, `${...}`,
+/// comments, backtick closers). As a backstop, a scan that ends with a frame,
+/// quote, `case`, or `${` still open, or that meets a `)` closing nothing,
+/// also returns the flat split that ignores substitutions, the split this
+/// function made before it modeled them. That only adds segments to check,
+/// so it refuses nothing the flat split accepted. It is not a proof: input
+/// crafted to rebalance a misparse is only as safe as the specific rules.
+/// Where the shells disagree or no split can bound a heredoc body (`<<` in a
+/// bare `((`, a body running to the end inside an open substitution), the
+/// split is refused instead.
+/// Segments are returned in the order they end, so an inner command comes
+/// before the command containing it.
+fn split_unquoted_segments_checked(
+    command: &str,
+    shell: impl Into<ShellGrammar>,
+) -> Result<Vec<String>, UnreadableHeredoc> {
+    split_unquoted_segments_with_heredocs(command, shell.into(), None)
+}
+
+fn split_unquoted_segments_with_heredocs(
+    command: &str,
+    shell: ShellGrammar,
+    mut strict_heredocs: Option<&mut StrictHeredocScan>,
+) -> Result<Vec<String>, UnreadableHeredoc> {
+    let (mut segments, balanced) =
+        scan_unquoted_segments(command, shell, true, strict_heredocs.as_deref_mut())?;
+    if !balanced {
+        if let Some(scan) = strict_heredocs {
+            scan.quoted_bodies.clear();
+        }
+        let (flat, _) = scan_unquoted_segments(command, shell, false, None)?;
+        segments.extend(flat);
+    }
+    Ok(segments)
+}
+
+/// A heredoc whose delimiter this scanner cannot prove. Its body is data, but
+/// the commands after the real terminator still run. Skipping them hides a
+/// forbidden path, and parsing them lets a quote in the body swallow the next
+/// command. Either guess is a bypass, so the command is refused.
+struct UnreadableHeredoc;
+
+/// Remediation hint appended to allowlist refusals for compound commands
+/// (unquoted `&&`, `||`, `;`, or `|` chaining several commands). A lone `&`
+/// is not a splitter separator: it stays inside its segment, and such commands
+/// are refused by the background-chaining guard instead.
+fn compound_command_hint() -> String {
+    "reason: compound command; hint: one command per invocation - run them \
+     separately (e.g. 'git -C <path> <subcmd>' instead of 'cd <path> && git ...')"
+        .to_string()
+}
+
+/// Remediation hint for refusals caused by read-only autonomy: the command
+/// itself may be allowlisted, only the autonomy level forbids execution.
+const READ_ONLY_REFUSAL_HINT: &str =
+    "reason: read-only autonomy; hint: raise autonomy level or use a read tool";
+
+/// Remediation hint for PowerShell refusals of `.bat`/`.cmd` invocations,
+/// which policy blocks even when the file name matches the allowlist.
+const BATCH_FILE_REFUSAL_HINT: &str =
+    "reason: batch files are blocked by policy; hint: invoke the underlying tool directly";
+
+fn split_unquoted_segments(command: &str, shell: impl Into<ShellGrammar>) -> Vec<String> {
+    split_unquoted_segments_checked(command, shell).unwrap_or_default()
+}
+
+#[derive(Default)]
+struct StrictHeredocScan {
+    quoted_openers: Vec<(usize, String)>,
+    quoted_count: usize,
+    quoted_bodies: Vec<Range<usize>>,
+    requires_raw_body_checks: bool,
+}
+
+impl StrictHeredocScan {
+    fn record_body(&mut self, body: Range<usize>, terminator: &[u8]) {
+        // The retained terminator must not change the raw check's quote state.
+        if terminator
+            .iter()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-'))
+        {
+            self.quoted_bodies.push(body);
+        }
+    }
+
+    fn command_for_raw_checks(
+        &self,
+        command: &str,
+        segments: &[String],
+    ) -> Result<Option<String>, ()> {
+        let mut data_only = true;
+        for (index, opener) in &self.quoted_openers {
+            let Some(segment) = segments
+                .get(*index)
+                .filter(|segment| segment.starts_with(opener))
+            else {
+                data_only = false;
+                continue;
+            };
+            let normalized = normalized_shell_command(segment, ShellDialect::Posix);
+            let Some((executable, args)) = normalized.words.split_first() else {
+                data_only = false;
+                continue;
+            };
+            if heredoc_interpreter_runs_stdin(executable, args) {
+                return Err(());
+            }
+            // A literal body is still executable input to some programs.
+            // Only omit it for known data consumers, not arbitrary allowlist entries.
+            data_only &= match executable.as_str() {
+                "cat" | "patch" => true,
+                "git" => {
+                    git_effective_subcommand_index(args).is_some_and(|index| args[index] == "apply")
+                        && !args.iter().any(|arg| {
+                            git_arg_is_long_option_or_abbreviation(arg, "--unsafe-paths")
+                        })
+                }
+                _ => false,
+            };
+        }
+        if !data_only
+            || self.requires_raw_body_checks
+            || self.quoted_bodies.is_empty()
+            || self.quoted_bodies.len() != self.quoted_count
+        {
+            return Ok(None);
+        }
+
+        let mut syntax = String::new();
+        let mut start = 0;
+        for body in &self.quoted_bodies {
+            syntax.push_str(&command[start..body.start]);
+            start = body.end;
+        }
+        syntax.push_str(&command[start..]);
+        // A pipeline can forward the body to an executable that treats it as code.
+        Ok((!syntax.contains('|')).then_some(syntax))
+    }
+}
+
+fn heredoc_interpreter_runs_stdin(executable: &str, args: &[String]) -> bool {
+    let base = command_basename_for_shell(executable, ShellDialect::Posix);
+    if !matches!(
+        base,
+        "python" | "python3" | "node" | "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh" | "fish"
+    ) {
+        return false;
+    }
+    let shell = matches!(base, "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh");
+    let is_stdin = |operand: &str| matches!(operand, "" | "-" | "/dev/stdin");
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next().is_none_or(is_stdin);
+        }
+        if is_stdin(arg) {
+            return true;
+        }
+        if !arg.starts_with('-') && !(shell && arg.starts_with('+')) {
+            return false;
+        }
+        match interpreter_option_takes_value(base, arg) {
+            Some(false) => {}
+            Some(true) if args.next().is_some() => {}
+            // An option can force stdin, or consume what looks like a script.
+            _ => return true,
+        }
+    }
+    true
+}
+
+fn interpreter_option_takes_value(base: &str, arg: &str) -> Option<bool> {
+    let (option, inline_value) = arg
+        .split_once('=')
+        .map_or((arg, false), |(name, _)| (name, true));
+    match base {
+        "python" | "python3" if option == "--check-hash-based-pycs" => Some(!inline_value),
+        "python" | "python3" => {
+            let mut flags = arg.strip_prefix('-')?.bytes().peekable();
+            while let Some(flag) = flags.next() {
+                match flag {
+                    b'W' | b'X' | b'Q' => return Some(flags.peek().is_none()),
+                    b'b' | b'B' | b'd' | b'E' | b'I' | b'O' | b'P' | b'q' | b's' | b'S' | b'u'
+                    | b'v' | b'x' => {}
+                    _ => return None,
+                }
+            }
+            Some(false)
+        }
+        "node" => match option {
+            "-r"
+            | "--require"
+            | "--import"
+            | "-C"
+            | "--conditions"
+            | "--loader"
+            | "--experimental-loader"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--input-type"
+            | "--max-old-space-size" => Some(!inline_value),
+            "--trace-warnings"
+            | "--no-warnings"
+            | "--trace-deprecation"
+            | "--no-deprecation"
+            | "--enable-source-maps"
+            | "--experimental-vm-modules"
+            | "--inspect"
+            | "--inspect-brk"
+            | "--check" => Some(false),
+            _ => None,
+        },
+        "fish" => match option {
+            "--no-config" | "-N" | "--login" | "-l" | "--no-execute" | "-n" => Some(false),
+            "--debug" | "-d" | "--debug-output" | "-o" | "--profile" | "-p" => Some(!inline_value),
+            _ => None,
+        },
+        _ if base == "bash" && matches!(option, "--init-file" | "--rcfile") => Some(!inline_value),
+        _ if base == "bash" && matches!(arg, "--noprofile" | "--norc" | "--posix" | "--login") => {
+            Some(false)
+        }
+        _ => {
+            let mut flags = arg.strip_prefix(['-', '+'])?.bytes().peekable();
+            flags.peek()?;
+            while let Some(flag) = flags.next() {
+                match flag {
+                    b'o' if flags.peek().is_none() => return Some(true),
+                    b'O' if base == "bash" && flags.peek().is_none() => return Some(true),
+                    b'a' | b'e' | b'f' | b'h' | b'l' | b'm' | b'n' | b't' | b'u' | b'v' | b'x'
+                    | b'C' => {}
+                    _ => return None,
+                }
+            }
+            Some(false)
+        }
+    }
+}
+
+/// One pass of [`split_unquoted_segments_checked`]. `model_substitutions`
+/// enables the POSIX substitution, subshell, `case`, and comment model. The
+/// returned flag is `false` when that model ended unbalanced.
+fn scan_unquoted_segments(
+    command: &str,
+    shell: ShellGrammar,
+    model_substitutions: bool,
+    mut strict_heredocs: Option<&mut StrictHeredocScan>,
+) -> Result<(Vec<String>, bool), UnreadableHeredoc> {
+    let dialect = shell.dialect;
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut quote = QuoteState::None;
     let mut escaped = false;
     let backslash_is_literal = shell_uses_windows_path_syntax(dialect);
     let single_quotes_are_syntax = shell_uses_single_quote_syntax(dialect);
-    // Heredoc state: Some(delim) while inside a heredoc body.
-    let mut heredoc_delimiter: Option<String> = None;
+    // `cmd.exe` has no command substitution, and its parenthesized blocks are
+    // not modeled here, so only the POSIX dialect splits at these boundaries.
+    let posix_substitution = model_substitutions && matches!(dialect, ShellDialect::Posix);
+    // A `)` that closed nothing and was not a `case` pattern terminator.
+    let mut stray_closer = false;
+    let mut frames: Vec<SegmentFrame> = Vec::new();
+    // The previous character if it was unescaped syntax outside single quotes,
+    // so `(` can tell `$(`, `<(`, and `>(` from a grouping subshell.
+    let mut last_syntax_char: Option<char> = None;
+    // `case` and `${...}` state outside every frame.
+    let mut top_nest = SegmentNest::default();
+    // Inside a `#` comment, until the next newline.
+    let mut in_comment = false;
+    // Heredoc state: Some(delim) while inside a heredoc body. `None` in the
+    // pair means the opener is a heredoc whose delimiter this scanner cannot
+    // prove. Its body runs to the end of the command, so the text stays data
+    // instead of being parsed as shell.
+    let mut heredoc_delimiter: Option<HeredocDelimiter> = None;
+    // The command-frame depth that owns an unproven heredoc body. The body
+    // ends when that frame closes, so it cannot hide the command after a
+    // substitution. `None` means the opener was at top level: its body has no
+    // frame to close it, so the following lines are scanned with quotes
+    // disabled instead of being discarded.
+    let mut heredoc_owner: Option<usize> = None;
+    // After a top-level heredoc whose delimiter cannot be proven, quotes in
+    // the remainder are not syntax. A quote in the body must not join the
+    // following command into one word.
+    let mut quotes_are_literal = false;
     // Accumulates the current line while inside a heredoc body, for terminator detection.
     let mut heredoc_line_buf = String::new();
-    // True while reading the delimiter word that follows `<<`.
-    let mut reading_heredoc_word = false;
-    let mut heredoc_word_buf = String::new();
-    let mut chars = command.chars().peekable();
-
-    let push_segment = |segments: &mut Vec<String>, current: &mut String| {
-        let trimmed = current.trim();
-        if !trimmed.is_empty() {
-            segments.push(trimmed.to_string());
-        }
-        current.clear();
-    };
+    // The joined text of a logical body line whose physical lines so far each
+    // ended in a line continuation (unquoted delimiters only).
+    // A logical body line in progress (unquoted delimiters only): the joined
+    // text of its physical lines so far, each of which ended in a line
+    // continuation, and whether dash is still at the start of the line
+    // (every line so far was exactly `\`). `None` at the start of a line.
+    let mut heredoc_logical_line: Option<(String, bool)> = None;
+    // Delimiters of heredocs opened on the current command line, in order.
+    // Their bodies start at the next unquoted newline.
+    // A substitution sets this queue aside and starts its own (see
+    // `SegmentFrame::outer_heredocs`).
+    let mut pending_heredocs: VecDeque<HeredocDelimiter> = VecDeque::new();
+    // Backslash state for finding a backtick's closer, which ignores quotes,
+    // comments, and heredoc bodies (see the backtick check below).
+    let mut backtick_escaped = false;
+    let byte_index = Cell::new(0);
+    let mut quoted_body_start = None;
+    let mut chars = command
+        .char_indices()
+        .map(|(index, ch)| {
+            byte_index.set(index);
+            ch
+        })
+        .peekable();
 
     while let Some(ch) = chars.next() {
+        let opener = last_syntax_char.take();
+        // Bash and dash find the end of a backtick substitution before they
+        // parse the text inside: the next backtick not escaped by a backslash
+        // closes it, inside a comment, a heredoc body, or a `$(` opened within
+        // it. Bash does so inside quotes too, where dash rejects the whole
+        // script. Following the inner syntax instead let a comment or quote
+        // swallow the closer, so the next backtick restored the enclosing
+        // double quote over commands the shell runs.
+        if posix_substitution
+            && let Some(backtick) = frames
+                .iter()
+                .rposition(|frame| frame.kind == SegmentFrameKind::Backtick)
+        {
+            if backtick_escaped {
+                backtick_escaped = false;
+            } else if ch == '\\' && !backslash_is_literal {
+                backtick_escaped = true;
+            } else if ch == '`' {
+                while frames.len() > backtick {
+                    close_segment_frame(
+                        &mut frames,
+                        &mut segments,
+                        &mut current,
+                        &mut quote,
+                        &mut pending_heredocs,
+                    );
+                }
+                // Comments, heredoc bodies, and escapes inside the backticks
+                // end with them.
+                in_comment = false;
+                escaped = false;
+                heredoc_delimiter = None;
+                heredoc_logical_line = None;
+                heredoc_line_buf.clear();
+                if heredoc_owner.is_some_and(|owner| owner >= frames.len()) {
+                    heredoc_owner = None;
+                }
+                continue;
+            }
+        }
         match quote {
             QuoteState::Single => {
                 if ch == '\'' {
@@ -1063,89 +2345,265 @@ fn split_unquoted_segments(command: &str, dialect: ShellDialect) -> Vec<String> 
                     current.push(ch);
                     continue;
                 }
+                if posix_substitution && ch == '(' && opener == Some('$') {
+                    let arithmetic = chars.peek() == Some(&'(');
+                    open_segment_frame(
+                        &mut frames,
+                        &mut segments,
+                        &mut current,
+                        &mut quote,
+                        &mut pending_heredocs,
+                        SegmentFrameKind::Paren,
+                        Some("()"),
+                        arithmetic,
+                    );
+                    continue;
+                }
+                // No backtick substitution is open here (the check at the top
+                // of the loop closes one), so this backtick opens one.
+                if posix_substitution && ch == '`' {
+                    open_backtick_frame(
+                        &mut frames,
+                        &mut segments,
+                        &mut current,
+                        &mut quote,
+                        &mut pending_heredocs,
+                    );
+                    continue;
+                }
                 if ch == '"' {
                     quote = QuoteState::None;
+                } else if ch == '$' {
+                    last_syntax_char = Some(ch);
                 }
                 current.push(ch);
             }
             QuoteState::None => {
+                // Heredoc bodies and comments are line-based and come first. A
+                // backslash cannot extend a comment past its newline. In the
+                // body of an unquoted delimiter it can: the terminator is
+                // compared against logical lines (see below).
+                if let Some(HeredocDelimiter {
+                    terminator: delim,
+                    strip_tabs,
+                    joins_lines,
+                }) = heredoc_delimiter.as_ref()
+                {
+                    // An unproven delimiter has no terminator this scanner can
+                    // match. Bash still treats the following text as body, so
+                    // keep it data through the end of the command. Parsing it
+                    // lets a quote in the body swallow the next command.
+                    if delim.is_none() {
+                        match heredoc_owner {
+                            // The body belongs to the command frame that was
+                            // open when it started. A `)` that closes that
+                            // frame is the end of the body, not more body text.
+                            Some(owner)
+                                if ch == ')'
+                                    && frames.len() > owner
+                                    && frames.last().is_some_and(|frame| {
+                                        frame.kind == SegmentFrameKind::Paren
+                                    }) =>
+                            {
+                                heredoc_delimiter = None;
+                                heredoc_logical_line = None;
+                                heredoc_line_buf.clear();
+                                heredoc_owner = None;
+                                close_segment_frame(
+                                    &mut frames,
+                                    &mut segments,
+                                    &mut current,
+                                    &mut quote,
+                                    &mut pending_heredocs,
+                                );
+                            }
+                            // At top level there is no frame to close the body.
+                            // Discarding the rest hides commands bash runs
+                            // after the real terminator. End the opaque line at
+                            // the next newline and scan what follows, but do
+                            // not let a quote in the body join those words.
+                            None if ch == '\n' => {
+                                heredoc_delimiter = None;
+                                heredoc_logical_line = None;
+                                heredoc_line_buf.clear();
+                                quotes_are_literal = true;
+                                push_segment(&mut segments, &mut current);
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if strict_heredocs.is_some() && !joins_lines && frames.is_empty() {
+                        quoted_body_start.get_or_insert(byte_index.get());
+                    }
+                    if ch == '\n' {
+                        // `<<-` removes leading tabs before the comparison, and
+                        // nothing else. A tab-only line is therefore the blank
+                        // terminator of `<<-''`. Trimming spaces, or ignoring
+                        // the dash, misses that terminator and hides the
+                        // following command. A carriage return stays part of
+                        // the line (`<<$'E\rF'` ends at `E<CR>F`).
+                        //
+                        // An unquoted delimiter's body is expanded, so a line
+                        // ending in an odd number of backslashes continues onto
+                        // the next one, and the shells find the terminator
+                        // differently (both checked against bash 3.2 to 5.3 and
+                        // dash 0.5.12):
+                        // - Bash joins the physical lines and compares the
+                        //   logical line. `<<-` strips leading tabs from each
+                        //   physical line while the joined text is still empty.
+                        // - Dash, at the start of a line, skips lines that are
+                        //   exactly `\`, strips tabs, and compares the rest of
+                        //   that one physical line. It joins nothing else.
+                        // Both end at `\` then `EOF`, and neither at `body \`
+                        // then `EOF`, where ending let a quote in the real body
+                        // swallow a later command. Where only one ends (`EO\`
+                        // then `F`), either guess hides the following commands
+                        // from the other shell, so the command is refused.
+                        let physical = std::mem::take(&mut heredoc_line_buf);
+                        let (prefix, dash_at_line_start) =
+                            heredoc_logical_line.take().unwrap_or((String::new(), true));
+                        let strip = |line: &'_ str| -> String {
+                            if *strip_tabs {
+                                line.trim_start_matches('\t').to_string()
+                            } else {
+                                line.to_string()
+                            }
+                        };
+                        let bash_line = if prefix.is_empty() {
+                            strip(&physical)
+                        } else {
+                            physical.clone()
+                        };
+                        if *joins_lines && ends_with_line_continuation(&bash_line) {
+                            let joined = format!("{prefix}{}", &bash_line[..bash_line.len() - 1]);
+                            heredoc_logical_line =
+                                Some((joined, dash_at_line_start && physical == "\\"));
+                            continue;
+                        }
+                        let bash_ends =
+                            delim.as_deref() == Some(format!("{prefix}{bash_line}").as_bytes());
+                        let dash_ends = dash_at_line_start
+                            && delim.as_deref() == Some(strip(&physical).as_bytes());
+                        // Follow bash when it is the shell that runs the command.
+                        if bash_ends != dash_ends && shell.posix_shell != PosixShell::Bash {
+                            return Err(UnreadableHeredoc);
+                        }
+                        let ends = bash_ends;
+                        if ends {
+                            if let (Some(scan), Some(start), Some(terminator)) = (
+                                strict_heredocs.as_deref_mut(),
+                                quoted_body_start.take(),
+                                delim,
+                            ) {
+                                scan.record_body(
+                                    start..byte_index.get() - physical.len(),
+                                    terminator,
+                                );
+                            }
+                            // Terminator line reached. Start the next queued
+                            // heredoc body from the same command line, if any.
+                            heredoc_delimiter = pending_heredocs.pop_front();
+                            push_segment(&mut segments, &mut current);
+                        }
+                    } else {
+                        heredoc_line_buf.push(ch);
+                    }
+                    continue;
+                }
+
+                // A comment runs to the newline. Its text stays in the segment,
+                // and separators still split (conservative), but `)`, quotes,
+                // backticks, backslashes, and `$(` inside it are not syntax, so
+                // a comment cannot close a substitution early or continue past
+                // its newline.
+                if in_comment {
+                    if ch == '\n' {
+                        in_comment = false;
+                    } else if !matches!(ch, ';' | '|' | '&') {
+                        current.push(ch);
+                        continue;
+                    }
+                }
+
                 if escaped {
                     escaped = false;
-                    if heredoc_delimiter.is_some() {
-                        heredoc_line_buf.push(ch);
-                    } else {
-                        current.push(ch);
-                    }
+                    current.push(ch);
                     continue;
                 }
                 if ch == '\\' && !backslash_is_literal {
                     escaped = true;
-                    if heredoc_delimiter.is_some() {
-                        heredoc_line_buf.push(ch);
-                    } else {
-                        current.push(ch);
-                    }
+                    current.push(ch);
                     continue;
                 }
 
-                // Reading the delimiter word that follows `<<`.
-                if reading_heredoc_word {
-                    if ch == '\n' {
-                        // Finalise the delimiter and enter the heredoc body.
-                        let raw = heredoc_word_buf.trim().trim_start_matches('-');
-                        let delim = raw
-                            .trim_matches(|c| c == '\'' || c == '"' || c == '\\')
-                            .to_string();
-                        if !delim.is_empty() {
-                            heredoc_delimiter = Some(delim);
-                        }
-                        heredoc_word_buf.clear();
-                        reading_heredoc_word = false;
-                        // The newline after `<<WORD` belongs to the same segment.
-                        current.push(ch);
-                    } else {
-                        heredoc_word_buf.push(ch);
-                        current.push(ch);
-                    }
-                    continue;
+                let in_arithmetic = frames.last().is_some_and(|frame| frame.arithmetic);
+                // Arithmetic has no commands, so `case` there is a name.
+                if posix_substitution
+                    && !in_comment
+                    && !in_arithmetic
+                    && (ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | ')'))
+                {
+                    note_case_keyword(&current, segment_nest_mut(&mut frames, &mut top_nest));
                 }
-
-                if let Some(delim) = heredoc_delimiter.as_deref() {
-                    if ch == '\n' {
-                        if heredoc_line_buf.trim() == delim {
-                            // Terminator line reached — end of heredoc body.
-                            heredoc_delimiter = None;
-                            heredoc_line_buf.clear();
-                            push_segment(&mut segments, &mut current);
-                        } else {
-                            heredoc_line_buf.clear();
-                        }
-                    } else {
-                        heredoc_line_buf.push(ch);
-                    }
-                    continue;
-                }
+                let SegmentNest {
+                    case_depth,
+                    param_depth,
+                } = *segment_nest_mut(&mut frames, &mut top_nest);
 
                 match ch {
-                    '\'' if single_quotes_are_syntax => {
+                    '#' if posix_substitution
+                        && !in_comment
+                        && !in_arithmetic
+                        && param_depth == 0
+                        && (current.trim().is_empty()
+                            || opener.is_some_and(char::is_whitespace)) =>
+                    {
+                        in_comment = true;
+                        current.push(ch);
+                    }
+                    '{' if posix_substitution && opener == Some('$') => {
+                        segment_nest_mut(&mut frames, &mut top_nest).param_depth += 1;
+                        current.push(ch);
+                    }
+                    '}' if posix_substitution && param_depth > 0 => {
+                        segment_nest_mut(&mut frames, &mut top_nest).param_depth -= 1;
+                        current.push(ch);
+                    }
+                    '\'' if single_quotes_are_syntax && !quotes_are_literal => {
                         quote = QuoteState::Single;
                         current.push(ch);
                     }
-                    '"' => {
+                    '"' if !quotes_are_literal => {
                         quote = QuoteState::Double;
                         current.push(ch);
                     }
-                    ';' | '\n' => push_segment(&mut segments, &mut current),
+                    // Separators inside `$((...))` (`&&`, `||`, newlines) end
+                    // text held for the expression, not command segments.
+                    ';' => emit_segment(&mut frames, &mut segments, &mut current),
+                    '\n' => {
+                        emit_segment(&mut frames, &mut segments, &mut current);
+                        heredoc_delimiter = pending_heredocs.pop_front();
+                        heredoc_owner = match heredoc_delimiter.as_ref() {
+                            // Top level has no frame. `saturating_sub(1)` on an
+                            // empty stack is `Some(0)`, which cannot be told
+                            // apart from a body owned by the outermost frame.
+                            Some(HeredocDelimiter {
+                                terminator: None, ..
+                            }) if !frames.is_empty() => Some(frames.len() - 1),
+                            _ => None,
+                        };
+                    }
                     '|' => {
                         if chars.next_if_eq(&'|').is_some() {
                             // Consume full `||`; both characters are separators.
                         }
-                        push_segment(&mut segments, &mut current);
+                        emit_segment(&mut frames, &mut segments, &mut current);
                     }
                     '&' => {
                         if chars.next_if_eq(&'&').is_some() {
                             // `&&` is a separator; single `&` is handled separately.
-                            push_segment(&mut segments, &mut current);
+                            emit_segment(&mut frames, &mut segments, &mut current);
                         } else {
                             current.push(ch);
                         }
@@ -1153,28 +2611,255 @@ fn split_unquoted_segments(command: &str, dialect: ShellDialect) -> Vec<String> 
                     '<' => {
                         current.push(ch);
                         // Detect `<<` (heredoc) but not `<<<` (here-string).
+                        // Inside `$((...))`, `<<` is a left shift.
                         if chars.peek() == Some(&'<') {
                             if let Some(second) = chars.next() {
                                 current.push(second);
                             }
-                            if chars.peek() != Some(&'<') {
-                                reading_heredoc_word = true;
+                            if chars.peek() != Some(&'<') && !in_arithmetic {
+                                // Inside a bare `((`, `<<` is a shift to bash and a
+                                // heredoc to dash. Either reading hides the lines
+                                // after it from the other shell.
+                                if frames
+                                    .iter()
+                                    .rev()
+                                    .take_while(|frame| frame.resume.is_none())
+                                    .any(|frame| frame.double_paren)
+                                {
+                                    return Err(UnreadableHeredoc);
+                                }
+                                let in_backtick = frames
+                                    .iter()
+                                    .any(|frame| frame.kind == SegmentFrameKind::Backtick);
+                                match read_heredoc_delimiter(
+                                    &mut chars,
+                                    &mut current,
+                                    backslash_is_literal,
+                                    in_backtick,
+                                    shell.posix_shell,
+                                ) {
+                                    // A proven one-line delimiter. Its body is
+                                    // data, so it is safe to skip.
+                                    Some(Ok(delimiter)) => {
+                                        if let Some(scan) = strict_heredocs.as_deref_mut() {
+                                            if delimiter.joins_lines || !frames.is_empty() {
+                                                scan.requires_raw_body_checks = true;
+                                            } else {
+                                                // Shell word boundaries are narrower than
+                                                // Rust's Unicode whitespace.
+                                                scan.requires_raw_body_checks |=
+                                                    chars.peek().is_some_and(|ch| {
+                                                        !matches!(
+                                                            ch,
+                                                            ' ' | '\t'
+                                                                | '\n'
+                                                                | ';'
+                                                                | '|'
+                                                                | '&'
+                                                                | '<'
+                                                                | '>'
+                                                        )
+                                                    });
+                                                scan.quoted_count += 1;
+                                                if scan
+                                                    .quoted_openers
+                                                    .last()
+                                                    .is_none_or(|(idx, _)| *idx != segments.len())
+                                                {
+                                                    scan.quoted_openers.push((
+                                                        segments.len(),
+                                                        current.trim_start().into(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        pending_heredocs.push_back(delimiter);
+                                    }
+                                    // The opener is a heredoc, but its delimiter
+                                    // uses syntax this scanner cannot prove
+                                    // (`$"..."`, an unclosed quote, a newline
+                                    // inside the word). There is no safe body
+                                    // boundary to guess, so refuse the command.
+                                    Some(Err(())) => return Err(UnreadableHeredoc),
+                                    // Not a heredoc (`<<$(cmd)`). The following
+                                    // text is ordinary command text.
+                                    None => {}
+                                }
                             }
                             // `<<<` falls through with no heredoc tracking.
+                        } else {
+                            last_syntax_char = Some(ch);
                         }
                     }
-                    _ => current.push(ch),
+                    // Inside `${...}` only `$(` opens a frame; other parentheses
+                    // are literal pattern text (`${x/)/y}`).
+                    '(' if posix_substitution && (param_depth == 0 || opener == Some('$')) => {
+                        match opener {
+                            Some('$') => {
+                                let arithmetic = chars.peek() == Some(&'(');
+                                open_segment_frame(
+                                    &mut frames,
+                                    &mut segments,
+                                    &mut current,
+                                    &mut quote,
+                                    &mut pending_heredocs,
+                                    SegmentFrameKind::Paren,
+                                    Some("()"),
+                                    arithmetic,
+                                );
+                            }
+                            Some('<' | '>') => open_segment_frame(
+                                &mut frames,
+                                &mut segments,
+                                &mut current,
+                                &mut quote,
+                                &mut pending_heredocs,
+                                SegmentFrameKind::Paren,
+                                Some("()"),
+                                false,
+                            ),
+                            // A subshell, or other `(` syntax (`f()`, `arr=(...)`)
+                            // that is still a word boundary. A bare `((` is an
+                            // arithmetic command to bash (with the same `))`
+                            // test as `$((`) and nested subshells to dash.
+                            _ => {
+                                let double_paren = chars.peek() == Some(&'(')
+                                    && !frames.last().is_some_and(|frame| frame.arithmetic);
+                                let bash_arithmetic =
+                                    double_paren && shell.posix_shell == PosixShell::Bash;
+                                open_segment_frame(
+                                    &mut frames,
+                                    &mut segments,
+                                    &mut current,
+                                    &mut quote,
+                                    &mut pending_heredocs,
+                                    SegmentFrameKind::Paren,
+                                    None,
+                                    bash_arithmetic,
+                                );
+                                if double_paren
+                                    && !bash_arithmetic
+                                    && let Some(frame) = frames.last_mut()
+                                {
+                                    frame.double_paren = true;
+                                }
+                            }
+                        }
+                    }
+                    ')' if posix_substitution && param_depth == 0 => {
+                        if case_depth == 0
+                            && frames
+                                .last()
+                                .is_some_and(|frame| frame.kind == SegmentFrameKind::Paren)
+                        {
+                            // Closing the first group of an arithmetic root. If
+                            // `)` follows at once, the expression is arithmetic.
+                            let group_of_root = frames.len() >= 2
+                                && frames.last().is_some_and(|frame| {
+                                    frame.arithmetic && !frame.arithmetic_root
+                                });
+                            if group_of_root
+                                && let Some(root) = frames.iter_mut().rev().nth(1)
+                                && root.arithmetic_root
+                                && !root.first_group_closed
+                            {
+                                root.first_group_closed = true;
+                                root.arithmetic_confirmed = chars.peek() == Some(&')');
+                            }
+                            close_segment_frame(
+                                &mut frames,
+                                &mut segments,
+                                &mut current,
+                                &mut quote,
+                                &mut pending_heredocs,
+                            );
+                            // An unproven heredoc body belongs to the command
+                            // frame that was just closed. Continuing it would
+                            // hide the command after the substitution.
+                            if heredoc_owner == Some(frames.len()) {
+                                heredoc_delimiter = None;
+                                heredoc_logical_line = None;
+                                heredoc_line_buf.clear();
+                                heredoc_owner = None;
+                            }
+                        } else {
+                            // A `case` pattern terminator, or an unmatched `)`,
+                            // ends the word before it without closing a frame.
+                            stray_closer |= case_depth == 0;
+                            push_segment(&mut segments, &mut current);
+                        }
+                    }
+                    // No backtick substitution is open here (the check at the
+                    // top of the loop closes one), so this backtick opens one.
+                    '`' if posix_substitution => {
+                        open_backtick_frame(
+                            &mut frames,
+                            &mut segments,
+                            &mut current,
+                            &mut quote,
+                            &mut pending_heredocs,
+                        );
+                    }
+                    _ => {
+                        last_syntax_char = Some(ch);
+                        current.push(ch);
+                    }
                 }
             }
         }
     }
 
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        segments.push(trimmed.to_string());
+    // A keyword at the very end (`...; esac`) has no delimiter after it.
+    if posix_substitution
+        && quote == QuoteState::None
+        && !in_comment
+        && !escaped
+        && heredoc_delimiter.is_none()
+    {
+        note_case_keyword(&current, segment_nest_mut(&mut frames, &mut top_nest));
+    }
+    push_segment(&mut segments, &mut current);
+    // Valid shell ends with every substitution, quote, `case`, and `${`
+    // closed. Anything else means this model diverged from the shell's.
+    let balanced = !posix_substitution
+        || (!stray_closer
+            && frames.is_empty()
+            && quote == QuoteState::None
+            && top_nest.case_depth == 0
+            && top_nest.param_depth == 0);
+    // A heredoc body that runs to the end inside an open substitution may
+    // have swallowed its closer: bash ends a body at `EOF)` there and runs the
+    // rest. Neither split can tell where commands resume, so refuse.
+    if posix_substitution && heredoc_delimiter.is_some() && !frames.is_empty() {
+        return Err(UnreadableHeredoc);
+    }
+    // Flush the enclosing text of any substitution left open, so an
+    // unterminated `$(` cannot hide the command around it.
+    while let Some(frame) = pop_segment_frame(&mut frames, &mut segments) {
+        if let Some(mut resume) = frame.resume {
+            push_segment(&mut segments, &mut resume);
+        }
     }
 
-    segments
+    if let (Some(scan), Some(start), Some(delimiter)) = (
+        strict_heredocs,
+        quoted_body_start,
+        heredoc_delimiter.as_ref(),
+    ) {
+        let final_line = if delimiter.strip_tabs {
+            heredoc_line_buf.trim_start_matches('\t')
+        } else {
+            &heredoc_line_buf
+        };
+        if delimiter.terminator.as_deref() == Some(final_line.as_bytes()) {
+            scan.record_body(
+                start..command.len() - heredoc_line_buf.len(),
+                final_line.as_bytes(),
+            );
+        }
+    }
+
+    Ok((segments, balanced))
 }
 
 #[derive(Clone, Copy)]
@@ -2350,6 +4035,32 @@ fn strip_wrapping_quotes(token: &str) -> &str {
     token.trim_matches(|c| c == '"' || c == '\'')
 }
 
+/// One `allowed_commands` entry, parsed.
+///
+/// Entries reach the policy in whatever spelling the operator typed. Editors
+/// that render list values as JSON invite `"*"` or `'git'`, and hand-written
+/// TOML adds stray whitespace. Every consumer of the allowlist goes through
+/// [`parse_allowlist_entry`] and matches on this type instead of trimming,
+/// unquoting and comparing to `"*"` itself, so no two checks can disagree on
+/// what an entry means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllowlistEntry<'a> {
+    /// `*`: any command name or path.
+    Wildcard,
+    /// A command name or path, unquoted and trimmed.
+    Command(&'a str),
+}
+
+/// Parse an `allowed_commands` entry. Surrounding whitespace and one layer of
+/// wrapping quotes are removed, in either order. Blank entries yield `None`.
+fn parse_allowlist_entry(raw: &str) -> Option<AllowlistEntry<'_>> {
+    match strip_wrapping_quotes(raw.trim()).trim() {
+        "" => None,
+        "*" => Some(AllowlistEntry::Wildcard),
+        command => Some(AllowlistEntry::Command(command)),
+    }
+}
+
 fn looks_like_path(candidate: &str) -> bool {
     candidate.starts_with('/')
         || candidate.starts_with("./")
@@ -2568,36 +4279,31 @@ fn command_names_equivalent_for_shell(left: &str, right: &str, dialect: ShellDia
 }
 
 fn command_allowlist_entries_equivalent(left: &str, right: &str) -> bool {
-    let left = strip_wrapping_quotes(left).trim();
-    let right = strip_wrapping_quotes(right).trim();
-    if left.is_empty() || right.is_empty() {
-        return false;
+    match (parse_allowlist_entry(left), parse_allowlist_entry(right)) {
+        (Some(AllowlistEntry::Wildcard), Some(AllowlistEntry::Wildcard)) => true,
+        (Some(AllowlistEntry::Command(left)), Some(AllowlistEntry::Command(right))) => {
+            // Preserve exact equality for paths. Case-folding a path would
+            // widen the policy on case-sensitive filesystems.
+            if looks_like_path(left) || looks_like_path(right) {
+                return left == right;
+            }
+            command_names_equivalent(left, right)
+        }
+        _ => false,
     }
-
-    // Preserve exact equality for paths. Case-folding a path would widen the
-    // policy on case-sensitive filesystems.
-    if looks_like_path(left) || looks_like_path(right) {
-        return left == right;
-    }
-
-    command_names_equivalent(left, right)
 }
 
 fn is_allowlist_entry_match(
-    allowed: &str,
+    entry: AllowlistEntry<'_>,
     executable: &str,
     executable_base: &str,
     dialect: ShellDialect,
 ) -> bool {
-    let allowed = strip_wrapping_quotes(allowed).trim();
-    if allowed.is_empty() {
-        return false;
-    }
-
-    // Explicit wildcard support for "allow any command name/path".
-    if allowed == "*" {
-        return true;
-    }
+    let allowed = match entry {
+        // Explicit wildcard support for "allow any command name/path".
+        AllowlistEntry::Wildcard => return true,
+        AllowlistEntry::Command(allowed) => allowed,
+    };
 
     // Path-like allowlist entries must match the executable token exactly
     // after "~" expansion.
@@ -2745,6 +4451,29 @@ fn split_powershell_pipeline_syntax(command: &str) -> Option<Vec<String>> {
                     segments.push(segment.to_string());
                     current.clear();
                 }
+                // PowerShell also ends a token at vertical tab, form feed, NEL,
+                // and every Unicode space, line, or paragraph separator, and it
+                // reads U+2018-U+201B as single quotes and U+201C-U+201E as
+                // double quotes. This grammar and the checks after it only know
+                // ASCII spaces, tabs, and quotes, so they would disagree with
+                // PowerShell about where a token starts. Fail closed.
+                ch if ch.is_whitespace() || ('\u{2018}'..='\u{201e}').contains(&ch) => {
+                    return None;
+                }
+                // `@` starts splatting, an array subexpression, a hashtable, or
+                // a here-string only where PowerShell starts a token: at the
+                // start of an argument, after a `-Name:` parameter, after a `,`
+                // array separator, or after a `$name.member` read. Inside a bare
+                // argument it is literal text (`user@example.com`); a following
+                // `(`, `{`, or quote is still rejected by its own arm or the
+                // mixed-token check.
+                '@' if token_has_bare
+                    && !token_body.ends_with([',', ':'])
+                    && !token_body.contains('$') =>
+                {
+                    token_body.push(ch);
+                    current.push(ch);
+                }
                 // These characters introduce expressions, statements,
                 // redirection, splatting, or alternate invocation forms.
                 ';' | '\r' | '\n' | '&' | '(' | ')' | '{' | '}' | '[' | ']' | '<' | '>' | '@' => {
@@ -2870,15 +4599,14 @@ fn powershell_variables_are_simple(command: &str) -> bool {
 }
 
 fn is_powershell_allowlist_entry_match(
-    allowed: &str,
+    entry: AllowlistEntry<'_>,
     executable: &str,
     executable_base: &str,
 ) -> bool {
-    if allowed.trim() == "*" {
-        return true;
-    }
-
-    let allowed = strip_wrapping_quotes(allowed).trim();
+    let allowed = match entry {
+        AllowlistEntry::Wildcard => return true,
+        AllowlistEntry::Command(allowed) => allowed,
+    };
     if looks_like_path_for_shell(allowed, ShellDialect::PowerShell) {
         // An explicit path is the trust anchor, so it must match with the host
         // filesystem's case semantics: case-insensitive on Windows, exact on
@@ -3127,17 +4855,26 @@ impl SecurityPolicy {
 
     /// Classify command risk. Any high-risk segment marks the whole command high.
     pub fn command_risk_level(&self, command: &str) -> CommandRiskLevel {
-        self.command_risk_level_for_posix_like_shell(command, ShellDialect::Posix)
+        self.command_risk_level_for_posix_like_shell(
+            command,
+            ShellGrammar::from(ShellDialect::Posix),
+        )
     }
 
     fn command_risk_level_for_posix_like_shell(
         &self,
         command: &str,
-        dialect: ShellDialect,
+        shell: ShellGrammar,
     ) -> CommandRiskLevel {
+        let dialect = shell.dialect;
         let mut saw_medium = false;
 
-        for segment in split_unquoted_segments(command, dialect) {
+        let Ok(segments) = split_unquoted_segments_checked(command, shell) else {
+            // The body boundary cannot be proven, so the risk of the commands
+            // after it cannot be proven either.
+            return CommandRiskLevel::High;
+        };
+        for segment in segments {
             let cmd_part = skip_env_assignments(&segment);
             let normalized = normalized_shell_command(&segment, dialect);
             if normalized.has_ambiguous_redirection {
@@ -3174,9 +4911,17 @@ impl SecurityPolicy {
         command: &str,
         dialect: ShellDialect,
     ) -> CommandRiskLevel {
-        match dialect {
+        self.command_risk_level_for_grammar(command, ShellGrammar::from(dialect))
+    }
+
+    fn command_risk_level_for_grammar(
+        &self,
+        command: &str,
+        shell: ShellGrammar,
+    ) -> CommandRiskLevel {
+        match shell.dialect {
             ShellDialect::Posix | ShellDialect::WindowsCmd => {
-                return self.command_risk_level_for_posix_like_shell(command, dialect);
+                return self.command_risk_level_for_posix_like_shell(command, shell);
             }
             ShellDialect::None => return CommandRiskLevel::High,
             ShellDialect::PowerShell => {}
@@ -3281,12 +5026,95 @@ impl SecurityPolicy {
     /// The dialect decides platform-specific redirect safety (e.g. the Windows
     /// `nul` null device is discard-only under `cmd.exe` but an ordinary file
     /// under a POSIX shell).
+    ///
+    /// A POSIX command is read in the grammar every POSIX shell shares. A
+    /// caller about to run the command should choose its grammar with
+    /// [`Self::command_shell`] and check it with
+    /// [`Self::validate_command_execution_in`].
     pub fn validate_command_execution_for_shell(
         &self,
         command: &str,
         approved: bool,
         dialect: ShellDialect,
     ) -> Result<CommandRiskLevel, String> {
+        self.validate_command_execution_in_grammar(command, approved, ShellGrammar::from(dialect))
+    }
+
+    /// Choose the grammar to check a command in, for the shell `target`
+    /// describes. A POSIX command is read in bash's grammar only when the
+    /// program the runtime reports resolves, on the `PATH` it will use, to
+    /// bash, and no container sandbox can run it. A bare name counts when it
+    /// resolves to bash on that `PATH`; a link named `bash` to another shell
+    /// does not. Nothing is built: the program is resolved and inspected only.
+    ///
+    /// Pass the result to every check of the command, then to
+    /// [`Self::confirm_built_shell`] once the runtime has built it.
+    pub fn command_shell(&self, target: ShellTarget<'_>) -> CommandShell {
+        let posix_shell = match target.dialect {
+            ShellDialect::Posix => resolve_posix_shell(
+                target.program,
+                target.effective_path,
+                self.container_sandbox_possible(),
+            ),
+            _ => PosixShell::Unknown,
+        };
+        CommandShell {
+            grammar: ShellGrammar {
+                dialect: target.dialect,
+                posix_shell,
+            },
+        }
+    }
+
+    /// [`Self::validate_command_execution_for_shell`], in the grammar
+    /// [`Self::command_shell`] chose.
+    pub fn validate_command_execution_in(
+        &self,
+        command: &str,
+        approved: bool,
+        shell: CommandShell,
+    ) -> Result<CommandRiskLevel, String> {
+        self.validate_command_execution_in_grammar(command, approved, shell.grammar)
+    }
+
+    /// Hold the program the runtime built to the grammar its command was
+    /// checked in. Call it after building the command and before any sandbox
+    /// wraps it: a host sandbox replaces the outer program with its own
+    /// launcher, which is not the shell.
+    ///
+    /// A command checked in bash's grammar is refused unless `built_program`
+    /// canonicalizes to bash. A command checked in the portable grammar reads
+    /// the same in any POSIX shell, so it needs no confirmation.
+    pub fn confirm_built_shell(
+        &self,
+        shell: CommandShell,
+        built_program: &std::ffi::OsStr,
+    ) -> Result<(), String> {
+        if shell.grammar.posix_shell != PosixShell::Bash {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            let built = Path::new(built_program);
+            if built.is_absolute()
+                && std::fs::canonicalize(built).is_ok_and(|canonical| is_bash(&canonical))
+            {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "Command blocked: it was checked as a bash command, but the runtime built {} to run it",
+            Path::new(built_program).display()
+        ))
+    }
+
+    fn validate_command_execution_in_grammar(
+        &self,
+        command: &str,
+        approved: bool,
+        shell: ShellGrammar,
+    ) -> Result<CommandRiskLevel, String> {
+        let dialect = shell.dialect;
         if dialect == ShellDialect::None {
             return Err("Command blocked: configured runtime has no shell access".into());
         }
@@ -3299,26 +5127,32 @@ impl SecurityPolicy {
         // enforced by that wrapper; running it again here would reject legitimate
         // absolute arguments an operator explicitly allowed (e.g. `rm -rf /tmp/x`).
         if shell_uses_windows_path_syntax(dialect)
-            && let Some(path) = self.forbidden_path_argument_for_shell(command, dialect)
+            && let Some(path) = self.forbidden_path_argument_impl(command, shell, false)
         {
             return Err(format!("Command blocked: forbidden path argument: {path}"));
         }
 
-        if !self.is_command_allowed_for_shell(command, dialect) {
-            return Err(format!("Command not allowed by security policy: {command}"));
+        if !self.is_command_allowed_for_grammar(command, shell) {
+            let hint_suffix = self
+                .refusal_reason_hint(command, shell)
+                .map(|hint| format!(" | {hint}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "Command not allowed by security policy: {command}{hint_suffix}"
+            ));
         }
 
-        let risk = self.command_risk_level_for_shell(command, dialect);
+        let risk = self.command_risk_level_for_grammar(command, shell);
 
         if risk == CommandRiskLevel::High {
             if self.block_high_risk_commands
-                && !self.is_command_explicitly_allowed_for_shell(command, dialect)
+                && !self.is_command_explicitly_allowed_for_shell(command, shell)
             {
                 return Err("Command blocked: high-risk command is disallowed by policy".into());
             }
             if self.autonomy == AutonomyLevel::Supervised && !approved {
                 return Err(
-                    "Command requires explicit approval (approved=true): high-risk operation"
+                    "Command requires explicit approval from an operator (high-risk operation)"
                         .into(),
                 );
             }
@@ -3330,18 +5164,174 @@ impl SecurityPolicy {
             && !approved
         {
             return Err(
-                "Command requires explicit approval (approved=true): medium-risk operation".into(),
+                "Command requires explicit approval from an operator (medium-risk operation)"
+                    .into(),
             );
         }
 
         Ok(risk)
     }
 
-    fn is_command_explicitly_allowed_for_shell(
+    /// `allowed_commands`, each entry parsed by [`parse_allowlist_entry`].
+    /// Blank entries are skipped.
+    fn allowlist_entries(&self) -> impl Iterator<Item = AllowlistEntry<'_>> {
+        self.allowed_commands
+            .iter()
+            .filter_map(|raw| parse_allowlist_entry(raw))
+    }
+
+    fn allowlist_has_wildcard(&self) -> bool {
+        self.allowlist_entries()
+            .any(|entry| entry == AllowlistEntry::Wildcard)
+    }
+
+    /// The named commands and paths in `allowed_commands`, without the
+    /// wildcard. Exemptions that require an operator to have listed a command
+    /// explicitly (high-risk under `block_high_risk_commands`, explicit-path
+    /// confinement) consult only these.
+    fn explicit_allowlist_commands(&self) -> impl Iterator<Item = &str> {
+        self.allowlist_entries().filter_map(|entry| match entry {
+            AllowlistEntry::Command(command) => Some(command),
+            AllowlistEntry::Wildcard => None,
+        })
+    }
+
+    /// Explain an allowlist refusal with a classification and remediation
+    /// hint so the caller can correct course instead of retrying reworded
+    /// variants of the blocked command.
+    ///
+    /// Returns `None` when no confident classification applies (for example
+    /// when every segment base is allowlisted and the refusal came from
+    /// argument-safety rules instead).
+    fn refusal_reason_hint(&self, command: &str, shell: ShellGrammar) -> Option<String> {
+        let dialect = shell.dialect;
+        if self.autonomy == AutonomyLevel::ReadOnly {
+            return Some(READ_ONLY_REFUSAL_HINT.to_string());
+        }
+
+        let unknown_base_hint = |base: &str| {
+            format!(
+                "reason: '{base}' is not in the allowed command list; \
+                 hint: use an allowed tool (file_read/glob_search/content_search) \
+                 or ask the operator to allowlist '{base}'"
+            )
+        };
+
+        match dialect {
+            ShellDialect::Posix | ShellDialect::WindowsCmd => {
+                // `tee`, unsafe redirection, and command substitution refuse
+                // segments regardless of the allowlist, so running the parts
+                // separately does not remediate anything.
+                if command.contains('`')
+                    || contains_unquoted_shell_variable_expansion(command)
+                    || contains_unsafe_output_redirect_for_shell(command, dialect)
+                    || contains_unquoted_input_redirect(command, dialect)
+                    || command
+                        .split_whitespace()
+                        .any(|w| w == "tee" || w.ends_with("/tee"))
+                {
+                    return None;
+                }
+                let segments = split_unquoted_segments(command, shell);
+                if segments.len() > 1 {
+                    let mut hint = compound_command_hint();
+                    if let Some(base) = self.first_unknown_segment_base(&segments, shell) {
+                        hint.push_str(&format!("; note: '{base}' is not allowlisted"));
+                    }
+                    return Some(hint);
+                }
+                let base = self.first_unknown_segment_base(&segments, shell)?;
+                Some(unknown_base_hint(&base))
+            }
+            ShellDialect::PowerShell => {
+                let segments = split_simple_powershell_pipeline(command)?;
+                let unknown_base = self.first_unknown_segment_base(&segments, shell);
+                if segments.len() > 1 {
+                    let mut hint = compound_command_hint();
+                    if let Some(base) = unknown_base {
+                        hint.push_str(&format!("; note: '{base}' is not allowlisted"));
+                    }
+                    return Some(hint);
+                }
+                let segment = segments.first()?;
+                let raw_executable =
+                    strip_wrapping_quotes(segment.split_whitespace().next().unwrap_or("")).trim();
+                let base_owned =
+                    command_basename_for_shell(raw_executable, ShellDialect::PowerShell)
+                        .to_ascii_lowercase();
+                if is_powershell_batch_file(&base_owned) {
+                    return Some(BATCH_FILE_REFUSAL_HINT.to_string());
+                }
+                Some(unknown_base_hint(&unknown_base?))
+            }
+            ShellDialect::None => None,
+        }
+    }
+
+    /// Return the base name of the first command segment whose executable is
+    /// not matched by any allowlist entry, reusing the same per-segment
+    /// normalization as the allowlist check.
+    fn first_unknown_segment_base(
         &self,
-        command: &str,
-        dialect: ShellDialect,
-    ) -> bool {
+        segments: &[String],
+        shell: ShellGrammar,
+    ) -> Option<String> {
+        let dialect = shell.dialect;
+        for segment in segments {
+            match dialect {
+                ShellDialect::Posix | ShellDialect::WindowsCmd => {
+                    let normalized = normalized_shell_command(segment, dialect);
+                    let executable = normalized
+                        .words
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    let base_owned =
+                        command_basename_for_shell(executable, dialect).to_ascii_lowercase();
+                    let base = strip_windows_exe_suffix_for_shell(&base_owned, dialect);
+                    if base.is_empty() {
+                        continue;
+                    }
+                    if !self
+                        .allowlist_entries()
+                        .any(|entry| is_allowlist_entry_match(entry, executable, base, dialect))
+                    {
+                        return Some(base.to_string());
+                    }
+                }
+                ShellDialect::PowerShell => {
+                    let mut words = segment.split_whitespace();
+                    let raw_executable = strip_wrapping_quotes(words.next().unwrap_or("")).trim();
+                    // Variable and quoted-command executables are refused by the
+                    // bounded grammar, not the allowlist, so they must not be
+                    // named as unknown allowlist bases.
+                    if raw_executable.is_empty()
+                        || raw_executable.starts_with('$')
+                        || raw_executable.starts_with(['\'', '"'])
+                    {
+                        continue;
+                    }
+                    let base_owned =
+                        command_basename_for_shell(raw_executable, ShellDialect::PowerShell)
+                            .to_ascii_lowercase();
+                    let base = strip_powershell_executable_suffix(&base_owned);
+                    if base.is_empty() {
+                        continue;
+                    }
+                    if !self.allowlist_entries().any(|entry| {
+                        is_powershell_allowlist_entry_match(entry, raw_executable, base)
+                    }) {
+                        return Some(base.to_string());
+                    }
+                }
+                ShellDialect::None => return None,
+            }
+        }
+        None
+    }
+
+    fn is_command_explicitly_allowed_for_shell(&self, command: &str, shell: ShellGrammar) -> bool {
+        let dialect = shell.dialect;
         match dialect {
             ShellDialect::PowerShell => {
                 let Some(segments) = split_powershell_pipeline_syntax(command) else {
@@ -3356,25 +5346,28 @@ impl SecurityPolicy {
                     let base = strip_powershell_executable_suffix(&base_owned);
                     !base.is_empty()
                         && !is_powershell_batch_file(&base_owned)
-                        && self.allowed_commands.iter().any(|allowed| {
-                            allowed.trim() != "*"
-                                && is_powershell_allowlist_entry_match(
-                                    allowed,
-                                    raw_executable,
-                                    base,
-                                )
+                        && self.explicit_allowlist_commands().any(|allowed| {
+                            is_powershell_allowlist_entry_match(
+                                AllowlistEntry::Command(allowed),
+                                raw_executable,
+                                base,
+                            )
                         })
                 })
             }
             ShellDialect::Posix | ShellDialect::WindowsCmd => {
-                self.is_command_explicitly_allowed(command, dialect)
+                self.is_command_explicitly_allowed(command, shell)
             }
             ShellDialect::None => false,
         }
     }
 
-    fn is_command_explicitly_allowed(&self, command: &str, dialect: ShellDialect) -> bool {
-        let segments = split_unquoted_segments(command, dialect);
+    fn is_command_explicitly_allowed(&self, command: &str, shell: ShellGrammar) -> bool {
+        let dialect = shell.dialect;
+        // A split that refuses a heredoc proves no command is listed.
+        let Ok(segments) = split_unquoted_segments_checked(command, shell) else {
+            return false;
+        };
         for segment in &segments {
             let normalized = normalized_shell_command(segment, dialect);
             if normalized.has_ambiguous_redirection {
@@ -3390,13 +5383,14 @@ impl SecurityPolicy {
                 continue;
             }
 
-            let explicitly_listed = self.allowed_commands.iter().any(|allowed| {
-                let allowed = strip_wrapping_quotes(allowed).trim();
-                // Skip wildcard — it does not count as an explicit entry.
-                if allowed.is_empty() || allowed == "*" {
-                    return false;
-                }
-                is_allowlist_entry_match(allowed, executable, base_cmd, dialect)
+            // The wildcard does not count as an explicit entry.
+            let explicitly_listed = self.explicit_allowlist_commands().any(|allowed| {
+                is_allowlist_entry_match(
+                    AllowlistEntry::Command(allowed),
+                    executable,
+                    base_cmd,
+                    dialect,
+                )
             });
 
             if !explicitly_listed {
@@ -3429,10 +5423,14 @@ impl SecurityPolicy {
     /// platform-specific redirect safety (the Windows `nul` null device is only
     /// discard-safe under `cmd.exe`).
     pub fn is_command_allowed_for_shell(&self, command: &str, dialect: ShellDialect) -> bool {
-        match dialect {
+        self.is_command_allowed_for_grammar(command, ShellGrammar::from(dialect))
+    }
+
+    fn is_command_allowed_for_grammar(&self, command: &str, shell: ShellGrammar) -> bool {
+        match shell.dialect {
             ShellDialect::PowerShell => self.is_simple_powershell_command_allowed(command),
             ShellDialect::Posix | ShellDialect::WindowsCmd => {
-                self.is_posix_like_command_allowed(command, dialect)
+                self.is_posix_like_command_allowed(command, shell)
             }
             ShellDialect::None => false,
         }
@@ -3443,7 +5441,7 @@ impl SecurityPolicy {
             return false;
         }
 
-        let has_wildcard = self.allowed_commands.iter().any(|c| c.trim() == "*");
+        let has_wildcard = self.allowlist_has_wildcard();
         // Preserve the existing trusted-environment escape hatch shared with
         // POSIX/cmd policy: wildcard plus disabled high-risk blocking opts out
         // of command-level syntax restrictions. In every other configuration,
@@ -3474,9 +5472,8 @@ impl SecurityPolicy {
             }
             let base = strip_powershell_executable_suffix(&base_owned);
             if !self
-                .allowed_commands
-                .iter()
-                .any(|allowed| is_powershell_allowlist_entry_match(allowed, raw_executable, base))
+                .allowlist_entries()
+                .any(|entry| is_powershell_allowlist_entry_match(entry, raw_executable, base))
             {
                 return false;
             }
@@ -3500,7 +5497,8 @@ impl SecurityPolicy {
         true
     }
 
-    fn is_posix_like_command_allowed(&self, command: &str, dialect: ShellDialect) -> bool {
+    fn is_posix_like_command_allowed(&self, command: &str, shell: ShellGrammar) -> bool {
+        let dialect = shell.dialect;
         if self.autonomy == AutonomyLevel::ReadOnly {
             return false;
         }
@@ -3509,16 +5507,47 @@ impl SecurityPolicy {
         // restrictions (wildcard + no high-risk blocking), skip the
         // subshell/expansion guard entirely. This allows backticks,
         // $(), heredocs, etc. in trusted environments.
-        let has_wildcard = self.allowed_commands.iter().any(|c| c.trim() == "*");
+        let has_wildcard = self.allowlist_has_wildcard();
         if has_wildcard && !self.block_high_risk_commands {
-            return true;
+            // The opt-out skips syntax restrictions, but not a heredoc whose
+            // body boundary cannot be proven. The path and risk checks refuse
+            // that command for the same reason.
+            return split_unquoted_segments_checked(command, shell).is_ok();
         }
+
+        // A failed split is not proof that every command segment was allowed.
+        let mut heredocs = StrictHeredocScan::default();
+        let Ok(segments) = split_unquoted_segments_with_heredocs(
+            command,
+            shell,
+            (dialect == ShellDialect::Posix).then_some(&mut heredocs),
+        ) else {
+            return false;
+        };
+        let Ok(syntax) = heredocs.command_for_raw_checks(command, &segments) else {
+            return false;
+        };
+        let command = syntax.as_deref().unwrap_or(command);
 
         if command.contains('`')
             || contains_unquoted_shell_variable_expansion(command)
             || contains_unmodeled_shell_word_expansion(command, dialect)
             || command.contains("<(")
             || command.contains(">(")
+        {
+            return false;
+        }
+
+        // POSIX subshells split into their own segments below, so `(git status)`
+        // would be checked as plain `git status`. Keep rejecting unquoted
+        // grouping syntax here so the segment split does not widen the strict
+        // allowlist; `$(`, `<(`, `>(`, and backticks are rejected above.
+        // `contains_unmodeled_shell_word_expansion` already rejects unquoted
+        // `(` and `)` as extended-glob syntax, so this duplicates that check on
+        // purpose: the allowlist must not rely on the glob rule staying broad.
+        if matches!(dialect, ShellDialect::Posix)
+            && (contains_unquoted_char(command, '(', dialect)
+                || contains_unquoted_char(command, ')', dialect))
         {
             return false;
         }
@@ -3552,8 +5581,6 @@ impl SecurityPolicy {
             return false;
         }
 
-        // Split on unquoted command separators and validate each sub-command.
-        let segments = split_unquoted_segments(command, dialect);
         for segment in &segments {
             let normalized = normalized_shell_command(segment, dialect);
             if normalized.has_ambiguous_redirection || normalized.has_leading_env_assignment {
@@ -3570,9 +5597,8 @@ impl SecurityPolicy {
             }
 
             if !self
-                .allowed_commands
-                .iter()
-                .any(|allowed| is_allowlist_entry_match(allowed, executable, base_cmd, dialect))
+                .allowlist_entries()
+                .any(|entry| is_allowlist_entry_match(entry, executable, base_cmd, dialect))
             {
                 return false;
             }
@@ -3673,7 +5699,7 @@ impl SecurityPolicy {
         command: &str,
         dialect: ShellDialect,
     ) -> Option<String> {
-        self.forbidden_path_argument_impl(command, dialect, false)
+        self.forbidden_path_argument_impl(command, ShellGrammar::from(dialect), false)
     }
 
     /// Like [`SecurityPolicy::forbidden_workspace_path_argument`], but against
@@ -3686,18 +5712,64 @@ impl SecurityPolicy {
         command: &str,
         dialect: ShellDialect,
     ) -> Option<String> {
-        self.forbidden_path_argument_impl(command, dialect, true)
+        self.forbidden_path_argument_impl(command, ShellGrammar::from(dialect), true)
+    }
+
+    /// [`Self::forbidden_workspace_path_argument_for_shell`], in the grammar
+    /// [`Self::command_shell`] chose.
+    pub fn forbidden_workspace_path_argument_in(
+        &self,
+        command: &str,
+        shell: CommandShell,
+    ) -> Option<String> {
+        self.forbidden_path_argument_impl(command, shell.grammar, true)
+    }
+
+    /// [`Self::forbidden_path_argument`], reading a POSIX command in the
+    /// grammar [`Self::command_shell`] chose. The path syntax stays the host
+    /// default's, as in [`Self::forbidden_path_argument`]; only which POSIX
+    /// shell parses the command is taken from `shell`.
+    pub fn forbidden_path_argument_in(&self, command: &str, shell: CommandShell) -> Option<String> {
+        #[cfg(target_os = "windows")]
+        let dialect = ShellDialect::WindowsCmd;
+        #[cfg(not(target_os = "windows"))]
+        let dialect = ShellDialect::Posix;
+
+        let posix_shell = if dialect == shell.grammar.dialect {
+            shell.grammar.posix_shell
+        } else {
+            PosixShell::Unknown
+        };
+        self.forbidden_path_argument_impl(
+            command,
+            ShellGrammar {
+                dialect,
+                posix_shell,
+            },
+            false,
+        )
     }
 
     fn forbidden_path_argument_impl(
         &self,
         command: &str,
-        dialect: ShellDialect,
+        shell: ShellGrammar,
         resolve_workspace: bool,
     ) -> Option<String> {
+        let dialect = shell.dialect;
+        if split_unquoted_segments_checked(command, shell).is_err() {
+            // Name the opener rather than a path. The shell wrapper refuses
+            // any `Some`, and guessing which later command runs is the bypass.
+            return Some("unreadable heredoc delimiter".into());
+        }
+        // A token that contains `://` gets no exemption as a URL. It is judged
+        // like every other token: `x://../../outside` is an ordinary relative
+        // path once a directory named `x:` exists, and `C://Windows` is a drive
+        // path. A real URL read as a relative path stays inside the workspace
+        // unless it has a `..` segment.
         let forbidden_candidate = |raw: &str| {
             let candidate = strip_wrapping_quotes(raw).trim();
-            if candidate.is_empty() || candidate.contains("://") {
+            if candidate.is_empty() {
                 return None;
             }
             if !looks_like_path_for_shell(candidate, dialect) {
@@ -3740,11 +5812,16 @@ impl SecurityPolicy {
         };
         let forbidden_non_redirect_candidate = |raw: &str| {
             let candidate = strip_wrapping_quotes(raw).trim();
-            if candidate.is_empty() || candidate.contains("://") {
+            if candidate.is_empty() {
                 return None;
             }
             if candidate.starts_with('-') {
-                if let Some((_, value)) = candidate.split_once('=')
+                // A `=` that follows `://` belongs to a URL's query string
+                // (`-Lhttps://host/?next=/home`), not to an option assignment.
+                let assignment = candidate
+                    .split_once('=')
+                    .filter(|(name, _)| !name.contains("://"));
+                if let Some((_, value)) = assignment
                     && let Some(blocked) = forbidden_candidate(value)
                 {
                     return Some(blocked);
@@ -3760,15 +5837,13 @@ impl SecurityPolicy {
         };
         let executable_has_explicit_path_allowlist = |raw: &str| {
             let executable = strip_wrapping_quotes(raw).trim();
-            self.allowed_commands.iter().any(|allowed| {
-                let allowed = strip_wrapping_quotes(allowed).trim();
-                allowed != "*"
-                    && looks_like_path_for_shell(allowed, dialect)
+            self.explicit_allowlist_commands().any(|allowed| {
+                looks_like_path_for_shell(allowed, dialect)
                     && shell_path_tokens_equal(allowed, executable, dialect)
             })
         };
 
-        for segment in split_unquoted_segments(command, dialect) {
+        for segment in split_unquoted_segments(command, shell) {
             let words = shell_words_after_env_assignments(&segment, dialect);
             let Some(executable) = words.first() else {
                 continue;
@@ -3821,10 +5896,6 @@ impl SecurityPolicy {
                     if let Some(blocked) = forbidden_candidate(candidate) {
                         return Some(blocked);
                     }
-                    continue;
-                }
-
-                if candidate.contains("://") {
                     continue;
                 }
 
@@ -4029,8 +6100,9 @@ impl SecurityPolicy {
         // Expand "~" for consistent matching with forbidden paths and allowlists.
         let expanded_path = expand_user_path(path);
 
-        // The null device is always permitted regardless of workspace or
-        // forbidden-path config; the rest of /dev remains blocked as usual.
+        // The host null device is always permitted regardless of workspace or
+        // forbidden-path config (`/dev/null` on Unix, `nul` on Windows); the
+        // rest of /dev remains blocked as usual.
         if is_null_device(&expanded_path) {
             return true;
         }
@@ -4097,9 +6169,10 @@ impl SecurityPolicy {
 
     pub fn is_resolved_path_readable(&self, resolved: &Path) -> bool {
         // Preserve the unconditional null-device exception before attempting
-        // filesystem resolution: Windows spellings such as `nul` are not
-        // canonicalizable paths.
-        if cfg!(windows) && is_null_device(resolved) {
+        // filesystem resolution: on Unix `/dev/null` is always readable even if
+        // the device node does not resolve; on Windows `nul` / `\\.\nul` are
+        // not canonicalizable paths. See `is_null_device`.
+        if is_null_device(resolved) {
             return true;
         }
         // Keep the target in the same filesystem namespace as every policy
@@ -4180,6 +6253,57 @@ impl SecurityPolicy {
         false
     }
 
+    /// Normalize a path for glob matching. Returns `None` for a non-UTF-8
+    /// pathname, which the caller rejects (fail closed) because the UTF-8
+    /// glob patterns cannot match it without a lossy conversion collapsing
+    /// distinct filenames. Canonical Windows paths use `\`, so on Windows the
+    /// result is rewritten to the `/` the patterns use; on Unix a backslash is
+    /// an ordinary filename character and is preserved so a pattern cannot
+    /// match a file outside its intended directory (e.g. `references\private.md`
+    /// must not satisfy `**/references/*.md`).
+    fn glob_match_path(path: &Path) -> Option<String> {
+        let s = path.to_str()?;
+        Some(if cfg!(windows) {
+            s.replace('\\', "/")
+        } else {
+            s.to_string()
+        })
+    }
+
+    /// Second-stage glob check for `file_read`: after the directory-level
+    /// [`Self::is_resolved_path_readable`] passes, verify the canonicalized
+    /// path matches at least one pattern in `file_read_allowed_patterns`.
+    /// Returns `true` when the patterns list is empty (no restriction,
+    /// backward-compatible default).
+    ///
+    /// Match semantics: `glob::Pattern::matches_with` with
+    /// `require_literal_separator: true`, so `*` and `?` do not match path
+    /// separators. `**/references/*.md` matches files directly under
+    /// `references/` but not `references/sub/inner.md`; deeper nesting must
+    /// be spelled `**/*.md`. An invalid pattern fails closed (treated as a
+    /// non-match).
+    pub fn is_file_read_pattern_allowed(&self, resolved: &Path) -> bool {
+        if self.file_read_allowed_patterns.is_empty() {
+            return true;
+        }
+        let Some(path_str) = Self::glob_match_path(resolved) else {
+            // A non-UTF-8 pathname cannot match UTF-8 glob patterns; fail
+            // closed rather than matching through a lossy conversion.
+            return false;
+        };
+        let options = glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        };
+        self.file_read_allowed_patterns
+            .iter()
+            .any(|pattern| match glob::Pattern::new(pattern) {
+                Ok(pat) => pat.matches_with(&path_str, options),
+                Err(_) => false,
+            })
+    }
+
     fn configured_approved_roots(&self, resolved: &Path, include_read_only: bool) -> Vec<PathBuf> {
         let mut approved_roots = Vec::new();
         for root in std::iter::once(&self.workspace_dir).chain(self.allowed_roots.iter()) {
@@ -4256,7 +6380,11 @@ impl SecurityPolicy {
     /// the path cannot be resolved (a symlink cycle, or a target whose parents
     /// do not exist); the caller MUST fail closed.
     pub fn resolve_policy_target(&self, path: &Path) -> Option<PathBuf> {
-        if cfg!(windows) && is_null_device(path) {
+        // The host null device may not be canonicalizable (`/dev/null` on Unix
+        // when the device node does not resolve, `nul` on Windows). Return it
+        // as-is so callers that resolve before checking still see the
+        // exception instead of failing closed.
+        if is_null_device(path) {
             return Some(path.to_path_buf());
         }
         resolve_symlinked_path(path)
@@ -4274,9 +6402,10 @@ impl SecurityPolicy {
 
     pub fn is_resolved_path_allowed(&self, resolved: &Path) -> bool {
         // Preserve the unconditional null-device exception before attempting
-        // filesystem resolution: Windows spellings such as `nul` are not
-        // canonicalizable paths.
-        if cfg!(windows) && is_null_device(resolved) {
+        // filesystem resolution: on Unix `/dev/null` is always writable even if
+        // the device node does not resolve; on Windows `nul` / `\\.\nul` are
+        // not canonicalizable paths. See `is_null_device`.
+        if is_null_device(resolved) {
             return true;
         }
         // See `is_resolved_path_readable`: authorization compares the target,
@@ -4612,6 +6741,15 @@ impl SecurityPolicy {
                 parent: parent.shell_timeout_secs,
             });
         }
+        if parent.shell_max_memory_mb > 0
+            && (self.shell_max_memory_mb == 0
+                || self.shell_max_memory_mb > parent.shell_max_memory_mb)
+        {
+            return Err(EscalationViolation::ShellMemoryExceeded {
+                child: self.shell_max_memory_mb,
+                parent: parent.shell_max_memory_mb,
+            });
+        }
         if parent.block_high_risk_commands && !self.block_high_risk_commands {
             return Err(EscalationViolation::BlockHighRiskCommandsDisabledByChild);
         }
@@ -4684,6 +6822,7 @@ impl SecurityPolicy {
             block_high_risk_commands: risk_profile.block_high_risk_commands,
             shell_env_passthrough: risk_profile.shell_env_passthrough.clone(),
             shell_timeout_secs: runtime.shell_timeout_secs,
+            shell_max_memory_mb: runtime.shell_max_memory_mb,
             allowed_tools: risk_profile.effective_allowed_tools(),
             excluded_tools: if risk_profile.excluded_tools.is_empty() {
                 None
@@ -4696,8 +6835,30 @@ impl SecurityPolicy {
             sandbox_backend: risk_profile.sandbox_backend.clone(),
             sandbox_image: risk_profile.sandbox_image.clone(),
             firejail_args: risk_profile.firejail_args.clone(),
+            file_read_allowed_patterns: risk_profile.file_read_allowed_patterns.clone(),
             tracker: PerSenderTracker::new(),
         }
+    }
+
+    /// Whether the sandbox chosen for this profile may be a container, which
+    /// runs its image's shell rather than the host's. `auto` may pick Docker
+    /// when no host sandbox is available, so it counts. A disabled sandbox and
+    /// the host backends, which fall back to no sandbox, do not.
+    fn container_sandbox_possible(&self) -> bool {
+        if self.sandbox_enabled == Some(false) {
+            return false;
+        }
+        let backend = self
+            .sandbox_backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|backend| !backend.is_empty())
+            .map(crate::schema::parse_sandbox_backend)
+            .unwrap_or_default();
+        matches!(
+            backend,
+            crate::schema::SandboxBackend::Auto | crate::schema::SandboxBackend::Docker
+        )
     }
 
     pub fn for_agent(config: &crate::schema::Config, agent_alias: &str) -> anyhow::Result<Self> {
@@ -4797,13 +6958,16 @@ impl SecurityPolicy {
             let _ = writeln!(out, "**Additional allowed paths**: {}", roots.join(", "));
         }
 
-        // Allowed commands
-        if !self.allowed_commands.is_empty() {
-            let cmds: Vec<String> = self
-                .allowed_commands
-                .iter()
-                .map(|c| format!("`{c}`"))
-                .collect();
+        // Allowed commands, in their parsed form so the model is told `*`
+        // rather than whatever quoting the operator's editor saved.
+        let cmds: Vec<String> = self
+            .allowlist_entries()
+            .map(|entry| match entry {
+                AllowlistEntry::Wildcard => "`*`".to_string(),
+                AllowlistEntry::Command(command) => format!("`{command}`"),
+            })
+            .collect();
+        if !cmds.is_empty() {
             let _ = writeln!(
                 out,
                 "**Allowed shell commands**: {}. \
@@ -5052,6 +7216,8 @@ mod tests {
             shell_env_passthrough: vec!["EDITOR".into(), "PAGER".into()],
             auto_approve: vec!["memory_recall".into()],
             always_ask: vec!["shell".into()],
+            approval_preview_chars: crate::schema::DEFAULT_APPROVAL_PREVIEW_CHARS,
+            session_prompt_approval: None,
             allowed_roots: vec!["/tmp/extra".into()],
             delegation_policy: crate::autonomy::DelegationPolicy::default(),
             approval_route: None,
@@ -5061,6 +7227,7 @@ mod tests {
             sandbox_enabled: Some(true),
             sandbox_backend: Some("firejail".into()),
             firejail_args: vec!["--net=none".into()],
+            file_read_allowed_patterns: vec!["**/SKILL.md".into()],
             sandbox_image: None,
         };
 
@@ -5110,6 +7277,11 @@ mod tests {
             policy.firejail_args,
             vec!["--net=none".to_string()],
             "firejail_args"
+        );
+        assert_eq!(
+            policy.file_read_allowed_patterns,
+            vec!["**/SKILL.md".to_string()],
+            "file_read_allowed_patterns must reach the policy"
         );
     }
 
@@ -5235,18 +7407,17 @@ mod tests {
             level: AutonomyLevel::Supervised,
             ..crate::schema::RiskProfileConfig::default()
         };
-        let runtime = RuntimeProfileConfig {
-            max_actions_per_hour: 99,
-            max_cost_per_day_cents: 1234,
-            shell_timeout_secs: 300,
-            ..RuntimeProfileConfig::default()
-        };
+        let runtime: RuntimeProfileConfig = toml::from_str(
+            "max_actions_per_hour = 99\nmax_cost_per_day_cents = 1234\nshell_timeout_secs = 300\nshell_max_memory_mb = 768",
+        )
+        .unwrap();
 
         let policy = SecurityPolicy::from_profiles(&risk, Some(&runtime), Path::new("/ws"));
 
         assert_eq!(policy.max_actions_per_hour, 99);
         assert_eq!(policy.max_cost_per_day_cents, 1234);
         assert_eq!(policy.shell_timeout_secs, 300);
+        assert_eq!(policy.shell_max_memory_mb, 768);
     }
 
     #[test]
@@ -5263,6 +7434,7 @@ mod tests {
         assert_eq!(policy.max_actions_per_hour, 20);
         assert_eq!(policy.max_cost_per_day_cents, 500);
         assert_eq!(policy.shell_timeout_secs, 60);
+        assert_eq!(policy.shell_max_memory_mb, 0);
     }
 
     fn unix_forbidden_path_policy() -> SecurityPolicy {
@@ -5439,6 +7611,56 @@ mod tests {
         let blocked = p.validate_command_execution("rm -rf /tmp/test", true);
         assert!(blocked.is_err());
         assert!(blocked.unwrap_err().contains("high-risk"));
+    }
+
+    #[test]
+    fn quoted_wildcard_entry_is_the_wildcard() {
+        // Config editors that show list values as JSON invite operators to
+        // type the entry quoted, so `"*"` / `'*'` reach the policy verbatim.
+        // The per-command matcher already treated those as the wildcard; the
+        // syntax opt-out must agree, or `$VAR`, `$(...)` and redirects are
+        // refused under an allowlist that admits every command name.
+        let syntax = [
+            "echo $HOME",
+            "echo $(date)",
+            "ls > out.txt",
+            "echo `date`",
+            "(git status)",
+        ];
+        for entry in ["*", "\"*\"", "'*'", " \"*\" "] {
+            let p = SecurityPolicy {
+                allowed_commands: vec![entry.into()],
+                block_high_risk_commands: false,
+                ..SecurityPolicy::default()
+            };
+            for cmd in syntax {
+                assert!(
+                    p.is_command_allowed(cmd),
+                    "entry {entry:?} must be the wildcard for {cmd:?}"
+                );
+                assert!(
+                    p.is_command_allowed_for_shell(cmd, ShellDialect::PowerShell),
+                    "entry {entry:?} must be the wildcard for PowerShell {cmd:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_wildcard_entry_keeps_high_risk_gate() {
+        // Normalizing the quotes must not widen anything beyond what `*`
+        // already grants: with high-risk blocking on, the opt-out stays off.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["\"*\"".into()],
+            block_high_risk_commands: true,
+            ..SecurityPolicy::default()
+        };
+        assert!(p.is_command_allowed("cargo build"));
+        assert!(!p.is_command_allowed("echo $(date)"));
+        assert!(
+            p.validate_command_execution("rm -rf /tmp/test", true)
+                .is_err()
+        );
     }
 
     #[test]
@@ -5665,21 +7887,81 @@ mod tests {
 
     #[test]
     fn validate_command_blocks_powershell_native_command_via_wildcard() {
+        // Every spelling of the wildcard must stay out of the explicit-entry
+        // exemption, or a quoted `"*"` would lift the high-risk block that a
+        // bare `*` respects.
+        for entry in ["*", "\"*\"", "'*'", " \"*\" "] {
+            let p = SecurityPolicy {
+                autonomy: AutonomyLevel::Full,
+                allowed_commands: vec![entry.into()],
+                block_high_risk_commands: true,
+                ..SecurityPolicy::default()
+            };
+
+            let error = p
+                .validate_command_execution_for_shell(
+                    "Remove-Item important.txt",
+                    true,
+                    ShellDialect::PowerShell,
+                )
+                .expect_err("PowerShell-native high-risk commands must be blocked");
+            assert!(error.contains("high-risk"), "entry {entry:?}: {error}");
+
+            let error = p
+                .validate_command_execution_for_shell("rm -rf /tmp/test", true, ShellDialect::Posix)
+                .expect_err("POSIX high-risk commands must be blocked");
+            assert!(error.contains("high-risk"), "entry {entry:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn prompt_summary_lists_parsed_allowlist_entries() {
         let p = SecurityPolicy {
-            autonomy: AutonomyLevel::Full,
-            allowed_commands: vec!["*".into()],
-            block_high_risk_commands: true,
+            allowed_commands: vec!["\"*\"".into(), " 'git' ".into(), "  ".into()],
             ..SecurityPolicy::default()
         };
+        let summary = p.prompt_summary();
+        assert!(
+            summary.contains("**Allowed shell commands**: `*`, `git`."),
+            "{summary}"
+        );
+    }
 
-        let error = p
-            .validate_command_execution_for_shell(
-                "Remove-Item important.txt",
-                true,
-                ShellDialect::PowerShell,
-            )
-            .expect_err("PowerShell-native high-risk commands must be blocked");
-        assert!(error.contains("high-risk"));
+    #[test]
+    fn allowlist_entry_parses_once_for_every_spelling() {
+        // One parser: surrounding whitespace and one layer of quotes, in
+        // either order, reduce to the same entry.
+        for raw in ["*", " * ", "\"*\"", "'*'", " \"*\" ", "\" * \""] {
+            assert_eq!(
+                parse_allowlist_entry(raw),
+                Some(AllowlistEntry::Wildcard),
+                "{raw:?}"
+            );
+        }
+        for raw in ["git", " git ", "\"git\"", " 'git' "] {
+            assert_eq!(
+                parse_allowlist_entry(raw),
+                Some(AllowlistEntry::Command("git")),
+                "{raw:?}"
+            );
+        }
+        for raw in ["", "   ", "\"\"", " '' "] {
+            assert_eq!(parse_allowlist_entry(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn subagent_quoted_wildcard_matches_parent_wildcard() {
+        // Containment compares parsed entries, so spelling differences
+        // between a parent and child profile do not read as escalation.
+        for (parent, child) in [("*", "\"*\""), ("\"*\"", "*"), (" 'git' ", "git")] {
+            assert!(
+                command_allowlist_entries_equivalent(parent, child),
+                "parent {parent:?} child {child:?}"
+            );
+        }
+        assert!(!command_allowlist_entries_equivalent("*", "git"));
+        assert!(!command_allowlist_entries_equivalent("git", "*"));
     }
 
     #[test]
@@ -5826,6 +8108,112 @@ mod tests {
     }
 
     #[test]
+    fn powershell_grammar_accepts_at_sign_inside_a_bare_argument() {
+        // PowerShell treats `@` as splatting, an array subexpression, a
+        // hashtable, or a here-string only where a token starts. Inside a bare
+        // argument it is ordinary text, so an email address or a `user@host`
+        // target reaches the native command unchanged.
+        for command in [
+            "himalaya message compose --to user@example.com --body test",
+            "git log --author=dev@example.com",
+            "ssh deploy@build-host uptime",
+            "echo a@b@c",
+            "echo -to=@literal",
+        ] {
+            assert!(
+                split_powershell_pipeline_syntax(command).is_some(),
+                "a mid-argument `@` is literal text: {command}"
+            );
+        }
+
+        // Where PowerShell starts a new token at `@`, the grammar still fails
+        // closed: at the start of an argument or command, after a `-Name:`
+        // parameter, and after the `,` array separator.
+        for command in [
+            "echo @args",
+            "@args",
+            "echo hi | @args",
+            "echo @'",
+            "echo -InputObject:@args",
+            "echo a,@args",
+            "echo @(Get-Item env:path)",
+            "echo @{a=1}",
+            "echo a@(Get-Item env:path)",
+            "echo a@{a=1}",
+            "echo a@\"x\"",
+            // PowerShell ends a token at these whitespace characters and at a
+            // typographic quote, and after a `$name.member` read, so the `@`
+            // that follows starts a splat.
+            "ls\u{a0}@HOME",
+            "ls\u{b}@HOME",
+            "ls\u{c}@HOME",
+            "ls\u{3000}@HOME",
+            "ls \u{2018}x\u{2019}@HOME",
+            "echo $a.b@HOME",
+        ] {
+            assert_eq!(
+                split_powershell_pipeline_syntax(command),
+                None,
+                "`@` that starts a PowerShell token must be rejected: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_treats_powershell_email_argument_like_any_other_argument() {
+        // An allowlisted command that takes an email address must reach the
+        // same gates as the command without it, not fail the allowlist.
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            allowed_commands: vec!["himalaya".into()],
+            require_approval_for_medium_risk: true,
+            block_high_risk_commands: true,
+            ..SecurityPolicy::default()
+        };
+        let plain = "himalaya message compose --body test";
+        let with_email = "himalaya message compose --to user@example.com --body test";
+
+        for approved in [false, true] {
+            let expected =
+                p.validate_command_execution_for_shell(plain, approved, ShellDialect::PowerShell);
+            let actual = p.validate_command_execution_for_shell(
+                with_email,
+                approved,
+                ShellDialect::PowerShell,
+            );
+            assert_eq!(actual, expected, "approved={approved}");
+            if let Err(error) = actual {
+                assert!(
+                    !error.contains("not allowed by security policy"),
+                    "an email address argument must not fail the allowlist: {error}"
+                );
+            }
+        }
+        assert!(
+            p.validate_command_execution_for_shell(with_email, true, ShellDialect::PowerShell)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_blocks_powershell_splat_after_unicode_whitespace() {
+        // PowerShell splits `ls<U+00A0>@HOME` into `ls` and the splat `@HOME`.
+        // The default policy must refuse it rather than see one bare argument.
+        let p = default_policy();
+        for approved in [false, true] {
+            let denied = p.validate_command_execution_for_shell(
+                "ls\u{a0}@HOME",
+                approved,
+                ShellDialect::PowerShell,
+            );
+            assert!(
+                denied.is_err(),
+                "a splat after U+00A0 must be refused, approved={approved}, got {denied:?}"
+            );
+        }
+    }
+
+    #[test]
     fn validate_blocks_powershell_provider_hidden_by_mixed_quoting() {
         // End-to-end through the dialect-aware validator: a default-allowlisted
         // read command must not launder an `Env:` provider read past policy by
@@ -5883,7 +8271,10 @@ mod tests {
 
         let denied = p.validate_command_execution("touch test.txt", false);
         assert!(denied.is_err());
-        assert!(denied.unwrap_err().contains("requires explicit approval"),);
+        assert_eq!(
+            denied.unwrap_err(),
+            "Command requires explicit approval from an operator (medium-risk operation)"
+        );
 
         let allowed = p.validate_command_execution("touch test.txt", true);
         assert_eq!(allowed.unwrap(), CommandRiskLevel::Medium);
@@ -6598,6 +8989,176 @@ mod tests {
         );
     }
 
+    #[test]
+    fn refusal_hint_explains_compound_commands() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        for command in [
+            "cd /tmp && ls",
+            "frobnicator x | wc -l",
+            "cd /tmp; ls /var",
+            "cd /tmp || ls",
+        ] {
+            let err = p
+                .validate_command_execution(command, false)
+                .expect_err("compound commands must stay blocked");
+            assert!(
+                err.contains("Command not allowed by security policy"),
+                "{command}: {err}"
+            );
+            assert!(err.contains("compound"), "{command}: {err}");
+            assert!(err.contains("one command"), "{command}: {err}");
+        }
+    }
+
+    #[test]
+    fn refusal_hint_names_unknown_command() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("frobnicator -x", false)
+            .expect_err("unknown commands must stay blocked");
+        assert!(
+            err.contains("Command not allowed by security policy"),
+            "{err}"
+        );
+        assert!(err.contains("frobnicator"), "{err}");
+        assert!(err.contains("allowed command list"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_skipped_when_all_bases_allowlisted() {
+        // `git -c alias.zcprobe=... zcprobe` is refused by argument-safety
+        // rules, not the allowlist, so no misleading command name is hinted.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["git".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("git -c alias.zcprobe=x zcprobe", false)
+            .expect_err("unsafe git arguments must stay blocked");
+        assert!(
+            err.contains("Command not allowed by security policy"),
+            "{err}"
+        );
+        assert!(!err.contains("reason:"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_compound_names_unknown_segment() {
+        // `ls` is allowlisted, but the compound hint must still name the
+        // actually unknown segment instead of implying both parts only need
+        // to be run separately.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("ls && frobnicator", false)
+            .expect_err("compound commands with an unknown segment must stay blocked");
+        assert!(err.contains("compound"), "{err}");
+        assert!(err.contains("'frobnicator' is not allowlisted"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_skipped_for_early_safety_gates() {
+        // `tee`, unsafe redirection, and command substitution refuse segments
+        // regardless of the allowlist, so "run them separately" does not
+        // remediate anything and no hint is attached.
+        let p = SecurityPolicy {
+            allowed_commands: vec!["echo".into(), "ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        for command in [
+            "echo secret | tee /etc/crontab",
+            "ls > /tmp/evil && ls",
+            "ls && echo `whoami`",
+            "ls && echo $(whoami)",
+        ] {
+            let err = p
+                .validate_command_execution(command, false)
+                .expect_err("safety-gated commands must stay blocked");
+            assert!(
+                err.contains("Command not allowed by security policy"),
+                "{command}: {err}"
+            );
+            assert!(!err.contains("reason:"), "{command}: {err}");
+        }
+    }
+
+    #[test]
+    fn refusal_hint_read_only_autonomy() {
+        let p = SecurityPolicy {
+            autonomy: AutonomyLevel::ReadOnly,
+            allowed_commands: vec!["ls".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution("ls", false)
+            .expect_err("read-only autonomy must refuse even allowlisted commands");
+        assert!(err.contains("read-only autonomy"), "{err}");
+        assert!(err.contains("raise autonomy level"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_powershell_compound_and_unknown_base() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["Get-ChildItem".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution_for_shell(
+                "Get-ChildItem | frobnicate",
+                false,
+                ShellDialect::PowerShell,
+            )
+            .expect_err("compound PowerShell pipelines must stay blocked");
+        assert!(err.contains("compound"), "{err}");
+        assert!(err.contains("one command"), "{err}");
+        assert!(err.contains("'frobnicate' is not allowlisted"), "{err}");
+
+        let err = p
+            .validate_command_execution_for_shell("frobnicate -x", false, ShellDialect::PowerShell)
+            .expect_err("unknown PowerShell commands must stay blocked");
+        assert!(err.contains("frobnicate"), "{err}");
+        assert!(err.contains("allowed command list"), "{err}");
+
+        let err = p
+            .validate_command_execution_for_shell("deploy.bat", false, ShellDialect::PowerShell)
+            .expect_err("batch files must stay blocked");
+        assert!(err.contains("batch files are blocked by policy"), "{err}");
+        assert!(err.contains("underlying tool"), "{err}");
+    }
+
+    #[test]
+    fn refusal_hint_windows_cmd_names_unknown_exe_base() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["dir".into()],
+            ..SecurityPolicy::default()
+        };
+
+        let err = p
+            .validate_command_execution_for_shell(
+                "frobnicator.exe -x",
+                false,
+                ShellDialect::WindowsCmd,
+            )
+            .expect_err("unknown commands must stay blocked");
+        assert!(err.contains("frobnicator"), "{err}");
+        assert!(err.contains("allowed command list"), "{err}");
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_single_quotes_remain_literal_executable_text() {
@@ -6728,7 +9289,10 @@ mod tests {
 
         let denied = p.validate_command_execution("curl https://api.example.com", false);
         assert!(denied.is_err());
-        assert!(denied.unwrap_err().contains("requires explicit approval"));
+        assert_eq!(
+            denied.unwrap_err(),
+            "Command requires explicit approval from an operator (high-risk operation)"
+        );
 
         let allowed = p.validate_command_execution("curl https://api.example.com", true);
         assert_eq!(allowed.unwrap(), CommandRiskLevel::High);
@@ -6846,6 +9410,96 @@ mod tests {
         assert!(!p.is_path_allowed(&tp_sys_sub("root/.bashrc")));
         assert!(!p.is_path_allowed("~/.ssh/id_rsa"));
         assert!(!p.is_path_allowed("~/.gnupg/pubring.kbx"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn credential_paths_blocked_under_home_allowed_root() {
+        // Synthetic HOME keeps the test independent of the real home directory's depth.
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = temp_home.path();
+        let forbidden_paths = default_forbidden_paths()
+            .into_iter()
+            .map(|path| {
+                expand_user_path_with_home(&path, home)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let p = SecurityPolicy {
+            workspace_dir: PathBuf::from("/srv/ws"),
+            workspace_only: false,
+            allowed_roots: vec![home.to_path_buf()],
+            forbidden_paths,
+            ..SecurityPolicy::default()
+        };
+
+        for path in [
+            "~/.netrc",
+            "~/.git-credentials",
+            "~/.npmrc",
+            "~/.docker/config.json",
+            "~/.kube/config",
+            "~/.cargo/credentials.toml",
+            "~/.cargo/credentials",
+            "~/.pypirc",
+            "~/.gem/credentials",
+            "~/.terraform.d/credentials.tfrc.json",
+            "~/.azure/profile.json",
+            "~/.zsh_history",
+            "~/.bash_history",
+        ] {
+            let expanded = expand_user_path_with_home(path, home);
+            assert!(
+                !p.is_path_allowed(&expanded.to_string_lossy()),
+                "{path} should be forbidden"
+            );
+        }
+        let project = expand_user_path_with_home("~/project/src/main.rs", home);
+        assert!(p.is_path_allowed(&project.to_string_lossy()));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn macos_library_secret_paths_blocked_under_home_allowed_root() {
+        // Synthetic HOME keeps the test independent of the real home directory's depth.
+        let temp_home = tempfile::tempdir().unwrap();
+        let home = temp_home.path();
+        let forbidden_paths = default_forbidden_paths()
+            .into_iter()
+            .map(|path| {
+                expand_user_path_with_home(&path, home)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let p = SecurityPolicy {
+            workspace_dir: PathBuf::from("/srv/ws"),
+            workspace_only: false,
+            allowed_roots: vec![home.to_path_buf()],
+            forbidden_paths,
+            ..SecurityPolicy::default()
+        };
+
+        for path in [
+            "~/Library/Keychains/login.keychain-db",
+            "~/Library/Cookies/Cookies.binarycookies",
+            "~/Library/Application Support/example/token.json",
+            "~/Library/Group Containers/example/container.plist",
+            "~/Library/Containers/example/Data/container.plist",
+            "~/Library/Messages/chat.db",
+            "~/Library/Safari/History.db",
+            "~/Library/Mail/V10/MailData/Envelope Index",
+            "~/Library/LaunchAgents/com.example.agent.plist",
+        ] {
+            let expanded = expand_user_path_with_home(path, home);
+            assert!(
+                !p.is_path_allowed(&expanded.to_string_lossy()),
+                "{path} should be forbidden"
+            );
+        }
+        let project = expand_user_path_with_home("~/project/src/main.rs", home);
+        assert!(p.is_path_allowed(&project.to_string_lossy()));
     }
 
     // ── deny-before-allow with most-specific-match wins ─────────────────
@@ -7640,6 +10294,126 @@ mod tests {
     }
 
     #[test]
+    fn quoted_heredoc_bodies_are_literal_data() {
+        let policy = SecurityPolicy::default();
+        for command in [
+            "cat <<'EOF'\nprint(\"hi\")\nEOF",
+            "cat <<\"EOF\"\nprint(\"hi\")\nEOF",
+            "cat <<-'EOF'\n\tprint(\"hi\")\n\tEOF",
+            "git apply <<'EOF'\n--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-def add(a, b): return a - b\n+def add(a, b): return a + b\nEOF",
+            "cat <<'EOF'\na * b\nEOF",
+            "cat <<'EOF'\n$HOME\nEOF",
+            "cat <<'A' <<'B'\n(\"unterminated\nA\n$HOME\nB\necho done",
+            "echo before; cat <<'EOF'\nprint(1)\nEOF\necho after",
+        ] {
+            assert!(policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn unquoted_heredoc_bodies_keep_strict_checks() {
+        let policy = SecurityPolicy::default();
+        assert!(policy.is_command_allowed("cat <<EOF\nhello world\nEOF"));
+        for command in [
+            "cat <<EOF\nprint(\"hi\")\nEOF",
+            "git apply <<EOF\n--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-def add(a, b): return a - b\n+def add(a, b): return a + b\nEOF",
+            "cat <<EOF\na * b\nEOF",
+            "cat <<EOF\n$HOME\nEOF",
+            "cat <<EOF\n$(echo expanded)\nEOF",
+            "cat <<'LITERAL' <<EOF\nprint(1)\nLITERAL\n$HOME\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn commands_around_quoted_heredocs_remain_checked() {
+        let policy = SecurityPolicy::default();
+        for command in [
+            "rm -rf / ; cat <<'EOF'\nprint(1)\nEOF",
+            "cat <<'EOF'; rm -rf /\nprint(1)\nEOF",
+            "cat <<'EOF'\nprint(1)\nEOF\nrm -rf /",
+            "cat $(echo unsafe) <<'EOF'\nprint(1)\nEOF",
+            "cat <<-'EOF'\n\tprint(1)\n\tEOF\nrm -rf /",
+            "cat <<'EOF'\n\"\nEOF\necho $HOME",
+            "cat <<'EOF' | python3 -\nprint(1)\nEOF",
+            "git apply --unsafe-paths <<'EOF'\nprint(1)\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn interpreters_cannot_read_a_literal_heredoc_as_a_program() {
+        let policy = SecurityPolicy::default();
+        for command in [
+            "python3 - <<'EOF'\nprint(1)\nEOF",
+            "python3 - <<'EOF'\npass\nEOF",
+            "python3 <<'EOF'\npass\nEOF",
+            "node - <<'EOF'\n1 + 1\nEOF",
+            "node <<'EOF'\n1 + 1\nEOF",
+            "<<'EOF' python3 -\npass\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+        assert!(policy.is_command_allowed("cat <<'EOF'\nprint(1)\nEOF\npython3 script.py"));
+        assert!(policy.is_command_allowed("python3 script.py <<'EOF'\nhello world\nEOF"));
+
+        let policy = SecurityPolicy {
+            allowed_commands: vec!["patch".into(), "sh".into(), "custom".into()],
+            ..policy
+        };
+        assert!(policy.is_command_allowed("patch <<'EOF'\nprint(1)\nEOF"));
+        assert!(!policy.is_command_allowed("sh <<'EOF'\necho hello\nEOF"));
+        assert!(policy.is_command_allowed("sh script.sh <<'EOF'\nhello world\nEOF"));
+        assert!(!policy.is_command_allowed("custom <<'EOF'\nprint(1)\nEOF"));
+    }
+
+    #[test]
+    fn named_interpreter_scripts_accept_literal_heredocs_after_options() {
+        let policy = SecurityPolicy {
+            allowed_commands: vec!["python3".into(), "node".into(), "bash".into()],
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            "python3 -u script.py <<'EOF'\nhello\nEOF",
+            "python3 -uW ignore -X dev script.py <<'EOF'\nhello\nEOF",
+            "python3 -Wignore -- script.py <<'EOF'\nhello\nEOF",
+            "node --trace-warnings app.js <<'EOF'\nhello\nEOF",
+            "node -r preload.cjs app.js <<'EOF'\nhello\nEOF",
+            "node --require=preload.cjs app.js <<'EOF'\nhello\nEOF",
+            "bash -x -o errexit script.sh <<'EOF'\nhello\nEOF",
+        ] {
+            assert!(policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn interpreter_options_do_not_hide_stdin_programs() {
+        let policy = SecurityPolicy {
+            allowed_commands: vec!["python3".into(), "node".into(), "bash".into()],
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            "python3 -u - <<'EOF'\npass\nEOF",
+            "python3 -u <<'EOF'\npass\nEOF",
+            "python3 -W ignore <<'EOF'\npass\nEOF",
+            "python3 -X dev -- - <<'EOF'\npass\nEOF",
+            "python3 -u /dev/stdin <<'EOF'\npass\nEOF",
+            "python3 -Biu script.py <<'EOF'\npass\nEOF",
+            "node --trace-warnings - <<'EOF'\n1 + 1\nEOF",
+            "node --require preload.cjs <<'EOF'\n1 + 1\nEOF",
+            "node --require=preload.cjs <<'EOF'\n1 + 1\nEOF",
+            "node -i app.js <<'EOF'\n1 + 1\nEOF",
+            "bash -x <<'EOF'\necho hello\nEOF",
+            "bash -o errexit <<'EOF'\necho hello\nEOF",
+            "bash -xs script.sh <<'EOF'\necho hello\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
     fn redirect_helper_unit_tests() {
         assert!(!contains_unquoted_input_redirect(
             "cat << 'EOF'",
@@ -7865,14 +10639,16 @@ mod tests {
     #[test]
     fn powershell_allowlist_accepts_case_insensitive_exe_suffix() {
         assert!(is_powershell_allowlist_entry_match(
-            "git.EXE", "git.exe", "git"
+            AllowlistEntry::Command("git.EXE"),
+            "git.exe",
+            "git"
         ));
     }
 
     #[test]
     fn powershell_allowlist_accepts_windows_relative_path_spelling() {
         assert!(is_powershell_allowlist_entry_match(
-            r".\tools\git.exe",
+            AllowlistEntry::Command(r".\tools\git.exe"),
             "./tools/git.exe",
             "git"
         ));
@@ -7918,11 +10694,19 @@ mod tests {
         // same case rule: the differently cased executable is not exempted by
         // the trusted entry, so it is subject to path confinement.
         assert!(
-            !is_powershell_allowlist_entry_match("/tmp/Safe/tool", "/tmp/safe/tool", "tool"),
+            !is_powershell_allowlist_entry_match(
+                AllowlistEntry::Command("/tmp/Safe/tool"),
+                "/tmp/safe/tool",
+                "tool"
+            ),
             "path allowlist match must be case-sensitive on Unix"
         );
         assert!(
-            is_powershell_allowlist_entry_match("/tmp/Safe/tool", "/tmp/Safe/tool", "tool"),
+            is_powershell_allowlist_entry_match(
+                AllowlistEntry::Command("/tmp/Safe/tool"),
+                "/tmp/Safe/tool",
+                "tool"
+            ),
             "exact-case path allowlist match must still succeed"
         );
     }
@@ -8155,6 +10939,1341 @@ mod tests {
             posix("grep --file=/etc/passwd>/dev/null root"),
             Some("/etc/passwd".into())
         );
+    }
+
+    /// POSIX command substitution, process substitution, subshells, and
+    /// backticks close with a character that is not whitespace. The scanner
+    /// must end the inner command there instead of gluing `)` or `` ` `` onto
+    /// the last word, which turned `$(cmd 2>/dev/null)` into a blocked
+    /// `/dev/null)` redirect target.
+    #[test]
+    fn forbidden_path_argument_allows_safe_devices_inside_posix_substitutions() {
+        let p = unix_forbidden_path_policy();
+        let posix =
+            |command: &str| p.forbidden_path_argument_for_shell(command, ShellDialect::Posix);
+        for command in [
+            "x=$(echo a 2>/dev/null)",
+            "x=$(echo a 2>/dev/null); echo \"$x\"",
+            "x=\"$(echo a 2>/dev/null)\"",
+            "echo \"$(ls 2>/dev/null)\" \"$(ls 2> /dev/null)\"",
+            "x=$(echo $(echo a 2>/dev/null) 2>/dev/null)",
+            "x=$(cat </dev/null)",
+            "x=$(cat</dev/null)",
+            "(echo a 2>/dev/null)",
+            "(cd sub && ls 2>/dev/null) | wc -l",
+            "(echo a) 2>/dev/null",
+            "x=`echo a 2>/dev/null`",
+            "echo \"`echo a 2>/dev/null`\"",
+            "diff <(sort a 2>/dev/null) <(sort b 2>/dev/null)",
+            "for b in $(which -a zeroclaw 2>/dev/null); do echo $b; done",
+            "find . \\( -name a -o -name b \\) 2>/dev/null",
+            "echo $((1 + 2)) 2>/dev/null",
+            "grep -E '(a|b)' file 2>/dev/null",
+            "echo ')' 2>/dev/null",
+            // A command substitution inside arithmetic uses ordinary shell
+            // syntax, so its quoted heredoc body is data, not a command.
+            "echo \"$(( $(cat <<'EOF' | wc -l\n/etc/passwd\nEOF\n) + 1 ))\"",
+            "x=\"$(case a in a) echo a 2>/dev/null;; esac)\"",
+            // Heredoc bodies stay data, including with more text after the
+            // delimiter and several heredocs on one line.
+            "cat <<'EOF' | wc -l\n/etc/passwd\nEOF",
+            "cat <<A - <<B\n/etc/passwd\nA\n/etc/shadow\nB",
+            "cat <<-EOF\n\t/etc/passwd\n\tEOF",
+            "cat <<\"E F\"\n/etc/passwd\nE F",
+            // Delimiter quote removal follows the shell: inside double quotes
+            // a backslash before an ordinary character stays, before `$`
+            // it goes, and a backslash-newline joins the word either way.
+            "cat <<\"E\\OF\"\n/etc/passwd\nE\\OF",
+            "cat <<\"E\\$F\"\n/etc/passwd\nE$F",
+            "cat <<E\\\nOF\n/etc/passwd\nEOF",
+            // A trailing backslash joins the next line into the delimiter, so
+            // the line after it is body, not a command. Bash warns that it
+            // wanted `Ehello` and never runs a command placed after that line.
+            "cat <<E\\\n/etc/passwd\nEpasswd",
+            // An escaped space or metacharacter is part of the delimiter word.
+            "cat <<E\\ OF\n/etc/passwd\nE OF",
+            "cat <<$EOF\necho 'https://example.invalid\n$EOF",
+            "cat <<\"E\\\" F\"\necho 'https://example.invalid\nE\" F",
+            "cat <<E\\;OF\n/etc/passwd\nE;OF",
+            // A heredoc opened inside a substitution reads its body there; the
+            // outer heredoc's body starts after the line the substitution
+            // closes on. A subshell shares the enclosing heredoc queue.
+            "cat <<A $(cat <<B\n/etc/passwd\nB\n)\n/etc/shadow\nA",
+            "echo \"$(cat <<OUT $(cat <<IN\n/etc/passwd\nIN\n)\n/etc/shadow\nOUT\n)\"",
+            "cat <<A && (echo s\n/etc/passwd\nA\necho t)",
+        ] {
+            assert_eq!(posix(command), None, "{command}");
+        }
+    }
+
+    /// Splitting at substitution boundaries must expose the inner command to
+    /// the scan, never hide it: lookalike devices and forbidden paths inside a
+    /// substitution stay blocked and are reported without the closing `)`.
+    #[test]
+    fn forbidden_path_argument_scans_inside_posix_substitutions() {
+        let p = unix_forbidden_path_policy();
+        let posix =
+            |command: &str| p.forbidden_path_argument_for_shell(command, ShellDialect::Posix);
+        for (command, blocked) in [
+            ("x=$(echo a 2>/dev/nullx)", "/dev/nullx"),
+            (
+                "x=$(echo a 2>/dev/null/../../etc/passwd)",
+                "/dev/null/../../etc/passwd",
+            ),
+            ("x=$(cat /etc/passwd)", "/etc/passwd"),
+            ("x=$(cat /etc/passwd 2>/dev/null)", "/etc/passwd"),
+            // Double quotes do not stop command substitution, so the inner
+            // command is scanned too.
+            ("x=\"$(cat /etc/passwd)\"", "/etc/passwd"),
+            ("echo \"`cat /etc/shadow`\"", "/etc/shadow"),
+            ("x=`cat /etc/passwd`", "/etc/passwd"),
+            ("(cat /etc/passwd)", "/etc/passwd"),
+            ("(echo a) >/etc/passwd", "/etc/passwd"),
+            ("diff <(cat /etc/passwd) b", "/etc/passwd"),
+            ("x=$(echo $(cat /etc/passwd))", "/etc/passwd"),
+            // Unbalanced or `case`-style closers are boundaries, not hiding
+            // places.
+            ("case x in a) cat /etc/passwd;; esac", "/etc/passwd"),
+            ("echo a) cat /etc/passwd", "/etc/passwd"),
+            // Arithmetic `<<` is a shift, not a heredoc that swallows the rest.
+            ("echo $((8 << 1)); cat /etc/passwd", "/etc/passwd"),
+            ("echo $((8<<1))\ncat /etc/passwd\n1", "/etc/passwd"),
+            // A `)` that bash does not treat as the substitution's closer must
+            // not end it early. Closing early would restore the outer double
+            // quote and hide the rest of the command inside one argument.
+            (
+                "echo \"$(case x in x) cat /etc/passwd;; esac)\"",
+                "/etc/passwd",
+            ),
+            ("echo $(case x in x) cat /etc/passwd;; esac)", "/etc/passwd"),
+            (
+                "echo \"$(case x in (x) cat /etc/passwd;; esac)\"",
+                "/etc/passwd",
+            ),
+            (
+                "echo \"$(case x in a) (cd a) ;; x) cat /etc/passwd;; esac)\"",
+                "/etc/passwd",
+            ),
+            (
+                "echo \"$(if true; then case x in x) cat /etc/passwd;; esac; fi)\"",
+                "/etc/passwd",
+            ),
+            (
+                "echo \"`case x in x) cat /etc/passwd;; esac`\"",
+                "/etc/passwd",
+            ),
+            ("echo \"$(echo ${x/)/y}; cat /etc/passwd)\"", "/etc/passwd"),
+            ("echo \"${x:-$(cat /etc/passwd)}\"", "/etc/passwd"),
+            (
+                "echo \"$(echo a # comment )\ncat /etc/passwd\n)\"",
+                "/etc/passwd",
+            ),
+            // The heredoc delimiter is one word; the rest of its line and every
+            // command after the terminator are still scanned.
+            (
+                "echo \"$(( $(cat <<'EOF' | wc -l\nhello\nEOF\n) + 1 ))\"; cat /etc/passwd",
+                "/etc/passwd",
+            ),
+            (
+                "cat <<'EOF' | wc -l\nhello\nEOF\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            ("cat <<EOF >out\nhello\nEOF\ncat /etc/passwd", "/etc/passwd"),
+            ("cat <<'EOF' /etc/passwd\nhello\nEOF", "/etc/passwd"),
+            (
+                "cat <<A - <<B\none\nA\ntwo\nB\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            ("cat <<-EOF\n\thello\n\tEOF\ncat /etc/passwd", "/etc/passwd"),
+            // A delimiter that is not a plain word opens no heredoc.
+            ("cat <<$(echo E)\nE\ncat /etc/passwd", "/etc/passwd"),
+            // A backslash does not continue a comment past its newline.
+            ("cat \"$(echo ok # \\\n)\" /etc/passwd", "/etc/passwd"),
+            ("echo ok # \\\ncat /etc/passwd", "/etc/passwd"),
+            // Inside double quotes a backslash before an ordinary character is
+            // part of the delimiter, so the body ends at `E\OF`, not `EOF`.
+            (
+                "cat <<\"E\\OF\"\nhello\nE\\OF\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            (
+                "cat <<\"E\\$F\"\nhello\nE$F\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            // A backslash-newline inside the delimiter joins it into one word.
+            ("cat <<E\\\nOF\nhello\nEOF\ncat /etc/passwd", "/etc/passwd"),
+            // An escaped space or metacharacter stays inside the delimiter.
+            // Stopping at it made a terminator that never matches, so the
+            // trailing command was skipped as body.
+            ("cat <<E\\ OF\nhello\nE OF\ncat /etc/passwd", "/etc/passwd"),
+            (
+                "cat <<E\\ \\ OF\nhello\nE  OF\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            (
+                "cat <<E\\\tOF\nhello\nE\tOF\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            ("cat <<E\\;OF\nhello\nE;OF\ncat /etc/passwd", "/etc/passwd"),
+            ("cat <<E\\|OF\nhello\nE|OF\ncat /etc/passwd", "/etc/passwd"),
+            ("cat <<E\\&OF\nhello\nE&OF\ncat /etc/passwd", "/etc/passwd"),
+            ("cat <<E\\<OF\nhello\nE<OF\ncat /etc/passwd", "/etc/passwd"),
+            ("cat <<E\\>OF\nhello\nE>OF\ncat /etc/passwd", "/etc/passwd"),
+            ("cat <<E\\(OF\nhello\nE(OF\ncat /etc/passwd", "/etc/passwd"),
+            ("cat <<E\\)OF\nhello\nE)OF\ncat /etc/passwd", "/etc/passwd"),
+            ("cat <<E\\#OF\nhello\nE#OF\ncat /etc/passwd", "/etc/passwd"),
+            (
+                "cat <<E\\\"OF\nhello\nE\"OF\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            ("cat <<E\\'OF\nhello\nE'OF\ncat /etc/passwd", "/etc/passwd"),
+            ("cat <<E\\$OF\nhello\nE$OF\ncat /etc/passwd", "/etc/passwd"),
+            ("cat <<E\\`OF\nhello\nE`OF\ncat /etc/passwd", "/etc/passwd"),
+            (
+                "cat <<E\\\\OF\nhello\nE\\OF\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            (
+                "cat <<E\\\\\\ OF\nhello\nE\\ OF\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            (
+                "cat <<\"E\\\nOF\"\nhello\nEOF\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            // Each command substitution has its own heredoc queue, so an inner
+            // newline starts only the inner heredoc. A shared queue started the
+            // outer one first and skipped the trailing command.
+            (
+                "echo \"$(cat <<OUT $(cat <<IN\n\nIN\n)\nouter\nOUT\n)\"; cat /etc/passwd",
+                "/etc/passwd",
+            ),
+            (
+                "cat <<A $(cat <<B\nb\nB\n)\na\nA\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            (
+                "cat <<A `cat <<B\nb\nB\n`\na\nA\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            (
+                "cat <<A <(cat <<B\nb\nB\n)\na\nA\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            (
+                "cat <<A - $(cat <<B\nb\nB\n) <<C\na\nA\nc\nC\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            ("cat <<A $(echo x\n)\na\nA\ncat /etc/passwd", "/etc/passwd"),
+            // A subshell is not a substitution: its newline starts the
+            // enclosing heredoc, so the body ends inside the subshell.
+            (
+                "cat <<A && (echo s\na\nA\necho t)\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            ("cat <<A && (echo s\na\nA\ncat /etc/passwd)", "/etc/passwd"),
+            // An inner heredoc whose substitution closes before a newline has
+            // no body inside it and is dropped, so the lines after are scanned.
+            ("echo \"$(cat <<B)\"\ncat /etc/passwd\nB", "/etc/passwd"),
+            // An expansion the scanner cannot model (`$(...)`) opens no
+            // heredoc, so the following lines stay scanned.
+            // A bare `$` in a delimiter is literal. Opening no heredoc let the
+            // quote in the body swallow the trailing read.
+            (
+                "cat <<$EOF\necho 'https://example.invalid\n$EOF\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            (
+                "cat <<E$HOME\necho 'https://example.invalid\nE$HOME\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            // `$"..."` depends on the locale catalog, so its terminator cannot
+            // be proven. The body is still data through the end of the command.
+            // Parsing it lets the quote swallow the following path.
+            // `\"` inside a double-quoted delimiter is part of the word.
+            (
+                "echo \"$(cat <<\"E\\\" F\"\nhello\nE\" F\n)\"; cat /etc/passwd",
+                "/etc/passwd",
+            ),
+            // `<<''` ends at the next completely blank line. A quote in that
+            // body is data, so it cannot swallow the command after the blank.
+            (
+                "cat <<''\necho 'https://example.invalid\n\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            // `<<-` strips leading tabs before comparing the terminator. A
+            // tab-only line ends `<<-''`; leaving the tab in the comparison
+            // never matches and hides the following command.
+            (
+                "cat <<-''\necho 'https://example.invalid\n\t\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+            (
+                "echo \"$(cat <<$\"EOF\"\necho 'https://example.invalid\nEOF\n)\"; cat /etc/passwd",
+                "unreadable heredoc delimiter",
+            ),
+            // At top level the unproven body has no frame to close it. The
+            // opener line stays data, and the lines after it are scanned
+            // without treating a quote in the body as syntax.
+            (
+                "cat <<$\"EOF\"\necho 'https://example.invalid\nEOF\ncat /etc/passwd",
+                "unreadable heredoc delimiter",
+            ),
+            // A leading backslash is quote removal, so the terminator is
+            // `EOF`, not `\EOF`.
+            ("cat <<\\EOF\nhello\nEOF\ncat /etc/passwd", "/etc/passwd"),
+            (
+                "cat <<$(echo EOF)\nhello\nEOF\ncat /etc/passwd",
+                "/etc/passwd",
+            ),
+        ] {
+            assert_eq!(posix(command), Some(blocked.into()), "{command}");
+        }
+    }
+
+    /// `cmd.exe` has no `$(...)` or backtick substitution, so those characters
+    /// stay ordinary word characters under the Windows command dialect.
+    #[test]
+    fn windows_cmd_does_not_split_posix_substitution_syntax() {
+        assert_eq!(
+            split_unquoted_segments("echo `a` $(b)", ShellDialect::WindowsCmd),
+            vec!["echo `a` $(b)".to_string()]
+        );
+    }
+
+    #[test]
+    fn posix_segments_split_at_substitution_boundaries() {
+        let split = |command: &str| split_unquoted_segments(command, ShellDialect::Posix);
+        // Segments are returned in the order they end: inner commands first.
+        assert_eq!(split("x=$(echo a)"), vec!["echo a", "x=$()"]);
+        assert_eq!(split("x=\"$(echo a)\""), vec!["echo a", "x=\"$()\""]);
+        assert_eq!(split("x=`echo a`"), vec!["echo a", "x=``"]);
+        assert_eq!(split("(echo a) && b"), vec!["echo a", "b"]);
+        assert_eq!(split("diff <(a) >(b)"), vec!["a", "b", "diff <() >()"]);
+        assert_eq!(split("x=$(a $(b) c) d"), vec!["b", "a $() c", "x=$() d"]);
+        assert_eq!(split("x=$(a; b)"), vec!["a", "b", "x=$()"]);
+        // Confirmed `$((...))` arithmetic runs no command, so its text is not
+        // a segment, and its `<<` is a shift rather than a heredoc.
+        assert_eq!(split("echo $((1 << 2))"), vec!["echo $()"]);
+        assert_eq!(split("echo $(( (a + b) / 2 ))"), vec!["echo $()"]);
+        // Without `))` right after the second `(`'s match, bash runs a
+        // subshell, so the text is scanned as commands.
+        assert_eq!(split("x=$((echo a) )"), vec!["echo a", "x=$()"]);
+        assert_eq!(split("x=$((a)+(b))"), vec!["a", "+", "b", "x=$()"]);
+        // A bare `((` is scanned as commands: dash runs it as subshells.
+        assert_eq!(split("((echo a))"), vec!["echo a"]);
+        // Unbalanced input keeps every word: an unterminated substitution
+        // still flushes the command around it, and a stray `)` is a boundary.
+        // Because the model diverged from the shell's, the flat split that
+        // ignores substitutions is checked as well.
+        assert_eq!(
+            split("cat a $(echo b"),
+            vec!["echo b", "cat a $()", "cat a $(echo b"]
+        );
+        assert_eq!(
+            split("cat a `echo b"),
+            vec!["echo b", "cat a ``", "cat a `echo b"]
+        );
+        assert_eq!(split("echo a) b"), vec!["echo a", "b", "echo a) b"]);
+        // A balanced command gets no flat split, including a trailing `esac`
+        // and an empty `case`.
+        assert_eq!(
+            split("case x in x) a;; esac"),
+            vec!["case x in x", "a", "esac"]
+        );
+        assert_eq!(
+            split("x=$(case x in esac)"),
+            vec!["case x in esac", "x=$()"]
+        );
+        // Quoted and escaped parentheses and backticks are literal.
+        assert_eq!(split("echo '$(a)' '`b`'"), vec!["echo '$(a)' '`b`'"]);
+        assert_eq!(
+            split("echo \\$\\(a\\) \\`b\\`"),
+            vec!["echo \\$\\(a\\) \\`b\\`"]
+        );
+        assert_eq!(split("echo \"(a)\""), vec!["echo \"(a)\""]);
+        // A quote inside a substitution does not leak into the outer word.
+        assert_eq!(
+            split("x=\"$(echo \")\")\""),
+            vec!["echo \")\"", "x=\"$()\""]
+        );
+        // `case` pattern terminators end a segment inside the substitution
+        // without closing it; `esac` lets the next `)` close it again.
+        assert_eq!(
+            split("x=\"$(case a in a) b;; esac)\""),
+            vec!["case a in a", "b", "esac", "x=\"$()\""]
+        );
+        // Inside `${...}`, `(` and `)` are literal, but `$(` still nests.
+        assert_eq!(split("x=$(echo ${y/)/z})"), vec!["echo ${y/)/z}", "x=$()"]);
+        assert_eq!(
+            split("echo \"${y:-$(b)}\""),
+            vec!["b", "echo \"${y:-$()}\""]
+        );
+        // A comment's `)` does not close the substitution, and the comment
+        // ends at the newline. Mid-word `#` and `${#x}` are not comments.
+        assert_eq!(split("x=$(a # c )\nb\n)"), vec!["a # c )", "b", "x=$()"]);
+        assert_eq!(split("x=$(a#b) ${#y}"), vec!["a#b", "x=$() ${#y}"]);
+        // A command substitution inside arithmetic recognizes heredocs again.
+        assert_eq!(
+            split("echo $(( $(cat <<'E'\n)\nE\n) + 1 ))"),
+            vec!["cat <<'E'", "echo $()"]
+        );
+        // The heredoc delimiter is one word, and the body starts at the next
+        // newline, so the rest of the line is its own segment.
+        assert_eq!(
+            split("cat <<'E' | wc -l\nbody\nE\nnext"),
+            vec!["cat <<'E'", "wc -l", "next"]
+        );
+        // An inner heredoc's body is read inside its substitution, and the
+        // outer heredoc's body starts after the line the substitution closes on.
+        assert_eq!(
+            split("cat <<A $(cat <<B\nb\nB\n)\na\nA\nnext"),
+            vec!["cat <<B", "cat <<A $()", "next"]
+        );
+        // A comment ends at its newline even after a trailing backslash.
+        assert_eq!(
+            split("x=\"$(a # c \\\n)\" b"),
+            vec!["a # c \\", "x=\"$()\" b"]
+        );
+        // An escaped space is part of the delimiter, not the end of the word.
+        assert_eq!(
+            split("cat <<E\\ OF | wc -l\nbody\nE OF\nnext"),
+            vec!["cat <<E\\ OF", "wc -l", "next"]
+        );
+        // `$"..."` is locale-dependent, so the split refuses rather than
+        // guessing which of the following lines are commands.
+        assert!(
+            split_unquoted_segments_checked("cat <<$\"EOF\"\nbody\nEOF\nnext", ShellDialect::Posix)
+                .is_err()
+        );
+    }
+
+    /// Commands inside substitutions and subshells carry their own risk.
+    #[test]
+    fn command_risk_level_sees_commands_inside_posix_substitutions() {
+        let p = SecurityPolicy {
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            "x=$(rm -rf ./build)",
+            "x=\"$(rm -rf ./build)\"",
+            "x=`rm -rf ./build`",
+            "echo \"`rm -rf ./build`\"",
+            "(rm -rf ./build)",
+            "echo ok && (cd sub; rm -rf ./build)",
+            "diff <(rm -rf ./build) b",
+            "echo \"$(case x in x) rm -rf ./build;; esac)\"",
+            "echo $(case x in x) rm -rf ./build;; esac)",
+            "echo \"$(echo ${x/)/y}; rm -rf ./build)\"",
+            "echo \"$(echo a # )\nrm -rf ./build\n)\"",
+            // An apostrophe in a comment is not a quote, so it cannot swallow
+            // the next line's command.
+            "ls # don't\nrm -rf ./build",
+            "ls # don't; rm -rf ./build",
+            "echo \"$(( $(cat <<'EOF' | wc -l\nhello\nEOF\n) + 1 ))\"; rm -rf ./build",
+            "cat <<'EOF' | wc -l\nhello\nEOF\nrm -rf ./build",
+            "echo ok # \\\nrm -rf ./build",
+            "cat <<\"E\\OF\"\nhello\nE\\OF\nrm -rf ./build",
+            "cat <<E\\\nOF\nhello\nEOF\nrm -rf ./build",
+            "cat <<E\\ OF\nhello\nE OF\nrm -rf ./build",
+            "cat <<E\\;OF\nhello\nE;OF\nrm -rf ./build",
+            "cat <<E\\|OF\nhello\nE|OF\nrm -rf ./build",
+            "cat <<E\\(OF\nhello\nE(OF\nrm -rf ./build",
+            "echo \"$(cat <<OUT $(cat <<IN\n\nIN\n)\nouter\nOUT\n)\"; rm -rf ./build",
+            "cat <<A && (echo s\na\nA\necho t)\nrm -rf ./build",
+            "echo \"$(cat <<$'EOF'\nhello\nEOF\n)\"; rm -rf ./build",
+            "cat <<$'E\\x4fF'\nhello\nEOF\nrm -rf ./build",
+            "cat <<$'E\\101F'\nhello\nEAF\nrm -rf ./build",
+            concat!("cat <<$'E", r"\077", "F'\nhello\nE?F\nrm -rf ./build"),
+            concat!("cat <<$'E", r"\501", "F'\nhello\nEAF\nrm -rf ./build"),
+            "cat <<$EOF\necho 'https://example.invalid\n$EOF\nrm -rf ./build",
+            concat!(
+                "echo \"$(cat <<$'E",
+                r"\0",
+                "F'\nhello\nE\n)\"; rm -rf ./build"
+            ),
+            concat!(
+                "echo \"$(cat <<$'E",
+                r"\0",
+                "F'X\nhello\nEX\n)\"; rm -rf ./build"
+            ),
+            // `$"..."` is not a proven delimiter, so its body is scanned too.
+            "echo \"$(cat <<\"E\\\" F\"\nhello\nE\" F\n)\"; rm -rf ./build",
+            "cat <<''\necho 'https://example.invalid\n\nrm -rf ./build",
+            "cat <<-''\necho 'https://example.invalid\n\t\nrm -rf ./build",
+            "echo \"$(cat <<$\"EOF\"\necho 'https://example.invalid\nEOF\n)\"; rm -rf ./build",
+            "cat <<$\"EOF\"\necho 'https://example.invalid\nEOF\nrm -rf ./build",
+            "cat <<$'E\\rF'\necho 'https://example.invalid\nE\rF\nrm -rf ./build",
+            "cat <<\\EOF\nhello\nEOF\nrm -rf ./build",
+            "cat <<$'E\\ OF'\nhello\nE\\ OF\nrm -rf ./build",
+        ] {
+            assert_eq!(
+                p.command_risk_level(command),
+                CommandRiskLevel::High,
+                "{command}"
+            );
+        }
+        assert_eq!(
+            p.command_risk_level("x=$(git rev-parse HEAD 2>/dev/null)"),
+            CommandRiskLevel::Low
+        );
+    }
+
+    /// Where the scanner and the shell disagree on which `)` or backtick ends
+    /// a substitution, the scan restores the enclosing double quote over text
+    /// the shell runs. In each command here, bash runs the forbidden command
+    /// (dash runs it too, or rejects the whole script).
+    #[test]
+    fn posix_substitution_closers_follow_the_shell() {
+        let p = unix_forbidden_path_policy();
+        let posix =
+            |command: &str| p.forbidden_path_argument_for_shell(command, ShellDialect::Posix);
+        let risk = SecurityPolicy {
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            // A lone `&`, `coproc`, and `time -p` leave the next word in
+            // command position, so its `case` pattern `)` does not close.
+            "echo \"$(echo \"$(true & case x in x) wc -l /etc/passwd;; esac)\")\"",
+            "echo \"$(true&case x in x) wc -l /etc/passwd;; esac)\"",
+            "echo \"$(coproc case x in x) wc -l /etc/passwd;; esac)\"",
+            "echo \"$(time -p case x in x) wc -l /etc/passwd;; esac)\"",
+            // An empty `case` is closed by its `esac`, so the next `)` closes
+            // the substitution.
+            "echo \"$(case x in esac)\"; wc -l /etc/passwd",
+            // `case` inside arithmetic is a name, not a statement, so it does
+            // not hold the real closer open.
+            "echo \"$($((case x in (x) echo a)))\"; wc -l /etc/passwd",
+            // The next unescaped backtick closes a backtick substitution, even
+            // inside a comment, a quote, or a `(` opened within it.
+            "echo \"`#x`\"\necho `wc -l /etc/passwd`",
+            "echo `echo 'a`; wc -l /etc/passwd #'`",
+            "x=\"`x=1 (case x in x) echo a)`\"; wc -l /etc/passwd",
+            // A heredoc opened inside backticks ends with them.
+            "echo `cat <<EOF`\nwc -l /etc/passwd\nEOF",
+            // Dash runs `((...))` as nested subshells, not arithmetic.
+            "((wc -l /etc/passwd))",
+        ] {
+            assert_eq!(posix(command), Some("/etc/passwd".into()), "{command}");
+            let high = command.replace("wc -l /etc/passwd", "rm -rf ./build");
+            assert_eq!(
+                risk.command_risk_level(&high),
+                CommandRiskLevel::High,
+                "{high}"
+            );
+        }
+        // An unterminated `case` in backticks: the shell reports the error
+        // when it runs the substitution, then runs the rest.
+        assert_eq!(
+            risk.command_risk_level("x=\"`x=1 (case x in x) git status)`\"; rm -rf ./build"),
+            CommandRiskLevel::High
+        );
+        // Balanced, valid commands are not refused by the closer rules.
+        for command in [
+            "case x in esac",
+            "x=$(case x in esac)",
+            "case x in x) echo a;; esac",
+            "echo \"`echo a`\" `date`",
+            "true & case x in x) echo a;; esac",
+        ] {
+            assert_eq!(posix(command), None, "{command}");
+            assert!(risk.is_command_allowed(command), "{command}");
+        }
+    }
+
+    /// `$((...))` whose second `(` closes right before `)` is arithmetic in
+    /// both bash and dash, so its text names no file and runs no command.
+    /// Substitutions inside it still run and are still scanned. Any other
+    /// `$((` or a bare `((` is scanned as commands.
+    #[test]
+    fn posix_confirmed_arithmetic_is_not_a_command() {
+        let p = unix_forbidden_path_policy();
+        let posix =
+            |command: &str| p.forbidden_path_argument_for_shell(command, ShellDialect::Posix);
+        for command in [
+            "echo \"$(( total / count ))\"",
+            "echo $((10 / 2))",
+            "echo $(( (a + b) / 2 ))",
+            "x=$(( $(wc -l < input.txt) / 2 ))",
+            // Separators inside the expression do not end a command there.
+            "echo \"$(( total /\n count ))\"",
+            "echo $(( a / 2 || b / 2 ))",
+            "echo $(( a / 2 && b / 2 ))",
+        ] {
+            assert_eq!(posix(command), None, "{command}");
+            assert_eq!(
+                p.command_risk_level(command),
+                CommandRiskLevel::Low,
+                "{command}"
+            );
+        }
+        for command in [
+            "echo $(( $(wc -l < /etc/passwd) / 2 ))",
+            "echo \"$(( `wc -l < /etc/passwd` / 2 ))\"",
+            // Bash reads these as command substitutions holding a subshell.
+            "x=$((cat /etc/passwd) )",
+            "x=$((true) ; cat /etc/passwd)",
+            "x=\"$((true)|cat /etc/passwd)\"",
+            "((cat /etc/passwd))",
+            // Unconfirmed text keeps every separated command.
+            "x=$((true) ; cat /etc/passwd\n)",
+            "x=$((true) && cat /etc/passwd)",
+        ] {
+            assert_eq!(posix(command), Some("/etc/passwd".into()), "{command}");
+        }
+    }
+
+    /// Heredoc forms whose body boundary differs between shells, or that
+    /// neither split can bound, are refused rather than guessed.
+    #[test]
+    fn ambiguous_heredoc_boundaries_are_refused() {
+        let p = unix_forbidden_path_policy();
+        let risk = SecurityPolicy {
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            // Bash ends a body inside `$(` at `EOF)`, then runs the rest.
+            "x=$(cat <<EOF\nhello\nEOF); wc -l /etc/passwd",
+            "echo \"$(cat <<EOF\nhello\nEOF)\"; wc -l /etc/passwd",
+            // Bash shifts inside `((`, so the next line runs. Dash reads a
+            // subshell with a heredoc whose body is that line.
+            "((x=8<<1))\nwc -l /etc/passwd\n1",
+            "(( x = 8 << 1 ))\nwc -l /etc/passwd",
+        ] {
+            assert_eq!(
+                p.forbidden_path_argument_for_shell(command, ShellDialect::Posix),
+                Some("unreadable heredoc delimiter".into()),
+                "{command}"
+            );
+            let high = command.replace("wc -l /etc/passwd", "rm -rf ./build");
+            assert_eq!(
+                risk.command_risk_level(&high),
+                CommandRiskLevel::High,
+                "{high}"
+            );
+            assert!(!risk.is_command_allowed(command), "{command}");
+        }
+        // A heredoc in a spaced subshell means the same to both shells.
+        assert_eq!(
+            p.forbidden_path_argument_for_shell(
+                "( (cat <<EOF\nhello\nEOF\n) )\nwc -l /etc/passwd",
+                ShellDialect::Posix
+            ),
+            Some("/etc/passwd".into())
+        );
+    }
+
+    /// `$'...'` heredoc delimiters mean different things to bash and dash, the
+    /// usual `sh`. Bash expands them (bytewise, with NUL truncation) before
+    /// matching the terminator. Dash has no `$'...'` and ends `<<$'EOF'` at a
+    /// literal `$EOF` line. Either model hides commands from the other shell,
+    /// so the delimiter is unproven and the command is refused.
+    #[test]
+    fn ansi_c_heredoc_delimiters_are_refused() {
+        let p = unix_forbidden_path_policy();
+        let risk = SecurityPolicy {
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            // Dash ends the body at `$EOF` and runs the next line.
+            "cat <<$'EOF'\nx\n$EOF\nwc -l /etc/passwd\nEOF",
+            // Bash ends at `X` (the NUL truncates the quoted part, escaped
+            // quote included), not `BX`.
+            concat!(
+                "echo \"$(cat <<$'",
+                r"\0A\'B",
+                "'X\nhello\nX\nwc -l /etc/passwd\nBX\n)\"\n)\""
+            ),
+            // Bash builds bytes, so this ends at `EéF`, not `EÃ©F`.
+            concat!(
+                "echo \"$(cat <<$'E",
+                r"\xc3\xa9",
+                "F'\nhello\nEéF\nwc -l /etc/passwd\nEÃ©F\n)\"\n)\""
+            ),
+            "cat <<$'E\\101F'\nhello\nEAF\nwc -l /etc/passwd",
+            "cat <<E$'O'F\nhello\nEOF\nwc -l /etc/passwd",
+        ] {
+            assert_eq!(
+                p.forbidden_path_argument_for_shell(command, ShellDialect::Posix),
+                Some("unreadable heredoc delimiter".into()),
+                "{command}"
+            );
+            let high = command.replace("wc -l /etc/passwd", "rm -rf ./build");
+            assert_eq!(
+                risk.command_risk_level(&high),
+                CommandRiskLevel::High,
+                "{high}"
+            );
+            assert!(!risk.is_command_allowed(command), "{command}");
+        }
+    }
+
+    fn bash_grammar() -> ShellGrammar {
+        ShellGrammar {
+            dialect: ShellDialect::Posix,
+            posix_shell: PosixShell::Bash,
+        }
+    }
+
+    /// When the shell is known to be bash, the forms POSIX shells disagree on
+    /// are read the way bash 3.2 through 5.3 read them, in normal and POSIX
+    /// mode, instead of being refused.
+    #[test]
+    fn bash_grammar_expands_ansi_c_heredoc_delimiters_bytewise() {
+        let p = unix_forbidden_path_policy();
+        let bash = |command: &str| p.forbidden_path_argument_impl(command, bash_grammar(), false);
+        // (delimiter word, the terminator line bash matches)
+        for (word, terminator) in [
+            ("$'EOF'", "EOF"),
+            ("$'E\\x41F'", "EAF"),
+            ("$'E\\x4g'", "E\u{4}g"),
+            ("$'E\\xg'", "E\\xg"),
+            ("$'E\\101F'", "EAF"),
+            ("$'E\\0101'", "E\u{8}1"),
+            ("$'E\\tF'", "E\tF"),
+            ("$'E\\rF'", "E\rF"),
+            ("$'E\\'F'", "E'F"),
+            ("$'E\\qF'", "E\\qF"),
+            ("$'E\\xc3\\xa9F'", "EéF"),
+            ("E$'O'F", "EOF"),
+            // A NUL ends the quoted part; escapes still apply while skipping
+            // the rest of it, and text after the quote stays.
+            ("$'E\\0F'X", "EX"),
+            ("$'E\\400F'", "E"),
+            ("$'E\\x00Q'", "E"),
+            ("$'\\0A\\'B'X", "X"),
+        ] {
+            // The body is data, including a lookalike of dash's terminator.
+            let body = format!("cat <<{word}\n/etc/passwd\n$EOF\n{terminator}");
+            assert_eq!(bash(&body), None, "{body:?}");
+            // The command after the terminator runs and is scanned.
+            let after = format!("cat <<{word}\nhello\n{terminator}\nwc -l /etc/passwd");
+            assert_eq!(bash(&after), Some("/etc/passwd".into()), "{after:?}");
+        }
+        // `\777` is the byte 0xff, which no UTF-8 line contains, so bash never
+        // matches the terminator and the body runs to the end.
+        assert_eq!(bash("cat <<$'E\\777F'\n/etc/passwd\nE\u{ff}F"), None);
+        // Inside a substitution the quoted command after the real terminator
+        // is scanned (Greptile's `\0A\'B'X` case).
+        assert_eq!(
+            bash("echo \"$(cat <<$'\\0A\\'B'X\nhello\nX\nwc -l /etc/passwd\nBX\n)\"\n)\""),
+            Some("/etc/passwd".into())
+        );
+        // Escapes whose meaning varies across bash versions, `$"..."`, and a
+        // newline in the delimiter stay refused.
+        for word in [
+            "$'E\\cAF'",
+            "$'E\\c?F'",
+            "$'E\\u00e9F'",
+            "$'E\\U0001F600F'",
+            "$'E\\nF'",
+            "$'E\\\nF'",
+            "$\"EOF\"",
+            "$'EOF",
+        ] {
+            let command = format!("cat <<{word}\nhello\nEOF\nwc -l /etc/passwd");
+            assert_eq!(
+                bash(&command),
+                Some("unreadable heredoc delimiter".into()),
+                "{command:?}"
+            );
+        }
+        // The portable grammar still refuses every `$'...'` delimiter.
+        assert_eq!(
+            p.forbidden_path_argument_for_shell(
+                "cat <<$'EOF'\nhello\nEOF\nwc -l /etc/passwd",
+                ShellDialect::Posix
+            ),
+            Some("unreadable heredoc delimiter".into())
+        );
+    }
+
+    /// Bash reads a bare `((...))` as arithmetic when the second `(` closes
+    /// with `)` right after it, and as nested subshells otherwise.
+    #[test]
+    fn bash_grammar_reads_bare_double_parentheses_as_arithmetic() {
+        let p = unix_forbidden_path_policy();
+        let bash = |command: &str| p.forbidden_path_argument_impl(command, bash_grammar(), false);
+        let risk = SecurityPolicy {
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            "(( x = 10 / 2 ))",
+            "((y = x / 2)); echo \"$y\"",
+            "(( (a + b) / 2 ))",
+            // Arithmetic: bash reports an expression error and runs nothing.
+            "((cat /etc/passwd))",
+        ] {
+            assert_eq!(bash(command), None, "{command}");
+            assert_eq!(
+                risk.command_risk_level_for_grammar(command, bash_grammar()),
+                CommandRiskLevel::Low,
+                "{command}"
+            );
+        }
+        for command in [
+            // `<<` is a shift, so the next line runs.
+            "((x=8<<1))\nwc -l /etc/passwd\n1",
+            "(( x = 8 << 1 ))\nwc -l /etc/passwd",
+            // Without `))` after the second `(`'s match, these are subshells.
+            "((cat /etc/passwd) )",
+            "((true) ; cat /etc/passwd)",
+            "(( $(wc -l < /etc/passwd) / 2 ))",
+        ] {
+            assert_eq!(bash(command), Some("/etc/passwd".into()), "{command}");
+        }
+        // The portable grammar refuses the shift and scans `((cmd))`, which
+        // dash runs as subshells.
+        assert_eq!(
+            p.forbidden_path_argument_for_shell(
+                "((x=8<<1))\nwc -l /etc/passwd\n1",
+                ShellDialect::Posix
+            ),
+            Some("unreadable heredoc delimiter".into())
+        );
+        assert_eq!(
+            p.forbidden_path_argument_for_shell("((cat /etc/passwd))", ShellDialect::Posix),
+            Some("/etc/passwd".into())
+        );
+        // The `EOF)` terminator inside a quoted substitution varies across
+        // bash versions, so it stays refused even for bash.
+        assert_eq!(
+            bash("echo \"$(cat <<EOF\nhello\nEOF)\"; wc -l /etc/passwd"),
+            Some("unreadable heredoc delimiter".into())
+        );
+    }
+
+    /// The host's canonical bash, or `None` where there is none to test with.
+    #[cfg(unix)]
+    fn host_bash() -> Option<PathBuf> {
+        let bash = crate::platform::resolve_executable(std::ffi::OsStr::new("bash")).ok()?;
+        std::fs::canonicalize(bash).ok()
+    }
+
+    /// A canonical POSIX shell on this host that is not bash, to link a fake
+    /// `bash` name to.
+    #[cfg(unix)]
+    fn host_shell_other_than_bash() -> Option<PathBuf> {
+        ["/bin/sh", "dash", "zsh", "ksh"]
+            .into_iter()
+            .find_map(|shell| {
+                let resolved =
+                    crate::platform::resolve_executable(std::ffi::OsStr::new(shell)).ok()?;
+                let canonical = std::fs::canonicalize(resolved).ok()?;
+                (canonical.file_name() != Some(std::ffi::OsStr::new("bash"))).then_some(canonical)
+            })
+    }
+
+    /// A `PATH` holding one directory with `bash` linked to `target`.
+    #[cfg(unix)]
+    fn path_with_bash_linked_to(dir: &Path, target: &Path) -> std::ffi::OsString {
+        let bin = dir.join(format!(
+            "bin-{}",
+            target.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(target, bin.join("bash")).unwrap();
+        bin.into_os_string()
+    }
+
+    /// The shell is identified from the canonical executable the program
+    /// resolves to on the `PATH` it will run with, never from its name
+    /// alone: `sh` linked to bash is bash, and a `bash` link to another shell
+    /// is not. A container sandbox, or a runtime that reports no program,
+    /// keeps the portable grammar.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_posix_shell_follows_the_canonical_executable() {
+        let Some(bash) = host_bash() else {
+            eprintln!("skipping: no bash on this host");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let resolve = |program: &str, path: Option<&std::ffi::OsStr>, container: bool| {
+            resolve_posix_shell(Some(std::ffi::OsStr::new(program)), path, container)
+        };
+        let bash_str = bash.to_str().unwrap();
+        assert_eq!(resolve(bash_str, None, false), PosixShell::Bash);
+        // A container sandbox runs the configured path inside its image,
+        // where it can be any shell.
+        assert_eq!(resolve(bash_str, None, true), PosixShell::Unknown);
+        assert_eq!(resolve_posix_shell(None, None, false), PosixShell::Unknown);
+        assert_eq!(resolve("/no/such/bash", None, false), PosixShell::Unknown);
+
+        let sh = dir.path().join("sh");
+        std::os::unix::fs::symlink(&bash, &sh).unwrap();
+        assert_eq!(resolve(sh.to_str().unwrap(), None, false), PosixShell::Bash);
+        assert_eq!(
+            resolve(sh.to_str().unwrap(), None, true),
+            PosixShell::Unknown
+        );
+
+        // A bare name is resolved on the `PATH` the command runs with.
+        let real = path_with_bash_linked_to(dir.path(), &bash);
+        assert_eq!(resolve("bash", Some(&real), false), PosixShell::Bash);
+        assert_eq!(resolve("bash", Some(&real), true), PosixShell::Unknown);
+        let Some(other) = host_shell_other_than_bash() else {
+            eprintln!("skipping the spoof cases: no POSIX shell other than bash");
+            return;
+        };
+        let spoofed = path_with_bash_linked_to(dir.path(), &other);
+        assert_eq!(resolve("bash", Some(&spoofed), false), PosixShell::Unknown);
+        let fake_bash = std::path::PathBuf::from(&spoofed).join("bash");
+        assert_eq!(
+            resolve(fake_bash.to_str().unwrap(), None, false),
+            PosixShell::Unknown
+        );
+    }
+
+    #[test]
+    fn container_sandbox_is_possible_only_for_auto_and_docker_backends() {
+        let policy = |enabled: Option<bool>, backend: Option<&str>| SecurityPolicy {
+            sandbox_enabled: enabled,
+            sandbox_backend: backend.map(str::to_string),
+            ..SecurityPolicy::default()
+        };
+        for (enabled, backend) in [
+            (None, None),
+            (None, Some("auto")),
+            (None, Some("")),
+            (None, Some("docker")),
+            (Some(true), Some("Docker")),
+        ] {
+            assert!(
+                policy(enabled, backend).container_sandbox_possible(),
+                "{enabled:?} {backend:?}"
+            );
+        }
+        for (enabled, backend) in [
+            (Some(false), None),
+            (Some(false), Some("docker")),
+            (None, Some("none")),
+            (None, Some("landlock")),
+            (None, Some("firejail")),
+            (None, Some("bubblewrap")),
+            (None, Some("sandbox-exec")),
+        ] {
+            assert!(
+                !policy(enabled, backend).container_sandbox_possible(),
+                "{enabled:?} {backend:?}"
+            );
+        }
+    }
+
+    /// A policy with its sandbox off, so the host program runs.
+    fn unsandboxed_wildcard_policy() -> SecurityPolicy {
+        SecurityPolicy {
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            sandbox_enabled: Some(false),
+            ..SecurityPolicy::default()
+        }
+    }
+
+    /// Through the public checks: a command bound for bash is read in bash's
+    /// grammar, so a bash `$'...'` heredoc is accepted, and the dialect-only
+    /// checks, which know no program, refuse it.
+    #[cfg(unix)]
+    #[test]
+    fn policy_reads_commands_in_the_targets_grammar() {
+        let Some(bash) = host_bash() else {
+            eprintln!("skipping: no bash on this host");
+            return;
+        };
+        let command = "cat <<$'EOF'\nhello\nEOF";
+        let policy = unsandboxed_wildcard_policy();
+        let shell = policy.command_shell(ShellTarget {
+            dialect: ShellDialect::Posix,
+            program: Some(bash.as_os_str()),
+            effective_path: None,
+        });
+        assert_eq!(
+            policy.validate_command_execution_in(command, false, shell),
+            Ok(CommandRiskLevel::Low)
+        );
+        assert_eq!(policy.forbidden_path_argument_in(command, shell), None);
+        assert_eq!(
+            policy.forbidden_workspace_path_argument_in(command, shell),
+            None
+        );
+        assert!(
+            policy
+                .validate_command_execution_for_shell(command, false, ShellDialect::Posix)
+                .is_err()
+        );
+        assert_eq!(
+            policy.forbidden_path_argument(command),
+            Some("unreadable heredoc delimiter".into())
+        );
+        // Another dialect never takes the POSIX shell's grammar.
+        let cmd = policy.command_shell(ShellTarget {
+            dialect: ShellDialect::WindowsCmd,
+            program: Some(bash.as_os_str()),
+            effective_path: None,
+        });
+        assert_eq!(cmd.grammar.posix_shell, PosixShell::Unknown);
+    }
+
+    /// A policy keeps the portable grammar whenever the program that runs
+    /// may not be bash. Under bash, `<<$'EOF'` ends at `EOF` and hides the
+    /// `wc` line as heredoc body. Dash ends it at the literal `$EOF` line and
+    /// runs `wc`. A bare `bash` can resolve to dash on a connected TUI's
+    /// `PATH`, a container sandbox runs its image's program at the configured
+    /// name or path, and a container runtime reports no program at all.
+    #[cfg(unix)]
+    #[test]
+    fn policy_keeps_portable_grammar_when_bash_is_not_bound() {
+        let (Some(bash), Some(other)) = (host_bash(), host_shell_other_than_bash()) else {
+            eprintln!("skipping: needs bash and another POSIX shell");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let spoofed = path_with_bash_linked_to(dir.path(), &other);
+        let command = "cat <<$'EOF'\nx\n$EOF\nwc -l /etc/passwd\nEOF";
+        let unsandboxed = unsandboxed_wildcard_policy();
+        let docker = SecurityPolicy {
+            sandbox_enabled: Some(true),
+            sandbox_backend: Some("docker".into()),
+            ..unsandboxed.clone()
+        };
+        let auto = SecurityPolicy {
+            sandbox_enabled: None,
+            sandbox_backend: None,
+            ..unsandboxed.clone()
+        };
+        let posix = |program: Option<&'static std::ffi::OsStr>, path| ShellTarget {
+            dialect: ShellDialect::Posix,
+            program,
+            effective_path: path,
+        };
+        let bash_path: &'static std::ffi::OsStr =
+            Box::leak(bash.into_os_string().into_boxed_os_str());
+        for (name, policy, target) in [
+            (
+                "bare bash on a forwarded PATH where it is dash",
+                &unsandboxed,
+                posix(
+                    Some(std::ffi::OsStr::new("bash")),
+                    Some(spoofed.as_os_str()),
+                ),
+            ),
+            ("docker sandbox", &docker, posix(Some(bash_path), None)),
+            ("auto sandbox", &auto, posix(Some(bash_path), None)),
+            ("container runtime", &unsandboxed, posix(None, None)),
+        ] {
+            let shell = policy.command_shell(target);
+            assert_eq!(shell.grammar.posix_shell, PosixShell::Unknown, "{name}");
+            assert!(
+                policy
+                    .validate_command_execution_in(command, false, shell)
+                    .is_err(),
+                "{name}"
+            );
+            assert_eq!(
+                policy.forbidden_path_argument_in(command, shell),
+                Some("unreadable heredoc delimiter".into()),
+                "{name}"
+            );
+        }
+    }
+
+    /// A command read in bash's grammar runs only in bash. The runtime can
+    /// build a different program than the policy predicted, and a host
+    /// sandbox's launcher is never the shell, so the check runs before any
+    /// sandbox wraps the command. A portable reading needs no confirmation.
+    #[cfg(unix)]
+    #[test]
+    fn confirm_built_shell_holds_bash_reads_to_bash() {
+        let (Some(bash), Some(other)) = (host_bash(), host_shell_other_than_bash()) else {
+            eprintln!("skipping: needs bash and another POSIX shell");
+            return;
+        };
+        let policy = unsandboxed_wildcard_policy();
+        let read_as_bash = policy.command_shell(ShellTarget {
+            dialect: ShellDialect::Posix,
+            program: Some(bash.as_os_str()),
+            effective_path: None,
+        });
+        assert_eq!(read_as_bash.grammar.posix_shell, PosixShell::Bash);
+        let portable = policy.command_shell(ShellTarget {
+            dialect: ShellDialect::Posix,
+            program: Some(other.as_os_str()),
+            effective_path: None,
+        });
+        assert_eq!(portable.grammar.posix_shell, PosixShell::Unknown);
+
+        let dir = tempfile::tempdir().unwrap();
+        let sh_to_bash = dir.path().join("sh");
+        std::os::unix::fs::symlink(&bash, &sh_to_bash).unwrap();
+        assert_eq!(
+            policy.confirm_built_shell(read_as_bash, bash.as_os_str()),
+            Ok(())
+        );
+        assert_eq!(
+            policy.confirm_built_shell(read_as_bash, sh_to_bash.as_os_str()),
+            Ok(())
+        );
+        for built in [
+            other.as_os_str(),
+            std::ffi::OsStr::new("bash"),
+            std::ffi::OsStr::new("/no/such/bash"),
+            std::ffi::OsStr::new("/usr/bin/firejail"),
+        ] {
+            assert!(
+                policy.confirm_built_shell(read_as_bash, built).is_err(),
+                "{built:?}"
+            );
+            assert_eq!(
+                policy.confirm_built_shell(portable, built),
+                Ok(()),
+                "{built:?}"
+            );
+        }
+    }
+
+    /// A config with one agent on a sandbox-free risk profile.
+    fn one_agent_config(dir: &Path) -> crate::schema::Config {
+        use crate::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
+
+        let mut cfg = Config {
+            data_dir: dir.join("data"),
+            config_path: dir.join("config.toml"),
+            ..Config::default()
+        };
+        cfg.risk_profiles.insert(
+            "default".into(),
+            RiskProfileConfig {
+                sandbox_enabled: Some(false),
+                ..RiskProfileConfig::default()
+            },
+        );
+        cfg.agents.insert(
+            "agent_a".into(),
+            AliasedAgentConfig {
+                risk_profile: "default".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+        cfg
+    }
+
+    /// The grammar follows the runtime the factory builds from the same
+    /// config, not a shell the policy recorded. With `[runtime].shell` set to
+    /// bash, a native runtime reads commands as bash and the program it
+    /// builds confirms it. A Docker runtime reports no program, so it keeps
+    /// the portable grammar whatever the host's own shells are.
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn grammar_follows_the_runtime_the_factory_builds() {
+        let Some(bash) = host_bash() else {
+            eprintln!("skipping: no bash on this host");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = one_agent_config(dir.path());
+        cfg.runtime.shell = Some(bash.to_string_lossy().into_owned());
+
+        cfg.runtime.kind = crate::schema::RuntimeKind::Native;
+        let policy = SecurityPolicy::for_agent(&cfg, "agent_a").unwrap();
+        let runtime = crate::platform::create_runtime(&cfg.runtime).unwrap();
+        let shell = policy.command_shell(ShellTarget::of(runtime.as_ref(), None));
+        assert_eq!(shell.grammar.posix_shell, PosixShell::Bash);
+        let built = runtime
+            .build_shell_command("true", &policy.workspace_dir)
+            .unwrap();
+        assert_eq!(
+            policy.confirm_built_shell(shell, built.as_std().get_program()),
+            Ok(())
+        );
+
+        cfg.runtime.kind = crate::schema::RuntimeKind::Docker;
+        let policy = SecurityPolicy::for_agent(&cfg, "agent_a").unwrap();
+        let runtime = crate::platform::create_runtime(&cfg.runtime).unwrap();
+        assert_eq!(runtime.shell_program(), None);
+        let shell = policy.command_shell(ShellTarget::of(runtime.as_ref(), None));
+        assert_eq!(shell.grammar.posix_shell, PosixShell::Unknown);
+    }
+
+    /// The body of an unquoted heredoc is expanded, so a line ending in an odd
+    /// number of backslashes continues onto the next one. Bash compares the
+    /// joined line, stripping `<<-` tabs while it is still empty. Dash skips
+    /// lines that are exactly `\` at the start of a line and compares the
+    /// next physical line alone. Each case was run in bash 3.2 through 5.3
+    /// and dash 0.5.12.
+    #[test]
+    fn heredoc_terminators_follow_line_continuation() {
+        let p = unix_forbidden_path_policy();
+        let posix =
+            |command: &str| p.forbidden_path_argument_for_shell(command, ShellDialect::Posix);
+        let risk = SecurityPolicy {
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        };
+        // Bash joins these into the terminator and runs the next line; dash
+        // reads on. The shells disagree, so the command is refused.
+        for command in [
+            "cat <<EOF\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<EOF\nE\\\nO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<EOF\nEOF\\\n\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\tEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "echo \"$(cat <<EOF\nEO\\\nF\n)\"; wc -l /etc/passwd\nEOF\n)\"",
+            // A backslash-newline in the delimiter is removed before the word
+            // is read, so `<<E\<newline>OF` is the unquoted delimiter `EOF`.
+            // The body still joins. Counting that backslash as quoting waited
+            // for the later physical `EOF` and skipped the read bash runs
+            // after the joined line. The closing text after that `EOF` also
+            // rebalanced the substitution, so no fallback ran.
+            "cat <<E\\\nOF\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "echo \"$(cat <<E\\\nOF\nEO\\\nF\n)\"; wc -l /etc/passwd\nEOF\n)\"",
+            "cat <<EOF\nE\\\n\\\nOF\nwc -l /etc/passwd\nEOF",
+            // Bash strips the tab before an empty continuation and ends at
+            // `EOF`; dash does not skip a tab-indented `\` line.
+            "cat <<-EOF\n\t\\\nEOF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\t\\\n\tEOF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\\\n\tEO\\\nF\nwc -l /etc/passwd\nEOF",
+        ] {
+            assert_eq!(
+                posix(command),
+                Some("unreadable heredoc delimiter".into()),
+                "{command:?}"
+            );
+            let high = command.replace("wc -l /etc/passwd", "rm -rf ./build");
+            assert_eq!(
+                risk.command_risk_level(&high),
+                CommandRiskLevel::High,
+                "{high:?}"
+            );
+            assert!(!risk.is_command_allowed(command), "{command:?}");
+        }
+        // Both shells end at a terminator after lines that are exactly `\`,
+        // with `<<-` tabs stripped from it, and run the read that follows.
+        for command in [
+            "cat <<-EOF\n\\\n\tEOF\nwc -l /etc/passwd",
+            "cat <<EOF\n\\\nEOF\nwc -l /etc/passwd",
+            "cat <<EOF\n\\\n\\\nEOF\nwc -l /etc/passwd",
+        ] {
+            assert_eq!(posix(command), Some("/etc/passwd".into()), "{command:?}");
+        }
+        // Both shells read on past a physical `EOF` that continues a line, so
+        // the quote in the real body is data and the read after it runs.
+        assert_eq!(
+            posix("cat <<EOF\nbody \\\nEOF\necho 'x\nEOF\nwc -l /etc/passwd #'"),
+            Some("/etc/passwd".into())
+        );
+        // No join: the whole read is body in both shells.
+        for command in [
+            // Quoted delimiters leave backslash-newlines literal. A
+            // continuation inside an otherwise quoted word is still quoting,
+            // so the body does not join and the read stays data.
+            "cat <<'EOF'\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<\"EOF\"\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<\\EOF\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<\"E\\\nOF\"\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<E\\\n'OF'\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            // An even number of backslashes is an escaped backslash.
+            "cat <<EOF\nEO\\\\\nF\nwc -l /etc/passwd\nEOF",
+            // `<<-` strips tabs only at the start of the logical line.
+            "cat <<-EOF\n\tEO\\\n\tF\nwc -l /etc/passwd\nEOF",
+            // A continued line that does not spell the terminator.
+            "cat <<EOF\nE\\\n OF\nwc -l /etc/passwd\nEOF",
+            "cat <<EOF\n \\\nEOF\nwc -l /etc/passwd\nEOF",
+        ] {
+            assert_eq!(posix(command), None, "{command:?}");
+        }
+    }
+
+    /// Bash ends an unquoted heredoc body at a joined line that spells the
+    /// terminator, stripping `<<-` tabs while the joined text is empty, so
+    /// under bash the command after it is scanned rather than refused.
+    #[test]
+    fn bash_grammar_ends_heredocs_at_joined_terminators() {
+        let p = unix_forbidden_path_policy();
+        let bash = |command: &str| p.forbidden_path_argument_impl(command, bash_grammar(), false);
+        for command in [
+            "cat <<EOF\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            // Continuations in an unquoted delimiter are removed before
+            // quote removal, so the body still joins its terminator.
+            "cat <<E\\\nOF\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "echo \"$(cat <<E\\\nOF\nEO\\\nF\n)\"; wc -l /etc/passwd\nEOF\n)\"",
+            "cat <<EOF\nE\\\nO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<EOF\nEOF\\\n\nwc -l /etc/passwd\nEOF",
+            "cat <<EOF\nE\\\n\\\nOF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\tEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\t\\\nEOF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\t\\\n\tEOF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\\\n\tEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\\\n\tEOF\nwc -l /etc/passwd",
+        ] {
+            assert_eq!(bash(command), Some("/etc/passwd".into()), "{command:?}");
+        }
+        // The body before the joined terminator is still data.
+        assert_eq!(bash("cat <<EOF\n/etc/passwd\nEO\\\nF"), None);
+        // Bash reads on past a continued physical `EOF`, past an indented
+        // continuation, and through quoted delimiters, which do not join.
+        for command in [
+            "cat <<EOF\nbody \\\nEOF\n/etc/passwd\nEOF",
+            "cat <<EOF\n \\\nEOF\nwc -l /etc/passwd\nEOF",
+            "cat <<'EOF'\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<\"E\\\nOF\"\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<E\\\n'OF'\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            "cat <<-EOF\n\tEO\\\n\tF\nwc -l /etc/passwd\nEOF",
+        ] {
+            assert_eq!(bash(command), None, "{command:?}");
+        }
+        // Strict allowlists still refuse every line continuation, including
+        // quoted delimiters. A plain quoted heredoc remains admissible.
+        let strict = SecurityPolicy {
+            allowed_commands: vec!["cat".into()],
+            ..SecurityPolicy::default()
+        };
+        assert!(!strict.is_command_allowed_for_grammar(
+            "cat <<E\\\nOF\nEO\\\nF\nwc -l /etc/passwd",
+            bash_grammar(),
+        ));
+        assert!(!strict.is_command_allowed_for_grammar(
+            "cat <<\"E\\\nOF\"\nEO\\\nF\nwc -l /etc/passwd\nEOF",
+            bash_grammar(),
+        ));
+        assert!(
+            strict.is_command_allowed_for_grammar(
+                "cat <<'EOF'\nwc -l /etc/passwd\nEOF",
+                bash_grammar(),
+            )
+        );
+    }
+
+    /// The strict allowlist decision for grouping and substitution syntax is
+    /// unchanged: segment splitting must not turn a previously rejected
+    /// `(git status)` into an accepted one.
+    #[test]
+    fn strict_allowlist_still_rejects_posix_grouping_and_substitution() {
+        let p = default_policy();
+        assert!(p.is_command_allowed("git status 2>/dev/null"));
+        // Escaped and quoted parentheses are literal, not grouping syntax.
+        assert!(p.is_command_allowed("find . \\( -name a -o -name b \\)"));
+        assert!(p.is_command_allowed("grep -E '(a|b)' file"));
+        for command in [
+            "(git status)",
+            "(git status 2>/dev/null)",
+            "(git status) 2>/dev/null",
+            "git status && (git log)",
+            "x=$(git status)",
+            "git status `git log`",
+            "git status )",
+        ] {
+            assert!(!p.is_command_allowed(command), "{command}");
+        }
     }
 
     /// The dialect divergence that broke the host-defaulting tests on Windows,
@@ -8532,8 +12651,266 @@ mod tests {
             ..SecurityPolicy::default()
         };
 
-        assert!(policy.is_resolved_path_readable(Path::new("nul")));
-        assert!(policy.is_resolved_path_allowed(Path::new("nul")));
+        for spelling in ["nul", "NUL", "Nul", r"\\.\nul", r"\\.\NUL"] {
+            let device = Path::new(spelling);
+            assert!(
+                policy.is_path_allowed(spelling),
+                "native null device {spelling:?} must be allowed"
+            );
+            assert!(
+                policy.is_resolved_path_readable(device),
+                "native null device {spelling:?} must be readable before resolution"
+            );
+            assert!(
+                policy.is_resolved_path_allowed(device),
+                "native null device {spelling:?} must be writable before resolution"
+            );
+            assert_eq!(
+                policy.resolve_policy_target(device),
+                Some(device.to_path_buf()),
+                "native null device {spelling:?} is not canonicalizable and is returned as-is"
+            );
+        }
+    }
+
+    /// On Windows, `/dev/null` is the ordinary file `\dev\null` on the current
+    /// drive, not the null device. With workspace confinement disabled, an
+    /// explicit operator deny on `/dev` must still reject it (for example a
+    /// native PowerShell `Get-Content '/dev/null'` cron job), while native
+    /// `NUL` stays usable and a POSIX-dialect `2>/dev/null` redirect keeps its
+    /// separate, dialect-aware exception.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_dev_null_is_an_ordinary_file_under_explicit_deny() {
+        let policy = SecurityPolicy {
+            workspace_dir: PathBuf::from(r"C:\workspace"),
+            workspace_only: false,
+            forbidden_paths: vec!["/dev".into()],
+            ..SecurityPolicy::default()
+        };
+
+        assert!(
+            !policy.is_path_allowed("/dev/null"),
+            "/dev/null is an ordinary file on Windows and must honor the explicit /dev deny"
+        );
+        assert!(
+            policy
+                .forbidden_path_argument_for_shell(
+                    "Get-Content '/dev/null'",
+                    ShellDialect::PowerShell
+                )
+                .is_some(),
+            "a native PowerShell read of /dev/null must be rejected under the explicit deny"
+        );
+
+        for spelling in ["NUL", "nul", r"\\.\NUL"] {
+            let device = Path::new(spelling);
+            assert!(policy.is_path_allowed(spelling), "{spelling:?}");
+            assert!(
+                policy.is_resolved_path_readable(device),
+                "{spelling:?} read"
+            );
+            assert!(
+                policy.is_resolved_path_allowed(device),
+                "{spelling:?} write"
+            );
+        }
+
+        assert_eq!(
+            policy.forbidden_path_argument_for_shell("ls missing 2>/dev/null", ShellDialect::Posix),
+            None,
+            "POSIX /dev/null redirects keep their dialect-aware exception on Windows"
+        );
+    }
+
+    /// On Unix, `nul`, `NUL`, and `\\.\nul` are ordinary filenames, not the
+    /// null device. The Windows discard spelling must not short-circuit
+    /// filesystem authorization: an alias with one of those names is resolved
+    /// like any other path and denied when its target is forbidden or outside
+    /// every allowed root. `/dev/null` and its aliases stay usable.
+    #[cfg(unix)]
+    #[test]
+    fn unix_foreign_null_spellings_get_no_filesystem_exception() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let workspace = root.join("ws");
+        let secret_dir = workspace.join("secret");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let secret = secret_dir.join("key");
+        let outside = outside_dir.join("key");
+        let notes = workspace.join("notes.txt");
+        for file in [&secret, &outside, &notes] {
+            std::fs::write(file, "x").unwrap();
+        }
+
+        let policy = SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            workspace_only: true,
+            // The forbidden directory sits inside the workspace, so every
+            // alias below is lexically in-workspace: only resolution of the
+            // alias to its target can deny it. `/dev` is forbidden to show
+            // the `/dev/null` exception survives a forbidden parent.
+            forbidden_paths: vec![secret_dir.to_string_lossy().into_owned(), "/dev".into()],
+            ..SecurityPolicy::default()
+        };
+
+        // Control: an ordinary in-workspace alias is authorized, so the
+        // denials below come from the target, not from the fixture location.
+        let ok_alias = workspace.join("ok-alias");
+        symlink(&notes, &ok_alias).unwrap();
+        assert!(policy.is_resolved_path_readable(&ok_alias));
+        assert!(policy.is_resolved_path_allowed(&ok_alias));
+
+        for (name, target) in [
+            ("nul", &secret),
+            ("NUL", &outside),
+            (r"\\.\nul", &secret),
+            (r"\\.\NUL", &outside),
+        ] {
+            let alias = workspace.join(name);
+            symlink(target, &alias).unwrap();
+            assert_eq!(
+                policy.resolve_policy_target(&alias),
+                Some(target.clone()),
+                "{name:?} is an ordinary Unix filename and must resolve to its target"
+            );
+            assert!(
+                !policy.is_resolved_path_readable(&alias),
+                "{name:?} alias to {target:?} must not be readable"
+            );
+            assert!(
+                !policy.is_resolved_path_allowed(&alias),
+                "{name:?} alias to {target:?} must not be writable"
+            );
+            std::fs::remove_file(alias).unwrap();
+        }
+
+        // A bare foreign spelling gains nothing from its name: it is resolved
+        // against the process CWD (never returned raw) and, because that CWD
+        // is outside this workspace, authorization is denied.
+        for name in ["nul", "NUL", r"\\.\nul"] {
+            let bare = Path::new(name);
+            let target = policy.resolve_policy_target(bare);
+            assert_ne!(
+                target.as_deref(),
+                Some(bare),
+                "{name:?} must not be returned as an unresolved device spelling"
+            );
+            assert!(
+                target.as_deref().is_none_or(Path::is_absolute),
+                "{name:?} must resolve to an absolute target or fail closed, got {target:?}"
+            );
+            assert!(!policy.is_resolved_path_readable(bare), "{name:?} read");
+            assert!(!policy.is_resolved_path_allowed(bare), "{name:?} write");
+        }
+
+        // `/dev/null` and an alias to it remain usable even though `/dev` is
+        // forbidden.
+        let null_alias = workspace.join("null-alias");
+        symlink("/dev/null", &null_alias).unwrap();
+        for device in [Path::new("/dev/null"), null_alias.as_path()] {
+            assert!(policy.is_resolved_path_readable(device), "{device:?} read");
+            assert!(policy.is_resolved_path_allowed(device), "{device:?} write");
+        }
+    }
+
+    /// The generic null-device exception is host-native. On Unix, `/dev/null`
+    /// is always allowed: before filesystem resolution, even when `/dev` is
+    /// forbidden, with or without workspace confinement. On Windows it is an
+    /// ordinary file (see `windows_dev_null_is_an_ordinary_file_under_explicit_deny`).
+    /// Shell redirects stay dialect-aware on every host: a POSIX
+    /// `2>/dev/null` and a `cmd.exe` `2>nul` both pass their own scans.
+    #[test]
+    fn null_device_exception_is_host_native() {
+        let confined = SecurityPolicy {
+            workspace_dir: PathBuf::from("/workspace"),
+            workspace_only: true,
+            forbidden_paths: vec!["/dev".into(), "/etc".into()],
+            ..SecurityPolicy::default()
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Same shape as the Windows regression: no workspace confinement,
+            // an explicit operator deny on `/dev`. Unix `/dev/null` still wins.
+            let unconfined = SecurityPolicy {
+                workspace_dir: PathBuf::from("/workspace"),
+                workspace_only: false,
+                forbidden_paths: vec!["/dev".into()],
+                ..SecurityPolicy::default()
+            };
+            let dev_null = Path::new("/dev/null");
+            for policy in [&confined, &unconfined] {
+                assert!(
+                    policy.is_path_allowed("/dev/null"),
+                    "/dev/null must always be allowed on Unix, even with /dev forbidden"
+                );
+                assert!(
+                    policy.is_resolved_path_readable(dev_null),
+                    "/dev/null must stay readable before filesystem resolution"
+                );
+                assert!(
+                    policy.is_resolved_path_allowed(dev_null),
+                    "/dev/null must stay writable before filesystem resolution"
+                );
+                assert_eq!(
+                    policy.resolve_policy_target(dev_null),
+                    Some(dev_null.to_path_buf()),
+                    "/dev/null must be returned as-is, not resolved and re-checked"
+                );
+            }
+        }
+
+        // The exception is exact. These sit outside the workspace under the
+        // forbidden `/dev` prefix and must not match the null device.
+        for spelling in ["/dev/zero", "/dev/null/extra", "/dev/null.txt"] {
+            assert!(
+                !confined.is_path_allowed(spelling),
+                "non-null path {spelling:?} must not inherit the null-device exception"
+            );
+            assert!(
+                !confined.is_resolved_path_allowed(Path::new(spelling)),
+                "non-null path {spelling:?} must not be writable via the null-device exception"
+            );
+        }
+
+        // Redirect safety is decided by the shell dialect, not the host's
+        // filesystem exception, so these hold on every host.
+        let policy = &confined;
+        assert_eq!(
+            policy.forbidden_path_argument_for_shell("ls missing 2>/dev/null", ShellDialect::Posix),
+            None,
+            "POSIX /dev/null redirect must be allowed on every host"
+        );
+        assert_eq!(
+            policy.forbidden_workspace_path_argument_for_shell(
+                "ls missing 2>/dev/null",
+                ShellDialect::Posix,
+            ),
+            None,
+            "workspace scan must not re-block a POSIX /dev/null redirect"
+        );
+        assert_eq!(
+            policy.forbidden_path_argument_for_shell("dir missing 2>nul", ShellDialect::WindowsCmd),
+            None,
+            "cmd.exe nul redirect must be allowed on every host"
+        );
+        assert_eq!(
+            policy.forbidden_path_argument_for_shell("dir missing 2>NUL", ShellDialect::WindowsCmd),
+            None
+        );
+        assert_eq!(
+            policy.forbidden_workspace_path_argument_for_shell(
+                r"dir missing 2>\\.\nul",
+                ShellDialect::WindowsCmd,
+            ),
+            None,
+            "workspace scan must not re-block a cmd.exe \\\\.\\\\nul redirect"
+        );
     }
 
     #[test]
@@ -8806,22 +13183,40 @@ mod tests {
         }
         #[cfg(target_os = "windows")]
         {
+            let system_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".into());
+            let program_files =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+            let program_data =
+                std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
             for dir in [
-                "C:\\Windows",
-                "C:\\Windows\\System32",
-                "C:\\Program Files",
-                "C:\\ProgramData",
+                system_root.clone(),
+                format!(r"{system_root}\System32"),
+                program_files,
+                program_data,
             ] {
                 assert!(
-                    p.forbidden_paths.iter().any(|f| f == dir),
+                    p.forbidden_paths
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&dir)),
                     "Default forbidden_paths must include {dir} on Windows"
                 );
                 assert!(
-                    !p.is_path_allowed(dir),
+                    !p.is_path_allowed(&dir),
                     "System dir should be blocked: {dir}"
                 );
             }
+            for dot in &["~/.ssh", "~/.aws", "~/.gnupg", "~/.config"] {
+                assert!(
+                    p.forbidden_paths.iter().any(|f| f == *dot),
+                    "Default forbidden_paths must include {dot}"
+                );
+                assert!(
+                    !p.is_path_allowed(dot),
+                    "Sensitive dotfile dir should be blocked: {dot}"
+                );
+            }
         }
+        #[cfg(not(target_os = "windows"))]
         for dot in &["~/.ssh", "~/.gnupg", "~/.aws"] {
             assert!(
                 p.forbidden_paths.iter().any(|f| f == dot),
@@ -8840,6 +13235,7 @@ mod tests {
             workspace_only: false,
             ..SecurityPolicy::default()
         };
+        #[cfg(not(target_os = "windows"))]
         for path in [
             "~/.ssh/id_rsa",
             "~/.gnupg/secring.gpg",
@@ -8850,6 +13246,32 @@ mod tests {
                 !p.is_path_allowed(path),
                 "Sensitive dotfile should be blocked: {path}"
             );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for path in [
+                "~/.ssh/id_rsa",
+                "~/.aws/credentials",
+                "~/.gnupg/secring.gpg",
+                "~/.config/secrets",
+            ] {
+                assert!(
+                    !p.is_path_allowed(path),
+                    "Sensitive dotfile should be blocked: {path}"
+                );
+            }
+            let appdata = std::env::var("APPDATA").unwrap_or_else(|_| r"~/AppData/Roaming".into());
+            let local = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| r"~/AppData/Local".into());
+            for path in [
+                format!(r"{appdata}\gnupg\secring.gpg"),
+                format!(r"{appdata}\secrets.toml"),
+                format!(r"{local}\Microsoft\Credentials\cred"),
+            ] {
+                assert!(
+                    !p.is_path_allowed(&path),
+                    "Sensitive profile path should be blocked: {path}"
+                );
+            }
         }
     }
 
@@ -8906,25 +13328,124 @@ mod tests {
                     "Default forbidden_paths must include {dir} on Unix"
                 );
             }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            for dir in [
-                "C:\\Windows",
-                "C:\\Windows\\System32",
-                "C:\\Program Files",
-                "C:\\ProgramData",
+            for path in [
+                "~/Library/Keychains",
+                "~/Library/Cookies",
+                "~/Library/Application Support",
+                "~/Library/Group Containers",
+                "~/Library/Containers",
+                "~/Library/Messages",
+                "~/Library/Safari",
+                "~/Library/Mail",
+                "~/Library/LaunchAgents",
+                "~/.netrc",
+                "~/.git-credentials",
+                "~/.npmrc",
+                "~/.docker",
+                "~/.kube",
+                "~/.cargo/credentials.toml",
+                "~/.cargo/credentials",
+                "~/.pypirc",
+                "~/.gem",
+                "~/.terraform.d",
+                "~/.azure",
+                "~/.zsh_history",
+                "~/.bash_history",
             ] {
                 assert!(
-                    p.forbidden_paths.iter().any(|f| f == dir),
-                    "Default forbidden_paths must include {dir} on Windows"
+                    p.forbidden_paths.iter().any(|f| f == path),
+                    "Default forbidden_paths must include {path} on Unix"
                 );
             }
         }
-        for dot in &["~/.ssh", "~/.gnupg", "~/.aws", "~/.config"] {
+        #[cfg(target_os = "windows")]
+        {
+            // Prefer env-derived roots (relocated installs); English C:\… fallbacks
+            // still appear when the corresponding variable is unset.
+            let system_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".into());
+            let program_files =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+            let program_data =
+                std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+            for dir in [
+                system_root.clone(),
+                format!(r"{system_root}\System32"),
+                program_files,
+                program_data,
+            ] {
+                assert!(
+                    p.forbidden_paths
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&dir)),
+                    "Default forbidden_paths must include {dir} on Windows"
+                );
+            }
+            // The %APPDATA% / %LOCALAPPDATA% trees are added alongside the Unix
+            // spellings; ~/.gnupg and ~/.config stay protected on Windows too.
+            for dot in &["~/.ssh", "~/.gnupg", "~/.aws", "~/.config"] {
+                assert!(
+                    p.forbidden_paths.iter().any(|f| f == *dot),
+                    "Default forbidden_paths must include {dot}"
+                );
+            }
             assert!(
-                p.forbidden_paths.iter().any(|f| f == dot),
-                "Default forbidden_paths must include {dot}"
+                p.forbidden_paths.iter().any(|f| {
+                    f.ends_with(r"\gnupg")
+                        || f.ends_with("/gnupg")
+                        || f.ends_with(r"\Roaming\gnupg")
+                }),
+                "Windows defaults must forbid a gnupg profile tree, got {:?}",
+                p.forbidden_paths
+            );
+        }
+    }
+
+    #[test]
+    fn default_forbidden_paths_include_shell_startup_files() {
+        let paths = default_forbidden_paths();
+        for startup_file in [
+            "~/.zshenv",
+            "~/.zprofile",
+            "~/.zshrc",
+            "~/.zlogin",
+            "~/.bash_profile",
+            "~/.bashrc",
+            "~/.bash_login",
+            "~/.profile",
+        ] {
+            assert!(
+                paths.iter().any(|path| path == startup_file),
+                "default forbidden_paths must include {startup_file}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_startup_files_stay_forbidden_when_home_is_allowed() {
+        let Some(home) = home_dir() else {
+            eprintln!("skipped: no home directory in the test environment");
+            return;
+        };
+        let policy = SecurityPolicy {
+            workspace_only: false,
+            workspace_dir: home,
+            ..SecurityPolicy::default()
+        };
+
+        assert!(policy.is_path_allowed("~/ordinary-file"));
+        for startup_file in [
+            "~/.zshenv",
+            "~/.zprofile",
+            "~/.zshrc",
+            "~/.zlogin",
+            "~/.bash_profile",
+            "~/.bashrc",
+            "~/.bash_login",
+            "~/.profile",
+        ] {
+            assert!(
+                !policy.is_path_allowed(startup_file),
+                "{startup_file} must remain forbidden inside an allowed home workspace"
             );
         }
     }
@@ -9013,6 +13534,139 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A token that contains `://` gets the same path checks as any other
+    /// token. With a directory named `x:` in the workspace, `x://../../outside`
+    /// is an ordinary relative path that leaves it, and `x://link/o.txt` leaves
+    /// it through a symlink. A URL read as a relative path stays inside the
+    /// workspace, so ordinary URL arguments still pass.
+    #[cfg(unix)]
+    #[test]
+    fn forbidden_path_argument_judges_url_like_tokens_as_paths() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "zeroclaw_test_shell_url_like_token_{}",
+            std::process::id()
+        ));
+        let workspace = root.join("workspace");
+        let outside = root.join("outside");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(workspace.join("x:")).unwrap();
+        std::fs::create_dir_all(workspace.join("secret")).unwrap();
+        std::fs::create_dir_all(outside.join("y:")).unwrap();
+        // `x:/link` and `s:` are symlinks that leave the workspace.
+        symlink(&outside, workspace.join("x:").join("link")).unwrap();
+        symlink(&outside, workspace.join("s:")).unwrap();
+
+        let policy = SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            ..SecurityPolicy::default()
+        };
+
+        // Traversal: refused by both scans.
+        let through_workspace = format!("cat {}/x://../../outside/o.txt", workspace.display());
+        let outside_absolute = format!("cat {}/y://o.txt", outside.display());
+        for command in [
+            "cat x://../../outside/o.txt",
+            "echo hi > x://../../outside/new.txt",
+            "echo hi >x://../../outside/new.txt",
+            "grep --file=x://../../outside/o.txt needle ok.txt",
+            "grep -fx://../../outside/o.txt needle ok.txt",
+            through_workspace.as_str(),
+            outside_absolute.as_str(),
+        ] {
+            assert!(
+                policy.forbidden_workspace_path_argument(command).is_some(),
+                "a path outside the workspace must be blocked behind `://`: {command}"
+            );
+            assert!(
+                policy.forbidden_path_argument(command).is_some(),
+                "the scan that does not resolve symlinks must block it too: {command}"
+            );
+        }
+
+        // Symlinks: refused by the scan that resolves them.
+        for command in [
+            "cat x://link/o.txt",
+            "cat s://o.txt",
+            "grep --file=x://link/o.txt needle ok.txt",
+            "grep -fx://link/o.txt needle ok.txt",
+        ] {
+            assert!(
+                policy.forbidden_workspace_path_argument(command).is_some(),
+                "a symlink that leaves the workspace must be followed behind `://`: {command}"
+            );
+        }
+
+        let forbidding = SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            forbidden_paths: vec![workspace.join("secret").display().to_string()],
+            ..SecurityPolicy::default()
+        };
+        assert!(
+            forbidding
+                .forbidden_workspace_path_argument("cat x://../secret/s.txt")
+                .is_some(),
+            "a forbidden directory reached behind `://` must be blocked"
+        );
+
+        // Ordinary URL arguments still pass both scans.
+        for command in [
+            "git clone https://example.invalid/owner/repo.git dst",
+            "git clone https://example.invalid/~user/repo dst",
+            "git fetch ssh://git@example.invalid/owner/repo.git",
+            "curl --url=https://example.invalid/a/b -o out.txt",
+            "curl -Lhttps://example.invalid/login?next=/home",
+            "pip install git+https://example.invalid/owner/repo.git@main",
+            "scp host://etc/motd .",
+        ] {
+            assert_eq!(
+                policy.forbidden_workspace_path_argument(command),
+                None,
+                "a URL without a `..` segment must still pass: {command}"
+            );
+            assert_eq!(
+                policy.forbidden_path_argument(command),
+                None,
+                "a URL without a `..` segment must still pass: {command}"
+            );
+        }
+        assert_eq!(
+            policy
+                .forbidden_workspace_path_argument("curl https://example.invalid/a/../b")
+                .as_deref(),
+            Some("https://example.invalid/a/../b"),
+            "a URL with a `..` segment is refused like any path with one"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Under the Windows dialects `C://Windows/win.ini` is a drive path
+    /// spelled with two slashes, not a URL.
+    #[test]
+    fn windows_dialect_path_guard_blocks_drive_path_with_two_slashes() {
+        let policy = SecurityPolicy {
+            workspace_dir: tp_ws(),
+            workspace_only: true,
+            ..SecurityPolicy::default()
+        };
+        assert_eq!(
+            policy.forbidden_path_argument_for_shell(
+                "cat C://Windows/win.ini",
+                ShellDialect::PowerShell,
+            ),
+            Some("C://Windows/win.ini".to_string())
+        );
+        assert_eq!(
+            policy.forbidden_path_argument_for_shell(
+                "curl https://example.invalid/a/b",
+                ShellDialect::PowerShell,
+            ),
+            None
+        );
     }
 
     /// Regression for the shell workspace-boundary bypass: a direct path-shaped
@@ -9715,6 +14369,41 @@ mod tests {
     }
 
     #[test]
+    fn ensure_no_escalation_enforces_shell_memory_threshold() {
+        let parent = SecurityPolicy {
+            shell_max_memory_mb: 512,
+            ..parent_policy_for_escalation_tests()
+        };
+        for threshold in [0, 513] {
+            let child = SecurityPolicy {
+                shell_max_memory_mb: threshold,
+                ..parent.clone()
+            };
+            assert!(matches!(
+                child.ensure_no_escalation_beyond(&parent),
+                Err(EscalationViolation::ShellMemoryExceeded { child, parent })
+                    if child == threshold && parent == 512
+            ));
+        }
+        for threshold in [256, 512] {
+            let child = SecurityPolicy {
+                shell_max_memory_mb: threshold,
+                ..parent.clone()
+            };
+            assert!(child.ensure_no_escalation_beyond(&parent).is_ok());
+        }
+        let unbounded_parent = SecurityPolicy {
+            shell_max_memory_mb: 0,
+            ..parent.clone()
+        };
+        assert!(
+            parent
+                .ensure_no_escalation_beyond(&unbounded_parent)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn ensure_no_escalation_rejects_disabled_block_high_risk_commands() {
         let parent = SecurityPolicy {
             block_high_risk_commands: true,
@@ -10289,5 +14978,199 @@ mod tests {
         );
         assert_eq!(attached_short_option_value("-f"), None);
         assert_eq!(attached_short_option_value("--long"), None);
+    }
+
+    #[test]
+    fn windows_default_forbidden_paths_cover_relocated_system_and_profile_secrets() {
+        let paths = windows_default_forbidden_paths_with(&|key| match key {
+            "SYSTEMROOT" => Some(r"D:\Win".into()),
+            "ProgramFiles" => Some(r"E:\Apps".into()),
+            "ProgramFiles(x86)" => Some(r"E:\Apps (x86)".into()),
+            "ProgramW6432" => Some(r"E:\Apps".into()),
+            "ProgramData" => Some(r"E:\ProgramData".into()),
+            "ProgramFiles(Arm)" => Some(r"E:\Apps (Arm)".into()),
+            "APPDATA" => Some(r"D:\Users\alice\AppData\Roaming".into()),
+            "LOCALAPPDATA" => Some(r"D:\Users\alice\AppData\Local".into()),
+            _ => None,
+        });
+
+        for expected in [
+            r"D:\Win",
+            r"D:\Win\System32",
+            r"E:\Apps",
+            r"E:\Apps (x86)",
+            r"E:\ProgramData",
+            r"E:\Apps (Arm)",
+            r"D:\Users\alice\AppData\Roaming\gnupg",
+            r"D:\Users\alice\AppData\Roaming\GitHub CLI",
+            r"D:\Users\alice\AppData\Roaming\Microsoft\Protect",
+            r"D:\Users\alice\AppData\Roaming\Microsoft\Credentials",
+            r"D:\Users\alice\AppData\Local\Microsoft\Credentials",
+            r"D:\Users\alice\AppData\Local\Google\Chrome\User Data",
+            r"D:\Users\alice\AppData\Local\Microsoft\Edge\User Data",
+            r"D:\Users\alice\AppData\Roaming",
+            r"D:\Users\alice\AppData\Local",
+            "~/.ssh",
+            "~/.aws",
+            "~/.gnupg",
+            "~/.config",
+        ] {
+            assert!(
+                paths.iter().any(|p| p == expected),
+                "missing {expected:?} in {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_default_forbidden_paths_fall_back_when_profile_env_missing() {
+        let paths = windows_default_forbidden_paths_with(&|_| None);
+        assert!(paths.iter().any(|p| p == r"C:\Windows"));
+        assert!(paths.iter().any(|p| p == r"C:\Windows\System32"));
+        assert!(paths.iter().any(|p| p == r"C:\Program Files"));
+        assert!(paths.iter().any(|p| p == r"C:\Program Files (x86)"));
+        assert!(paths.iter().any(|p| p == r"C:\ProgramData"));
+        assert!(paths.iter().any(|p| p == r"C:\Program Files (Arm)"));
+        // format!(r"{base}\{sub}") with base "~/AppData/Roaming" yields a mixed separator.
+        assert!(
+            paths.iter().any(|p| p == r"~/AppData/Roaming\gnupg"),
+            "expected ~/AppData/Roaming\\gnupg fallback, got {paths:?}"
+        );
+        assert!(paths.iter().any(|p| p == "~/AppData/Roaming"));
+        assert!(paths.iter().any(|p| p == "~/AppData/Local"));
+        assert!(paths.iter().any(|p| p == "~/.gnupg"));
+        assert!(paths.iter().any(|p| p == "~/.config"));
+    }
+
+    // ── is_file_read_pattern_allowed ────────────────────────────────
+
+    fn pattern_policy(patterns: Vec<String>) -> SecurityPolicy {
+        SecurityPolicy {
+            file_read_allowed_patterns: patterns,
+            ..SecurityPolicy::default()
+        }
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_empty_list_disables_filter() {
+        let p = pattern_policy(Vec::new());
+        // Backward-compatible default: empty list admits every path.
+        assert!(p.is_file_read_pattern_allowed(Path::new("/anywhere/foo.md")));
+        assert!(p.is_file_read_pattern_allowed(Path::new("/etc/passwd")));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_single_pattern_match() {
+        let p = pattern_policy(vec!["**/skills/**/SKILL.md".into()]);
+        assert!(p.is_file_read_pattern_allowed(Path::new(
+            "/home/u/.zeroclaw/agents/router/workspace/skills/dailynews/SKILL.md"
+        )));
+        assert!(!p.is_file_read_pattern_allowed(Path::new(
+            "/home/u/.zeroclaw/agents/router/workspace/skills/dailynews/skill-card.md"
+        )));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_multiple_patterns_any_match_passes() {
+        let p = pattern_policy(vec![
+            "**/skills/**/SKILL.md".into(),
+            "**/skills/**/references/**/*.md".into(),
+        ]);
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/SKILL.md")));
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.md")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/scripts/get-daily.js")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/inner.txt")));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_star_does_not_cross_separator() {
+        // `require_literal_separator` means `*.md` only matches one segment.
+        let p = pattern_policy(vec!["**/references/*.md".into()]);
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/ceshi.md")));
+        assert!(
+            !p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.md"))
+        );
+        assert!(
+            !p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.txt"))
+        );
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_double_star_picks_up_nesting() {
+        let p = pattern_policy(vec!["**/references/**/*.md".into()]);
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.md")));
+        assert!(p.is_file_read_pattern_allowed(Path::new(
+            "/x/skills/foo/references/sub/deeper/notes.md"
+        )));
+        assert!(
+            !p.is_file_read_pattern_allowed(Path::new("/x/skills/foo/references/sub/inner.txt"))
+        );
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_invalid_glob_fails_closed() {
+        let p = pattern_policy(vec!["[unclosed".into()]);
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/x/SKILL.md")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/anything")));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_valid_pattern_compensates_for_invalid_sibling() {
+        let p = pattern_policy(vec!["[unclosed".into(), "**/SKILL.md".into()]);
+        assert!(p.is_file_read_pattern_allowed(Path::new("/x/SKILL.md")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/x/other.md")));
+    }
+
+    #[test]
+    fn is_file_read_pattern_allowed_posix_devices_need_explicit_allow() {
+        let p = pattern_policy(vec!["**/SKILL.md".into()]);
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/dev/null")));
+        assert!(!p.is_file_read_pattern_allowed(Path::new("/dev/zero")));
+
+        let p_allow_null = pattern_policy(vec!["**/SKILL.md".into(), "/dev/null".into()]);
+        assert!(p_allow_null.is_file_read_pattern_allowed(Path::new("/dev/null")));
+        assert!(!p_allow_null.is_file_read_pattern_allowed(Path::new("/dev/zero")));
+
+        assert!(pattern_policy(Vec::new()).is_file_read_pattern_allowed(Path::new("/dev/null")));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn is_file_read_pattern_allowed_normalizes_windows_separators() {
+        let p = pattern_policy(vec!["**/SKILL.md".into()]);
+        assert!(
+            p.is_file_read_pattern_allowed(Path::new(r"C:\Users\u\.zeroclaw\skills\foo\SKILL.md"))
+        );
+        assert!(
+            !p.is_file_read_pattern_allowed(Path::new(
+                r"C:\Users\u\.zeroclaw\skills\foo\notes.txt"
+            ))
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn is_file_read_pattern_allowed_preserves_unix_backslash_filename() {
+        // On Unix `references\private.md` is a single filename directly under
+        // the workspace root, not a file inside `references/`. It must not
+        // satisfy `**/references/*.md`.
+        let p = pattern_policy(vec!["**/references/*.md".into()]);
+        assert!(!p.is_file_read_pattern_allowed(Path::new(r"/workspace/references\private.md")));
+        assert!(p.is_file_read_pattern_allowed(Path::new("/workspace/references/private.md")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn is_file_read_pattern_allowed_rejects_non_utf8_paths() {
+        // A non-UTF-8 pathname cannot match UTF-8 glob patterns; fail closed
+        // instead of matching through a lossy conversion that collapses
+        // distinct filenames.
+        use std::os::unix::ffi::OsStrExt;
+        let p = pattern_policy(vec!["**/SKILL.md".into()]);
+        let non_utf8 = std::ffi::OsStr::from_bytes(b"/workspace/\xFF\xFE.md");
+        assert!(!p.is_file_read_pattern_allowed(Path::new(non_utf8)));
+        // With no patterns configured, filtering is disabled and the path is
+        // still admitted by the directory-level gate.
+        assert!(pattern_policy(Vec::new()).is_file_read_pattern_allowed(Path::new(non_utf8)));
     }
 }
