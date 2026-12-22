@@ -48,6 +48,29 @@ impl Route {
 }
 
 impl Cli {
+    async fn bot_files_allow(&mut self) -> Result<Option<String>> {
+        let response = self.command("/p").await?;
+        ensure!(
+            response["type"] == "userProfile" && response["profile"]["peerType"] == "bot",
+            "simplex_bot_profile_unavailable"
+        );
+        Ok(response["profile"]["preferences"]["files"]["allow"]
+            .as_str()
+            .map(str::to_owned))
+    }
+
+    pub(super) async fn sync_bot_files(&mut self, enabled: bool) -> Result<()> {
+        let allow = if enabled { "yes" } else { "no" };
+        if self.bot_files_allow().await?.as_deref() != Some(allow) {
+            self.command(&format!("/set files {allow}")).await?;
+            ensure!(
+                self.bot_files_allow().await?.as_deref() == Some(allow),
+                "simplex_bot_files_not_confirmed"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) async fn register_bot_menu(&mut self, expected: &[Value]) -> Result<()> {
         fn matches(profile: &Value, expected: &[Value]) -> bool {
             profile["peerType"] == "bot"
