@@ -2764,10 +2764,9 @@ fn all_tools_with_runtime_on_thread(
         // blocked.
         register_tool!(
             "web_search_tool",
-            Arc::new(RateLimitedTool::new(
-                WebSearchTool::from_config(root_config),
-                security.clone(),
-            ))
+            WebSearchTool::from_config(root_config)
+                .with_codex_config(&root_config.web_search, live_config.clone())
+                .rate_limited(security.clone())
         );
     }
 

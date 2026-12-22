@@ -2571,6 +2571,7 @@ impl AnthropicModelProvider {
                 output_tokens: usage.output_tokens,
                 cached_input_tokens: usage.cache_read_input_tokens,
                 cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                ..Default::default()
             }
         })
     }
@@ -2598,6 +2599,7 @@ impl AnthropicModelProvider {
             output_tokens: usage.output_tokens,
             cached_input_tokens: usage.cache_read_input_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            ..TokenUsage::default()
         })
     }
 
@@ -2611,6 +2613,13 @@ impl AnthropicModelProvider {
         );
     }
 
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "callers downcast the concrete error to recover usage and retry eligibility"
+        )
+    )]
     fn check_output_limit(
         response: &NativeChatResponse,
         native_thinking: bool,
@@ -3470,6 +3479,7 @@ impl AnthropicModelProvider {
                                 output_tokens,
                                 cached_input_tokens,
                                 cache_creation_input_tokens,
+                                ..Default::default()
                             })
                         } else {
                             None
@@ -3541,6 +3551,7 @@ impl AnthropicModelProvider {
                                 output_tokens,
                                 cached_input_tokens,
                                 cache_creation_input_tokens,
+                                ..Default::default()
                             })))
                             .await;
                     }
@@ -3754,6 +3765,19 @@ impl AnthropicModelProvider {
 
 #[async_trait]
 impl ModelProvider for AnthropicModelProvider {
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        // These Claude generations reject `any` and named tool choices even
+        // when the request omits native thinking.
+        let rejects_forcing = match claude_model_family_version(model) {
+            Some(("fable" | "mythos", version)) => version >= (5, 1),
+            Some(("opus" | "sonnet", version)) => version >= (5, 5),
+            _ => false,
+        };
+        self.single_tool_rounds_supported
+            && !rejects_forcing
+            && self.server_fallbacks_for(model, None).is_none()
+    }
+
     fn supports_single_tool_rounds(&self, _model: &str) -> bool {
         self.single_tool_rounds_supported
     }
@@ -12405,6 +12429,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     output_tokens: Some(0),
                     cached_input_tokens: Some(100),
                     cache_creation_input_tokens: Some(50),
+                    ..
                 })
             }
         ));

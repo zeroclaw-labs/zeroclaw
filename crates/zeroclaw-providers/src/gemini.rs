@@ -1,14 +1,25 @@
 //! Google Gemini model_provider with support for:
-//! - Direct API key (`x-goog-api-key`) or managed/CLI OAuth tokens
+//! - Direct API key (`x-goog-api-key`) on `generateContent` or the modern Interactions API
+//! - Personal OAuth (`per_user_quota`) with PKCE + RFC 9449 DPoP routed to
+//!   `POST /v1beta/interactions:createPerUserQuota`
+//! - Enterprise Code Assist OAuth (`code_assist`) via `cloudcode-pa.googleapis.com/v1internal`
 //! - Native function calling (with Gemini 3/4 `thoughtSignature` round-tripping)
-//! - Native SSE streaming (`:streamGenerateContent?alt=sse`)
-//! - Extended thinking (`thinkingConfig`: `thinkingLevel`, `thinkingBudget`, `includeThoughts`)
+//! - Native SSE streaming (`:streamGenerateContent?alt=sse` and Interactions `stream: true`)
+//! - Extended thinking (`thinkingConfig`: `thinkingLevel`, `thinkingBudget`, `includeThoughts`;
+//!   Interactions `thinking_level` / `thinking_summaries`)
 //! - Implicit prompt caching usage accounting (`cachedContentTokenCount`)
 //! - Runtime options (`base_url`, `timeout_secs`, `extra_headers`, `provider_extra`, `vision`, `native_tools`)
 
+pub(crate) mod interactions;
 pub(crate) mod sse;
 
-use crate::auth::AuthService;
+use crate::auth::dpop::{DPOP_HEADER, DpopKeyPair, extract_dpop_nonce};
+use crate::auth::{AuthService, GeminiManagedCredentials};
+use crate::gemini::interactions::{
+    InteractionsBuildParams, InteractionsStreamState, ReplayThoughtBlock,
+    build_interactions_request, decode_replay_thoughts, encode_replay_thoughts,
+    extract_tool_thought_signature, parse_interactions_response, wrap_tool_thought_signature,
+};
 use crate::gemini::sse::SseParser;
 use crate::stream_guard::{AbortOnDrop, finish_sse_stream};
 use crate::traits::{
@@ -30,73 +41,11 @@ use std::time::Duration;
 use zeroclaw_api::model_provider::{BASELINE_TIMEOUT_SECS, NativeThinkingParams, ThinkingDisplay};
 use zeroclaw_api::schema::{CleaningStrategy, SchemaCleanCache};
 use zeroclaw_api::tool::ToolSpec;
+use zeroclaw_config::schema::{GeminiApiMode, GeminiOAuthMode};
 
 const GOOGLE_API_KEY_HEADER: &str = "x-goog-api-key";
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
 const MIN_STREAM_IDLE_TIMEOUT_SECS: u64 = 120;
-
-/// Canonical durable encoding of Gemini signed thought blocks stored inside
-/// `ChatResponse::reasoning_content` for lossless multi-turn replay.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct ReplayThoughtBlock {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) signature: Option<String>,
-}
-
-pub(crate) fn encode_replay_thoughts(blocks: &[ReplayThoughtBlock]) -> Option<String> {
-    let serialized: Vec<String> = blocks
-        .iter()
-        .filter(|b| {
-            b.text.as_deref().is_some_and(|t| !t.is_empty())
-                || b.signature.as_deref().is_some_and(|s| !s.is_empty())
-        })
-        .filter_map(|b| serde_json::to_string(b).ok())
-        .collect();
-    if serialized.is_empty() {
-        None
-    } else {
-        Some(serialized.join("\n"))
-    }
-}
-
-pub(crate) fn decode_replay_thoughts(raw: &str) -> Vec<ReplayThoughtBlock> {
-    let mut blocks = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(block) = serde_json::from_str::<ReplayThoughtBlock>(trimmed)
-            && (block.text.is_some() || block.signature.is_some())
-        {
-            blocks.push(block);
-            continue;
-        }
-        blocks.push(ReplayThoughtBlock {
-            text: Some(trimmed.to_string()),
-            signature: None,
-        });
-    }
-    blocks
-}
-
-pub(crate) fn extract_tool_thought_signature(extra_content: Option<&Value>) -> Option<String> {
-    extra_content
-        .and_then(|v| v.get("google"))
-        .and_then(|g| g.get("thought_signature"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
-pub(crate) fn wrap_tool_thought_signature(sig: Option<String>) -> Option<Value> {
-    sig.map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(|s| json!({ "google": { "thought_signature": s } }))
-}
 
 /// Gemini model_provider supporting multiple authentication methods.
 pub struct GeminiModelProvider {
@@ -104,6 +53,10 @@ pub struct GeminiModelProvider {
     alias: String,
     /// Public Gemini API base URL (defaults to `BASE_URL`).
     base_url: String,
+    /// Wire API surface (`generate_content` default or `interactions`).
+    api_mode: Option<GeminiApiMode>,
+    /// OAuth flow mode (`code_assist` default or `per_user_quota`).
+    oauth_mode: GeminiOAuthMode,
     max_output_tokens: u32,
     timeout_secs: u64,
     extra_headers: HashMap<String, String>,
@@ -347,11 +300,10 @@ impl GeminiThinkingProfile {
     }
 
     fn clamp_level(self, level: &'static str) -> &'static str {
-        match self {
-            Self::Level {
-                supports_minimal: false,
-            } if level == "minimal" => "low",
-            _ => level,
+        if level == "minimal" && self.lowest_level() != "minimal" {
+            self.lowest_level()
+        } else {
+            level
         }
     }
 
@@ -857,6 +809,8 @@ async fn refresh_gemini_cli_token_async(
 pub struct GeminiBuilder {
     alias: String,
     base_url: Option<String>,
+    api_mode: Option<GeminiApiMode>,
+    oauth_mode: GeminiOAuthMode,
     max_output_tokens: u32,
     timeout_secs: Option<u64>,
     extra_headers: HashMap<String, String>,
@@ -884,6 +838,17 @@ impl GeminiBuilder {
         self
     }
 
+    /// Select the wire API surface (`generate_content` default or `interactions`).
+    pub fn api_mode(mut self, mode: Option<GeminiApiMode>) -> Self {
+        self.api_mode = mode;
+        self
+    }
+
+    /// Select the OAuth flow mode (`code_assist` default or `per_user_quota`).
+    pub fn oauth_mode(mut self, mode: Option<GeminiOAuthMode>) -> Self {
+        self.oauth_mode = mode.unwrap_or_default();
+        self
+    }
     /// Use a positive output token cap, or the Gemini adapter's default.
     pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
         self.max_output_tokens = max_tokens
@@ -1053,6 +1018,8 @@ impl GeminiBuilder {
         GeminiModelProvider {
             alias: self.alias,
             base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
+            api_mode: self.api_mode,
+            oauth_mode: self.oauth_mode,
             max_output_tokens: self.max_output_tokens,
             timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
             extra_headers: self.extra_headers,
@@ -1091,6 +1058,8 @@ impl GeminiModelProvider {
         GeminiBuilder {
             alias: alias.to_string(),
             base_url: None,
+            api_mode: None,
+            oauth_mode: GeminiOAuthMode::default(),
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             timeout_secs: None,
             extra_headers: HashMap::new(),
@@ -1390,6 +1359,23 @@ impl GeminiModelProvider {
         }
     }
 
+    fn build_interactions_url(&self, is_per_user_quota: bool) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if is_per_user_quota {
+            format!("{base}/interactions:createPerUserQuota")
+        } else {
+            format!("{base}/interactions")
+        }
+    }
+
+    /// True when the configured API mode or OAuth mode routes through the
+    /// Gemini Interactions API.
+    fn uses_interactions_api_by_config(&self) -> bool {
+        self.api_mode == Some(GeminiApiMode::Interactions)
+            || (self.oauth_mode == GeminiOAuthMode::PerUserQuota
+                && matches!(self.auth, Some(GeminiAuth::ManagedOAuth)))
+    }
+
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.gemini",
@@ -1518,6 +1504,44 @@ impl GeminiModelProvider {
         None
     }
 
+    fn resolve_thinking_for_interactions(
+        &self,
+        model: &str,
+        thinking: Option<NativeThinkingParams>,
+    ) -> (Option<&'static str>, Option<&'static str>) {
+        let profile = GeminiThinkingProfile::for_model(model);
+
+        if self.think == Some(false) {
+            return (Some(profile.lowest_level()), Some("none"));
+        }
+
+        let effort = self
+            .reasoning_effort
+            .as_deref()
+            .map(Self::normalize_thinking_level);
+
+        if let Some(params) = thinking {
+            let level = profile.clamp_level(
+                effort.unwrap_or_else(|| Self::budget_to_thinking_level(params.budget_tokens)),
+            );
+            let summaries = match params.display {
+                Some(ThinkingDisplay::Omitted) => Some("none"),
+                _ => Some("auto"),
+            };
+            return (Some(level), summaries);
+        }
+
+        if let Some(level) = effort {
+            return (Some(profile.clamp_level(level)), Some("auto"));
+        }
+
+        if self.think == Some(true) {
+            return (Some("medium"), Some("auto"));
+        }
+
+        (None, None)
+    }
+
     fn normalize_thinking_level(raw: &str) -> &'static str {
         match raw.trim().to_ascii_lowercase().as_str() {
             "minimal" | "none" | "off" => "minimal",
@@ -1544,6 +1568,45 @@ impl GeminiModelProvider {
             "high" => 24_576,
             _ => 8_192,
         }
+    }
+
+    async fn resolve_managed_credentials(&self) -> anyhow::Result<GeminiManagedCredentials> {
+        let auth_service = self.auth_service.as_ref().ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"missing": "auth_service"})),
+                "gemini: ManagedOAuth requires auth_service"
+            );
+            anyhow::Error::msg("ManagedOAuth requires auth_service")
+        })?;
+
+        auth_service
+            .get_valid_gemini_credentials(
+                self.auth_profile_override.as_deref(),
+                self.oauth_client_id.as_deref().unwrap_or(""),
+                self.oauth_client_secret.as_deref().unwrap_or(""),
+            )
+            .await?
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"oauth_provider": "gemini"})),
+                    "gemini: auth profile not found"
+                );
+                anyhow::Error::msg(
+                    "Gemini auth profile not found. Run `zeroclaw auth login --model-provider gemini`.",
+                )
+            })
+    }
+
+    fn creds_use_per_user_quota(&self, creds: &GeminiManagedCredentials) -> bool {
+        self.oauth_mode == GeminiOAuthMode::PerUserQuota
+            || creds.is_per_user_quota()
+            || creds.dpop_private_key_pkcs8.is_some()
     }
 
     /// Resolve the GCP project ID for OAuth by calling the loadCodeAssist endpoint.
@@ -2020,6 +2083,7 @@ impl GeminiModelProvider {
             output_tokens,
             cached_input_tokens: usage.cached_content_token_count,
             cache_creation_input_tokens: None,
+            ..Default::default()
         })
     }
 
@@ -2055,6 +2119,14 @@ impl GeminiModelProvider {
         }
     }
 
+    fn prompt_guided_tool_instructions(&self, tools: Option<&[ToolSpec]>) -> Option<String> {
+        let tool_specs = tools.filter(|t| !t.is_empty() && !self.native_tools_enabled)?;
+        match self.convert_tools(tool_specs) {
+            ToolsPayload::PromptGuided { instructions } => Some(instructions),
+            _ => None,
+        }
+    }
+
     fn build_native_gemini_tools(&self, tools: Option<&[ToolSpec]>) -> Option<Vec<GeminiTool>> {
         let specs = tools.filter(|t| !t.is_empty())?;
         let cleaned = self.clean_tool_schemas(specs);
@@ -2084,12 +2156,153 @@ impl GeminiModelProvider {
         );
         anyhow::Error::msg(
             "Gemini API key not found. Options:\n\
-             1. Set GEMINI_API_KEY env var\n\
-             2. Run `gemini` CLI to authenticate (tokens will be reused)\n\
-             3. Run `zeroclaw auth login --model-provider gemini`\n\
-             4. Get an API key from https://aistudio.google.com/app/apikey\n\
-             5. Run `zeroclaw quickstart --model-provider gemini --api-key <key>` to configure",
+             1. Set GEMINI_API_KEY env var or alias api_key\n\
+             2. Run `zeroclaw auth login --model-provider gemini` (supports `oauth_mode = \"per_user_quota\"` for Google AI Ultra pilot or `code_assist` for Enterprise)\n\
+             3. Get an API key from https://aistudio.google.com/app/apikey\n\
+             4. Run `zeroclaw quickstart --model-provider gemini --api-key <key>` to configure",
         )
+    }
+
+    /// Execute an Interactions API HTTP POST (handling API key, Bearer, or
+    /// RFC 9449 DPoP with automatic `DPoP-Nonce` retry).
+    async fn send_interactions_http(
+        &self,
+        client: &Client,
+        url: &str,
+        body: &Value,
+        api_key: Option<&str>,
+        oauth_creds: Option<&GeminiManagedCredentials>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let send = async |request: reqwest::RequestBuilder, previous_error| {
+            if budget.is_some() {
+                crate::bounded::send(request, budget, previous_error).await
+            } else {
+                Ok(request.send().await?)
+            }
+        };
+
+        if let Some(key) = api_key {
+            let req = self.apply_extra_headers(
+                client
+                    .post(url)
+                    .json(body)
+                    .header(GOOGLE_API_KEY_HEADER, Self::sensitive_api_key_header(key)?),
+            );
+            return send(req, None).await;
+        }
+
+        let creds = oauth_creds.ok_or_else(Self::no_auth_error)?;
+        let dpop_key = creds
+            .dpop_private_key_pkcs8
+            .as_deref()
+            .map(DpopKeyPair::from_pkcs8_b64)
+            .transpose()?;
+
+        let requires_dpop = creds
+            .token_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("dpop"));
+        if requires_dpop && dpop_key.is_none() {
+            anyhow::bail!(
+                "Gemini OAuth profile has token_type=DPoP but is missing its DPoP private key; \
+                 re-run `zeroclaw auth login --model-provider gemini`"
+            );
+        }
+
+        let mut nonce: Option<String> = None;
+        let mut previous_error: Option<anyhow::Error> = None;
+        for attempt in 0..2 {
+            let mut req = client.post(url).json(body);
+            if let Some(ref kp) = dpop_key {
+                let proof =
+                    kp.create_proof("POST", url, Some(&creds.access_token), nonce.as_deref())?;
+                let mut auth_val = HeaderValue::from_str(&format!("DPoP {}", creds.access_token))
+                    .map_err(|_| {
+                    anyhow::Error::msg("Gemini OAuth access token is not valid header ASCII")
+                })?;
+                auth_val.set_sensitive(true);
+                req = req
+                    .header(reqwest::header::AUTHORIZATION, auth_val)
+                    .header(DPOP_HEADER, proof);
+            } else {
+                req = req.bearer_auth(&creds.access_token);
+            }
+            req = self.apply_extra_headers(req);
+            let response = send(req, previous_error.take()).await?;
+
+            if attempt == 0
+                && dpop_key.is_some()
+                && (response.status() == reqwest::StatusCode::UNAUTHORIZED
+                    || response.status() == reqwest::StatusCode::BAD_REQUEST)
+                && let Some(fresh_nonce) = extract_dpop_nonce(response.headers())
+            {
+                if budget.is_some() {
+                    let status = response.status();
+                    let err_text = response.text().await.unwrap_or_default();
+                    previous_error = Some(anyhow::Error::msg(format!(
+                        "Gemini Interactions API error ({status}): {err_text}"
+                    )));
+                }
+                nonce = Some(fresh_nonce);
+                continue;
+            }
+            return Ok(response);
+        }
+
+        anyhow::bail!("Gemini Interactions API request exhausted DPoP nonce retries")
+    }
+
+    async fn send_interactions_request(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        api_key: Option<&str>,
+        oauth_creds: Option<&GeminiManagedCredentials>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        let is_per_user_quota = oauth_creds.is_some();
+        let url = self.build_interactions_url(is_per_user_quota);
+        let tool_instructions = self.prompt_guided_tool_instructions(request.tools);
+        let native_tools = self.native_tools_enabled.then_some(request.tools).flatten();
+        let cleaned_schemas = native_tools
+            .map(|t| self.clean_tool_schemas(t))
+            .unwrap_or_default();
+        let (thinking_level, thinking_summaries) =
+            self.resolve_thinking_for_interactions(model, request.thinking);
+
+        let body = build_interactions_request(&InteractionsBuildParams {
+            model,
+            messages: request.messages,
+            tools: native_tools,
+            cleaned_tool_schemas: &cleaned_schemas,
+            temperature,
+            max_output_tokens: self.max_output_tokens,
+            thinking_level,
+            thinking_summaries,
+            replay_assistant_reasoning: self.replay_assistant_reasoning,
+            stream: false,
+            tool_instructions: tool_instructions.as_deref(),
+            provider_extra: self.provider_extra.as_ref(),
+        })?;
+
+        let client = match budget {
+            Some(_) => crate::bounded::timeout_client("model_provider.gemini", self.timeout_secs)?,
+            None => self.http_client(),
+        };
+        let response = self
+            .send_interactions_http(&client, &url, &body, api_key, oauth_creds, budget)
+            .await?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let err_text = response.text().await.unwrap_or_default();
+            anyhow::bail!("Gemini Interactions API error ({status}): {err_text}");
+        }
+
+        let json_body: Value = response.json().await?;
+        parse_interactions_response(&json_body)
     }
 
     async fn resolve_oauth_token_and_project(
@@ -2103,40 +2316,9 @@ impl GeminiModelProvider {
                 Ok((Some(token), Some(proj)))
             }
             GeminiAuth::ManagedOAuth => {
-                let auth_service = self.auth_service.as_ref().ok_or_else(|| {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"missing": "auth_service"})),
-                        "gemini: ManagedOAuth requires auth_service"
-                    );
-                    anyhow::Error::msg("ManagedOAuth requires auth_service")
-                })?;
-                let token = auth_service
-                    .get_valid_gemini_access_token(
-                        self.auth_profile_override.as_deref(),
-                        self.oauth_client_id.as_deref().unwrap_or(""),
-                        self.oauth_client_secret.as_deref().unwrap_or(""),
-                    )
-                    .await?
-                    .ok_or_else(|| {
-                        ::zeroclaw_log::record!(
-                            ERROR,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Reject
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"oauth_provider": "gemini"})),
-                            "gemini: auth profile not found"
-                        );
-                        anyhow::Error::msg(
-                            "Gemini auth profile not found. Run `zeroclaw auth login --model-provider gemini`.",
-                        )
-                    })?;
-                let proj = self.resolve_oauth_project(&token).await?;
-                Ok((Some(token), Some(proj)))
+                let creds = self.resolve_managed_credentials().await?;
+                let proj = self.resolve_oauth_project(&creds.access_token).await?;
+                Ok((Some(creds.access_token), Some(proj)))
             }
             _ => Ok((None, None)),
         }
@@ -2152,6 +2334,39 @@ impl GeminiModelProvider {
         if let Some(budget) = budget {
             budget.ensure_available()?;
         }
+
+        let auth = self.auth.as_ref().ok_or_else(Self::no_auth_error)?;
+        match auth {
+            GeminiAuth::ExplicitKey(key) if self.api_mode == Some(GeminiApiMode::Interactions) => {
+                return self
+                    .send_interactions_request(
+                        request,
+                        model,
+                        temperature,
+                        Some(key.as_str()),
+                        None,
+                        budget,
+                    )
+                    .await;
+            }
+            GeminiAuth::ManagedOAuth => {
+                let creds = self.resolve_managed_credentials().await?;
+                if self.creds_use_per_user_quota(&creds) {
+                    return self
+                        .send_interactions_request(
+                            request,
+                            model,
+                            temperature,
+                            None,
+                            Some(&creds),
+                            budget,
+                        )
+                        .await;
+                }
+            }
+            _ => {}
+        }
+
         let tool_instructions = if let Some(tools) = request.tools
             && !tools.is_empty()
             && !self.supports_native_tools()
@@ -2470,6 +2685,8 @@ impl GeminiModelProvider {
         Self {
             alias: self.alias.clone(),
             base_url: self.base_url.clone(),
+            api_mode: self.api_mode,
+            oauth_mode: self.oauth_mode,
             max_output_tokens: self.max_output_tokens,
             timeout_secs: self.timeout_secs,
             extra_headers: self.extra_headers.clone(),
@@ -2511,9 +2728,180 @@ impl GeminiModelProvider {
             return;
         };
 
+        // Determine whether this stream uses the Interactions API (either by
+        // explicit api_mode or because ManagedOAuth carries per_user_quota).
+        let (use_interactions, managed_creds) = match auth {
+            GeminiAuth::ExplicitKey(_) => {
+                (self.api_mode == Some(GeminiApiMode::Interactions), None)
+            }
+            GeminiAuth::ManagedOAuth => match self.resolve_managed_credentials().await {
+                Ok(creds) => {
+                    let is_puq = self.creds_use_per_user_quota(&creds);
+                    (is_puq, Some(creds))
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(Err(StreamError::ModelProvider(err.to_string())))
+                        .await;
+                    return;
+                }
+            },
+            GeminiAuth::OAuthToken(_) => (false, None),
+        };
+
         let client = self.stream_http_client();
         let idle_timeout = Duration::from_secs(self.timeout_secs.max(MIN_STREAM_IDLE_TIMEOUT_SECS));
 
+        if use_interactions {
+            let api_key = match auth {
+                GeminiAuth::ExplicitKey(k) => Some(k.as_str()),
+                _ => None,
+            };
+            let is_per_user_quota = managed_creds.is_some();
+            let url = self.build_interactions_url(is_per_user_quota);
+            let tool_instructions = self.prompt_guided_tool_instructions(tools.as_deref());
+            let native_tools = self
+                .native_tools_enabled
+                .then_some(tools.as_deref())
+                .flatten();
+            let cleaned_schemas = native_tools
+                .map(|t| self.clean_tool_schemas(t))
+                .unwrap_or_default();
+            let (thinking_level, thinking_summaries) =
+                self.resolve_thinking_for_interactions(&model, thinking);
+            let body = match build_interactions_request(&InteractionsBuildParams {
+                model: &model,
+                messages: &messages,
+                tools: native_tools,
+                cleaned_tool_schemas: &cleaned_schemas,
+                temperature,
+                max_output_tokens: self.max_output_tokens,
+                thinking_level,
+                thinking_summaries,
+                replay_assistant_reasoning: self.replay_assistant_reasoning,
+                stream: true,
+                tool_instructions: tool_instructions.as_deref(),
+                provider_extra: self.provider_extra.as_ref(),
+            }) {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = tx
+                        .send(Err(StreamError::ModelProvider(err.to_string())))
+                        .await;
+                    return;
+                }
+            };
+
+            let response = match self
+                .send_interactions_http(&client, &url, &body, api_key, managed_creds.as_ref(), None)
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let _ = tx.send(Err(classify_reqwest_stream_error(err))).await;
+                    return;
+                }
+            };
+
+            if !response.status().is_success() {
+                let status = response.status().as_u16();
+                let message = response.text().await.unwrap_or_default();
+                let _ = tx
+                    .send(Err(StreamError::HttpStatus { status, message }))
+                    .await;
+                return;
+            }
+
+            let mut byte_stream = response.bytes_stream();
+            let mut parser = SseParser::new();
+            let mut state = InteractionsStreamState::default();
+
+            'stream: loop {
+                let next_chunk = tokio::time::timeout(idle_timeout, byte_stream.next()).await;
+                let chunk_opt = match next_chunk {
+                    Ok(opt) => opt,
+                    Err(_) => {
+                        let _ = tx
+                            .send(Err(StreamError::Http(format!(
+                                "Gemini Interactions SSE stream idle for >{}s",
+                                idle_timeout.as_secs()
+                            ))))
+                            .await;
+                        return;
+                    }
+                };
+                let Some(chunk_res) = chunk_opt else {
+                    break;
+                };
+                let bytes = match chunk_res {
+                    Ok(b) => b,
+                    Err(err) => {
+                        let _ = tx.send(Err(StreamError::Http(err.to_string()))).await;
+                        return;
+                    }
+                };
+                for frame in parser.push_bytes(&bytes) {
+                    match state.handle_event(
+                        frame.event.as_deref(),
+                        &frame.data,
+                        options.count_tokens,
+                    ) {
+                        Ok(events) => {
+                            for ev in events {
+                                if tx.send(Ok(ev)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            if state.saw_terminal_signal() {
+                                break 'stream;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if !state.saw_terminal_signal() {
+                for frame in parser.finish() {
+                    match state.handle_event(
+                        frame.event.as_deref(),
+                        &frame.data,
+                        options.count_tokens,
+                    ) {
+                        Ok(events) => {
+                            for ev in events {
+                                if tx.send(Ok(ev)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            if state.saw_terminal_signal() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
+                            return;
+                        }
+                    }
+                }
+            }
+            if !state.saw_terminal_signal() {
+                finish_sse_stream(&tx, false, "interaction.completed").await;
+                return;
+            }
+            for ev in state.finish() {
+                if tx.send(Ok(ev)).await.is_err() {
+                    return;
+                }
+            }
+            finish_sse_stream(&tx, true, "interaction.completed").await;
+            return;
+        }
+
+        // Classic `streamGenerateContent?alt=sse` path (API key or Code Assist OAuth).
         let tool_instructions = if let Some(ref tool_specs) = tools
             && !tool_specs.is_empty()
             && !self.native_tools_enabled
@@ -2856,7 +3244,11 @@ impl ModelProvider for GeminiModelProvider {
     }
 
     fn default_wire_api(&self) -> &str {
-        "generate_content"
+        if self.uses_interactions_api_by_config() {
+            "interactions"
+        } else {
+            "generate_content"
+        }
     }
 
     fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
@@ -3046,43 +3438,7 @@ impl ModelProvider for GeminiModelProvider {
                 GeminiAuth::ManagedOAuth => {
                     // For ManagedOAuth, verify and refresh the token if needed.
                     // This ensures fallback works even if tokens expired during daemon uptime.
-                    let auth_service = self.auth_service.as_ref().ok_or_else(|| {
-                        ::zeroclaw_log::record!(
-                            ERROR,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Reject
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"missing": "auth_service"})),
-                            "gemini: ManagedOAuth requires auth_service"
-                        );
-                        anyhow::Error::msg("ManagedOAuth requires auth_service")
-                    })?;
-
-                    let _token = auth_service
-                        .get_valid_gemini_access_token(
-                            self.auth_profile_override.as_deref(),
-                            self.oauth_client_id.as_deref().unwrap_or(""),
-                            self.oauth_client_secret.as_deref().unwrap_or(""),
-                        )
-                        .await?
-                        .ok_or_else(|| {
-                            ::zeroclaw_log::record!(
-                                ERROR,
-                                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                                    .with_attrs(::serde_json::json!({"oauth_provider": "gemini"})),
-                                "gemini: auth profile not found or expired"
-                            );
-                            anyhow::Error::msg(
-                                "Gemini auth profile not found or expired. Run: zeroclaw auth login --model-provider gemini",
-                            )
-                        })?;
-
-                    // Token refresh happens in get_valid_gemini_access_token().
-                    // We don't call resolve_oauth_project() here to keep warmup fast.
-                    // OAuth project will be resolved lazily on first real request.
+                    let _creds = self.resolve_managed_credentials().await?;
                 }
                 GeminiAuth::OAuthToken(_) => {
                     // CLI OAuth — cloudcode-pa does not expose a lightweight model-list probe.
@@ -3163,6 +3519,8 @@ pub(crate) mod tests {
         GeminiModelProvider {
             alias: "test".to_string(),
             base_url: BASE_URL.to_string(),
+            api_mode: None,
+            oauth_mode: GeminiOAuthMode::default(),
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             timeout_secs: BASELINE_TIMEOUT_SECS,
             extra_headers: HashMap::new(),
@@ -5559,6 +5917,457 @@ pub(crate) mod tests {
         );
         assert!(matches!(events.last(), Some(StreamEvent::Final)));
     }
+
+    #[tokio::test]
+    async fn per_user_quota_dpop_oauth_routes_to_interactions_with_nonce_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = Arc::clone(&attempts);
+
+        struct PerUserQuotaResponder {
+            attempts: Arc<AtomicUsize>,
+        }
+
+        impl Respond for PerUserQuotaResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+                let auth = request
+                    .headers
+                    .get("authorization")
+                    .expect("Authorization header required")
+                    .to_str()
+                    .unwrap();
+                assert_eq!(auth, "DPoP test-ultra-oauth-token");
+                let proof = request
+                    .headers
+                    .get("dpop")
+                    .expect("DPoP proof header required")
+                    .to_str()
+                    .unwrap();
+                let payload_part = proof.split('.').nth(1).unwrap();
+                let payload: Value = serde_json::from_slice(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(payload_part)
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(payload["ath"].as_str().is_some());
+
+                if n == 0 {
+                    ResponseTemplate::new(401)
+                        .insert_header("DPoP-Nonce", "resource-nonce-7")
+                        .set_body_string("use_dpop_nonce")
+                } else {
+                    assert_eq!(payload["nonce"], "resource-nonce-7");
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["model"], "gemini-4-neon");
+                    assert_eq!(body["store"], false);
+                    let input = body["input"]
+                        .as_array()
+                        .expect("Interactions input should be a step array");
+                    assert_eq!(input.len(), 3);
+                    assert_eq!(input[0]["type"], "user_input");
+                    assert_eq!(input[0]["content"][0]["text"], "Hi");
+                    assert_eq!(input[1]["type"], "model_output");
+                    assert_eq!(input[1]["content"][0]["text"], "Hello! How can I help?");
+                    assert_eq!(input[2]["type"], "user_input");
+                    assert_eq!(
+                        input[2]["content"][0]["text"],
+                        "What is the capital of France?"
+                    );
+                    assert!(
+                        input.iter().all(|step| step.get("role").is_none()),
+                        "stateless Interactions history must use typed steps, not role wrappers: {input:?}"
+                    );
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "int_1",
+                        "status": "completed",
+                        "steps": [
+                            {
+                                "type": "thought",
+                                "signature": "sig-ultra-1",
+                                "summary": [{ "type": "text", "text": "Checking geography." }]
+                            },
+                            {
+                                "type": "model_output",
+                                "content": [
+                                    { "type": "text", "text": "Hello from Ultra pilot: Paris!" }
+                                ]
+                            }
+                        ],
+                        "usage": {
+                            "total_input_tokens": 25,
+                            "total_cached_tokens": 5,
+                            "total_output_tokens": 10
+                        }
+                    }))
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions:createPerUserQuota"))
+            .respond_with(PerUserQuotaResponder {
+                attempts: attempts_clone,
+            })
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_service = AuthService::new(tmp.path(), true);
+        let dpop = DpopKeyPair::generate().unwrap();
+        auth_service
+            .store_gemini_tokens(
+                "ultra",
+                crate::auth::profiles::TokenSet {
+                    access_token: "test-ultra-oauth-token".into(),
+                    refresh_token: Some("test-refresh-token".into()),
+                    id_token: None,
+                    expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                    token_type: Some("DPoP".into()),
+                    scope: Some(crate::auth::gemini_oauth::GEMINI_PER_USER_QUOTA_SCOPES.into()),
+                    dpop_private_key_pkcs8: Some(dpop.to_pkcs8_b64()),
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
+                },
+                Some("dev@example.com".into()),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("ultra")
+            .base_url(Some(&base_url))
+            .oauth_mode(Some(GeminiOAuthMode::PerUserQuota))
+            .managed_auth(auth_service, Some("ultra".into()))
+            .build();
+
+        assert_eq!(provider.default_wire_api(), "interactions");
+        let messages = vec![
+            ChatMessage::user("Hi"),
+            ChatMessage::assistant("Hello! How can I help?"),
+            ChatMessage::user("What is the capital of France?"),
+        ];
+        let resp = provider
+            .chat(ProviderChatRequest::new(&messages), "gemini-4-neon", None)
+            .await
+            .expect("per_user_quota Interactions call should succeed");
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(resp.text.as_deref(), Some("Hello from Ultra pilot: Paris!"));
+        assert_eq!(
+            resp.usage.as_ref().and_then(|u| u.cached_input_tokens),
+            Some(5)
+        );
+    }
+
+    #[tokio::test]
+    async fn interactions_sse_streaming_works_end_to_end() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let sse = concat!(
+            "event: step.delta\ndata: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"thought_summary\",\"content\":{\"text\":\"Planning\"}}}\n\n",
+            "event: step.delta\ndata: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"Done!\"}}\n\n",
+            "event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i1\",\"outputs\":[],\"usage\":{\"total_input_tokens\":10,\"total_output_tokens\":4}}}\n\n",
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions"))
+            .and(header("x-goog-api-key", "api-key-int"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&base_url))
+            .api_key(Some("api-key-int"))
+            .api_mode(Some(GeminiApiMode::Interactions))
+            .build();
+
+        let messages = vec![ChatMessage::user("Go")];
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest::new(&messages),
+            "gemini-4-hydrogen",
+            None,
+            StreamOptions::new(true),
+        );
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next().await {
+            events.push(ev.unwrap());
+        }
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ThinkingDelta(t) if t == "Planning"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::TextDelta(c) if c.delta == "Done!"))
+        );
+        assert!(events.iter().any(|e| matches!(e, StreamEvent::Usage(_))));
+        assert!(matches!(events.last(), Some(StreamEvent::Final)));
+    }
+
+    #[test]
+    fn resolve_thinking_for_interactions_respects_model_profile() {
+        let mut provider = test_model_provider(None);
+        provider.think = Some(false);
+
+        assert_eq!(
+            provider.resolve_thinking_for_interactions("gemini-3-flash", None),
+            (Some("minimal"), Some("none"))
+        );
+        assert_eq!(
+            provider.resolve_thinking_for_interactions("gemini-4-hydrogen", None),
+            (Some("low"), Some("none"))
+        );
+        assert_eq!(
+            provider.resolve_thinking_for_interactions("gemini-3.8-flash", None),
+            (Some("low"), Some("none"))
+        );
+        assert_eq!(
+            provider.resolve_thinking_for_interactions("gemini-3-pro-preview", None),
+            (Some("low"), Some("none"))
+        );
+
+        provider.think = None;
+        provider.reasoning_effort = Some("minimal".into());
+        assert_eq!(
+            provider.resolve_thinking_for_interactions("gemini-3-flash", None),
+            (Some("minimal"), Some("auto"))
+        );
+        assert_eq!(
+            provider.resolve_thinking_for_interactions("gemini-4-neon", None),
+            (Some("low"), Some("auto"))
+        );
+    }
+
+    #[tokio::test]
+    async fn interactions_sse_stream_without_terminal_event_emits_truncation_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let truncated_sse = "event: step.delta\ndata: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"Half\"}}\n\n";
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(truncated_sse),
+            )
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&base_url))
+            .api_key(Some("api-key-int"))
+            .api_mode(Some(GeminiApiMode::Interactions))
+            .build();
+
+        let messages = vec![ChatMessage::user("Go")];
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest::new(&messages),
+            "gemini-4-hydrogen",
+            None,
+            StreamOptions::new(true),
+        );
+
+        let mut saw_text = false;
+        let mut saw_truncation_err = false;
+        let mut saw_final = false;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(StreamEvent::TextDelta(c)) if c.delta == "Half" => saw_text = true,
+                Ok(StreamEvent::Final) => saw_final = true,
+                Err(StreamError::Http(msg)) if msg.contains("truncated") => {
+                    saw_truncation_err = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_text, "expected partial delta before truncation");
+        assert!(saw_truncation_err, "expected truncation error at early EOF");
+        assert!(!saw_final, "truncated stream must not emit Final");
+    }
+
+    #[tokio::test]
+    async fn interactions_dpop_token_type_without_private_key_fails_closed() {
+        let provider = GeminiModelProvider::builder("ultra")
+            .base_url(Some("http://127.0.0.1:1/v1beta"))
+            .oauth_mode(Some(GeminiOAuthMode::PerUserQuota))
+            .build();
+        let creds = GeminiManagedCredentials {
+            access_token: "test-ultra-oauth-token".into(),
+            token_type: Some("DPoP".into()),
+            scope: Some(crate::auth::gemini_oauth::GEMINI_PER_USER_QUOTA_SCOPES.into()),
+            dpop_private_key_pkcs8: None,
+        };
+
+        let err = provider
+            .send_interactions_http(
+                &provider.http_client(),
+                "http://127.0.0.1:1/v1beta/interactions:createPerUserQuota",
+                &json!({}),
+                None,
+                Some(&creds),
+                None,
+            )
+            .await
+            .expect_err("DPoP token without private key must fail closed");
+
+        assert!(
+            err.to_string().contains("DPoP private key"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn interactions_sse_propagates_nested_completion_error_without_final() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let sse = concat!(
+            "event: step.delta\ndata: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"Partial\"}}\n\n",
+            "event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i1\",\"error\":{\"message\":\"Backend failed\"}}}\n\n",
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&base_url))
+            .api_key(Some("api-key-int"))
+            .api_mode(Some(GeminiApiMode::Interactions))
+            .build();
+
+        let messages = vec![ChatMessage::user("Go")];
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest::new(&messages),
+            "gemini-4-hydrogen",
+            None,
+            StreamOptions::new(true),
+        );
+
+        let mut saw_text = false;
+        let mut saw_provider_err = false;
+        let mut saw_final = false;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(StreamEvent::TextDelta(c)) if c.delta == "Partial" => saw_text = true,
+                Ok(StreamEvent::Final) => saw_final = true,
+                Err(StreamError::ModelProvider(msg)) if msg.contains("Backend failed") => {
+                    saw_provider_err = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_text, "expected partial delta before terminal error");
+        assert!(
+            saw_provider_err,
+            "expected nested interaction.error to propagate as StreamError::ModelProvider"
+        );
+        assert!(
+            !saw_final,
+            "failed terminal interaction must never emit Final"
+        );
+    }
+
+    #[tokio::test]
+    async fn interactions_sse_finishes_promptly_after_terminal_event_when_socket_stays_open() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = ::zeroclaw_spawn::spawn!(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+
+            let sse = concat!(
+                "event: step.delta\ndata: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"Complete\"}}\n\n",
+                "event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i1\",\"steps\":[],\"usage\":{\"total_input_tokens\":5,\"total_output_tokens\":2}}}\n\n",
+            );
+            let chunk = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                sse.len(),
+                sse
+            );
+            socket.write_all(chunk.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+
+            // Deliberately keep the chunked HTTP response open (no 0\r\n\r\n)
+            // until the test completes so any wait-for-EOF bug would hang.
+            let _ = hold_rx.await;
+        });
+
+        let base_url = format!("http://{addr}/v1beta");
+        let provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&base_url))
+            .api_key(Some("api-key-int"))
+            .api_mode(Some(GeminiApiMode::Interactions))
+            .build();
+
+        let messages = vec![ChatMessage::user("Go")];
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest::new(&messages),
+            "gemini-4-hydrogen",
+            None,
+            StreamOptions::new(true),
+        );
+
+        let events = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut collected = Vec::new();
+            while let Some(item) = stream.next().await {
+                collected.push(item.expect("open-socket completed stream must not error"));
+            }
+            collected
+        })
+        .await
+        .expect(
+            "stream must finish immediately after interaction.completed without waiting for EOF",
+        );
+
+        let _ = hold_tx.send(());
+        let _ = server_task.await;
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::TextDelta(c) if c.delta == "Complete"))
+        );
+        assert!(events.iter().any(|e| matches!(e, StreamEvent::Usage(_))));
+        assert!(matches!(events.last(), Some(StreamEvent::Final)));
+    }
 }
 
 #[cfg(test)]
@@ -5614,5 +6423,212 @@ mod attempt_budget_tests {
         assert_eq!(requests.len(), 2);
         assert!(requests[0].1["request"].get("generationConfig").is_some());
         assert!(requests[1].1["request"].get("generationConfig").is_none());
+    }
+
+    #[tokio::test]
+    async fn budgeted_api_key_interactions_alias_routes_to_interactions_and_spends_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct CountingInteractionsResponder {
+            hits: Arc<AtomicUsize>,
+        }
+
+        impl Respond for CountingInteractionsResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["model"], "gemini-4-neon");
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "int_budget_1",
+                    "status": "completed",
+                    "steps": [{
+                        "type": "model_output",
+                        "content": [{ "type": "text", "text": "Interactions OK" }]
+                    }]
+                }))
+            }
+        }
+
+        let server = MockServer::start().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions"))
+            .and(header("x-goog-api-key", "api-key-budget"))
+            .respond_with(CountingInteractionsResponder {
+                hits: Arc::clone(&hits),
+            })
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("interactions")
+            .base_url(Some(&base_url))
+            .api_key(Some("api-key-budget"))
+            .api_mode(Some(GeminiApiMode::Interactions))
+            .build();
+
+        let budget = crate::traits::GenerationAttemptBudget::new(1);
+        let messages = vec![ChatMessage::user("Ping")];
+        let resp = provider
+            .chat_with_attempt_budget(
+                ProviderChatRequest::new(&messages),
+                "gemini-4-neon",
+                None,
+                zeroclaw_api::model_provider::ToolRoundPolicy::default(),
+                &budget,
+            )
+            .await
+            .expect("first budgeted Interactions call should succeed");
+        assert_eq!(resp.text.as_deref(), Some("Interactions OK"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let err = provider
+            .chat_with_attempt_budget(
+                ProviderChatRequest::new(&messages),
+                "gemini-4-neon",
+                None,
+                zeroclaw_api::model_provider::ToolRoundPolicy::default(),
+                &budget,
+            )
+            .await
+            .expect_err("second budgeted Interactions call must fail on exhausted budget");
+        assert!(
+            err.is::<crate::traits::GenerationAttemptBudgetExhausted>(),
+            "{err:#}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "exhausted budget must prevent a second HTTP send"
+        );
+    }
+
+    #[tokio::test]
+    async fn budgeted_per_user_quota_dpop_nonce_retry_respects_attempt_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct NonceChallengeResponder {
+            attempts: Arc<AtomicUsize>,
+        }
+
+        impl Respond for NonceChallengeResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+                let auth = request
+                    .headers
+                    .get("authorization")
+                    .expect("Authorization header required")
+                    .to_str()
+                    .unwrap();
+                assert_eq!(auth, "DPoP test-ultra-budget-token");
+                if n == 0 {
+                    ResponseTemplate::new(401)
+                        .insert_header("DPoP-Nonce", "resource-nonce-budget")
+                        .set_body_string("use_dpop_nonce")
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "int_budget_2",
+                        "status": "completed",
+                        "steps": [{
+                            "type": "model_output",
+                            "content": [{ "type": "text", "text": "Retried OK" }]
+                        }]
+                    }))
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions:createPerUserQuota"))
+            .respond_with(NonceChallengeResponder {
+                attempts: Arc::clone(&attempts),
+            })
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_service = AuthService::new(tmp.path(), true);
+        let dpop = DpopKeyPair::generate().unwrap();
+        auth_service
+            .store_gemini_tokens(
+                "ultra",
+                crate::auth::profiles::TokenSet {
+                    access_token: "test-ultra-budget-token".into(),
+                    refresh_token: Some("test-refresh-token".into()),
+                    id_token: None,
+                    expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                    token_type: Some("DPoP".into()),
+                    scope: Some(crate::auth::gemini_oauth::GEMINI_PER_USER_QUOTA_SCOPES.into()),
+                    dpop_private_key_pkcs8: Some(dpop.to_pkcs8_b64()),
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
+                },
+                Some("dev@example.com".into()),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("ultra")
+            .base_url(Some(&base_url))
+            .oauth_mode(Some(GeminiOAuthMode::PerUserQuota))
+            .managed_auth(auth_service, Some("ultra".into()))
+            .build();
+
+        let messages = vec![ChatMessage::user("Ping")];
+
+        // With only 1 attempt left, the first send hits Interactions and the
+        // DPoP-Nonce retry stops before sending a second HTTP request.
+        let one_slot = crate::traits::GenerationAttemptBudget::new(1);
+        let err = provider
+            .chat_with_attempt_budget(
+                ProviderChatRequest::new(&messages),
+                "gemini-4-neon",
+                None,
+                zeroclaw_api::model_provider::ToolRoundPolicy::default(),
+                &one_slot,
+            )
+            .await
+            .expect_err("nonce retry must stop when only 1 attempt slot is available");
+        assert!(
+            err.is::<crate::traits::GenerationAttemptBudgetExhausted>(),
+            "{err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("use_dpop_nonce"),
+            "exhausted error should preserve the 401 nonce challenge cause: {err:#}"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "must stop before sending a second HTTP request"
+        );
+
+        // With 2 slots available, both the initial challenge and nonce retry complete.
+        attempts.store(0, Ordering::SeqCst);
+        let two_slots = crate::traits::GenerationAttemptBudget::new(2);
+        let resp = provider
+            .chat_with_attempt_budget(
+                ProviderChatRequest::new(&messages),
+                "gemini-4-neon",
+                None,
+                zeroclaw_api::model_provider::ToolRoundPolicy::default(),
+                &two_slots,
+            )
+            .await
+            .expect("2-slot budget should allow initial send + nonce retry");
+        assert_eq!(resp.text.as_deref(), Some("Retried OK"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            two_slots.ensure_available().is_err(),
+            "both attempts should have been accounted against the budget"
+        );
     }
 }
