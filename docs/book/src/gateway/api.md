@@ -157,8 +157,15 @@ list response with its additional `busy` field.
 | `DELETE` | `/api/config/prop?path=...` | Reset one field to its default. Secrets respond with `{path, populated: false}`. |
 | `OPTIONS` | `/api/config/prop?path=...` | Per-field schema fragment. |
 | `GET` | `/api/config/list?prefix=...` | Enumerate every reachable path with type and category. Secret entries carry `{path, populated, is_secret: true}` and no value. |
+| `GET` | `/api/config/drift` | Report reload differences. Use `?for_write=true` to inspect a PATCH conflict before startup fills in built-in approvals. |
 | `POST` | `/api/config/init?section=...` | Instantiate `None` nested sections with defaults. Dynamic-map aliases are not created here; use `POST /api/config/map-key`. |
 | `POST` | `/api/config/migrate` | Apply on-disk schema migration in place. Mirrors `zeroclaw config migrate`. |
+
+A missing built-in approval on an existing default risk profile does not need a
+reload if startup would recreate exactly the running list. The write guard still
+compares the stored list. The `for_write` view reports a comparison error for a
+malformed file that the loader cannot recover, while the normal reload view
+returns an empty list. Use `true` or `false`; an invalid boolean is rejected.
 
 ## Atomic batch writes: JSON Patch
 
