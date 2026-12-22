@@ -71,10 +71,22 @@ fn attrs_have_serde_meta(attrs: &[syn::Attribute], ident: &str) -> bool {
 /// # Attributes
 ///
 /// - `#[secret]` on a `String`, `Option<String>`, `PathBuf`, or
-///   `Option<PathBuf>` field marks it as a secret.
+///   `Option<PathBuf>` field marks it as a secret. The exported JSON Schema
+///   is derived separately by schemars, so the field also needs
+///   `#[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]`;
+///   the `zeroclaw-config` test
+///   `secret_config_fields_are_x_secret_in_the_exported_schema` fails without it.
 /// - `#[nested]` on a nested struct or `Option<StructWithSecrets>` field
 ///   delegates secret discovery and setting to the child.
 /// - `#[prefix = "channels.matrix"]` on the struct sets the dotted path prefix.
+/// - `#[application = "model_provider_refresh"]` on a struct classifies all
+///   emitted children, or on a scalar field classifies only that property.
+///   Unannotated properties require reload.
+/// - `#[alias_source(Variant)]` on `Vec<String>` or `Option<Vec<String>>`
+///   declares its canonical `AliasSource` namespace. Unannotated vectors
+///   retain the text editor, including order-sensitive reference lists.
+/// - `#[field_metadata = "path::to::annotator"]` on a struct enriches its
+///   property fields after nested paths have been resolved.
 /// - `#[multiline]` on a string field hints surfaces to render a multi-line
 ///   text area (e.g. a PEM key body) instead of a single-line input.
 ///
@@ -85,6 +97,10 @@ fn attrs_have_serde_meta(attrs: &[syn::Attribute], ident: &str) -> bool {
 /// - `set_secret(&mut self, name: &str, value: String) -> Result<()>`
 /// - `encrypt_secrets(&mut self, store: &SecretStore) -> Result<()>`
 /// - `decrypt_secrets(&mut self, store: &SecretStore) -> Result<()>`
+///
+/// `#[secret(defer_decryption)]` preserves ciphertext during generic loading.
+/// Masking and encrypted saves still apply; the trusted consumer must resolve
+/// the value at use time and handle an unreadable record independently.
 ///
 /// ## Property methods
 /// - `prop_fields(&self) -> Vec<PropFieldInfo>` — enumerate all fields
@@ -102,13 +118,16 @@ fn attrs_have_serde_meta(attrs: &[syn::Attribute], ident: &str) -> bool {
 /// use zeroclaw_macros::Configurable;
 ///
 /// #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+/// #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 /// #[prefix = "channels.your-channel"]
 /// pub struct YourChannelConfig {
 ///     #[serde(default)]
 ///     pub enabled: bool,
 ///     #[secret]
+///     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
 ///     pub bot_token: String,
 ///     #[secret]
+///     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
 ///     pub webhook_secret: Option<String>,
 ///     pub room_id: String,
 /// }
@@ -131,7 +150,7 @@ fn attrs_have_serde_meta(attrs: &[syn::Attribute], ident: &str) -> bool {
 /// pub enum YourEnum { /* ... */ }
 /// ```
 ///
-/// Live examples: see `ChannelsConfig`, `ProvidersConfig`, and `MemoryConfig`
+/// Live examples: see `ChannelsConfig` and `MemoryConfig`
 /// in `crates/zeroclaw-config/src/schema.rs`.
 #[proc_macro_derive(
     Configurable,
@@ -146,18 +165,48 @@ fn attrs_have_serde_meta(attrs: &[syn::Attribute], ident: &str) -> bool {
         integration,
         resource_key,
         credential_class,
+        application,
         natural_key,
         tab,
         group,
-        multiline
+        multiline,
+        empty_is_value,
+        alias_source,
+        field_metadata
     )
 )]
 pub fn derive_configurable(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let struct_name = &input.ident;
+    if let Some(attr) = input
+        .attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("alias_source"))
+    {
+        return syn::Error::new_spanned(
+            attr,
+            "alias_source must be placed on a string-array field",
+        )
+        .to_compile_error()
+        .into();
+    }
 
     let prefix = extract_prefix(&input);
     let category = derive_category(&prefix);
+    let struct_application = match extract_application(&input.attrs) {
+        Ok(Some(application)) => quote! {
+            for field in &mut fields {
+                field.application = #application;
+            }
+        },
+        Ok(None) => quote! {},
+        Err(err) => return err.to_compile_error().into(),
+    };
+    let field_metadata_hook = match extract_field_metadata_hook(&input.attrs) {
+        Ok(Some(path)) => quote! { #path(self, &mut fields); },
+        Ok(None) => quote! {},
+        Err(err) => return err.to_compile_error().into(),
+    };
     let integration_descriptor_method = match build_integration_descriptor_method(&input.attrs) {
         Ok(method) => method,
         Err(err) => return err.to_compile_error().into(),
@@ -202,6 +251,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
     let mut prop_kind_tokens = Vec::new();
     let mut prop_display_secret_terminal_arms = Vec::new();
     let mut prop_is_option_flags = Vec::new();
+    let mut prop_empty_is_value_flags = Vec::new();
     let mut prop_is_secret_arms = Vec::new();
     let mut nested_prop_fields = Vec::new();
     let mut nested_get_prop = Vec::new();
@@ -230,7 +280,13 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
     let mut nested_section_group_arms: Vec<proc_macro2::TokenStream> = Vec::new();
 
     let mut secret_terminal_pushes: Vec<proc_macro2::TokenStream> = Vec::new();
-    let mut secret_terminal_recurse: Vec<proc_macro2::TokenStream> = Vec::new();
+    // The `#[nested]` child types whose secret fields belong to this type's
+    // secret walk, each with whether it is `#[serde(flatten)]`.
+    // `secret_field_terminals` and `secret_field_declarations` both recurse
+    // through this one list.
+    let mut secret_child_types: Vec<(proc_macro2::TokenStream, bool)> = Vec::new();
+    let mut secret_declaration_pushes: Vec<proc_macro2::TokenStream> = Vec::new();
+    let struct_name_lit = struct_name.to_string();
 
     for field in fields {
         let field_ident = field.ident.as_ref().expect("Named field must have ident");
@@ -241,7 +297,31 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
         let derived_from_secret = has_attr(field, "derived_from_secret");
         let is_resource_key = has_attr(field, "resource_key");
         let is_multiline = has_attr(field, "multiline");
+        let alias_source_variant = match extract_alias_source(field) {
+            Ok(variant) => variant,
+            Err(err) => return err.to_compile_error().into(),
+        };
         let natural_key_field = extract_string_attr(&field.attrs, "natural_key");
+        let application = match extract_application(&field.attrs) {
+            Ok(application) => application,
+            Err(err) => return err.to_compile_error().into(),
+        };
+        let application_ty = extract_option_inner(&field.ty).unwrap_or(&field.ty);
+        if application.is_some()
+            && (is_nested || is_compound_type(application_ty) || serde_skip || is_serde_flatten)
+        {
+            return syn::Error::new_spanned(
+                field,
+                "field application annotations require an emitted scalar property",
+            )
+            .to_compile_error()
+            .into();
+        }
+        let field_application = application.unwrap_or_else(|| {
+            quote! {
+                crate::config::ApplicationCapability::ReloadRequired
+            }
+        });
         let credential_class_expr = match extract_credential_class(&field.attrs) {
             Ok(expr) => expr,
             Err(err) => return err.to_compile_error().into(),
@@ -285,6 +365,9 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
             secret_terminal_pushes.push(quote! {
                 out.push(#terminal_name);
             });
+            secret_declaration_pushes.push(quote! {
+                out.push((owner, #terminal_name));
+            });
             encrypt_ops.push(quote! {
                 crate::traits::SecretField::encrypt_in_place(
                     &mut self.#field_ident,
@@ -292,13 +375,21 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                     #full_name_lit,
                 )?;
             });
-            decrypt_ops.push(quote! {
+            let defer_decryption = field.attrs.iter().any(|attr| {
+                attr.path().is_ident("secret")
+                    && attr
+                        .parse_args::<syn::Path>()
+                        .is_ok_and(|path| path.is_ident("defer_decryption"))
+            });
+            if !defer_decryption {
+                decrypt_ops.push(quote! {
                 crate::traits::SecretField::decrypt_in_place(
                     &mut self.#field_ident,
                     store,
                     #full_name_lit,
                 )?;
-            });
+                });
+            }
 
             let is_option = is_option_type(&field.ty);
             let shape_ty = extract_option_inner(&field.ty).unwrap_or(&field.ty);
@@ -337,16 +428,53 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                 } else {
                     quote! { &mut self.#field_ident }
                 };
+                let container_type_hint = shape_ty.to_token_stream().to_string().replace(' ', "");
+                let container_type_hint_lit = container_type_hint.as_str();
+                // Display for the container row: sorted key names only (never
+                // values), or `<unset>` when the map is absent/empty. Shared by
+                // `prop_fields` and `get_prop` so the two never disagree.
+                let container_display = quote! {
+                    match #map_expr {
+                        Some(map) if !map.is_empty() => {
+                            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                            keys.sort_unstable();
+                            keys.join(", ")
+                        }
+                        _ => crate::config::UNSET_DISPLAY.to_string(),
+                    }
+                };
                 dynamic_secret_map_prop_fields.push(quote! {
+                    // Container row: always present, so surfaces can offer
+                    // "add key" on an empty map. Entries follow as
+                    // `<path>.<KEY>` rows in stable (sorted) order.
+                    fields.push(crate::config::PropFieldInfo {
+                        name: #full_name_lit.to_string(),
+                        category: #category_lit,
+                        display_value: #container_display,
+                        type_hint: #container_type_hint_lit,
+                        kind: crate::config::PropKind::SecretMap,
+                        is_secret: true,
+                        enum_variants: None::<fn() -> Vec<String>>,
+                        description: #description_lit,
+                        derived_from_secret: false,
+                        credential_class: #credential_class_expr,
+                        application: crate::config::ApplicationCapability::ReloadRequired,
+                        tab: #tab_token,
+                        alias_source: None,
+                        multiline: false,
+                        setup: None,
+                    });
                     if let Some(map) = #map_expr {
-                        for (key, value) in map {
+                        let mut entries: Vec<(&String, &String)> = map.iter().collect();
+                        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                        for (key, value) in entries {
                             fields.push(crate::config::PropFieldInfo {
                                 name: format!("{}.{}", #full_name_lit, key),
                                 category: #category_lit,
                                 display_value: if value.is_empty() {
                                     crate::config::UNSET_DISPLAY.to_string()
                                 } else {
-                                    "****".to_string()
+                                    crate::config::SECRET_MASK.to_string()
                                 },
                                 type_hint: "String",
                                 kind: crate::config::PropKind::String,
@@ -355,14 +483,19 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                                 description: #description_lit,
                                 derived_from_secret: false,
                                 credential_class: #credential_class_expr,
+                                application: crate::config::ApplicationCapability::ReloadRequired,
                                 tab: #tab_token,
                                 alias_source: None,
                                 multiline: false,
+                                setup: None,
                             });
                         }
                     }
                 });
                 dynamic_secret_map_get_prop.push(quote! {
+                    if name == #full_name_lit {
+                        return Ok(#container_display);
+                    }
                     if let Some(key) = name
                         .strip_prefix(#full_name_lit)
                         .and_then(|s| s.strip_prefix('.'))
@@ -371,21 +504,46 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                         if let Some(map) = #map_expr
                             && map.contains_key(key)
                         {
-                            return Ok("****".to_string());
+                            return Ok(crate::config::SECRET_MASK.to_string());
                         }
                     }
                 });
                 dynamic_secret_map_set_prop.push(quote! {
+                    if name == #full_name_lit {
+                        // `name` is struct-local here (a natural-key or map
+                        // parent strips its alias before delegating), so the
+                        // message refers to "this path" rather than echoing
+                        // a path the caller never typed.
+                        anyhow::bail!(
+                            "`{}` is a key/value map and cannot be set directly; \
+                             set one entry at a time as `<this path>.<KEY>` \
+                             (an empty value removes that entry)",
+                            #field_name_kebab,
+                        );
+                    }
                     if let Some(key) = name
                         .strip_prefix(#full_name_lit)
                         .and_then(|s| s.strip_prefix('.'))
                         .filter(|key| !key.is_empty())
                     {
-                        (#map_mut_expr).insert(key.to_string(), value_str.to_string());
+                        // An empty value removes the entry. Empty entries
+                        // already display as `<unset>`, and `config delete`
+                        // resets a property by setting it to "", so this
+                        // makes delete actually drop the key instead of
+                        // leaving `KEY = ""` behind (e.g. an empty env var
+                        // exported to an MCP child process).
+                        if value_str.is_empty() {
+                            (#map_mut_expr).remove(key);
+                        } else {
+                            (#map_mut_expr).insert(key.to_string(), value_str.to_string());
+                        }
                         return Ok(());
                     }
                 });
                 dynamic_secret_map_prop_is_secret.push(quote! {
+                    if name == #full_name_lit {
+                        return true;
+                    }
                     if name
                         .strip_prefix(#full_name_lit)
                         .and_then(|s| s.strip_prefix('.'))
@@ -415,6 +573,11 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                 });
 
                 let field_name_lit = snake_to_kebab(&field_ident.to_string());
+                let section_path = if prefix.is_empty() {
+                    field_name_lit.clone()
+                } else {
+                    format!("{prefix}.{field_name_lit}")
+                };
                 let field_doc = extract_doc(&field.attrs);
                 let value_ty_name = value_ty.to_token_stream().to_string();
 
@@ -521,9 +684,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                             }
                         }
                     });
-                    secret_terminal_recurse.push(quote! {
-                        out.extend(<#inner_ty>::secret_field_terminals());
-                    });
+                    secret_child_types.push((quote! { #inner_ty }, false));
                     nested_set.push(quote! {
                         for inner_map in self.#field_ident.values_mut() {
                             for inner in inner_map.values_mut() {
@@ -716,15 +877,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                     // is actually creating.
                     map_key_section_entries.push(quote! {
                         out.push(crate::config::MapKeySection {
-                            path: {
-                                let prefix = Self::configurable_prefix();
-                                let s = if prefix.is_empty() {
-                                    #field_name_lit.to_string()
-                                } else {
-                                    format!("{prefix}.{}", #field_name_lit)
-                                };
-                                Box::leak(s.into_boxed_str())
-                            },
+                            path: #section_path,
                             kind: crate::config::MapKeyKind::Map,
                             value_type: #inner_ty_name,
                             description: #field_doc,
@@ -865,9 +1018,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                             fields.extend(inner.secret_fields());
                         }
                     });
-                    secret_terminal_recurse.push(quote! {
-                        out.extend(<#value_ty>::secret_field_terminals());
-                    });
+                    secret_child_types.push((quote! { #value_ty }, false));
                     nested_set.push(quote! {
                         for inner in self.#field_ident.values_mut() {
                             if let Ok(()) = inner.set_secret(name, value.clone()) {
@@ -978,20 +1129,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                     // typed insertion. Both auto-derived — no hand-table.
                     map_key_section_entries.push(quote! {
                         out.push(crate::config::MapKeySection {
-                            // Path is computed at static-init time via the
-                            // configurable_prefix const + field name literal.
-                            path: {
-                                // SAFETY: leak-once for static lifetime; runs
-                                // exactly per (Type, field) pair, bounded by the
-                                // schema's field count.
-                                let prefix = Self::configurable_prefix();
-                                let s = if prefix.is_empty() {
-                                    #field_name_lit.to_string()
-                                } else {
-                                    format!("{prefix}.{}", #field_name_lit)
-                                };
-                                Box::leak(s.into_boxed_str())
-                            },
+                            path: #section_path,
                             kind: crate::config::MapKeyKind::Map,
                             value_type: #value_ty_name,
                             description: #field_doc,
@@ -1220,9 +1358,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                         }
                     });
 
-                    secret_terminal_recurse.push(quote! {
-                        out.extend(<#inner_ty_tokens>::secret_field_terminals());
-                    });
+                    secret_child_types.push((quote! { #inner_ty_tokens }, false));
 
                     // Recurse: pull the inner type's map_key_sections + create_map_key.
                     map_key_recurse.push(quote! {
@@ -1243,9 +1379,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                         fields.extend(inner.secret_fields());
                     }
                 });
-                secret_terminal_recurse.push(quote! {
-                    out.extend(<#vec_inner_ty>::secret_field_terminals());
-                });
+                secret_child_types.push((quote! { #vec_inner_ty }, false));
                 nested_set.push(quote! {
                     for inner in self.#field_ident.iter_mut() {
                         if let Ok(()) = inner.set_secret(name, value.clone()) {
@@ -1276,6 +1410,11 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                 let vec_inner_name = vec_inner_ty.to_token_stream().to_string();
                 let field_doc = extract_doc(&field.attrs);
                 let vec_field_name_lit = snake_to_kebab(&field_ident.to_string());
+                let section_path = if prefix.is_empty() {
+                    vec_field_name_lit.clone()
+                } else {
+                    format!("{prefix}.{vec_field_name_lit}")
+                };
                 let vec_natural_key_token = match &natural_key_field {
                     Some(name) => quote! { Some(#name) },
                     None => quote! { None },
@@ -1292,15 +1431,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                 }
                 map_key_section_entries.push(quote! {
                     out.push(crate::config::MapKeySection {
-                        path: {
-                            let prefix = Self::configurable_prefix();
-                            let s = if prefix.is_empty() {
-                                #vec_field_name_lit.to_string()
-                            } else {
-                                format!("{prefix}.{}", #vec_field_name_lit)
-                            };
-                            Box::leak(s.into_boxed_str())
-                        },
+                        path: #section_path,
                         kind: crate::config::MapKeyKind::List,
                         value_type: #vec_inner_name,
                         description: #field_doc,
@@ -1648,9 +1779,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                     fields.extend(self.#field_ident.secret_fields());
                 });
                 let plain_field_ty = &field.ty;
-                secret_terminal_recurse.push(quote! {
-                    out.extend(<#plain_field_ty>::secret_field_terminals());
-                });
+                secret_child_types.push((quote! { #plain_field_ty }, is_serde_flatten));
                 nested_set.push(quote! {
                     if let Ok(()) = self.#field_ident.set_secret(name, value.clone()) {
                         return Ok(());
@@ -1872,7 +2001,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                 // Recurse into the nested type's map_key_sections AND
                 // create_map_key for non-Option nested fields. This is how
                 // the root Config picks up `providers.models` (declared on
-                // ProvidersConfig, not on Config).
+                // Providers, not on Config).
                 let field_ty = &field.ty;
                 map_key_recurse.push(quote! {
                     out.extend(<#field_ty>::map_key_sections());
@@ -1975,7 +2104,9 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
             }
         };
 
-        let alias_source_expr = if is_vec {
+        let alias_source_expr = if let Some(variant) = alias_source_variant {
+            quote! { Some(crate::config::AliasSource::#variant) }
+        } else if is_vec {
             quote! { None::<crate::config::AliasSource> }
         } else {
             quote! { <#inner_ty as crate::config::HasPropKind>::ALIAS_SOURCE }
@@ -1992,6 +2123,10 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
             #prop_idx => <#inner_ty as crate::config::HasPropKind>::display_secret_terminals(),
         });
         prop_is_option_flags.push(is_option);
+        // `#[empty_is_value]` opts an `Option<String>` field out of the
+        // generic "empty string clears the Option" rule in `serde_set_prop`,
+        // so an explicit empty override stays distinct from an unset one.
+        prop_empty_is_value_flags.push(has_attr(field, "empty_is_value"));
 
         if is_vec {
             let inner_value_expr = if is_option {
@@ -1999,23 +2134,34 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
             } else {
                 quote! { Some(&self.#field_ident) }
             };
+            // A secret list shows one mask per entry and never the entries:
+            // the row is what `config list` and the property listings print.
+            let vec_display_arm = if is_secret {
+                quote! {
+                    Some(v) => crate::config::secret_list_mask(v.len()),
+                }
+            } else {
+                quote! {
+                    Some(v) => match <#inner_ty as crate::config::HasPropKind>::PROP_KIND {
+                        crate::config::PropKind::ObjectArray => {
+                            crate::config::object_array_json_display_value(
+                                v,
+                                &<#inner_ty as crate::config::HasPropKind>::display_secret_terminals(),
+                            )
+                        }
+                        _ => match toml::Value::try_from(v) {
+                            Ok(tv) => tv.to_string(),
+                            Err(_) => "[]".to_string(),
+                        },
+                    },
+                }
+            };
             prop_field_entries.push(quote! {
                 {
                     let display_value: String = match #inner_value_expr {
                         None => crate::config::UNSET_DISPLAY.to_string(),
                         Some(v) if v.is_empty() => crate::config::UNSET_DISPLAY.to_string(),
-                        Some(v) => match <#inner_ty as crate::config::HasPropKind>::PROP_KIND {
-                            crate::config::PropKind::ObjectArray => {
-                                crate::config::object_array_json_display_value(
-                                    v,
-                                    &<#inner_ty as crate::config::HasPropKind>::display_secret_terminals(),
-                                )
-                            }
-                            _ => match toml::Value::try_from(v) {
-                                Ok(tv) => tv.to_string(),
-                                Err(_) => "[]".to_string(),
-                            },
-                        },
+                        #vec_display_arm
                     };
                     crate::config::PropFieldInfo {
                         name: #full_name_lit.to_string(),
@@ -2028,31 +2174,37 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                         description: #description_lit,
                         derived_from_secret: #derived_from_secret,
                         credential_class: #credential_class_expr,
+                        application: crate::config::ApplicationCapability::ReloadRequired,
                         tab: #tab_token,
                         alias_source: #alias_source_expr,
                         multiline: #is_multiline,
+                        setup: None,
                     }
                 }
             });
         } else {
             prop_field_entries.push(quote! {
-                crate::config::make_prop_field(
-                    __table.as_ref(),
-                    #full_name_lit,
-                    #serde_name_lit,
-                    #category_lit,
-                    #type_hint_lit,
-                    #kind_token,
-                    #is_secret,
-                    #enum_variants_expr,
-                    #description_lit,
-                    #derived_from_secret,
-                    #credential_class_expr,
-                    #tab_token,
-                    &<#inner_ty as crate::config::HasPropKind>::display_secret_terminals(),
-                    #alias_source_expr,
-                    #is_multiline,
-                )
+                {
+                    let mut field = crate::config::make_prop_field(
+                        __table.as_ref(),
+                        #full_name_lit,
+                        #serde_name_lit,
+                        #category_lit,
+                        #type_hint_lit,
+                        #kind_token,
+                        #is_secret,
+                        #enum_variants_expr,
+                        #description_lit,
+                        #derived_from_secret,
+                        #credential_class_expr,
+                        #tab_token,
+                        &<#inner_ty as crate::config::HasPropKind>::display_secret_terminals(),
+                        #alias_source_expr,
+                        #is_multiline,
+                    );
+                    field.application = #field_application;
+                    field
+                }
             });
         }
     }
@@ -2081,6 +2233,26 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                 && extract_option_inner(&f.ty).is_none()
                 && !has_serde_default(f)
         });
+
+    let secret_child_tys: Vec<&proc_macro2::TokenStream> =
+        secret_child_types.iter().map(|(ty, _)| ty).collect();
+    let secret_flattened_tys: Vec<&proc_macro2::TokenStream> = secret_child_types
+        .iter()
+        .filter(|(_, flattened)| *flattened)
+        .map(|(ty, _)| ty)
+        .collect();
+    let secret_nested_tys: Vec<&proc_macro2::TokenStream> = secret_child_types
+        .iter()
+        .filter(|(_, flattened)| !*flattened)
+        .map(|(ty, _)| ty)
+        .collect();
+    // `owner` is read only when this type has a secret field of its own or
+    // flattens a child into itself.
+    let owner_ident = if secret_declaration_pushes.is_empty() && secret_flattened_tys.is_empty() {
+        quote! { _owner }
+    } else {
+        quote! { owner }
+    };
 
     let expanded = quote! {
         impl #struct_name {
@@ -2113,7 +2285,32 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
             pub fn secret_field_terminals() -> Vec<&'static str> {
                 let mut out: Vec<&'static str> = Vec::new();
                 #(#secret_terminal_pushes)*
-                #(#secret_terminal_recurse)*
+                #(out.extend(<#secret_child_tys>::secret_field_terminals());)*
+                out
+            }
+
+            /// Every `#[secret]` field of this type and of the `#[nested]`
+            /// types below it, as `(type name, field name)`. Read from the
+            /// declarations, not from a value: it includes fields of
+            /// sections a config leaves unset and fields the exported
+            /// schema does not show. A field of a `#[serde(flatten)]` child
+            /// is given under the type it is flattened into, where the
+            /// exported schema shows it.
+            pub fn secret_field_declarations() -> Vec<(&'static str, &'static str)> {
+                Self::secret_field_declarations_owned_by(#struct_name_lit)
+            }
+
+            /// [`Self::secret_field_declarations`], with this type's own
+            /// secret fields, and those of the types it flattens into
+            /// itself, given under `owner`.
+            #[doc(hidden)]
+            pub fn secret_field_declarations_owned_by(
+                #owner_ident: &'static str,
+            ) -> Vec<(&'static str, &'static str)> {
+                let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+                #(#secret_declaration_pushes)*
+                #(out.extend(<#secret_flattened_tys>::secret_field_declarations_owned_by(owner));)*
+                #(out.extend(<#secret_nested_tys>::secret_field_declarations());)*
                 out
             }
 
@@ -2152,6 +2349,8 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                 let mut fields = vec![#(#prop_field_entries),*];
                 #(#nested_prop_fields)*
                 #(#dynamic_secret_map_prop_fields)*
+                #struct_application
+                #field_metadata_hook
                 fields
             }
 
@@ -2184,9 +2383,10 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                 const KNOWN: &[&str] = &[#(#prop_names),*];
                 const KINDS: &[crate::config::PropKind] = &[#(#prop_kind_tokens),*];
                 const IS_OPTION: &[bool] = &[#(#prop_is_option_flags),*];
+                const EMPTY_IS_VALUE: &[bool] = &[#(#prop_empty_is_value_flags),*];
                 let idx = KNOWN.iter().position(|&n| n == name)
                     .ok_or_else(|| ::anyhow::Error::msg(::std::format!("Unknown property '{}'", name)))?;
-                crate::config::serde_set_prop(self, Self::configurable_prefix(), name, value_str, KINDS[idx], IS_OPTION[idx])
+                crate::config::serde_set_prop(self, Self::configurable_prefix(), name, value_str, KINDS[idx], IS_OPTION[idx], EMPTY_IS_VALUE[idx])
             }
 
             /// Check if a property name refers to a secret field (static, no instance needed).
@@ -2458,8 +2658,6 @@ pub fn derive_trigger_fields(input: TokenStream) -> TokenStream {
             pub(crate) fn field_specs(self) -> ::std::vec::Vec<crate::sop::trigger_registry::TriggerField> {
                 use crate::sop::trigger_registry::TriggerField;
                 use crate::sop::types::SopTriggerSource;
-                #[allow(unused_imports)]
-                use ::strum::IntoEnumIterator;
                 match self {
                     #(#source_arms)*
                 }
@@ -2603,6 +2801,35 @@ fn extract_prefix(input: &DeriveInput) -> String {
     String::new()
 }
 
+fn extract_field_metadata_hook(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::Path>> {
+    let mut hook = None;
+    for attr in attrs {
+        if !attr.path().is_ident("field_metadata") {
+            continue;
+        }
+        if hook.is_some() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "duplicate field_metadata hook",
+            ));
+        }
+        let Meta::NameValue(nv) = &attr.meta else {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "expected field_metadata = \"path\"",
+            ));
+        };
+        let syn::Expr::Lit(expr_lit) = &nv.value else {
+            return Err(syn::Error::new_spanned(&nv.value, "expected a path string"));
+        };
+        let Lit::Str(path) = &expr_lit.lit else {
+            return Err(syn::Error::new_spanned(&nv.value, "expected a path string"));
+        };
+        hook = Some(path.parse::<syn::Path>()?);
+    }
+    Ok(hook)
+}
+
 fn has_attr(field: &syn::Field, name: &str) -> bool {
     field.attrs.iter().any(|attr| attr.path().is_ident(name))
 }
@@ -2666,6 +2893,43 @@ fn extract_string_attr(attrs: &[syn::Attribute], name: &str) -> Option<String> {
     None
 }
 
+/// Validate an explicit source before fields can be skipped or delegated.
+/// Typed references carry their source on the type; annotations supply it only
+/// for otherwise untyped string arrays.
+fn extract_alias_source(field: &syn::Field) -> syn::Result<Option<syn::Ident>> {
+    let mut attrs = field
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("alias_source"));
+    let Some(attr) = attrs.next() else {
+        return Ok(None);
+    };
+    if let Some(duplicate) = attrs.next() {
+        return Err(syn::Error::new_spanned(
+            duplicate,
+            "duplicate alias_source attribute",
+        ));
+    }
+    let variant = attr.parse_args::<syn::Ident>()?;
+    let shape_ty = extract_option_inner(&field.ty).unwrap_or(&field.ty);
+    let is_string_array = extract_vec_inner(shape_ty).is_some_and(|inner| {
+        matches!(inner, syn::Type::Path(path) if path.path.segments.last().is_some_and(|segment| segment.ident == "String"))
+    });
+    if !is_string_array
+        || has_attr(field, "nested")
+        || has_attr(field, "secret")
+        || has_attr(field, "derived_from_secret")
+        || has_serde_flatten(field)
+        || has_serde_skip(field)
+    {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "alias_source requires an editable, non-secret Vec<String> or Option<Vec<String>> field",
+        ));
+    }
+    Ok(Some(variant))
+}
+
 fn extract_credential_class(attrs: &[syn::Attribute]) -> syn::Result<proc_macro2::TokenStream> {
     let Some(class) = extract_string_attr(attrs, "credential_class") else {
         return Ok(quote! { None });
@@ -2693,6 +2957,51 @@ fn extract_credential_class(attrs: &[syn::Attribute]) -> syn::Result<proc_macro2
     Ok(quote! {
         Some(crate::config::CredentialSurfaceClass::#variant)
     })
+}
+
+fn extract_application(attrs: &[syn::Attribute]) -> syn::Result<Option<proc_macro2::TokenStream>> {
+    let mut application = None;
+    for attr in attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("application"))
+    {
+        if application.is_some() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "duplicate application annotation",
+            ));
+        }
+        let Meta::NameValue(nv) = &attr.meta else {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "expected #[application = \"model_provider_refresh\"]",
+            ));
+        };
+        let syn::Expr::Lit(expr) = &nv.value else {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "application must be a string literal",
+            ));
+        };
+        let Lit::Str(value) = &expr.lit else {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "application must be a string literal",
+            ));
+        };
+        let variant = match value.value().as_str() {
+            "reload_required" => quote! { ReloadRequired },
+            "model_provider_refresh" => quote! { ModelProviderRefresh },
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "unknown application; expected reload_required or model_provider_refresh",
+                ));
+            }
+        };
+        application = Some(quote! { crate::config::ApplicationCapability::#variant });
+    }
+    Ok(application)
 }
 
 /// Shared `set_prop` delegation gate for nested sites whose dotted namespace
@@ -2899,8 +3208,77 @@ fn extract_hashmap_value_type(ty: &syn::Type) -> Option<&syn::Type> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn config_application_annotation_accepts_only_known_literal_capabilities() {
+        let attrs = vec![syn::parse_quote!(#[application = "model_provider_refresh"])];
+        assert!(extract_application(&attrs).unwrap().is_some());
+        let attrs = vec![syn::parse_quote!(#[application = "reload_required"])];
+        assert!(extract_application(&attrs).unwrap().is_some());
+        assert!(extract_application(&[]).unwrap().is_none());
+        for attrs in [
+            vec![syn::parse_quote!(#[application = "unknown"])],
+            vec![syn::parse_quote!(#[application = 1])],
+            vec![syn::parse_quote!(#[application(model_provider_refresh)])],
+            vec![
+                syn::parse_quote!(#[application = "model_provider_refresh"]),
+                syn::parse_quote!(#[application = "reload_required"]),
+            ],
+        ] {
+            assert!(extract_application(&attrs).is_err());
+        }
+    }
+
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn alias_source_accepts_plain_and_optional_string_arrays() {
+        for field in [
+            parse_quote! { #[alias_source(SkillBundles)] pub bundles: Vec<String> },
+            parse_quote! { #[alias_source(McpServers)] pub servers: Option<Vec<String>> },
+        ] {
+            assert!(extract_alias_source(&field).unwrap().is_some());
+        }
+        let plain: syn::Field = parse_quote! { pub names: Vec<String> };
+        assert!(extract_alias_source(&plain).unwrap().is_none());
+    }
+
+    #[test]
+    fn alias_source_rejects_invalid_syntax_and_placement() {
+        for field in [
+            parse_quote! { #[alias_source] pub bundles: Vec<String> },
+            parse_quote! { #[alias_source = "SkillBundles"] pub bundles: Vec<String> },
+            parse_quote! { #[alias_source(SkillBundles, McpBundles)] pub bundles: Vec<String> },
+            parse_quote! { #[alias_source(SkillBundles)] #[alias_source(McpBundles)] pub bundles: Vec<String> },
+            parse_quote! { #[alias_source(SkillBundles)] pub bundle: String },
+            parse_quote! { #[alias_source(SkillBundles)] pub bundles: Vec<AgentAlias> },
+            parse_quote! { #[alias_source(SkillBundles)] #[nested] pub bundles: Vec<String> },
+            parse_quote! { #[alias_source(SkillBundles)] #[secret] pub bundles: Vec<String> },
+            parse_quote! { #[alias_source(SkillBundles)] #[derived_from_secret] pub bundles: Vec<String> },
+            parse_quote! { #[alias_source(SkillBundles)] #[serde(flatten)] pub bundles: Vec<String> },
+            parse_quote! { #[alias_source(SkillBundles)] #[serde(skip)] pub bundles: Vec<String> },
+        ] {
+            assert!(extract_alias_source(&field).is_err(), "{field:?}");
+        }
+    }
+
+    #[test]
+    fn field_metadata_hook_requires_a_valid_path() {
+        let valid: DeriveInput = parse_quote! {
+            #[field_metadata = "crate::setup::annotate_fields"]
+            struct RenamedConfig { value: String }
+        };
+        let path = extract_field_metadata_hook(&valid.attrs).unwrap().unwrap();
+        assert_eq!(
+            path.to_token_stream().to_string(),
+            "crate :: setup :: annotate_fields"
+        );
+        let invalid: DeriveInput = parse_quote! {
+            #[field_metadata = "crate::setup::annotate_fields()"]
+            struct RenamedConfig { value: String }
+        };
+        assert!(extract_field_metadata_hook(&invalid.attrs).is_err());
+    }
 
     #[test]
     fn snake_to_kebab_is_identity_passthrough() {
@@ -2952,7 +3330,7 @@ mod tests {
         // must not be enumerated as a settable property.
         let field: syn::Field = parse_quote! {
             #[serde(default, skip_serializing, deserialize_with = "f")]
-            pub nevis: Option<serde_json::Value>
+            pub retired: Option<serde_json::Value>
         };
         assert!(has_serde_skip(&field));
 

@@ -10,12 +10,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Style},
     text::{Line, Span},
     widgets::{Clear, List, ListItem, ListState, Paragraph},
 };
 
-use crate::theme;
+use crate::{display_width, theme};
 
 // ── Types ────────────────────────────────────────────────────────
 
@@ -565,21 +564,16 @@ impl FileExplorerState {
 
         f.render_widget(Clear, overlay_area);
 
-        // Title: current path.
-        let cwd_display = self.cwd.display().to_string();
-        let title = if cwd_display.len() > 50 {
-            format!(" ...{} ", &cwd_display[cwd_display.len() - 47..])
-        } else {
-            format!(" {cwd_display} ")
-        };
+        // Budget terminal cells for the path after the borders and title padding.
+        let title = path_title(&self.cwd.display().to_string(), overlay_area.width);
 
-        let block = theme::modal_block(&title);
+        let block = theme::outlined_popup_block(&title);
 
         let inner = block.inner(overlay_area);
         f.render_widget(block, overlay_area);
 
         if let Some(err) = &self.error {
-            let p = Paragraph::new(Span::styled(err.as_str(), Style::default().fg(Color::Red)));
+            let p = Paragraph::new(Span::styled(err.as_str(), theme::status_error_style()));
             f.render_widget(p, inner);
             return;
         }
@@ -614,21 +608,20 @@ impl FileExplorerState {
             })
             .collect();
 
-        let list = List::new(items)
-            .style(theme::fill_style())
-            .highlight_style(theme::selected_style());
+        let list = List::new(items).highlight_style(theme::selected_style());
         self.last_list_area = chunks[0];
         f.render_stateful_widget(list, chunks[0], &mut self.list_state);
+        crate::widgets::render_scroll_track(f, chunks[0], visible.len(), self.list_state.offset());
 
         // Footer: selected count + search + key hints.
         let mut footer_spans: Vec<Span> = Vec::new();
 
         if !self.selected.is_empty() {
             footer_spans.push(Span::styled(
-                format!(" {} selected ", self.selected.len()),
+                format!("{} selected", self.selected.len()),
                 theme::accent_style(),
             ));
-            footer_spans.push(Span::styled("| ", theme::dim_style()));
+            footer_spans.push(Span::raw("  "));
         }
 
         if self.searching {
@@ -637,17 +630,17 @@ impl FileExplorerState {
             footer_spans.push(Span::styled("\u{2588}", theme::body_style()));
         } else if self.dir_picker {
             footer_spans.push(Span::styled(
-                " j/k=move  l/h=in/out dir  c=choose dir  Enter=open  /=search  .=hidden  Esc=cancel",
+                "j/k=move  l/h=in/out dir  c=choose dir  Enter=open  /=search  .=hidden  Esc=cancel",
                 theme::dim_style(),
             ));
         } else {
             footer_spans.push(Span::styled(
-                " j/k=move  l/h=in/out dir  Space=select  Enter=confirm  /=search  .=hidden  Esc=cancel",
+                "j/k=move  l/h=in/out dir  Space=select  Enter=confirm  /=search  .=hidden  Esc=cancel",
                 theme::dim_style(),
             ));
         }
 
-        let footer = Paragraph::new(Line::from(footer_spans)).style(theme::fill_style());
+        let footer = Paragraph::new(Line::from(footer_spans));
         f.render_widget(footer, chunks[1]);
     }
 }
@@ -665,6 +658,27 @@ impl crate::widgets::HelpContext for FileExplorerState {
     }
 }
 
+fn path_title(path: &str, overlay_width: u16) -> String {
+    let width = usize::from(overlay_width.saturating_sub(4)).min(50);
+    if width == 0 {
+        return String::new();
+    }
+    if display_width::display_width(path) <= width {
+        return format!(" {path} ");
+    }
+
+    let mut remaining = width - 1; // Leading ellipsis.
+    let mut start = path.len();
+    for (offset, _, grapheme_width) in display_width::grapheme_widths(path).rev() {
+        if grapheme_width > remaining {
+            break;
+        }
+        remaining -= grapheme_width;
+        start = offset;
+    }
+    format!(" …{} ", path.get(start..).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +689,26 @@ mod tests {
         let state = FileExplorerState::new(tmp.clone());
         assert_eq!(state.cwd, tmp);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn narrow_overlay_keeps_the_end_of_a_unicode_directory_visible() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(format!("{}-notes", "資料".repeat(14)));
+        std::fs::create_dir(&path).unwrap();
+        let mut state = FileExplorerState::new(path.clone());
+        let mut terminal = Terminal::new(TestBackend::new(64, 24)).unwrap();
+        terminal.draw(|f| state.render(f, f.area())).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let shows_suffix = buffer.content.chunks(64).any(|row| {
+            let text: String = row.iter().map(|cell| cell.symbol()).collect();
+            text.contains("┌ …") && text.contains("-notes ") && text.contains('┐')
+        });
+        assert!(shows_suffix, "expected a clipped path with its end visible");
+        assert_eq!(state.cwd, path);
     }
 
     #[test]

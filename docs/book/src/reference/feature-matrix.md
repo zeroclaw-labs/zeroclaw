@@ -1,8 +1,8 @@
-# Feature and support matrix
+# Feature matrix: ZeroClaw vs OpenClaw vs Hermes Agent
 
-A high-level inventory of selected ZeroClaw capability sets, compared against [OpenClaw](https://github.com/openclaw/openclaw) and [Hermes](https://github.com/NousResearch/hermes-agent). It provides a quick starting point; feature-gated, non-default, and runtime-only capabilities may require the linked subsystem documentation.
+A high-level inventory of selected ZeroClaw capability sets, compared against [OpenClaw](https://github.com/openclaw/openclaw) and [Hermes Agent](https://github.com/NousResearch/hermes-agent). It provides a quick starting point; feature-gated, non-default, and runtime-only capabilities may require the linked subsystem documentation.
 
-The generated **ZeroClaw** sections below each reflect a specific source: the curated `ChannelsConfig::channels()` metadata list, canonical provider slots, or the minimal default tool set. They stay aligned with those inputs, but they are not exhaustive inventories of every compile-time channel or conditionally registered tool. The **OpenClaw** and **Hermes** columns come from `docs/book/feature-matrix-parity.toml`, the reviewable source for parity facts the binary has no knowledge of.
+The generated **ZeroClaw** sections below each reflect a specific source: the curated `ChannelsConfig::channels()` metadata list, canonical provider slots, or the minimal default tool set. They stay aligned with those inputs, but they are not exhaustive inventories of every compile-time channel or conditionally registered tool. The **OpenClaw** and **Hermes** columns come from `docs/book/feature-matrix-parity.toml`, the reviewable source for parity facts the binary has no knowledge of. Because the rows come from ZeroClaw's own lists, those columns show which ZeroClaw channels, providers and tools each project also covers; they do not list integrations OpenClaw or Hermes Agent have that ZeroClaw lacks.
 
 ## Status legend
 
@@ -15,6 +15,8 @@ The generated **ZeroClaw** sections below each reflect a specific source: the cu
 | None | ❌ | Not available on that runtime |
 | Unknown | ❓ | Support not established: not yet assessed or the available evidence is inconclusive |
 
+For a plain-language comparison of how the projects differ, with a source for each claim, see [ZeroClaw vs Hermes Agent](https://www.zeroclaw.com/compare/hermes-agent) and [ZeroClaw vs OpenClaw](https://www.zeroclaw.com/compare/openclaw) on the ZeroClaw website.
+
 ## Runtime and deployment modes
 
 | Mode | Status | Reference |
@@ -22,7 +24,7 @@ The generated **ZeroClaw** sections below each reflect a specific source: the cu
 | Local CLI (`zeroclaw agent`) | ✅ | [Quickstart](../getting-started/quickstart.md) |
 | Daemon / OS service | ✅ | [Service](../ops/service.md) |
 | Gateway HTTP + web dashboard | ✅ | [Gateway HTTP API](../gateway/api.md), [Web dashboard](../gateway/web-dashboard.md) |
-| ZeroCode terminal UI | ✅ | [ZeroCode](../getting-started/zerocode.md) |
+| ZeroCode terminal UI | ✅ | [ZeroCode](../zerocode/overview.md) |
 | Container | ✅ | [Container](../setup/container.md) |
 | Linux / macOS / Windows | ✅ | [Linux](../setup/linux.md), [macOS](../setup/macos.md), [Windows](../setup/windows.md) |
 | FreeBSD / NixOS | ✅ | [FreeBSD](../setup/freebsd.md), [NixOS](../setup/nixos.md) |
