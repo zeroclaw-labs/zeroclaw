@@ -2361,6 +2361,7 @@ mod streaming_fallback_tests {
         };
         for history in [
             ChatMessage::tool("done"),
+            ChatMessage::user("  [Tool results]\nwrite: done"),
             ChatMessage::assistant(ChatMessage::pruned_tool_exchange_summary(1)),
         ] {
             let (tx, mut rx) = tokio::sync::mpsc::channel(8);
