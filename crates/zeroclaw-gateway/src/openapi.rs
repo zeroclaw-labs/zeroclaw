@@ -112,11 +112,14 @@ pub fn build_spec() -> serde_json::Value {
             "OpenRouterCreditsResponse": schema_value::<crate::api::OpenRouterCreditsResponse>(),
             "InstalledPluginPackage": schema_value::<crate::api_plugins::InstalledPluginPackage>(),
             "AvailablePluginPackage": schema_value::<crate::api_plugins::AvailablePluginPackage>(),
+            "OriginAvailablePluginPackage": schema_value::<crate::api_plugins::OriginAvailablePluginPackage>(),
+            "OriginPluginCatalogEntry": schema_value::<crate::api_plugins::OriginPluginCatalogEntry>(),
+            "OriginPluginsResponse": schema_value::<crate::api_plugins::OriginPluginsResponse>(),
             "PluginCatalogEntry": schema_value::<crate::api_plugins::PluginCatalogEntry>(),
             "PluginCatalogIssueSource": schema_value::<crate::api_plugins::PluginCatalogIssueSource>(),
             "PluginCatalogIssueCode": schema_value::<crate::api_plugins::PluginCatalogIssueCode>(),
             "PluginCatalogIssue": schema_value::<crate::api_plugins::PluginCatalogIssue>(),
-            "PluginsResponse": schema_value::<crate::api_plugins::PluginsResponse>(),
+            "PluginsResponse": schema_value::<crate::api_plugins::OriginPluginsResponse>(),
         },
         "securitySchemes": {
             "bearerAuth": {
@@ -257,7 +260,8 @@ pub fn build_spec() -> serde_json::Value {
                                     "kind": {"type": "string"},
                                     "source": {"type": "string"},
                                     "http_use_allowed": {"type": ["boolean", "null"]},
-                                    "header": {"type": ["string", "null"]},
+                                    "revision": {"type": "string"},
+                                    "header": {"type": ["string", "null"], "enum": ["bearer", "x_api_key", "token", null]},
                                     "destinations": {"type": ["array", "null"], "items": {
                                         "type": "object",
                                         "properties": {
@@ -298,7 +302,7 @@ pub fn build_spec() -> serde_json::Value {
                                     "required": ["kind"],
                                     "properties": {
                                         "kind": {"type": "string", "enum": ["api_key", "user_password", "totp", "ssh_key"]},
-                                        "header": {"type": "string"},
+                                        "header": {"type": "string", "enum": ["bearer", "x_api_key", "token"]},
                                         "username": {"type": "string", "writeOnly": true},
                                         "value": {"type": "string", "writeOnly": true},
                                         "password": {"type": "string", "writeOnly": true},
@@ -647,9 +651,9 @@ pub fn build_spec() -> serde_json::Value {
     #[cfg(feature = "a2a")]
     augment_spec_with_a2a(
         &mut spec,
-        schema_value::<zeroclaw_api::a2a_wire::JsonRpcRequest>(),
-        schema_value::<zeroclaw_api::a2a_wire::Task>(),
-        schema_value::<zeroclaw_api::a2a_wire::Message>(),
+        schema_value::<zeroclaw_a2a::a2a::a2a_wire::JsonRpcRequest>(),
+        schema_value::<zeroclaw_a2a::a2a::a2a_wire::Task>(),
+        schema_value::<zeroclaw_a2a::a2a::a2a_wire::Message>(),
     );
     flatten_defs_into_components(&mut spec);
     spec
@@ -1222,6 +1226,13 @@ mod tests {
         let spec = build_spec();
         let path = &spec["paths"]["/api/config/http-credentials"];
         assert!(path["get"]["responses"]["200"].is_object());
+        assert!(
+            path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+                ["credentials"]["items"]["properties"]["header"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("token"))
+        );
         assert!(path["post"]["responses"]["204"].is_object());
         let auth = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
             ["credential"]["properties"]["auth"]["properties"];

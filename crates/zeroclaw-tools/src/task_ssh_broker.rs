@@ -25,6 +25,7 @@ use zeroclaw_config::{
 const SSH: &str = "/usr/bin/ssh";
 const FOREGROUND: [&str; 2] = ["-o", "ForkAfterAuthentication=no"];
 const FRAME_LIMIT: u64 = 16_384;
+const CLIENT_LIMIT: usize = 64;
 
 const STDERR_LIMIT: usize = 8192;
 
@@ -36,6 +37,8 @@ const SAFE_PUBLIC_ERROR_KEYS: &[&str] = &[
     "tool-native-ssh-host-key",
     "tool-native-ssh-latched",
     "tool-native-ssh-exit-255",
+    "tool-native-ssh-capacity",
+    "tool-native-ssh-cleanup",
 ];
 
 fn public_failure_message(display: &str) -> String {
@@ -904,11 +907,28 @@ async fn serve(id: &str) -> Result<()> {
         std::io::stdin(),
     )
     .await;
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    let removed = std::fs::remove_dir_all(&dir).context(message("tool-native-ssh-cleanup"));
+    result.and(removed)
 }
 
-async fn retire_idle(pool: &Pool, idle: Duration) {
+async fn finish_cleanup(mut cleanup: JoinSet<Result<()>>) -> Result<()> {
+    let mut failures = Vec::new();
+    while let Some(result) = cleanup.join_next().await {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failures.push(error.to_string()),
+            Err(error) => failures.push(error.to_string()),
+        }
+    }
+    ensure!(
+        failures.is_empty(),
+        "SSH cleanup failures: {}",
+        failures.join("; ")
+    );
+    Ok(())
+}
+
+async fn retire_idle(pool: &Pool, idle: Duration) -> Result<()> {
     let entries: Vec<_> = pool
         .lock()
         .await
@@ -924,29 +944,43 @@ async fn retire_idle(pool: &Pool, idle: Duration) {
             {
                 if let Some(mut master) = state.master.take() {
                     state.failed = !matches!(master.try_wait(), Ok(None));
-                    let _ = master.kill().await;
+                    if let Err(error) = master.kill().await {
+                        state.failed = true;
+                        return Err(error.into());
+                    }
                 }
                 // Hold this entry's lock through termination so an old master
                 // cannot unlink a replacement connection's control socket.
-                let _ = std::fs::remove_file(path);
+                if let Err(error) = std::fs::remove_file(path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    state.failed = true;
+                    return Err(error.into());
+                }
                 state.idle_since = None;
             }
+            Ok(())
         });
     }
-    while cleanup.join_next().await.is_some() {}
+    finish_cleanup(cleanup)
+        .await
+        .context(message("tool-native-ssh-cleanup"))
 }
 
-async fn stop_masters(pool: &Pool) {
+async fn stop_masters(pool: &Pool) -> Result<()> {
     let entries: Vec<_> = pool.lock().await.values().cloned().collect();
     let mut cleanup = JoinSet::new();
     for entry in entries {
         cleanup.spawn(async move {
             if let Some(mut master) = entry.lock().await.master.take() {
-                let _ = master.kill().await;
+                master.kill().await?;
             }
+            Ok(())
         });
     }
-    while cleanup.join_next().await.is_some() {}
+    finish_cleanup(cleanup)
+        .await
+        .context(message("tool-native-ssh-cleanup"))
 }
 
 async fn serve_inner(
@@ -968,16 +1002,31 @@ async fn serve_inner(
         let _ = std::io::copy(&mut input, &mut std::io::sink());
         let _ = end.send(());
     });
+    let result = async {
     loop {
         tokio::select! {
             biased;
             _ = &mut ended => break,
             Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
             _ = ticks.tick() => {
-                retire_idle(&pool, idle).await;
+                retire_idle(&pool, idle).await?;
             },
-            incoming = listener.accept(), if jobs.len() < 64 => {
+            incoming = listener.accept() => {
                 let (mut stream, _) = incoming?;
+                if jobs.len() >= CLIENT_LIMIT {
+                    // Keep accepting so excess clients receive an explicit refusal
+                    // instead of waiting in the socket backlog until their deadline.
+                    let _ = timeout(Duration::from_secs(1), async {
+                        // Consume the bounded request before closing, so the
+                        // client's write cannot race an unread-socket shutdown.
+                        let _: Request = read(&mut stream).await?;
+                        write(&mut stream, &Reply {
+                            path: None,
+                            error: Some("tool-native-ssh-capacity".into()),
+                        }).await
+                    }).await;
+                    continue;
+                }
                 let (dir, pool) = (dir.to_owned(), pool.clone());
                 jobs.spawn(async move {
                     match lease(&mut stream, &dir, &pool).await {
@@ -1001,9 +1050,11 @@ async fn serve_inner(
             }
         }
     }
-    jobs.shutdown().await;
-    stop_masters(&pool).await;
     Ok(())
+    }.await;
+    jobs.shutdown().await;
+    let stopped = stop_masters(&pool).await;
+    result.and(stopped)
 }
 
 async fn client(mut args: Vec<String>) -> Result<i32> {
@@ -1035,7 +1086,12 @@ async fn client(mut args: Vec<String>) -> Result<i32> {
         .filter(|key| {
             matches!(
                 *key,
-                "tool-native-ssh-credential" | "tool-native-ssh-connection"
+                "tool-native-ssh-credential"
+                    | "tool-native-ssh-connection"
+                    | "tool-native-ssh-capacity"
+                    | "tool-native-ssh-latched"
+                    | "tool-native-ssh-host-key"
+                    | "tool-native-ssh-authentication"
             )
         })
         .unwrap_or("tool-native-ssh-denied");
@@ -1526,7 +1582,7 @@ mod tests {
                 .lock()
                 .await
                 .insert(socket.clone(), Arc::clone(&entry));
-            retire_idle(&pooled, Duration::ZERO).await;
+            retire_idle(&pooled, Duration::ZERO).await.unwrap();
             let state = entry.lock().await;
             assert_eq!(state.failed, !alive);
             assert_eq!(state.master.is_some(), leases != 0);
@@ -1534,6 +1590,157 @@ mod tests {
             assert_eq!(socket.exists(), leases != 0);
             drop(listener);
         }
+    }
+
+    #[tokio::test]
+    async fn cleanup_drains_successes_errors_and_panicked_workers() {
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut cleanup = tokio::task::JoinSet::new();
+        cleanup.spawn(async { anyhow::bail!("fixture cleanup failure") });
+        cleanup.spawn(async { panic!("fixture cleanup worker panic") });
+        let done = completed.clone();
+        cleanup.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        let error = super::finish_cleanup(cleanup).await.unwrap_err();
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+        let text = error.to_string();
+        assert!(text.contains("fixture cleanup failure"));
+        assert!(text.contains("fixture cleanup worker panic"));
+    }
+
+    #[tokio::test]
+    async fn idle_cleanup_error_stops_remaining_masters_and_fails_the_broker() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::default();
+        // A directory cannot be unlinked as a socket. This exercises an actual
+        // retirement failure without changing production cleanup behavior.
+        let invalid_socket = dir.path().join("invalid-socket");
+        std::fs::create_dir(&invalid_socket).unwrap();
+        pool.lock().await.insert(
+            invalid_socket,
+            Arc::new(Mutex::new(Entry {
+                idle_since: Some(Instant::now()),
+                ..Entry::default()
+            })),
+        );
+        let entry = Arc::new(Mutex::new(Entry {
+            master: Some(OwnedMaster::spawn(Command::new("/usr/bin/sleep").arg("60")).unwrap()),
+            leases: 1,
+            ..Entry::default()
+        }));
+        pool.lock()
+            .await
+            .insert(dir.path().join("active"), entry.clone());
+        let (input, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_inner(dir.path(), dir.path(), Duration::ZERO, pool, input),
+        )
+        .await
+        .expect("retirement failure must still finish cleanup")
+        .unwrap_err();
+        assert_eq!(error.to_string(), super::message("tool-native-ssh-cleanup"));
+        assert!(entry.lock().await.master.is_none());
+        assert!(!dir.path().join("broker").exists());
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn full_broker_refuses_promptly_and_recovers_after_a_lease_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::default();
+        let options = ["-p", "2222"].map(String::from);
+        let effective = super::output(
+            Command::new(super::SSH)
+                .env("PATH", super::openssh_path().unwrap())
+                .arg("-G")
+                .args(super::FOREGROUND)
+                .args(&options)
+                .args(["--", "capacity-fixture"]),
+            65_536,
+        )
+        .await
+        .unwrap();
+        let path = super::transport_socket(
+            dir.path(),
+            "capacity-fixture",
+            std::str::from_utf8(&effective).unwrap(),
+        )
+        .unwrap();
+        let entry = Arc::new(Mutex::new(Entry {
+            master: Some(OwnedMaster::spawn(Command::new("/usr/bin/sleep").arg("60")).unwrap()),
+            ..Entry::default()
+        }));
+        pool.lock().await.insert(path.clone(), entry.clone());
+        let (input, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = dir.path().join("broker");
+        let clients = async {
+            while !socket.exists() {
+                tokio::task::yield_now().await;
+            }
+            let request = super::Request {
+                argv: ["-p", "2222", "capacity-fixture", "true"]
+                    .map(String::from)
+                    .to_vec(),
+            };
+            let mut active = Vec::new();
+            for _ in 0..super::CLIENT_LIMIT {
+                let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+                super::write(&mut stream, &request).await.unwrap();
+                let reply: super::Reply = super::read(&mut stream).await.unwrap();
+                assert_eq!(reply.path.as_ref(), Some(&path));
+                assert!(reply.error.is_none());
+                active.push(stream);
+            }
+            assert_eq!(entry.lock().await.leases, super::CLIENT_LIMIT);
+            // Capacity is task-wide, including a request for a different host.
+            let mut extra = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let other = super::Request {
+                argv: ["-p", "2222", "other-host", "true"]
+                    .map(String::from)
+                    .to_vec(),
+            };
+            super::write(&mut extra, &other).await.unwrap();
+            let reply: super::Reply =
+                tokio::time::timeout(Duration::from_secs(2), super::read(&mut extra))
+                    .await
+                    .expect("capacity must not wait for the 48-second client deadline")
+                    .unwrap();
+            assert!(reply.path.is_none());
+            assert_eq!(reply.error.as_deref(), Some("tool-native-ssh-capacity"));
+            assert_eq!(entry.lock().await.leases, super::CLIENT_LIMIT);
+            drop(active.pop());
+            while entry.lock().await.leases == super::CLIENT_LIMIT {
+                tokio::task::yield_now().await;
+            }
+            let mut replacement = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            super::write(&mut replacement, &request).await.unwrap();
+            let reply: super::Reply = super::read(&mut replacement).await.unwrap();
+            assert_eq!(reply.path.as_ref(), Some(&path));
+            assert!(reply.error.is_none());
+            assert_eq!(entry.lock().await.leases, super::CLIENT_LIMIT);
+            drop(writer);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                serve_inner(
+                    dir.path(),
+                    dir.path(),
+                    Duration::from_secs(60),
+                    pool.clone(),
+                    input
+                ),
+                clients
+            )
+        })
+        .await
+        .expect("broker capacity and EOF cleanup must remain bounded");
+        result.unwrap();
+        assert!(entry.lock().await.master.is_none());
+        assert!(!socket.exists());
     }
 
     #[tokio::test]

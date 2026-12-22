@@ -27,6 +27,7 @@ zeroclaw-runtime.workspace = true
 zeroclaw-tool-call-parser.workspace = true
 zeroclaw-tools = { workspace = true, optional = true }
 anyhow = "1.0"
+cap-fs-ext = { version = "4", optional = true }
 cap-std = "4"
 lru = "0.18.2"
 rumqttc = { package = "rumqttc-v4-next", version = "0.34", optional = true }
@@ -207,6 +208,7 @@ channels-full = [
   "channel-line",
   "channel-linq",
   "channel-mattermost",
+  "channel-zulip",
   "channel-mochat",
   "channel-mqtt",
   "channel-amqp",
@@ -262,7 +264,7 @@ whatsapp-web = [
 channel-discord = ["ws-transport"]
 channel-slack = ["ws-transport"]
 channel-signal = ["dep:mime_guess"]
-channel-mattermost = ["ws-transport"]
+channel-mattermost = ["ws-transport", "dep:cap-fs-ext"]
 channel-xmpp = [
   "tokio-util/codec",
   "dep:jid",
@@ -283,6 +285,7 @@ channel-xmpp = [
   "dep:cbc",
   "dep:thiserror",
 ]
+channel-zulip = []
 channel-imessage = ["dep:rusqlite"]
 channel-dingtalk = ["ws-transport"]
 channel-qq = ["ws-transport"]
