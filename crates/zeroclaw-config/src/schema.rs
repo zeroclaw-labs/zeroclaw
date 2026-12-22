@@ -18139,6 +18139,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub webhook: HashMap<String, WebhookConfig>,
+    /// Private web app channel instances (`[channels.webapp.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub webapp: HashMap<String, WebAppConfig>,
     /// iMessage channel instances (`[channels.imessage.<alias>]`, macOS only).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -18620,6 +18624,13 @@ impl ChannelsConfig {
                 configured: !self.webhook.is_empty(),
             },
             ChannelInfo {
+                kind: "webapp",
+                config_key: "webapp",
+                name: "WebApp",
+                desc: "private web chat on its own port",
+                configured: !self.webapp.is_empty(),
+            },
+            ChannelInfo {
                 kind: "plugin",
                 config_key: "plugin",
                 name: "Plugin",
@@ -18705,6 +18716,7 @@ impl ChannelsConfig {
             "mqtt" => excluded!(mqtt),
             "amqp" => excluded!(amqp),
             "filesystem" => excluded!(filesystem),
+            "webapp" => excluded!(webapp),
             // Plugin channels have no `excluded_tools` setting.
             "plugin" => Vec::new(),
             _ => return None,
@@ -18723,6 +18735,7 @@ impl ChannelsConfig {
             || self.mattermost.values().any(|c| c.enabled)
             || self.zulip.values().any(|c| c.enabled)
             || self.webhook.values().any(|c| c.enabled)
+            || self.webapp.values().any(|c| c.enabled)
             || self.imessage.values().any(|c| c.enabled)
             || self.matrix.values().any(|c| c.enabled)
             || self.signal.values().any(|c| c.enabled)
@@ -18761,7 +18774,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 35] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 36] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -18769,6 +18782,7 @@ impl ChannelsConfig {
             ("mattermost", !self.mattermost.is_empty(), true),
             ("zulip", !self.zulip.is_empty(), true),
             ("webhook", !self.webhook.is_empty(), true),
+            ("webapp", !self.webapp.is_empty(), true),
             ("imessage", !self.imessage.is_empty(), true),
             ("matrix", !self.matrix.is_empty(), true),
             ("signal", !self.signal.is_empty(), true),
@@ -18867,6 +18881,7 @@ impl Default for ChannelsConfig {
             mattermost: HashMap::new(),
             zulip: HashMap::new(),
             webhook: HashMap::new(),
+            webapp: HashMap::new(),
             imessage: HashMap::new(),
             matrix: HashMap::new(),
             signal: HashMap::new(),
@@ -20390,6 +20405,100 @@ impl ChannelConfig for WebhookConfig {
     }
 }
 
+/// Private web chat channel configuration (`[channels.webapp.<alias>]`).
+///
+/// Serves a chat web app and a JSON API on the channel's own plain-HTTP
+/// port. Who may chat is not configured here: it comes from `peer_groups`,
+/// like every other channel.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.webapp"]
+pub struct WebAppConfig {
+    /// Whether this channel is active. The runtime only loads channels whose
+    /// `enabled = true`. Default: `false` so an operator who pastes a partial
+    /// `[channels.webapp.<alias>]` block doesn't accidentally bring a channel
+    /// live before the rest of its config is filled in.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub enabled: bool,
+    /// Socket address the channel binds for the chat page and the JSON API.
+    /// The channel speaks plain HTTP: bind loopback, or put a TLS-terminating
+    /// reverse proxy in front. Default: `127.0.0.1:8095`.
+    #[tab(Advanced)]
+    #[serde(default = "default_webapp_listen_addr")]
+    pub listen_addr: String,
+    /// URL users open, e.g. `https://chat.example.net:8095` or, behind a
+    /// reverse proxy that strips a path prefix, `https://example.net/chat/`.
+    /// Used in pairing links and as the VAPID `sub` claim. Must start with
+    /// `https://` unless `listen_addr` is a loopback address. Required: the
+    /// channel refuses to start without it.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub public_url: String,
+    /// Per-(channel, recipient) outbound pacing floor in seconds.
+    /// Range: `0..=REPLY_MIN_INTERVAL_MAX_SECS` (0 disables).
+    #[serde(default)]
+    pub reply_min_interval_secs: u64,
+    /// Per-(channel, recipient) outbound pacing queue depth.
+    /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
+    /// and this value is `0`, the pacing wrapper substitutes
+    /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
+    /// newest send is dropped and a `WARN` is logged.
+    #[serde(default)]
+    pub reply_queue_depth_max: u16,
+    /// Tools excluded from this channel's tool spec. When set, these tools
+    /// are not exposed to the model when responding via this channel.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
+    /// Title shown on push notifications and the PWA chrome (tab title,
+    /// header, installed-app label). Default: `ZeroClaw`.
+    #[tab(Behavior)]
+    #[serde(default = "default_webapp_notification_title")]
+    pub notification_title: String,
+    /// If true, a push notification carries the first 120 characters of the
+    /// reply; otherwise it carries only "New message" and the app fetches the
+    /// text when opened. Default: `false`.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub notification_preview: bool,
+}
+
+fn default_webapp_listen_addr() -> String {
+    "127.0.0.1:8095".to_string()
+}
+
+impl Default for WebAppConfig {
+    /// A derived `Default` leaves `listen_addr` empty: the CLI and the
+    /// dashboard build entries through `Default`, not through the serde
+    /// missing-field default, and the listener refuses an empty address.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_addr: default_webapp_listen_addr(),
+            public_url: String::new(),
+            reply_min_interval_secs: 0,
+            reply_queue_depth_max: 0,
+            excluded_tools: Vec::new(),
+            notification_title: default_webapp_notification_title(),
+            notification_preview: false,
+        }
+    }
+}
+
+fn default_webapp_notification_title() -> String {
+    "ZeroClaw".to_string()
+}
+
+impl ChannelConfig for WebAppConfig {
+    fn name() -> &'static str {
+        "WebApp"
+    }
+    fn desc() -> &'static str {
+        "private web chat on its own port"
+    }
+}
+
 /// iMessage channel configuration (macOS only).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -21189,6 +21298,7 @@ impl_reply_pacing!(
     MattermostConfig,
     ZulipConfig,
     WebhookConfig,
+    WebAppConfig,
     IMessageConfig,
     MatrixConfig,
     SignalConfig,
@@ -27463,6 +27573,7 @@ impl Config {
             .chain(rows("mattermost", &c.mattermost))
             .chain(rows("zulip", &c.zulip))
             .chain(rows("webhook", &c.webhook))
+            .chain(rows("webapp", &c.webapp))
             .chain(rows("imessage", &c.imessage))
             .chain(rows("matrix", &c.matrix))
             .chain(rows("signal", &c.signal))
@@ -40109,6 +40220,7 @@ auto_save = true
                 mattermost: HashMap::new(),
                 zulip: HashMap::new(),
                 webhook: HashMap::new(),
+                webapp: HashMap::new(),
                 imessage: HashMap::new(),
                 matrix: HashMap::new(),
                 signal: HashMap::new(),
@@ -43221,6 +43333,7 @@ access_token = "tok"
             mattermost: HashMap::new(),
             zulip: HashMap::new(),
             webhook: HashMap::new(),
+            webapp: HashMap::new(),
             imessage: HashMap::from([(
                 "default".to_string(),
                 IMessageConfig {
@@ -43922,6 +44035,7 @@ allowed_numbers = ["+1", "+2"]
             mattermost: HashMap::new(),
             zulip: HashMap::new(),
             webhook: HashMap::new(),
+            webapp: HashMap::new(),
             imessage: HashMap::new(),
             matrix: HashMap::new(),
             signal: HashMap::new(),
