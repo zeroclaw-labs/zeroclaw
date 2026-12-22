@@ -740,17 +740,15 @@ pub fn strip_think_tags(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut remaining = text;
     loop {
-        if let Some(start) = remaining.find("<think>") {
-            result.push_str(&remaining[..start]);
-            if let Some(end) = remaining[start..].find("</think>") {
-                remaining = &remaining[start + end + "</think>".len()..];
-            } else {
-                break;
-            }
-        } else {
+        let Some((prefix, after_open)) = remaining.split_once("<think>") else {
             result.push_str(remaining);
             break;
-        }
+        };
+        result.push_str(prefix);
+        let Some((_, after_close)) = after_open.split_once("</think>") else {
+            break;
+        };
+        remaining = after_close;
     }
     result.trim().to_string()
 }
