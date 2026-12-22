@@ -834,6 +834,17 @@ model = "zai/glm-5.4"
 api_key = "..."
 ```
 
+**Synap**: slot `synap402`. OpenAI-compatible endpoint
+`https://synap402.com/v1` with bearer-token auth.
+`GET https://synap402.com/v1/models` lists available model IDs without a
+key. Model IDs carry a vendor prefix, for example `deepseek/deepseek-v4-flash`.
+
+```toml
+[providers.models.synap402.default]
+model = "deepseek/deepseek-v4-flash"
+api_key = "..."
+```
+
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
 

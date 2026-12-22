@@ -2457,6 +2457,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("inference_net", "Inference.net", false),
             ("martllm", "MartLLM", false),
             ("atmorouter", "AtmoRouter", false),
+            ("synap402", "Synap", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -3097,6 +3098,21 @@ model = "{MODEL}"
         assert!(
             create_model_provider("inference_net", Some("provider-test-credential")).is_ok(),
             "Inference.net should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn synap402_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let synap = providers
+            .iter()
+            .find(|provider| provider.name == "synap402")
+            .expect("Synap provider should be listed");
+        assert_eq!(synap.display_name, "Synap");
+        assert_eq!(canonicalize_v2_model_provider_name("synap402"), "synap402");
+        assert!(
+            create_model_provider("synap402", Some("provider-test-credential")).is_ok(),
+            "Synap should construct through the OpenAI-compatible family factory"
         );
     }
 

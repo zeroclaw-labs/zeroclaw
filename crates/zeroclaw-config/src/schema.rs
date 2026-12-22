@@ -3234,6 +3234,42 @@ pub struct AtmorouterModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── Synap ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Synap402Endpoint {
+    #[default]
+    Default,
+}
+
+impl Synap402Endpoint {
+    /// Canonical Synap endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `Synap402ModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://synap402.com/v1";
+}
+
+impl ModelEndpoint for Synap402Endpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.synap402"]
+pub struct Synap402ModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── OVH ──
 
 #[derive(
@@ -4527,6 +4563,7 @@ impl_default_family_endpoint! {
     InferenceNetModelProviderConfig,
     MartllmModelProviderConfig,
     AtmorouterModelProviderConfig,
+    Synap402ModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,

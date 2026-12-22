@@ -626,10 +626,10 @@ use zeroclaw_config::schema::{
     OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
     QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
     SambanovaModelProviderConfig, SglangModelProviderConfig, SiliconflowModelProviderConfig,
-    StandardComputeModelProviderConfig, StepfunModelProviderConfig, SyntheticModelProviderConfig,
-    TelnyxModelProviderConfig, TogetherModelProviderConfig, UpstageModelProviderConfig,
-    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
-    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    StandardComputeModelProviderConfig, StepfunModelProviderConfig, Synap402ModelProviderConfig,
+    SyntheticModelProviderConfig, TelnyxModelProviderConfig, TogetherModelProviderConfig,
+    UpstageModelProviderConfig, VeniceModelProviderConfig, VercelModelProviderConfig,
+    VllmModelProviderConfig, XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
     ZerorouterModelProviderConfig,
 };
 
@@ -767,6 +767,13 @@ impl CompatFamilySpec for MartllmModelProviderConfig {
 impl CompatFamilySpec for AtmorouterModelProviderConfig {
     const DISPLAY: &'static str = "AtmoRouter";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::AtmorouterEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for Synap402ModelProviderConfig {
+    const DISPLAY: &'static str = "Synap";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::Synap402Endpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
@@ -3109,6 +3116,17 @@ mod tests {
             InferenceNetEndpoint::default().uri(),
             "https://api.inference.net/v1"
         );
+    }
+
+    #[test]
+    fn synap402_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, Synap402Endpoint};
+        assert_eq!(
+            <Synap402ModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            Synap402Endpoint::default().uri(),
+            "schema Synap402Endpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(Synap402Endpoint::default().uri(), "https://synap402.com/v1");
     }
 
     #[test]
