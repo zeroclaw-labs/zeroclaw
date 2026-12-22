@@ -324,4 +324,24 @@ mod tests {
         let both = HashSet::from(["weather".to_string(), "shell".to_string()]);
         assert!(detect_tool_call_parse_issue_for_known_tools(text, &calls, &both).is_none());
     }
+
+    #[test]
+    fn completed_replies_judge_unparsable_records_and_plural_tags() {
+        let shell = HashSet::from(["shell".to_string()]);
+        let envelope = r#"{"tool_calls":[{"name":"shell","arguments":{}}]}"#;
+        let issue = |text: &str| detect_tool_call_parse_issue_for_known_tools(text, &[], &shell);
+
+        let record = r#"Record: {"note":"for example","bad":undefined}"#;
+        assert!(issue(&format!("{record} Now run: {envelope}")).is_some());
+        assert!(
+            issue(&format!(
+                "{record} For example, a call looks like this: {envelope}"
+            ))
+            .is_none()
+        );
+
+        let example = format!("Sample tool call: <tool_calls>{envelope}</tool_calls>");
+        assert!(issue(&example).is_none());
+        assert!(issue(&format!("{example} Now run it: {envelope}")).is_some());
+    }
 }

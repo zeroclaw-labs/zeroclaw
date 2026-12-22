@@ -109,6 +109,22 @@ tokio::task_local! {
     /// check their target against it. See [`link_provenance`].
     pub static TOOL_LOOP_LINK_PROVENANCE:
         Option<std::sync::Arc<crate::link_provenance::LinkProvenance>>;
+
+    /// Reasoning effort (`minimal` through `xhigh`) for the current turn,
+    /// derived from its thinking level and scoped beside
+    /// `NATIVE_THINKING_OVERRIDE`. OpenAI-style providers send it in place of
+    /// their configured `reasoning_effort`, under the same model eligibility
+    /// rules.
+    pub static REASONING_EFFORT_OVERRIDE: Option<&'static str>;
+}
+
+/// The current turn's [`REASONING_EFFORT_OVERRIDE`]; `None` outside a scope.
+/// Read it before spawning: task-locals do not cross `spawn!`.
+pub fn reasoning_effort_override() -> Option<&'static str> {
+    REASONING_EFFORT_OVERRIDE
+        .try_with(|effort| *effort)
+        .ok()
+        .flatten()
 }
 
 /// Read the native level bound to this turn, or `None` outside a turn scope.

@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::sync::Arc;
 
+mod attempt_budget;
+pub use attempt_budget::{
+    BoundedChatUnsupported, GenerationAttemptBudget, GenerationAttemptBudgetExhausted,
+};
+
 /// How deeply the model should reason for a given message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -214,6 +219,19 @@ pub struct TokenUsage {
     /// `prompt_tokens_details.cache_creation_input_tokens`). Providers
     /// bill these at a premium over the plain input rate.
     pub cache_creation_input_tokens: Option<u64>,
+    /// Provider-reported reasoning / thinking tokens when the wire exposes
+    /// them separately (for example OpenAI-compatible
+    /// `completion_tokens_details.reasoning_tokens`). Not folded into
+    /// `output_tokens` and not priced by the ledger's rate sheet.
+    pub reasoning_tokens: Option<u64>,
+    /// Provider-reported `total_tokens` when present. May exceed
+    /// `input_tokens + output_tokens` when the provider hides reasoning
+    /// tokens outside the prompt/completion fields. Distinct from the
+    /// ledger's recomputed `total_tokens`.
+    pub provider_total_tokens: Option<u64>,
+    /// Provider-reported spend in USD when the wire exposes it (for example
+    /// OpenRouter `usage.cost`). Distinct from rate-sheet `cost_usd`.
+    pub provider_cost_usd: Option<f64>,
 }
 
 /// An LLM response that may contain text, tool calls, or both.
@@ -1040,6 +1058,23 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         self.chat(request, model, temperature).await
     }
 
+    /// Non-streaming chat sharing one cumulative generation allowance.
+    ///
+    /// Implementations must forward the same budget through recovery and spend
+    /// before every generation submission, including internal transport retries.
+    /// Adapter recovery preserves the request's native or prompt tool protocol.
+    /// Unsupported providers decline before I/O rather than calling unbounded chat.
+    async fn chat_with_attempt_budget(
+        &self,
+        _request: ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+        _policy: ToolRoundPolicy,
+        _budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        Err(BoundedChatUnsupported.into())
+    }
+
     fn stream_chat_with_tool_round_policy(
         &self,
         request: ChatRequest<'_>,
@@ -1332,6 +1367,19 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
 /// boilerplate in test and production code.
 #[async_trait]
 impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: ToolRoundPolicy,
+        budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        self.as_ref()
+            .chat_with_attempt_budget(request, model, temperature, policy, budget)
+            .await
+    }
+
     async fn chat_with_sampling_and_tool_round_policy(
         &self,
         request: ChatRequest<'_>,

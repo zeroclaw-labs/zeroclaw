@@ -1575,6 +1575,56 @@ mod embedded_protocol_stream_tests {
     }
 
     #[test]
+    fn unparsable_records_and_plural_tags_stream_as_the_completed_check_reads_them() {
+        let envelope = r#"{"tool_calls":[{"name":"shell","arguments":{}}]}"#;
+        let pieces = |text: &str| -> Vec<String> {
+            let chars: Vec<char> = text.chars().collect();
+            chars.chunks(7).map(|part| part.iter().collect()).collect()
+        };
+        let stream = |text: &str| {
+            let parts = pieces(text);
+            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+            let mut guard = shell_guard();
+            let forwarded = drive(&mut guard, &parts);
+            (guard.suppressed_protocol, forwarded)
+        };
+
+        // Quoted words in a record that is not valid JSON frame nothing.
+        for data in [
+            r#"Record: {"note":"for example","bad":undefined}"#,
+            r#"Record: {"note":"} for example {","bad":undefined}"#,
+        ] {
+            let (suppressed, forwarded) = stream(&format!("{data} Now run: {envelope}"));
+            assert!(suppressed, "{forwarded:?}");
+            assert!(!forwarded.contains("tool_calls"), "{forwarded:?}");
+
+            let framed = format!("{data} For example, a call looks like this: {envelope}");
+            let (suppressed, forwarded) = stream(&framed);
+            assert!(!suppressed, "{forwarded:?}");
+            assert_eq!(forwarded, framed);
+        }
+
+        // The plural wrapper is a documented example, and covers only itself.
+        let example = [
+            "Sample tool call: ",
+            "<tool_calls>",
+            r#"{"tool_calls":[{"name":"#,
+            r#""shell","arguments":{}}]}"#,
+            "</tool_calls>",
+        ];
+        let mut guard = shell_guard();
+        let forwarded = drive(&mut guard, &example);
+        assert!(!guard.suppressed_protocol, "{forwarded:?}");
+        assert_eq!(forwarded, example.concat());
+
+        let mut guard = shell_guard();
+        let followed = [&example[..], &[" Now run it: ", envelope]].concat();
+        let forwarded = drive(&mut guard, &followed);
+        assert!(guard.suppressed_protocol, "{forwarded:?}");
+        assert!(!forwarded.contains("Now run it"), "{forwarded:?}");
+    }
+
+    #[test]
     fn inline_json_in_prose_keeps_streaming() {
         // Holding an opener until it is identifiable must not hold an
         // ordinary inline object forever: the value has closed, nothing

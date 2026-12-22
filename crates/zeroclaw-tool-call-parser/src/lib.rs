@@ -581,7 +581,7 @@ pub fn looks_like_tool_protocol_example(text: &str) -> bool {
 
     if let Some((body, visible_text)) = leading_json_fence_body_and_trailing_text(trimmed)
         && classify_tool_protocol_envelope(body).is_some()
-        && has_explicit_example_phrase(visible_text)
+        && trailing_prose_frames_fence(visible_text)
     {
         return true;
     }
@@ -625,10 +625,20 @@ pub fn example_framing_precedes(prose_before: &str) -> bool {
     // terminators they carry. Balanced brackets in a sentence (inline code,
     // a mention of `[]`) do not count, and nor does a brace that opens no
     // value.
-    if prose_opens_a_json_value(prose_before) {
+    if open_json_value_start(prose_before).is_some() {
         return false;
     }
-    let mut window_start = prose_before.len().saturating_sub(EXAMPLE_FRAMING_WINDOW);
+    // Bracketed data that closed but does not parse is still data. Like a value
+    // that parses, it ends what came before it, so framing must follow it.
+    let after_data = bracketed_data_regions(prose_before)
+        .iter()
+        .map(|&(_, end)| end)
+        .max()
+        .unwrap_or(0);
+    let mut window_start = prose_before
+        .len()
+        .saturating_sub(EXAMPLE_FRAMING_WINDOW)
+        .max(after_data);
     while !prose_before.is_char_boundary(window_start) {
         window_start += 1;
     }
@@ -669,14 +679,14 @@ pub fn example_framing_precedes(prose_before: &str) -> bool {
     has_explicit_example_phrase(&window[clause_start..clause.len()])
 }
 
-/// Whether `prose` leaves a JSON value open at its end: an object opener
-/// followed by a quoted key, or an array opener followed by a value, that
-/// no closer has matched. Openers and closers inside string literals do not
-/// count; a JSON string cannot span a line, so a quote left open in prose
-/// stops mattering at the next line break.
-fn prose_opens_a_json_value(prose: &str) -> bool {
+/// Where the outermost JSON value that `prose` leaves open at its end starts,
+/// if it leaves one open: an object opener followed by a quoted key, or an
+/// array opener followed by a value, that no closer has matched. Openers and
+/// closers inside string literals do not count; a JSON string cannot span a
+/// line, so a quote left open in prose stops mattering at the next line break.
+fn open_json_value_start(prose: &str) -> Option<usize> {
     let bytes = prose.as_bytes();
-    let mut depth = 0usize;
+    let mut open: Vec<usize> = Vec::new();
     let mut in_string = false;
     let mut escaped = false;
     for (offset, ch) in prose.char_indices() {
@@ -702,14 +712,80 @@ fn prose_opens_a_json_value(prose: &str) -> bool {
                     _ => matches!(next, Some(b'"' | b'{' | b'[')),
                 };
                 if opens_value {
-                    depth += 1;
+                    open.push(offset);
                 }
             }
-            '}' | ']' => depth = depth.saturating_sub(1),
+            '}' | ']' => {
+                open.pop();
+            }
             _ => {}
         }
     }
-    depth > 0
+    open.first().copied()
+}
+
+/// The bracketed regions of `text` that hold data, whether or not they parse:
+/// a brace or bracket pair with a quote mark inside it, or a brace pair with
+/// a colon inside it (`{note: for example}`). An apostrophe inside a word is
+/// not a quote mark, and brackets with neither (`[]`, `{id}`, a markdown
+/// link, `[0, 10)`) are prose.
+///
+/// Brackets inside strings are counted like any other, because in text that
+/// does not parse there is no telling which quotes pair up. A closer with no
+/// opener left closes a region that began before `text`, so the last closer
+/// of a record ends a region however its strings are bracketed.
+fn bracketed_data_regions(text: &str) -> Vec<(usize, usize)> {
+    let mut openers: Vec<usize> = Vec::new();
+    let mut last_quote: Option<usize> = None;
+    let mut last_colon: Option<usize> = None;
+    let mut regions = Vec::new();
+    let mut previous: Option<char> = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        match ch {
+            '{' | '[' => openers.push(offset),
+            '}' | ']' => {
+                let start = openers.pop().unwrap_or(0);
+                let holds = |mark: Option<usize>| mark.is_some_and(|at| at >= start);
+                if holds(last_quote) || (ch == '}' && holds(last_colon)) {
+                    regions.push((start, offset + ch.len_utf8()));
+                }
+            }
+            ':' => last_colon = Some(offset),
+            '"' | '“' | '”' | '‘' => last_quote = Some(offset),
+            '\'' => {
+                let within_word = previous.is_some_and(char::is_alphanumeric)
+                    && chars.peek().is_some_and(|(_, next)| next.is_alphanumeric());
+                if !within_word {
+                    last_quote = Some(offset);
+                }
+            }
+            _ => {}
+        }
+        previous = Some(ch);
+    }
+    regions
+}
+
+/// Whether the text after a leading ```json fence explains that fence as an
+/// example. Only its prose counts: bracketed data in it, closed or cut off,
+/// cannot turn the fence into documentation.
+fn trailing_prose_frames_fence(visible_text: &str) -> bool {
+    let end = open_json_value_start(visible_text).unwrap_or(visible_text.len());
+    let visible_text = &visible_text[..end];
+    let mut regions = bracketed_data_regions(visible_text);
+    regions.sort_unstable();
+    let mut prose = String::with_capacity(visible_text.len());
+    let mut from = 0usize;
+    for (start, end) in regions {
+        if start > from {
+            prose.push_str(&visible_text[from..start]);
+            prose.push('\n');
+        }
+        from = from.max(end);
+    }
+    prose.push_str(&visible_text[from..]);
+    has_explicit_example_phrase(&prose)
 }
 
 /// Characters that end a clause for example framing: ASCII sentence
@@ -3204,8 +3280,9 @@ fn embedded_protocol_objects_framing(text: &str, excluded: &[(usize, usize)]) ->
 
 /// Opening markers of tag- and fence-delimited protocol spans, each paired
 /// with the text that closes it.
-const PROTOCOL_SPAN_MARKERS: [(&str, &str); 13] = [
+const PROTOCOL_SPAN_MARKERS: [(&str, &str); 14] = [
     ("<tool_call", "</tool_call>"),
+    ("<tool_calls", "</tool_calls>"),
     ("<toolcall", "</toolcall>"),
     ("<tool-call", "</tool-call>"),
     ("<tools>", "</tools>"),
@@ -3222,8 +3299,10 @@ const PROTOCOL_SPAN_MARKERS: [(&str, &str); 13] = [
 
 /// The byte ranges of properly closed tag- and fence-delimited protocol
 /// spans, outermost only. A marker with no closer of its own before the next
-/// marker of its kind (a stray `<tool_call` in prose, or the plural
-/// `<tool_calls>`) is not a span, so it cannot stretch over text after it.
+/// marker of its kind (a stray `<tool_call` in prose) is not a span, so it
+/// cannot stretch over text after it. A tag marker matches whole tag names
+/// only: the plural `<tool_calls>` pairs with its own closer and never with
+/// the singular one.
 fn closed_protocol_spans(text: &str) -> Vec<(usize, usize)> {
     // ASCII lowercasing keeps byte offsets, so spans index `text` directly.
     let lower = text.to_ascii_lowercase();
@@ -3231,6 +3310,13 @@ fn closed_protocol_spans(text: &str) -> Vec<(usize, usize)> {
     for (open, close) in PROTOCOL_SPAN_MARKERS {
         for (start, _) in lower.match_indices(open) {
             let body = start + open.len();
+            let name_continues = open.starts_with('<')
+                && !open.ends_with('>')
+                && lower[body..]
+                    .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if name_continues {
+                continue;
+            }
             let Some(closed_at) = lower[body..].find(close).map(|idx| body + idx) else {
                 continue;
             };
@@ -3276,7 +3362,7 @@ pub fn unframed_embedded_protocol_mentions_known_tool(
     let from = prose_before.len();
     let mut excluded = closed_protocol_spans(&combined);
     if let Some((body, visible_text)) = leading_json_fence_body_and_trailing_text(combined.trim())
-        && has_explicit_example_phrase(visible_text)
+        && trailing_prose_frames_fence(visible_text)
     {
         let body_start = body.as_ptr() as usize - combined.as_ptr() as usize;
         excluded.push((body_start, body_start + body.len()));
@@ -4786,6 +4872,118 @@ Done!"#,
             r#"Here is the record you asked for: {{"note":"the format looks like this:"}} {ENVELOPE}"#
         );
         assert_detected_never_executed(&text);
+    }
+
+    #[test]
+    fn quoted_data_that_does_not_parse_cannot_frame_the_leak_after_it() {
+        // A balanced value that JSON rejects is never skipped as a parsed
+        // value. Its strings, and any framing before it, must still not reach
+        // the envelope that follows.
+        for data in [
+            r#"Record: {"note":"for example","bad":undefined}"#,
+            r#"Record: {'note': 'for example', 'n': None}"#,
+            r#"Record: {note: "for example"}"#,
+            "Record: {note: for example}",
+            "Record: {“note”:“for example”}",
+            r#"Record: ["for example", undefined]"#,
+            // Brackets inside the strings, in every order.
+            r#"Record: {"note":"} for example","bad":undefined}"#,
+            r#"Record: {"note":"for example {","bad":undefined}"#,
+            r#"Record: {"note":"} for example {","bad":undefined}"#,
+            // The middle parses on its own, so the prose starts mid-record.
+            r#"Record: {"bad":undefined,"args":{"a":1},"note":"for example"}"#,
+            // Framing that introduced the record, not the envelope.
+            r#"For example, the record is {"bad":undefined}"#,
+        ] {
+            let text = format!("{data} Now run: {ENVELOPE}");
+            assert_detected_never_executed(&text);
+            assert!(
+                unframed_embedded_protocol_mentions_known_tool("", &text, &shell_is_known()),
+                "{text:?}"
+            );
+            assert!(
+                unframed_embedded_protocol_mentions_known_tool(
+                    &format!("{data} Now run: "),
+                    ENVELOPE,
+                    &shell_is_known()
+                ),
+                "streamed prose: {data:?}"
+            );
+            // Prose after the data still introduces an example.
+            let framed = format!("{data} For example, a call looks like this: {ENVELOPE}");
+            assert!(looks_like_tool_protocol_example(&framed), "{framed:?}");
+            assert!(!unframed_embedded_protocol_mentions_known_tool(
+                "",
+                &framed,
+                &shell_is_known()
+            ));
+        }
+        // Brackets that hold no quoted data stay part of the sentence.
+        for prose in [
+            "For example, per [the author's notes](#calls) a call is: ",
+            "For example, over the range [0, 10) a call is: ",
+            "For example, for the path /users/{id} a call is: ",
+        ] {
+            assert!(example_framing_precedes(prose), "{prose:?}");
+        }
+    }
+
+    #[test]
+    fn quoted_data_after_a_fence_does_not_make_it_an_example() {
+        for data in [
+            r#"{"note":"for example"}"#,
+            r#"{"note":"for example","bad":undefined}"#,
+            r#"{"note":"for example","bad":"#,
+            r#"{"note":"} for example","bad":"#,
+        ] {
+            let text = format!("```json\n{ENVELOPE}\n```\nRecord: {data}");
+            assert_detected_never_executed(&text);
+            let tagged = format!(
+                "For example: <tool_call>{{\"name\":\"shell\",\"arguments\":{{}}}}</tool_call>\n{text}"
+            );
+            assert!(
+                unframed_embedded_protocol_mentions_known_tool("", &tagged, &shell_is_known()),
+                "{tagged:?}"
+            );
+            let explained = format!("{text}\nThat is an example of the protocol.");
+            let explained_first =
+                format!("```json\n{ENVELOPE}\n```\nThat is an example of the protocol: {data}");
+            assert!(looks_like_tool_protocol_example(&explained_first));
+            // A record cut off mid-value swallows the text after it.
+            assert_eq!(
+                looks_like_tool_protocol_example(&explained),
+                !data.ends_with(':'),
+                "{explained:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plural_tag_example_is_documentation_and_hides_nothing_else() {
+        let known = shell_is_known();
+        let example = format!("Sample tool call: <tool_calls>{ENVELOPE}</tool_calls>");
+        assert!(looks_like_tool_protocol_example(&example));
+        assert!(!unframed_embedded_protocol_mentions_known_tool(
+            "", &example, &known
+        ));
+        for followed in [
+            format!("{example} Now run it: {ENVELOPE}"),
+            // A singular closer further on must not stretch the plural span,
+            // nor pair with a plural opener that never closed.
+            format!("{example} Now run it: {ENVELOPE} </tool_call>"),
+            format!("{example} Older: <tool_calls> Now run it: {ENVELOPE} </tool_call>"),
+        ] {
+            assert!(
+                unframed_embedded_protocol_mentions_known_tool("", &followed, &known),
+                "{followed:?}"
+            );
+        }
+        // The singular tag inside the plural one stays covered by it.
+        let nested =
+            format!("Sample tool call: <tool_calls><tool_call>{ENVELOPE}</tool_call></tool_calls>");
+        assert!(!unframed_embedded_protocol_mentions_known_tool(
+            "", &nested, &known
+        ));
     }
 
     #[test]
