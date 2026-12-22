@@ -1793,6 +1793,8 @@ cli-enroll-confirm-sas-line-1 = this one-time pairing code and confirm the short
 cli-enroll-confirm-sas-line-2 = matches on both ends before trusting the daemon:
 cli-enroll-pairing-code = {"    "}pairing code : {$code}
 cli-enroll-sas = {"    "}SAS          : {$sas}
+cli-gateway-listening = 🦀 ZeroClaw Gateway listening on {$url}
+cli-gateway-dashboard = {"  "}🌐 Web Dashboard: {$url}
 cli-tunnel-tcp-service-published = {"  "}🔒 Tunnel {$service} (TLS passthrough): {$endpoint}
 
 # ── Supplied capabilities (CLI session channel, delegate tool preparation) ──
