@@ -4605,7 +4605,7 @@ mod tests {
         const ALIAS: &str = "rollback_same_key_case";
         let server = wiremock::MockServer::start().await;
         mount_slow_model_not_found(&server, std::time::Duration::from_millis(1000)).await;
-        let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
+        let saved = seed_probed_alias(&*Box::pin(test_config(&tmp)).await, &server, ALIAS).await;
         let tool = ModelRoutingConfigTool::new(saved, test_security());
 
         let other_writer = async {
@@ -4618,12 +4618,12 @@ mod tests {
             .await;
         };
         let (result, ()) = tokio::join!(
-            tool.execute(json!({
+            Box::pin(tool.execute(json!({
                 "action": "set_default",
                 "model_provider": format!("openai.{ALIAS}"),
                 "model": "gpt-missing"
-            })),
-            other_writer
+            }))),
+            Box::pin(other_writer)
         );
 
         let result = result.unwrap();
