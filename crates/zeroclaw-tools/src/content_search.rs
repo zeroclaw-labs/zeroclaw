@@ -1925,6 +1925,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_does_not_return_files_under_a_nested_write_only_root() {
+        if which::which("rg").is_err() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let workspace = root.join("ws");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(data.join("drop")).unwrap();
+        std::fs::write(data.join("drop/s.txt"), "needle secret").unwrap();
+        std::fs::write(data.join("x.txt"), "needle public").unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace,
+            workspace_only: false,
+            forbidden_paths: vec![],
+            allowed_roots_write_only: vec![data.join("drop")],
+            ..SecurityPolicy::default()
+        });
+        assert!(!security.is_resolved_path_readable(&data.join("drop/s.txt")));
+        assert!(security.is_resolved_path_readable(&data.join("x.txt")));
+        let tool = ContentSearchTool::new(security);
+
+        let result = tool
+            .execute(json!({"pattern": "needle", "path": data.display().to_string()}))
+            .await
+            .unwrap();
+
+        let output = format!("{result:?}");
+        assert!(
+            !output.contains("secret"),
+            "write-only content leaked: {output}"
+        );
+        assert!(output.contains("x.txt"), "readable match missing: {output}");
+    }
+
+    #[tokio::test]
+    async fn relative_search_under_a_deeper_allow_passes_the_registered_wrapper() {
+        let dir = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("private/public")).unwrap();
+        std::fs::write(root.join("private/public/x.txt"), "needle public").unwrap();
+        std::fs::write(root.join("private/s.txt"), "needle secret").unwrap();
+        let mut profile = zeroclaw_config::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.allow_read = Some(vec![".".into(), "private/public".into()]);
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        let security = Arc::new(SecurityPolicy::from_risk_profile(&profile, &root));
+        let tool = crate::wrappers::PathGuardedTool::new(
+            ContentSearchTool::new(security.clone()),
+            security,
+            crate::wrappers::PathAccessMode::Legacy,
+        );
+
+        let result = tool
+            .execute(json!({"pattern": "needle", "path": "private/public"}))
+            .await
+            .unwrap();
+
+        assert!(result.success, "search refused: {:?}", result.error);
+        let output = format!("{result:?}");
+        assert!(output.contains("x.txt"), "allowed match missing: {output}");
+        assert!(
+            !output.contains("secret"),
+            "denied content leaked: {output}"
+        );
+    }
+
+    #[tokio::test]
     async fn multiline_search_stays_available_under_a_nested_read_denial() {
         if which::which("rg").is_err() {
             return;

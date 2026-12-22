@@ -1,6 +1,7 @@
 //! Generic tool wrappers for crosscutting concerns.
 
 use async_trait::async_trait;
+use std::path::Path;
 use std::sync::Arc;
 use zeroclaw_api::attribution::{Attributable, Role, ToolProvenance};
 use zeroclaw_api::tool::{Tool, ToolExecutionContext, ToolOutput, ToolResult};
@@ -240,14 +241,28 @@ impl<T: Tool> Tool for PathGuardedTool<T> {
             // canonical deny_read/deny_write policy — the same check the
             // wrapped tool would apply at its own boundary, so a tool with no
             // internal check of its own is still covered. Legacy mode (glob
-            // patterns, search queries) keeps the string-level pre-filter,
-            // since those strings can't be resolved/canonicalized as a path.
+            // patterns, search paths) keeps the string-level pre-filter, since
+            // those strings can't be resolved/canonicalized as a path. A
+            // relative argument is judged by its workspace-joined form: the
+            // absolute pass weighs a deeper `allow_read` against a relative
+            // denial, while the relative fallback only prefix-matches the raw
+            // denial and would refuse `private/public` under
+            // `deny_read = ["private"]` with `allow_read = ["private/public"]`.
             let blocked = if self.extractor.is_none()
                 && args.get("command").and_then(|v| v.as_str()).is_some()
             {
                 self.security.forbidden_workspace_path_argument(&arg)
             } else if self.mode == PathAccessMode::Legacy {
-                if !self.security.is_path_allowed(&arg) {
+                let lexical = if !arg.starts_with('~') && Path::new(&arg).is_relative() {
+                    self.security
+                        .workspace_dir
+                        .join(&arg)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    arg.clone()
+                };
+                if !self.security.is_path_allowed(&lexical) {
                     Some(arg.clone())
                 } else {
                     None
