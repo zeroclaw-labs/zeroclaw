@@ -8812,6 +8812,20 @@ vision_model_provider = "custom.vision"
             let ledger =
                 std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
                     .unwrap();
+            for line in ledger.lines() {
+                let json: serde_json::Value = serde_json::from_str(line).unwrap();
+                let usage = json["usage"].as_object().expect("ledger usage object");
+                for field in [
+                    "reasoning_tokens",
+                    "provider_total_tokens",
+                    "provider_cost_usd",
+                ] {
+                    assert!(
+                        !usage.contains_key(field),
+                        "Anthropic does not report {field}: {case:?}"
+                    );
+                }
+            }
             let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
