@@ -9,6 +9,8 @@ Every workflow lives in `.github/workflows/`. The sections below group them by t
 Fires on every PR targeting `master` and on trusted pushes to `master`.
 Composite job with multiple matrix legs:
 
+Linux GNU build and test commands that select a linker use Clang with LLVM LLD, installed through the bounded apt helper. This avoids the Ubuntu 24.04 mold 2.30 mergeable-section assertion (`ConcurrentMap is full`) observed while linking workspace tests. The selected package is installed before compilation; a missing or failing linker still fails the job.
+
 - **fmt**: `cargo fmt --all -- --check`
 - **history-guard**: fetches the whole commit graph as a treeless clone
   (`filter: tree:0`: every commit, without the trees and blobs behind them)
