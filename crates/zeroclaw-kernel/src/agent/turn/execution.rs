@@ -899,6 +899,114 @@ mod run_model_query_tests {
     }
 
     #[tokio::test]
+    async fn incomplete_fallback_invalid_prior_is_not_billed_in_ordinary_turns() {
+        use std::collections::HashMap;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_providers::anthropic::AnthropicModelProvider;
+
+        let mut results = Vec::new();
+        for partial in [false, true] {
+            let server = MockServer::start().await;
+            let prior = if partial {
+                serde_json::json!({"type": "message", "model": "model-a", "input_tokens": 7})
+            } else {
+                serde_json::json!({"type": "message", "model": "model-a"})
+            };
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "model": "model-b",
+                    "content": [{"type": "fallback"}, {"type": "text", "text": "partial"}],
+                    "stop_reason": "max_tokens",
+                    "usage": {"input_tokens": 50, "output_tokens": 5, "iterations": [
+                        prior,
+                        {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+                    ]}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let provider = AnthropicModelProvider::builder("test")
+                .credential(Some("test-key"))
+                .base_url(&server.uri())
+                .server_fallback_models(vec!["model-b".into()])
+                .build();
+            let workspace = tempfile::TempDir::new().unwrap();
+            let tracker = Arc::new(
+                crate::cost::CostTracker::new(
+                    zeroclaw_config::schema::CostConfig::default(),
+                    workspace.path(),
+                )
+                .unwrap(),
+            );
+            let ctx = ToolLoopCostTrackingContext::new(
+                tracker,
+                Arc::new(HashMap::from([(
+                    "anthropic.test".to_string(),
+                    HashMap::from([
+                        ("model-a.input".to_string(), 1.0),
+                        ("model-a.output".to_string(), 2.0),
+                        ("model-b.input".to_string(), 3.0),
+                        ("model-b.output".to_string(), 4.0),
+                    ]),
+                )])),
+            );
+            let turn_usage = Arc::clone(&ctx.turn_usage);
+            let messages = [ChatMessage::user("hello")];
+            let mut summaries = Vec::new();
+            let result = TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(Some(ctx), async {
+                    ResolvedModelAccess {
+                        model_provider: &provider,
+                        provider_name: "anthropic.test",
+                        model: "model-a",
+                        dispatch_model: "model-a",
+                        temperature: None,
+                    }
+                    .run_model_query(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                            thinking_level: None,
+                        },
+                        &mut summaries,
+                    )
+                    .await
+                })
+                .await;
+            assert!(result.is_err());
+            assert_eq!(summaries.len(), 1);
+            assert_eq!(summaries[0].model, "model-b");
+            let usage = *turn_usage.lock();
+            let stored =
+                std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
+            let rows: Vec<zeroclaw_config::cost::types::CostRecord> = stored
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].usage.model, "model-b");
+            assert_eq!(rows[0].usage.total_tokens, 55);
+            results.push((
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cost_usd,
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.usage.model.clone(),
+                            row.usage.total_tokens,
+                            row.usage.cost_usd,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        assert_eq!(results[0], results[1]);
+    }
+
+    #[tokio::test]
     async fn run_model_query_prices_anthropic_fallback_attempts_by_attribution() {
         if super::super::run_anthropic_test_in_fresh_process(
             "agent::turn::execution::run_model_query_tests::run_model_query_prices_anthropic_fallback_attempts_by_attribution",

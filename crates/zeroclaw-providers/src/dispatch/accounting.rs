@@ -387,6 +387,20 @@ struct Node {
     chain: Option<UsageChain>,
 }
 
+/// Keep decoded invalid observations while treating complete usage on an
+/// unfinished leaf as a lower bound.
+fn unfinished_observation(outcome: AttemptUsageOutcome) -> AttemptUsageOutcome {
+    match outcome {
+        AttemptUsageOutcome::Complete(usage) => AttemptUsageOutcome::OutcomeUnknown {
+            observed: Some(usage),
+        },
+        invalid @ AttemptUsageOutcome::Invalid { .. } => invalid,
+        other => AttemptUsageOutcome::OutcomeUnknown {
+            observed: other.observed_usage(),
+        },
+    }
+}
+
 /// Project one transport leaf into its reported model attempts. `None` is an
 /// unknown model, distinct from a real model named `(unattributed)`.
 fn expanded_outcomes(node: &Node) -> Vec<(Option<String>, AttemptUsageOutcome)> {
@@ -411,9 +425,7 @@ fn expanded_outcomes(node: &Node) -> Vec<(Option<String>, AttemptUsageOutcome)> 
             };
         }
         if !node.finalized || node.native_incomplete {
-            outcome = AttemptUsageOutcome::OutcomeUnknown {
-                observed: outcome.observed_usage(),
-            };
+            outcome = unfinished_observation(outcome);
         }
         attempts.push((entry.model.clone(), outcome));
     }
@@ -431,19 +443,14 @@ fn expanded_outcomes(node: &Node) -> Vec<(Option<String>, AttemptUsageOutcome)> 
         }
     };
     if !node.finalized && !node.native_incomplete {
-        // A complete body may have been decoded before the dispatch lease was
-        // dropped. Preserve its valid terminal observation as a lower bound.
-        let observed = terminal.observed_usage().or_else(|| {
-            if chain.terminal.settled {
-                match classify_usage(chain.terminal.observation.clone()) {
-                    AttemptUsageOutcome::Complete(usage) => Some(usage),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        });
-        terminal = AttemptUsageOutcome::OutcomeUnknown { observed };
+        // A decoded terminal observation remains a lower bound when valid,
+        // or retains its invalid counters and reason.
+        terminal = match terminal.observed_usage() {
+            Some(observed) => AttemptUsageOutcome::OutcomeUnknown {
+                observed: Some(observed),
+            },
+            None => unfinished_observation(classify_usage(chain.terminal.observation.clone())),
+        };
     }
     attempts.push((chain.terminal.model.clone(), terminal));
     attempts
@@ -1457,6 +1464,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_chain_preserves_invalid_decoded_observations() {
+        let collector = CallAccountingCollector::default();
+        collector
+            .scope(async {
+                let lease = AttemptLease::begin("provider".into(), "route".into()).unwrap();
+                let mut chain = test_chain();
+                chain.prior[0].usage.as_mut().unwrap().output_tokens = None;
+                chain.terminal.settled = false;
+                chain.terminal.observation.as_mut().unwrap().output_tokens = None;
+                lease.poll_scope(|| attach_current_attempt_usage_chain(chain));
+            })
+            .await;
+        let (attempts, route) = collector.close();
+        assert!(route.is_none());
+        assert_eq!(attempts.len(), 3);
+        for (attempt, input) in [(&attempts[0], 10), (&attempts[2], 30)] {
+            assert!(matches!(
+                attempt.outcome(),
+                AttemptUsageOutcome::Invalid {
+                    observed: TokenUsage { input_tokens: Some(actual), output_tokens: None, .. },
+                    reason: InvalidUsageReason::MissingOutput,
+                } if *actual == input
+            ));
+        }
+        assert!(matches!(
+            attempts[1].outcome(),
+            AttemptUsageOutcome::OutcomeUnknown { observed: Some(_) }
+        ));
+    }
+
+    #[tokio::test]
     async fn native_output_limit_recovery_requires_one_returned_root() {
         use std::task::Poll;
         use zeroclaw_api::model_provider::{AnthropicIncompleteReason, StreamError};
@@ -1700,6 +1738,167 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn incomplete_chain_preserves_invalid_prior_observation() {
+        let collector = CallAccountingCollector::default();
+        collector
+            .scope(async {
+                let lease = AttemptLease::begin("provider".into(), "route".into()).unwrap();
+                let mut chain = test_chain();
+                chain.prior[0].usage.as_mut().unwrap().output_tokens = None;
+                lease.poll_scope(|| attach_current_attempt_usage_chain(chain));
+                lease.record_native_incomplete(Some(chain_usage(7, 1)));
+                let total = current_billable_usage().unwrap();
+                assert_eq!(
+                    (total.input_tokens, total.output_tokens),
+                    (Some(27), Some(3))
+                );
+            })
+            .await;
+        let (attempts, _) = collector.close();
+        assert_eq!(attempts.len(), 3);
+        assert!(matches!(
+            attempts[0].outcome(),
+            AttemptUsageOutcome::Invalid {
+                observed: TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: None,
+                    ..
+                },
+                reason: InvalidUsageReason::MissingOutput,
+            }
+        ));
+        assert!(attempts[1..].iter().all(|attempt| matches!(
+            attempt.outcome(),
+            AttemptUsageOutcome::OutcomeUnknown { observed: Some(_) }
+        )));
+    }
+
+    #[tokio::test]
+    async fn incomplete_chain_preserves_partial_prior_when_abandoned() {
+        use crate::dispatch::AccountedChatScope;
+
+        for abandon in [false, true] {
+            for variant in 0..3 {
+                let scope = AccountedChatScope::new();
+                scope
+                    .scope(async {
+                        let lease = AttemptLease::begin("provider".into(), "route".into()).unwrap();
+                        let mut chain = test_chain();
+                        chain.prior[0].usage = match variant {
+                            0 => Some(TokenUsage {
+                                input_tokens: Some(100),
+                                ..TokenUsage::default()
+                            }),
+                            1 => Some(TokenUsage {
+                                output_tokens: Some(10),
+                                ..TokenUsage::default()
+                            }),
+                            _ => None,
+                        };
+                        lease.poll_scope(|| attach_current_attempt_usage_chain(chain));
+                        lease.record_native_incomplete(Some(chain_usage(7, 1)));
+                    })
+                    .await;
+                let attempts = if abandon {
+                    scope.take_abandoned_anthropic_incomplete()
+                } else {
+                    scope.take().attempts().to_vec()
+                };
+                assert_eq!(attempts.len(), 3);
+                if variant == 2 {
+                    assert!(matches!(
+                        attempts[0].outcome(),
+                        AttemptUsageOutcome::OutcomeUnknown { observed: None }
+                    ));
+                } else if variant == 1 {
+                    assert!(matches!(
+                        attempts[0].outcome(),
+                        AttemptUsageOutcome::Invalid {
+                            observed: TokenUsage {
+                                input_tokens: None,
+                                output_tokens: Some(10),
+                                ..
+                            },
+                            reason: InvalidUsageReason::MissingInput,
+                        }
+                    ));
+                } else {
+                    assert!(matches!(
+                        attempts[0].outcome(),
+                        AttemptUsageOutcome::Invalid {
+                            observed: TokenUsage {
+                                input_tokens: Some(100),
+                                output_tokens: None,
+                                ..
+                            },
+                            reason: InvalidUsageReason::MissingOutput,
+                        }
+                    ));
+                }
+                assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn finalized_chain_retains_invalid_prior_observation() {
+        let collector = CallAccountingCollector::default();
+        collector
+            .scope(async {
+                let lease = AttemptLease::begin("provider".into(), "route".into()).unwrap();
+                let mut chain = test_chain();
+                chain.prior[0].usage.as_mut().unwrap().output_tokens = None;
+                lease.poll_scope(|| {
+                    attach_current_attempt_usage_chain(chain);
+                    finish_current_attempt_after_completed_response(Some(chain_usage(30, 3)));
+                });
+            })
+            .await;
+        let (attempts, _) = collector.close();
+        assert_eq!(attempts.len(), 3);
+        assert!(matches!(
+            attempts[0].outcome(),
+            AttemptUsageOutcome::Invalid {
+                observed: TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: None,
+                    ..
+                },
+                reason: InvalidUsageReason::MissingOutput,
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn incomplete_chain_with_only_invalid_attempts_stays_invalid() {
+        use crate::dispatch::{AccountedCallReport, CallAccountingState};
+
+        let collector = CallAccountingCollector::default();
+        collector
+            .scope(async {
+                let lease = AttemptLease::begin("provider".into(), "route".into()).unwrap();
+                let mut chain = test_chain();
+                chain.prior.truncate(1);
+                chain.prior[0].usage.as_mut().unwrap().output_tokens = None;
+                lease.poll_scope(|| attach_current_attempt_usage_chain(chain));
+                lease.record_native_incomplete(Some(TokenUsage {
+                    cache_creation_input_tokens: Some(1),
+                    ..TokenUsage::default()
+                }));
+            })
+            .await;
+        let (attempts, route) = collector.close();
+        let report = AccountedCallReport::new(None).with_attempts(attempts, route);
+        assert_eq!(report.accounting_state(), CallAccountingState::Invalid);
+        assert!(
+            report
+                .attempts()
+                .iter()
+                .all(|attempt| matches!(attempt.outcome(), AttemptUsageOutcome::Invalid { .. }))
+        );
     }
 
     #[tokio::test]
