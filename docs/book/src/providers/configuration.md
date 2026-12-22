@@ -1024,6 +1024,10 @@ fallback notice.
 
 For non-streaming structured chat responses that include a per-attempt usage
 breakdown, accounting can report each model's tokens separately.
+Reported tokens from an attributed refusal known to be unbilled still count
+toward token totals but have zero cost. When available provider evidence does
+not establish whether a refusal is billed, its usage remains unpriced rather
+than being assumed free or charged at the model's normal rates.
 String-only provider entrypoints do not record that breakdown. In a recognized
 breakdown, the returned attempt is attributed using its iteration's model, or
 the response's model when the iteration omits it. Conflicting model IDs leave
