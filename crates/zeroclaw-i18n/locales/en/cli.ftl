@@ -1867,6 +1867,8 @@ tool-runtime-command-build-failed = Failed to build runtime command: {$error}
 tool-runtime-command-wait-failed = Failed to wait for runtime command: {$error}
 tool-runtime-command-docker-workspace-path = Failed to build runtime command: Failed to canonicalize Docker workspace path {$path}: {$cause}
 tool-runtime-command-docker-allowed-root = Failed to build runtime command: Failed to canonicalize Docker workspace root {$path}: {$cause}
+tool-shell-cwd-shadow = Command blocked: working directory shadows command '{$command}' with '{$file}'; cmd.exe would run that file instead of the PATH command. Invoke it explicitly as '.\{$file}' with a matching allowlist entry, or remove the file
+tool-shell-cwd-shadow-probe-failed = Command blocked: could not check the working directory for a file that shadows command '{$command}': {$cause}
 tool-file-read-error-pattern-not-allowed = Path not allowed by file_read allowed patterns: '{ $path }'
 tool-file-read-error-image = Binary image file detected ({ $kind }): { $path }. Use the read_image tool to view png, jpeg, webp, gif, and tiff, or image_info for metadata. Use encoding="base64" to read the raw bytes.
 
