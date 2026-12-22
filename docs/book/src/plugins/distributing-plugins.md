@@ -146,7 +146,12 @@ The install path is the local plugin directory; a registry is only a JSON
 index consulted at command time (`zeroclaw plugin search` / `install`).
 Both commands exist only in binaries with the plugin host compiled in (see
 [build features](../developing/plugin-protocol.md#build-features)); the
-prebuilt release binaries ship without it. Fetching an index through either
+release archives for the 64-bit desktop and server targets carry it, and
+every release executes a plugin from each of them before it publishes; the
+32-bit ARM archives, the experimental Android archive, and default source
+builds do not carry it (the
+[per-artifact table](../developing/plugin-protocol.md#plugin-support-per-release-artifact)
+lists every artifact). Fetching an index through either
 command caches it locally. `zeroclaw plugin list` then combines installed
 packages with the cache without making a network request; it keeps installed
 and registry versions separate rather than guessing whether an arbitrary
@@ -164,6 +169,86 @@ an optional `sha256` digest of the zip. The digest is optional only for
 `zeroclaw plugin install`, which verifies it when it is present: the Plugins
 step of `zeroclaw quickstart` refuses an entry without one, so publish a digest
 for every entry.
+
+### Multiple registry origins
+
+The environment variable accepts either its existing single HTTP(S) URL or a
+JSON array of URLs (not a comma-separated string):
+
+For example, configure a personal registry alongside the public index:
+
+```sh
+export ZEROCLAW_PLUGIN_REGISTRY_URL='["https://plugins.example.org/registry.json","https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw-plugins/main/registry.json"]'
+zeroclaw plugin search calendar
+```
+
+A nonblank `--registry <url>` always selects exactly that one registry, even
+when the environment variable is malformed. Unset or blank input retains the
+public default; a custom URL or list replaces it. The public registry is not
+implicitly appended to custom sources. Lists must contain one to eight unique
+HTTP(S) URLs. Exact duplicates are removed in configuration order, and commas
+inside URLs remain part of the URL. Every source is validated before HTTP.
+
+All indexes must succeed before search results or the canonical local cache
+are published. A failed, malformed or timed-out source identifies the source (an opaque ID for private URLs), leaves
+the previous cache intact, and prevents archive downloads. Each index is capped
+at 4 MiB and uses the existing request deadlines; at most eight indexes are
+fetched sequentially. An unpopulated public index still reports the existing
+public-registry error, including when explicitly listed alongside a custom one.
+
+Search, the offline CLI catalog, install suggestions and Quickstart retain the
+fetching source, never a publisher's self-declared `registry_url`. The same
+name can appear from several origins. CLI install requires `--registry <url>`
+when a name has multiple publishers, even if a pinned version occurs in only
+one origin. Updates from any multi-origin selection always require an explicit
+`--registry <url>`: installed metadata does not establish the previous registry
+publisher, and a removed listing must not silently switch publishers. Within
+one origin the existing last-listed version rule remains. Quickstart shows
+credential-safe opaque origin IDs and retains the selected
+publisher's archive; it refuses selecting two publishers of one package name.
+The installed-package directory still permits only one installed package per name.
+
+The existing `plugin-registry/registry.json` cache remains canonical. Legacy
+single-index files retain their wrapper URL as the authoritative origin. New
+union caches contain a collection of per-origin legacy indexes, including empty
+ones, without changing public entry fields or duplicating provenance on entries.
+Legacy single-index helpers refuse a union rather than flattening publishers.
+Publication uses an owner-only same-directory staged file and rename; restrictive
+existing Unix cache permissions are not widened. Offline CLI and gateway catalogs
+and install suggestions use a cache only if its complete, stamped source set
+matches the current selection. With an unset or blank environment variable,
+only the public default matches. After a one-off private search, refresh the
+default registry to see its entries again. An old index without a recorded
+origin must be refreshed; it is not assumed to be public.
+
+For a public URL, a suggested command pins the exact origin. If the URL
+contains userinfo, a query or a fragment, no copy-ready command is offered.
+The opaque registry ID identifies the source; it is **not** a `--registry`
+value. Supply the original URL separately for a structured install or update.
+On Windows no registry recipe is offered if any argument cannot be passed
+literally in both cmd.exe and PowerShell, including a percent-encoded URL or
+a config path containing a percent sign. Neither restriction changes which
+registries can be fetched or what authority an update must obtain.
+The authenticated catalog API distinguishes publishers with opaque registry
+IDs instead of exposing custom URLs that might contain credentials.
+
+### Package names and Cargo features
+
+Operators install, inspect, and configure a package by its registry `name`.
+That name is not a Cargo feature, even where the two look alike. The official
+Discord channel plugin is the package `discord`, installed with
+`zeroclaw plugin install discord`. `channel-discord` is the Cargo feature that
+compiles the built-in Discord channel into the binary (see the
+[channels overview](../channels/overview.md)); no package has that name.
+[FND-001](../foundations/fnd-001-intentional-architecture.md) and
+[FND-004](../foundations/fnd-004-engineering-infrastructure.md) predate the
+package and call it `channel-discord` and `channel-discord.wasm`; read both as
+the `discord` package.
+
+Choose the name before the first release and keep it. Every instance key is
+derived from it, so a package republished under a new name starts with no
+config, no egress grants, and no stored state for the instances operators
+already set up.
 
 ### The archive contract
 
@@ -192,6 +277,10 @@ instead. The extraction is defensive by construction
 Version resolution: when the installer gets a bare name, it picks the **last
 matching entry** in the index; a pinned `name@version` selects exactly that
 version. Order repeated names in your registry intentionally, oldest first.
+`zeroclaw plugin update` selects the same way and compares version strings only
+for equality: an operator on the version the rule selects is up to date and
+downloads nothing. Publish every changed package under a new version, because
+an entry republished under the installed version never reaches an update.
 
 ### Search is not a trust boundary
 

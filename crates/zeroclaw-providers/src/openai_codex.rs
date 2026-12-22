@@ -18,6 +18,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use zeroclaw_api::tool::ToolSpec;
 
+mod catalog;
+pub mod search;
+pub mod usage;
+
 const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const DEFAULT_CODEX_INSTRUCTIONS: &str =
     "You are ZeroClaw, a concise and helpful coding assistant.";
@@ -25,6 +29,9 @@ const DEFAULT_CODEX_INSTRUCTIONS: &str =
 const WIRE_API: &str = "responses";
 const RESPONSES_HISTORY_PROVIDER: &str = "openai_codex";
 const RESPONSES_HISTORY_KIND: &str = "responses_output_items";
+/// Domain-separation tag for the keyed conversation digest sent as the prompt
+/// cache key.
+const PROMPT_CACHE_KEY_DOMAIN: &str = "zeroclaw.openai_codex.prompt_cache_key.v1";
 
 #[derive(Clone)]
 pub struct OpenAiCodexModelProvider {
@@ -36,6 +43,8 @@ pub struct OpenAiCodexModelProvider {
     custom_endpoint: bool,
     gateway_api_key: Option<String>,
     reasoning_effort: Option<String>,
+    reasoning_surface: Option<super::openai_reasoning::ReasoningSurface>,
+    reasoning_catalog: catalog::ReasoningCatalog,
     /// The configured `[multimodal]` policy.
     ///
     /// This provider normalizes image markers on its own boundary, and that
@@ -44,13 +53,63 @@ pub struct OpenAiCodexModelProvider {
     /// pass on the same rules the runtime already applied instead of silently
     /// reverting to defaults and re-trimming an accepted history.
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
+    /// Configured `timeout_secs`. Codex requests always stream, so it only
+    /// raises the read-idle bound above the 300 s floor; see
+    /// [`crate::stream_idle_timeout`].
+    timeout_secs: u64,
+}
+
+impl OpenAiCodexModelProvider {
+    async fn request_reasoning_effort(
+        &self,
+        model: &str,
+        level: Option<zeroclaw_api::model_provider::ThinkingLevel>,
+        has_tools: bool,
+        call: super::openai_reasoning::ReasoningCall,
+        creds: &ResolvedCodexCredentials,
+        turn_effort: Option<&'static str>,
+    ) -> String {
+        let catalog_efforts = if level.is_some()
+            && !self.custom_endpoint
+            && self.reasoning_surface
+                == Some(super::openai_reasoning::ReasoningSurface::Subscription)
+            && let Some(account_id) = creds.account_id.as_deref()
+        {
+            self.reasoning_catalog
+                .efforts(model, account_id, &creds.bearer_token)
+                .await
+        } else {
+            None
+        };
+        let fallback =
+            resolve_reasoning_effort(model, turn_effort.or(self.reasoning_effort.as_deref()));
+        super::openai_reasoning::ReasoningContext {
+            surface: self.reasoning_surface,
+            api: super::openai_reasoning::ReasoningApi::Responses,
+            alias: &self.alias,
+            model,
+            has_tools,
+            custom_endpoint: self.custom_endpoint,
+            call,
+        }
+        .resolve_with_catalog(
+            level,
+            self.reasoning_effort.as_deref(),
+            Some(&fallback),
+            catalog_efforts.as_deref(),
+        )
+        .map(|effort| effort.as_str().to_owned())
+        .unwrap_or(fallback)
+    }
 }
 
 #[derive(Debug, Serialize)]
 struct ResponsesRequest {
     model: String,
     input: Vec<Value>,
-    instructions: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
     store: bool,
     stream: bool,
     text: ResponsesTextOptions,
@@ -62,6 +121,8 @@ struct ResponsesRequest {
     tool_choice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -147,14 +208,64 @@ impl OpenAiCodexModelProvider {
             responses_url,
             gateway_api_key: gateway_api_key.map(ToString::to_string),
             reasoning_effort: options.reasoning_effort.clone(),
+            reasoning_surface: None,
+            reasoning_catalog: catalog::ReasoningCatalog::default(),
             multimodal: options.multimodal.clone(),
+            nat64_prefixes: options.nat64_prefixes.clone(),
+            timeout_secs: options.provider_timeout_secs.unwrap_or(0),
         })
+    }
+
+    pub(crate) fn with_reasoning_surface(
+        mut self,
+        surface: super::openai_reasoning::ReasoningSurface,
+    ) -> Self {
+        self.reasoning_surface = Some(surface);
+        self
+    }
+
+    /// Read-idle bound for this provider's requests:
+    /// `max(STREAM_IDLE_TIMEOUT, timeout_secs)`.
+    fn stream_idle_bound(&self) -> crate::StreamIdleBound {
+        crate::stream_idle_timeout(self.timeout_secs)
+    }
+
+    /// Cache-affinity key for the calling conversation. `None` outside a
+    /// conversation, on a custom endpoint, and on an install with no secret key.
+    ///
+    /// The Codex backend picks a prompt cache per request unless the request
+    /// says which conversation it belongs to. A tool loop re-sends the same
+    /// prefix every few seconds, so without that identity a large share of
+    /// those calls land on a cache that has never seen the prefix and are
+    /// billed as uncached input. The key is sent the way the Codex CLI sends
+    /// its session identity: as `prompt_cache_key` in the body and as the
+    /// `session-id` header.
+    ///
+    /// The value is derived from the conversation scope with the install
+    /// secret, so it is neither the scope nor something the backend can test a
+    /// guessed scope against; see [`crate::conversation_affinity`]. It is sent
+    /// only to the ChatGPT Codex backend: an operator-configured endpoint has
+    /// not been shown to accept the extra field, and has no claim on a
+    /// per-conversation identifier.
+    ///
+    /// The scope is a task-local that does not cross a spawn, so the streaming
+    /// path must call this before entering `zeroclaw_spawn::spawn!`.
+    fn prompt_cache_key(&self) -> Option<String> {
+        if self.custom_endpoint {
+            return None;
+        }
+        let scope = crate::conversation_affinity::scope()?;
+        crate::conversation_affinity::keyed_token(
+            self.auth.install_secrets(),
+            PROMPT_CACHE_KEY_DOMAIN,
+            &scope,
+        )
     }
 
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
             "model_provider.openai",
-            300,
+            self.stream_idle_bound().duration().as_secs(),
             10,
         )
     }
@@ -167,26 +278,28 @@ fn default_zeroclaw_dir() -> PathBuf {
     )
 }
 
-fn build_responses_url(base_or_endpoint: &str) -> anyhow::Result<String> {
+/// Why an endpoint override was rejected. Carries no part of the input, so it
+/// is safe to surface from paths that must not echo configured URLs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponsesUrlError {
+    Empty,
+    InvalidUrl,
+    UnsupportedScheme,
+}
+
+/// Normalize an endpoint override into a responses URL without logging or
+/// echoing the input.
+pub(crate) fn normalize_responses_url(base_or_endpoint: &str) -> Result<String, ResponsesUrlError> {
     let candidate = base_or_endpoint.trim();
     if candidate.is_empty() {
-        anyhow::bail!("OpenAI Codex endpoint override cannot be empty");
+        return Err(ResponsesUrlError::Empty);
     }
 
-    let mut parsed = reqwest::Url::parse(candidate).map_err(|_| {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(::serde_json::json!({"candidate": candidate})),
-            "openai_codex: endpoint override is not a valid URL"
-        );
-        anyhow::Error::msg("OpenAI Codex endpoint override must be a valid URL")
-    })?;
+    let mut parsed = reqwest::Url::parse(candidate).map_err(|_| ResponsesUrlError::InvalidUrl)?;
 
     match parsed.scheme() {
         "http" | "https" => {}
-        _ => anyhow::bail!("OpenAI Codex endpoint override must use http:// or https://"),
+        _ => return Err(ResponsesUrlError::UnsupportedScheme),
     }
 
     let path = parsed.path().trim_end_matches('/');
@@ -203,6 +316,27 @@ fn build_responses_url(base_or_endpoint: &str) -> anyhow::Result<String> {
     parsed.set_fragment(None);
 
     Ok(parsed.to_string())
+}
+
+fn build_responses_url(base_or_endpoint: &str) -> anyhow::Result<String> {
+    normalize_responses_url(base_or_endpoint).map_err(|err| match err {
+        ResponsesUrlError::Empty => {
+            anyhow::Error::msg("OpenAI Codex endpoint override cannot be empty")
+        }
+        ResponsesUrlError::InvalidUrl => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"candidate": base_or_endpoint.trim()})),
+                "openai_codex: endpoint override is not a valid URL"
+            );
+            anyhow::Error::msg("OpenAI Codex endpoint override must be a valid URL")
+        }
+        ResponsesUrlError::UnsupportedScheme => {
+            anyhow::Error::msg("OpenAI Codex endpoint override must use http:// or https://")
+        }
+    })
 }
 
 fn resolve_responses_url(options: &ModelProviderRuntimeOptions) -> anyhow::Result<String> {
@@ -225,7 +359,7 @@ fn canonical_endpoint(url: &str) -> Option<(String, String, u16, String)> {
     Some((parsed.scheme().to_ascii_lowercase(), host, port, path))
 }
 
-fn is_default_responses_url(url: &str) -> bool {
+pub(crate) fn is_default_responses_url(url: &str) -> bool {
     canonical_endpoint(url) == canonical_endpoint(DEFAULT_CODEX_RESPONSES_URL)
 }
 
@@ -358,7 +492,92 @@ pub(crate) fn build_function_call_item(call: ProviderToolCall) -> Value {
     })
 }
 
-pub(crate) fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<Value>) {
+fn responses_tool_output(value: &Value) -> Value {
+    let Some(text) = value.get("content").and_then(Value::as_str) else {
+        return Value::String(String::new());
+    };
+    let mut images: Vec<Value> =
+        zeroclaw_api::tool_carrier::native_attachments(value.get("attachments"))
+            .into_iter()
+            .flatten()
+            .filter(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
+            .map(|marker| {
+                serde_json::json!({
+                    "type": "input_image",
+                    "image_url": marker.target,
+                })
+            })
+            .collect();
+    if images.is_empty() {
+        return Value::String(text.to_string());
+    }
+    if !text.is_empty() {
+        images.insert(0, serde_json::json!({"type": "input_text", "text": text}));
+    }
+    Value::Array(images)
+}
+
+/// True for OpenAI `gpt-6.2` and newer, bare or with an exact `openai/`,
+/// `openai.` or `<region>.openai.` qualifier. Anything else, including
+/// unknown or stacked qualifiers, keeps the legacy `instructions` shape.
+fn uses_developer_prompt_input(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let id = if let Some(rest) = lower.strip_prefix("openai/") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("openai.") {
+        rest
+    } else if let Some((region, rest)) = lower.split_once(".openai.")
+        && !region.is_empty()
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        rest
+    } else {
+        lower.as_str()
+    };
+    let Some(version) = id.strip_prefix("gpt-") else {
+        return false;
+    };
+    let (Some(major), rest) = split_leading_number(version) else {
+        return false;
+    };
+    let (minor, rest) = match rest.strip_prefix('.') {
+        Some(after) => match split_leading_number(after) {
+            (Some(minor), rest) => (Some(minor), rest),
+            (None, _) => return false,
+        },
+        None => (None, rest),
+    };
+    if !(rest.is_empty() || rest.starts_with('-')) {
+        return false;
+    }
+    match major {
+        0..=5 => false,
+        6 => minor.is_some_and(|minor| minor >= 2),
+        _ => true,
+    }
+}
+
+fn split_leading_number(text: &str) -> (Option<u32>, &str) {
+    let end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    match text.split_at_checked(end) {
+        Some((digits, rest)) => (digits.parse().ok(), rest),
+        None => (None, text),
+    }
+}
+
+/// Convert chat history to Responses `(instructions, input)`.
+///
+/// For GPT-6.2+ the joined system prompt becomes a leading developer message
+/// in `input` (cacheable prefix) and `instructions` is `None`; an empty prompt
+/// emits neither. Other models keep top-level `instructions`.
+pub(crate) fn build_responses_input(
+    messages: &[ChatMessage],
+    model: &str,
+) -> (Option<String>, Vec<Value>) {
     let mut system_parts: Vec<&str> = Vec::new();
     let mut input: Vec<Value> = Vec::new();
 
@@ -462,14 +681,10 @@ pub(crate) fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<Va
                         .and_then(Value::as_str)
                         .and_then(|id| first_nonempty(Some(id)))
                     {
-                        let output = value
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
                         input.push(serde_json::json!({
                             "type": "function_call_output",
                             "call_id": call_id,
-                            "output": output,
+                            "output": responses_tool_output(&value),
                         }));
                     } else if !msg.content.trim().is_empty() {
                         input.push(legacy_tool_output_message(&msg.content));
@@ -488,7 +703,23 @@ pub(crate) fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<Va
         system_parts.join("\n\n")
     };
 
-    (instructions, input)
+    if uses_developer_prompt_input(model) {
+        if !instructions.is_empty() {
+            input.insert(
+                0,
+                response_message_item(
+                    "developer",
+                    vec![serde_json::json!({
+                        "type": "input_text",
+                        "text": instructions,
+                    })],
+                ),
+            );
+        }
+        return (None, input);
+    }
+
+    (Some(instructions), input)
 }
 
 fn clamp_reasoning_effort(model: &str, effort: &str) -> String {
@@ -501,21 +732,26 @@ fn clamp_reasoning_effort(model: &str, effort: &str) -> String {
             _ => "high".to_string(),
         };
     }
-    if (id.starts_with("gpt-5.2") || id.starts_with("gpt-5.3")) && effort == "minimal" {
-        return "low".to_string();
-    }
-    if id.starts_with("gpt-5-codex") && effort == "xhigh" {
-        return "high".to_string();
-    }
-    if id == "gpt-5.1" && effort == "xhigh" {
-        return "high".to_string();
-    }
     if id == "gpt-5.1-codex-mini" {
         return if effort == "high" || effort == "xhigh" {
             "high".to_string()
         } else {
             "medium".to_string()
         };
+    }
+    // Only GPT-5 base models keep `minimal`; other models require at least `low`.
+    if effort == "minimal"
+        && !((id == "gpt-5" || id.starts_with("gpt-5-")) && !id.contains("codex"))
+    {
+        return "low".to_string();
+    }
+    if id.starts_with("gpt-5-codex") && effort == "xhigh" {
+        return "high".to_string();
+    }
+    if (id == "gpt-5.1" || (id.starts_with("gpt-5.1-codex") && !id.contains("codex-max")))
+        && effort == "xhigh"
+    {
+        return "high".to_string();
     }
     effort.to_string()
 }
@@ -630,6 +866,7 @@ pub(crate) fn parse_responses_usage(usage: Option<&Value>) -> Option<TokenUsage>
             output_tokens,
             cached_input_tokens,
             cache_creation_input_tokens: None,
+            ..Default::default()
         },
     )
 }
@@ -957,16 +1194,15 @@ pub(crate) fn process_sse_chunk(
 
 fn parse_sse_turn(body: &str) -> anyhow::Result<ResponsesTurnResult> {
     let mut state = ResponsesStreamState::default();
-    let mut buffer = body.to_string();
+    let mut remaining = body;
 
-    while let Some(idx) = buffer.find("\n\n") {
-        let chunk = buffer[..idx].to_string();
-        buffer = buffer[idx + 2..].to_string();
-        process_sse_chunk(&chunk, &mut state)?;
+    while let Some((chunk, rest)) = remaining.split_once("\n\n") {
+        remaining = rest;
+        process_sse_chunk(chunk, &mut state)?;
     }
 
-    if !buffer.trim().is_empty() {
-        process_sse_chunk(&buffer, &mut state)?;
+    if !remaining.trim().is_empty() {
+        process_sse_chunk(remaining, &mut state)?;
     }
 
     Ok(ResponsesTurnResult {
@@ -1318,6 +1554,21 @@ impl OpenAiCodexModelProvider {
         })
     }
 
+    fn http_client_for_budget(
+        &self,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<Client> {
+        match budget {
+            Some(_) => crate::bounded::client(
+                Client::builder()
+                    .read_timeout(self.stream_idle_bound().duration())
+                    .connect_timeout(std::time::Duration::from_secs(10)),
+                Some("model_provider.openai"),
+            ),
+            None => Ok(self.http_client()),
+        }
+    }
+
     fn responses_request_builder(
         &self,
         bearer_token: &str,
@@ -1326,8 +1577,26 @@ impl OpenAiCodexModelProvider {
         use_gateway_api_key_auth: bool,
         request: &ResponsesRequest,
     ) -> reqwest::RequestBuilder {
-        let mut request_builder = self
-            .http_client()
+        self.responses_request_builder_with_client(
+            bearer_token,
+            account_id,
+            access_token,
+            use_gateway_api_key_auth,
+            request,
+            self.http_client(),
+        )
+    }
+
+    fn responses_request_builder_with_client(
+        &self,
+        bearer_token: &str,
+        account_id: Option<&str>,
+        access_token: Option<&str>,
+        use_gateway_api_key_auth: bool,
+        request: &ResponsesRequest,
+        client: Client,
+    ) -> reqwest::RequestBuilder {
+        let mut request_builder = client
             .post(&self.responses_url)
             .header("Authorization", format!("Bearer {bearer_token}"))
             .header("OpenAI-Beta", "responses=experimental")
@@ -1340,6 +1609,11 @@ impl OpenAiCodexModelProvider {
 
         if let Some(account_id) = account_id {
             request_builder = request_builder.header("chatgpt-account-id", account_id);
+        }
+
+        // The body field alone does not pin the backend's cache; the header does.
+        if let Some(key) = request.prompt_cache_key.as_deref() {
+            request_builder = request_builder.header("session-id", key);
         }
 
         if use_gateway_api_key_auth {
@@ -1357,9 +1631,12 @@ impl OpenAiCodexModelProvider {
     async fn send_responses_request(
         &self,
         input: Vec<Value>,
-        instructions: String,
+        instructions: Option<String>,
         tools: Option<Vec<ResponsesToolSpec>>,
         model: &str,
+        thinking_level: Option<zeroclaw_api::model_provider::ThinkingLevel>,
+        call: super::openai_reasoning::ReasoningCall,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<ResponsesTurnResult> {
         let creds = self.resolve_credentials().await?;
         let normalized_model = normalize_model_id(model);
@@ -1376,16 +1653,23 @@ impl OpenAiCodexModelProvider {
                 verbosity: "medium".to_string(),
             },
             reasoning: ResponsesReasoningOptions {
-                effort: resolve_reasoning_effort(
-                    normalized_model,
-                    self.reasoning_effort.as_deref(),
-                ),
+                effort: self
+                    .request_reasoning_effort(
+                        normalized_model,
+                        thinking_level,
+                        has_tools,
+                        call,
+                        &creds,
+                        zeroclaw_api::reasoning_effort_override(),
+                    )
+                    .await,
                 summary: "auto".to_string(),
             },
             include: vec!["reasoning.encrypted_content".to_string()],
             tools,
             tool_choice: has_tools.then(|| "auto".to_string()),
             parallel_tool_calls: has_tools.then_some(true),
+            prompt_cache_key: self.prompt_cache_key(),
         };
         if ::zeroclaw_log::debug_enabled() {
             ::zeroclaw_log::record!(
@@ -1400,20 +1684,22 @@ impl OpenAiCodexModelProvider {
                         "tools_count": tools_count,
                         "tool_choice": request.tool_choice.as_deref(),
                         "parallel_tool_calls": request.parallel_tool_calls,
+                        "cache_affinity": request.prompt_cache_key.is_some(),
                     })),
                 "openai codex responses provider request prepared"
             );
         }
 
-        let request_builder = self.responses_request_builder(
+        let request_builder = self.responses_request_builder_with_client(
             &creds.bearer_token,
             creds.account_id.as_deref(),
             creds.access_token.as_deref(),
             creds.use_gateway_api_key_auth,
             &request,
+            self.http_client_for_budget(budget)?,
         );
 
-        let response = request_builder.json(&request).send().await?;
+        let response = crate::bounded::send(request_builder.json(&request), budget, None).await?;
 
         if !response.status().is_success() {
             return Err(super::api_error("OpenAI Codex", response).await);
@@ -1429,32 +1715,48 @@ impl OpenAiCodexModelProvider {
                     return Err(stream_err);
                 }
 
+                // The default ChatGPT Codex backend accepts only streaming
+                // requests and answers `stream: false` with
+                // 400 "Stream must be set to true", so a non-streaming retry
+                // can never recover there: retry the stream once instead.
+                // Custom endpoints keep the non-streaming recovery.
+                let retry_streaming = !self.custom_endpoint;
+                let retry_label = if retry_streaming {
+                    "streaming retry"
+                } else {
+                    "non-streaming retry"
+                };
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": format!("{}", stream_err)})),
-                    "OpenAI Codex streaming response decode failed, retrying without streaming"
+                        .with_attrs(::serde_json::json!({
+                            "error": format!("{}", stream_err),
+                            "retry": retry_label,
+                        })),
+                    "OpenAI Codex streaming response decode failed, retrying once"
                 );
 
-                request.stream = false;
-                let non_streaming_response = self
-                    .responses_request_builder(
+                let stream_detail = stream_err.to_string();
+                request.stream = retry_streaming;
+                let retry_request = self
+                    .responses_request_builder_with_client(
                         &creds.bearer_token,
                         creds.account_id.as_deref(),
                         creds.access_token.as_deref(),
                         creds.use_gateway_api_key_auth,
                         &request,
+                        self.http_client_for_budget(budget)?,
                     )
-                    .json(&request)
-                    .send()
-                    .await?;
+                    .json(&request);
+                let retry_response =
+                    crate::bounded::send(retry_request, budget, Some(stream_err)).await?;
 
-                if !non_streaming_response.status().is_success() {
-                    return Err(super::api_error("OpenAI Codex", non_streaming_response).await);
+                if !retry_response.status().is_success() {
+                    return Err(super::api_error("OpenAI Codex", retry_response).await);
                 }
 
-                decode_responses_body(non_streaming_response)
+                decode_responses_body(retry_response)
                     .await
                     .map_err(|fallback_err| {
                         ::zeroclaw_log::record!(
@@ -1462,17 +1764,56 @@ impl OpenAiCodexModelProvider {
                             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                                 .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                                 .with_attrs(::serde_json::json!({
-                                    "stream_err": format!("{}", stream_err),
+                                    "stream_err": stream_detail,
                                     "fallback_err": format!("{}", fallback_err),
+                                    "retry": retry_label,
                                 })),
-                            "openai_codex: stream + non-stream fallback both failed"
+                            "openai_codex: stream decode and retry both failed"
                         );
                         anyhow::Error::msg(format!(
-                            "OpenAI Codex streaming response decode failed ({stream_err}); non-streaming retry failed ({fallback_err})"
+                            "OpenAI Codex streaming response decode failed ({stream_detail}); {retry_label} failed ({fallback_err})"
                         ))
                     })
             }
         }
+    }
+}
+
+impl OpenAiCodexModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        _temperature: Option<f64>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        let prepared = crate::multimodal::prepare_messages_for_provider(
+            request.messages,
+            crate::multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
+        let (instructions, input) = build_responses_input(&prepared.messages, model);
+        let response = self
+            .send_responses_request(
+                input,
+                instructions,
+                convert_tools(request.tools),
+                model,
+                request.thinking_level,
+                super::openai_reasoning::ReasoningCall::Turn,
+                budget,
+            )
+            .await?;
+
+        Ok(ProviderChatResponse {
+            text: response.text,
+            tool_calls: response.tool_calls,
+            usage: response.usage,
+            reasoning_content: response.reasoning_content,
+        })
     }
 }
 
@@ -1512,13 +1853,24 @@ impl ModelProvider for OpenAiCodexModelProvider {
 
         // Normalize images: convert file paths to data URIs, under the
         // configured policy rather than defaults.
-        let prepared =
-            crate::multimodal::prepare_messages_for_provider(&messages, &self.multimodal).await?;
+        let prepared = crate::multimodal::prepare_messages_for_provider(
+            &messages,
+            crate::multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
 
-        let (instructions, input) = build_responses_input(&prepared.messages);
-        self.send_responses_request(input, instructions, None, model)
-            .await
-            .map(|response| response.text.unwrap_or_default())
+        let (instructions, input) = build_responses_input(&prepared.messages, model);
+        self.send_responses_request(
+            input,
+            instructions,
+            None,
+            model,
+            zeroclaw_api::current_one_shot_native_thinking_level(),
+            super::openai_reasoning::ReasoningCall::OneShot,
+            None,
+        )
+        .await
+        .map(|response| response.text.unwrap_or_default())
     }
 
     async fn chat_with_history(
@@ -1529,13 +1881,24 @@ impl ModelProvider for OpenAiCodexModelProvider {
     ) -> anyhow::Result<String> {
         // Normalize image markers: convert file paths to data URIs, under the
         // configured policy rather than defaults.
-        let prepared =
-            crate::multimodal::prepare_messages_for_provider(messages, &self.multimodal).await?;
+        let prepared = crate::multimodal::prepare_messages_for_provider(
+            messages,
+            crate::multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
 
-        let (instructions, input) = build_responses_input(&prepared.messages);
-        self.send_responses_request(input, instructions, None, model)
-            .await
-            .map(|response| response.text.unwrap_or_default())
+        let (instructions, input) = build_responses_input(&prepared.messages, model);
+        self.send_responses_request(
+            input,
+            instructions,
+            None,
+            model,
+            None,
+            super::openai_reasoning::ReasoningCall::OneShot,
+            None,
+        )
+        .await
+        .map(|response| response.text.unwrap_or_default())
     }
 
     async fn chat(
@@ -1544,20 +1907,19 @@ impl ModelProvider for OpenAiCodexModelProvider {
         model: &str,
         _temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let prepared =
-            crate::multimodal::prepare_messages_for_provider(request.messages, &self.multimodal)
-                .await?;
-        let (instructions, input) = build_responses_input(&prepared.messages);
-        let response = self
-            .send_responses_request(input, instructions, convert_tools(request.tools), model)
-            .await?;
+        self.chat_inner(request, model, _temperature, None).await
+    }
 
-        Ok(ProviderChatResponse {
-            text: response.text,
-            tool_calls: response.tool_calls,
-            usage: response.usage,
-            reasoning_content: response.reasoning_content,
-        })
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, Some(budget))
+            .await
     }
 
     fn supports_streaming(&self) -> bool {
@@ -1582,14 +1944,21 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let provider = self.clone();
         let messages = request.messages.to_vec();
         let tools = request.tools.map(|items| items.to_vec());
+        let thinking_level = request.thinking_level;
         let model = model.to_string();
         let count_tokens = options.count_tokens;
+        // Capture both task-local values before the stream crosses the spawn.
+        let turn_effort = zeroclaw_api::reasoning_effort_override();
+        let prompt_cache_key = provider.prompt_cache_key();
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
         let handle = ::zeroclaw_spawn::spawn!(async move {
             let prepared = match crate::multimodal::prepare_messages_for_provider(
                 &messages,
-                &provider.multimodal,
+                crate::multimodal::ImagePreparationPolicy::new(
+                    &provider.multimodal,
+                    &provider.nat64_prefixes,
+                ),
             )
             .await
             {
@@ -1612,7 +1981,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 }
             };
 
-            let (instructions, input) = build_responses_input(&prepared.messages);
+            let (instructions, input) = build_responses_input(&prepared.messages, &model);
             let normalized_model = normalize_model_id(&model);
             let tools = convert_tools(tools.as_deref());
             let tools_count = tools.as_ref().map_or(0, Vec::len);
@@ -1627,16 +1996,23 @@ impl ModelProvider for OpenAiCodexModelProvider {
                     verbosity: "medium".to_string(),
                 },
                 reasoning: ResponsesReasoningOptions {
-                    effort: resolve_reasoning_effort(
-                        normalized_model,
-                        provider.reasoning_effort.as_deref(),
-                    ),
+                    effort: provider
+                        .request_reasoning_effort(
+                            normalized_model,
+                            thinking_level,
+                            has_tools,
+                            super::openai_reasoning::ReasoningCall::Turn,
+                            &creds,
+                            turn_effort,
+                        )
+                        .await,
                     summary: "auto".to_string(),
                 },
                 include: vec!["reasoning.encrypted_content".to_string()],
                 tools,
                 tool_choice: has_tools.then(|| "auto".to_string()),
                 parallel_tool_calls: has_tools.then_some(true),
+                prompt_cache_key,
             };
             if ::zeroclaw_log::debug_enabled() {
                 ::zeroclaw_log::record!(
@@ -1651,6 +2027,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                             "tools_count": tools_count,
                             "tool_choice": request.tool_choice.as_deref(),
                             "parallel_tool_calls": request.parallel_tool_calls,
+                            "cache_affinity": request.prompt_cache_key.is_some(),
                         })),
                     "openai codex responses streaming provider request prepared"
                 );
@@ -1670,7 +2047,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 request_builder,
                 &tx,
                 count_tokens,
-                crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                provider.stream_idle_bound(),
             )
             .await;
         });
@@ -1700,6 +2077,11 @@ impl ::zeroclaw_api::attribution::Attributable for OpenAiCodexModelProvider {
 mod tests {
     use super::*;
 
+    const TOOL_IMAGE: &str = concat!(
+        "data:image/png;base64,",
+        "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC"
+    );
+
     enum MockCodexReply {
         Sse(&'static str),
         Json(serde_json::Value),
@@ -1715,9 +2097,28 @@ mod tests {
         tempfile::TempDir,
         crate::RuntimeProxyTestGuard,
     ) {
-        use axum::http::header;
+        mock_codex_provider_with(replies, false).await
+    }
+
+    /// With `stream_only`, the mock rejects any request whose body does not
+    /// set `stream: true` the way the default ChatGPT Codex backend does
+    /// (400 "Stream must be set to true"), without consuming a queued reply.
+    async fn mock_codex_provider_with(
+        replies: Vec<MockCodexReply>,
+        stream_only: bool,
+    ) -> (
+        OpenAiCodexModelProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+        crate::RuntimeProxyTestGuard,
+    ) {
+        use axum::http::{HeaderMap, header};
         use axum::response::IntoResponse;
-        use axum::{Json, Router, routing::post};
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
         use std::collections::VecDeque;
         use std::sync::{Arc, Mutex};
         use tokio::net::TcpListener;
@@ -1728,35 +2129,89 @@ mod tests {
         let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
         let replies_clone = Arc::clone(&replies);
 
-        let app = Router::new().route(
-            "/responses",
-            post(move |Json(body): Json<serde_json::Value>| {
-                let captured = Arc::clone(&captured_clone);
-                let replies = Arc::clone(&replies_clone);
-                async move {
-                    captured.lock().unwrap().push(body);
-                    match replies
-                        .lock()
-                        .unwrap()
-                        .pop_front()
-                        .unwrap_or(MockCodexReply::Status(
-                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            "",
-                        )) {
-                        MockCodexReply::Sse(body) => (
-                            axum::http::StatusCode::OK,
-                            [(header::CONTENT_TYPE, "text/event-stream")],
-                            body.to_string(),
-                        )
-                            .into_response(),
-                        MockCodexReply::Json(body) => Json(body).into_response(),
-                        MockCodexReply::Status(status, body) => {
-                            (status, body.to_string()).into_response()
+        let catalog_captured = Arc::clone(&captured);
+        let app = Router::new()
+            .route(
+                "/responses",
+                post(
+                    move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                        let captured = Arc::clone(&captured_clone);
+                        let replies = Arc::clone(&replies_clone);
+                        async move {
+                            let key = body.get("prompt_cache_key").and_then(Value::as_str);
+                            assert_eq!(
+                                headers
+                                    .get("session-id")
+                                    .map(|value| value.to_str().unwrap()),
+                                key,
+                                "the wire header must match the body key, including its absence"
+                            );
+                            if key.is_some() {
+                                assert_eq!(
+                                    headers.get("authorization").unwrap(),
+                                    "Bearer test-codex-oauth-token"
+                                );
+                                assert_eq!(
+                                    headers.get("chatgpt-account-id").unwrap(),
+                                    "test-account"
+                                );
+                                assert!(headers.get("x-openai-access-token").is_none());
+                            }
+                            let streaming = body["stream"] == true;
+                            captured.lock().unwrap().push(body);
+                            if stream_only && !streaming {
+                                return (
+                                    axum::http::StatusCode::BAD_REQUEST,
+                                    [(header::CONTENT_TYPE, "application/json")],
+                                    r#"{"detail":"Stream must be set to true"}"#.to_string(),
+                                )
+                                    .into_response();
+                            }
+                            match replies.lock().unwrap().pop_front().unwrap_or(
+                                MockCodexReply::Status(
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    "",
+                                ),
+                            ) {
+                                MockCodexReply::Sse(body) => (
+                                    axum::http::StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "text/event-stream")],
+                                    body.to_string(),
+                                )
+                                    .into_response(),
+                                MockCodexReply::Json(body) => Json(body).into_response(),
+                                MockCodexReply::Status(status, body) => {
+                                    (status, body.to_string()).into_response()
+                                }
+                            }
                         }
-                    }
-                }
-            }),
-        );
+                    },
+                ),
+            )
+            .route(
+                "/models",
+                get(
+                    move |headers: axum::http::HeaderMap, uri: axum::http::Uri| {
+                        let captured = Arc::clone(&catalog_captured);
+                        async move {
+                            assert_eq!(headers["authorization"], "Bearer test-access-token");
+                            assert_eq!(headers["chatgpt-account-id"], "test-account");
+                            assert!(
+                                uri.query()
+                                    .is_some_and(|q| q.starts_with("client_version="))
+                            );
+                            captured
+                                .lock()
+                                .unwrap()
+                                .push(serde_json::json!({"method":"catalog"}));
+                            Json(serde_json::json!({"models": [{
+                                "slug":"future-codex-model",
+                                "supported_reasoning_levels":[{"effort":"low"},{"effort":"xhigh"}]
+                            }]}))
+                        }
+                    },
+                ),
+            );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1774,6 +2229,320 @@ mod tests {
         let provider = OpenAiCodexModelProvider::new("test", &options, Some("test-key")).unwrap();
 
         (provider, captured, server_handle, temp_dir, proxy_guard)
+    }
+
+    const COMPLETED_SSE: &str = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"output_text\":\"ok\"}}\n\ndata: [DONE]\n";
+
+    #[test]
+    fn developer_prompt_model_matcher_table() {
+        for model in [
+            "gpt-6.2",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "GPT-6.2-Sol",
+            "openai/gpt-6.2-sol",
+            "us.openai.gpt-6.2-astra",
+            "us-east-1.openai.gpt-6.2",
+            "openai.gpt-6.2",
+            "gpt-6.3",
+            "gpt-6.10",
+            "gpt-6.10-mini",
+            "gpt-7",
+            "gpt-7.0",
+            "gpt-7-mini",
+            "openai/gpt-12.1",
+        ] {
+            assert!(uses_developer_prompt_input(model), "{model} should match");
+        }
+        for model in [
+            "",
+            "gpt-6",
+            "gpt-6-mini",
+            "gpt-6.0",
+            "gpt-6.1",
+            "gpt-6.1-sol",
+            "gpt-5.5",
+            "gpt-5-codex",
+            "gpt-4o",
+            "gpt-4.1",
+            "gpt-oss-120b",
+            "gpt-6.2x",
+            "gpt-6.2.1",
+            "gpt-",
+            "o3",
+            "o4-mini",
+            "claude-sonnet-5-5",
+            "anthropic/gpt-6.2-sol",
+            "xai/grok-6.2",
+            "grok-6.2",
+            "my-gpt-6.2",
+            "gpt6.2",
+            "not-gpt-6.2-sol",
+            "mistral/not-openai.gpt-6.2",
+            "not-openai.gpt-6.2",
+            "spoofopenai.gpt-6.2",
+            "arbitrary/openai/gpt-6.2",
+            "openai/openai/gpt-6.2",
+            "openai/us.openai.gpt-6.2",
+            "evil.us.openai.gpt-6.2",
+            ".openai.gpt-6.2",
+            "us_east.openai.gpt-6.2",
+            "gpt-7.",
+            "gpt-7.-mini",
+            "gpt-6.",
+            "openai/gpt-6.2/x",
+        ] {
+            assert!(
+                !uses_developer_prompt_input(model),
+                "{model} must keep the legacy instructions shape"
+            );
+        }
+    }
+
+    #[test]
+    fn build_responses_input_gpt62_moves_system_prompt_to_leading_developer_item() {
+        let messages = vec![
+            ChatMessage::system("stable prompt"),
+            ChatMessage::user("hi"),
+            ChatMessage::system("late system"),
+            ChatMessage::assistant("hello"),
+            ChatMessage::user("again"),
+        ];
+        let (instructions, input) = build_responses_input(&messages, "openai/gpt-6.2-sol");
+        assert_eq!(instructions, None);
+        assert_eq!(
+            input[0],
+            serde_json::json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "stable prompt\n\nlate system"}],
+            })
+        );
+        let roles: Vec<_> = input
+            .iter()
+            .map(|item| item["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["developer", "user", "assistant", "user"]);
+
+        // Legacy shape for the same history stays byte-for-byte unchanged.
+        let (legacy, legacy_input) = build_responses_input(&messages, "gpt-6.1");
+        assert_eq!(legacy.as_deref(), Some("stable prompt\n\nlate system"));
+        assert_eq!(legacy_input, input[1..]);
+    }
+
+    #[test]
+    fn build_responses_input_gpt62_keeps_fallback_identity_and_skips_empty_prompt() {
+        let messages = vec![ChatMessage::user("hi")];
+        let (instructions, input) = build_responses_input(&messages, "gpt-6.2-astra");
+        assert_eq!(instructions, None);
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"][0]["text"], DEFAULT_CODEX_INSTRUCTIONS);
+        assert_eq!(input.len(), 2);
+
+        // An empty system prompt yields no developer item and no instructions.
+        let (instructions, input) =
+            build_responses_input(&[ChatMessage::system("")], "gpt-6.2-astra");
+        assert_eq!(instructions, None);
+        assert!(input.is_empty());
+
+        // Whitespace-only system content is never trimmed; legacy keeps it too.
+        let ws = [ChatMessage::system("  \n "), ChatMessage::user("hi")];
+        let (instructions, input) = build_responses_input(&ws, "gpt-6.2-astra");
+        assert_eq!(instructions, None);
+        assert_eq!(input[0]["content"][0]["text"], "  \n ");
+        let (legacy, _) = build_responses_input(&ws, "gpt-6.1");
+        assert_eq!(legacy.as_deref(), Some("  \n "));
+        let (legacy, _) = build_responses_input(&[ChatMessage::system("")], "gpt-6.1");
+        assert_eq!(legacy.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn build_responses_input_gpt62_image_suffix_matches_legacy() {
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("look [IMAGE:data:image/png;base64,abc]"),
+        ];
+        let (_, legacy) = build_responses_input(&messages, "gpt-6.1");
+        let (_, input) = build_responses_input(&messages, "gpt-6.2-sol");
+        assert_eq!(&input[1..], legacy.as_slice());
+        assert_eq!(input[1]["content"][1]["type"], "input_image");
+    }
+
+    #[test]
+    fn build_responses_input_gpt62_keeps_tool_and_reasoning_replay_order() {
+        let assistant = serde_json::json!({
+            "content": "calling",
+            "tool_calls": [{"id": "call_1", "name": "shell", "arguments": "{}"}],
+            "reasoning_content": encode_responses_history_items(
+                &[
+                    serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+                    serde_json::json!({"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{}"}),
+                ],
+                true,
+            ),
+        });
+        let tool = serde_json::json!({"tool_call_id": "call_1", "content": "done"});
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("run it"),
+            ChatMessage::assistant(assistant.to_string()),
+            ChatMessage::tool(tool.to_string()),
+        ];
+        let (_, legacy) = build_responses_input(&messages, "gpt-6.1");
+        let (instructions, input) = build_responses_input(&messages, "gpt-6.2-sol");
+        assert_eq!(instructions, None);
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(&input[1..], legacy.as_slice());
+        let kinds: Vec<_> = input[1..]
+            .iter()
+            .map(|item| response_item_type(item).unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "message",
+                "message",
+                "reasoning",
+                "function_call",
+                "function_call_output"
+            ]
+        );
+    }
+
+    fn assert_developer_shape(body: &serde_json::Value, prompt: &str) {
+        assert!(
+            body.get("instructions").is_none(),
+            "instructions key must be absent: {body}"
+        );
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["type"], "message");
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"][0]["type"], "input_text");
+        assert_eq!(input[0]["content"][0]["text"], prompt);
+        assert_eq!(
+            body.to_string().matches(prompt).count(),
+            1,
+            "prompt must appear exactly once on the wire"
+        );
+        assert_eq!(input[1]["role"], "user");
+    }
+
+    async fn drain_stream(provider: &OpenAiCodexModelProvider, model: &str, tools: &[ToolSpec]) {
+        let messages = vec![
+            ChatMessage::system("PROMPT-UNIQUE"),
+            ChatMessage::user("hi"),
+        ];
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest {
+                messages: &messages,
+                tools: Some(tools),
+                thinking_level: None,
+                thinking: None,
+            },
+            model,
+            None,
+            StreamOptions::new(true),
+        );
+        while let Some(event) = stream.next().await {
+            event.expect("stream event");
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_requests_use_developer_prompt_for_gpt62_and_legacy_otherwise() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            mock_codex_provider((0..6).map(|_| MockCodexReply::Sse(COMPLETED_SSE)).collect()).await;
+        let messages = vec![
+            ChatMessage::system("PROMPT-UNIQUE"),
+            ChatMessage::user("hi"),
+        ];
+        let tools = vec![ToolSpec::new(
+            "shell",
+            "run",
+            serde_json::json!({"type": "object"}),
+        )];
+        for model in ["gpt-6.2-sol", "openai/gpt-6.2-astra", "gpt-6.1"] {
+            provider
+                .chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: Some(&tools),
+                        thinking_level: None,
+                        thinking: None,
+                    },
+                    model,
+                    None,
+                )
+                .await
+                .expect("non-streaming chat");
+            drain_stream(&provider, model, &tools).await;
+        }
+        server_handle.abort();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        // Order: chat(sol), stream(sol), chat(astra), stream(astra), chat(6.1), stream(6.1).
+        for body in &requests[..4] {
+            assert_developer_shape(body, "PROMPT-UNIQUE");
+        }
+        for body in &requests[..] {
+            assert_eq!(body["tools"][0]["name"], "shell", "{body}");
+        }
+        assert_eq!(requests[2]["model"], "gpt-6.2-astra");
+        for body in &requests[4..] {
+            assert_eq!(body["instructions"], "PROMPT-UNIQUE");
+            assert_eq!(body["input"][0]["role"], "user");
+            assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_gpt62_non_streaming_retry_preserves_developer_prompt() {
+        use zeroclaw_api::model_provider::{GenerationAttemptBudget, ToolRoundPolicy};
+
+        let messages = [
+            ChatMessage::system("PROMPT-UNIQUE"),
+            ChatMessage::user("hi"),
+        ];
+        for bounded in [false, true] {
+            let (provider, captured, server, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
+                MockCodexReply::Sse("data: not-json\n\n"),
+                MockCodexReply::Json(serde_json::json!({"output_text": "ok", "output": []})),
+            ])
+            .await;
+            let request = ProviderChatRequest::new(&messages);
+            let result = if bounded {
+                let budget = GenerationAttemptBudget::new(2);
+                let result = provider
+                    .chat_with_attempt_budget(
+                        request,
+                        "gpt-6.2-astra",
+                        None,
+                        ToolRoundPolicy::Batch,
+                        &budget,
+                    )
+                    .await
+                    .expect("bounded non-streaming recovery");
+                assert_eq!(budget.remaining(), 0);
+                result
+            } else {
+                provider
+                    .chat(request, "gpt-6.2-astra", None)
+                    .await
+                    .expect("non-streaming recovery")
+            };
+            assert_eq!(result.text.as_deref(), Some("ok"));
+            server.abort();
+
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["stream"], true);
+            assert_eq!(requests[1]["stream"], false);
+            for body in requests.iter() {
+                assert_developer_shape(body, "PROMPT-UNIQUE");
+            }
+            assert_eq!(requests[0]["input"], requests[1]["input"]);
+        }
     }
 
     #[test]
@@ -1867,7 +2636,7 @@ mod tests {
                 "role": "user",
                 "content": "hello"
             })],
-            instructions: DEFAULT_CODEX_INSTRUCTIONS.to_string(),
+            instructions: Some(DEFAULT_CODEX_INSTRUCTIONS.to_string()),
             store: false,
             stream: true,
             text: ResponsesTextOptions {
@@ -1881,6 +2650,7 @@ mod tests {
             tools: None,
             tool_choice: None,
             parallel_tool_calls: None,
+            prompt_cache_key: None,
         };
         let request_builder =
             provider.responses_request_builder("test-key", None, None, true, &request);
@@ -1986,6 +2756,7 @@ mod tests {
                 cached_input_tokens: Some(45),
                 cache_creation_input_tokens: None,
                 output_tokens: Some(30),
+                ..
             })]
         ));
         assert_eq!(
@@ -2055,6 +2826,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5-codex",
@@ -2113,6 +2885,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&empty_tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5-codex",
@@ -2218,6 +2991,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5-codex",
@@ -2255,6 +3029,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5-codex",
@@ -2267,6 +3042,244 @@ mod tests {
 
         let requests = captured.lock().unwrap();
         assert_eq!(requests.len(), 2, "expected one retry request");
+        assert_eq!(requests[0]["stream"], true);
+        assert_eq!(requests[1]["stream"], false);
+
+        server_handle.abort();
+    }
+
+    /// The live ChatGPT Codex backend can end a stream right after
+    /// `response.created` without any output or terminal event.
+    const CODEX_STREAM_ENDED_AFTER_CREATED: &str = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"output\":[]}}\n\n";
+
+    /// A mock provider configured as the default ChatGPT Codex endpoint (OAuth
+    /// credentials, `custom_endpoint == false`) whose server, like the real
+    /// backend, rejects `stream: false` with 400 "Stream must be set to true".
+    async fn stream_only_codex_provider(
+        replies: Vec<MockCodexReply>,
+    ) -> (
+        OpenAiCodexModelProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+        crate::RuntimeProxyTestGuard,
+    ) {
+        let (mut provider, captured, server_handle, temp_dir, proxy_guard) =
+            mock_codex_provider_with(replies, true).await;
+        provider
+            .auth
+            .store_openai_tokens(
+                "default",
+                crate::auth::profiles::TokenSet {
+                    access_token: "test-access-token".into(),
+                    refresh_token: None,
+                    id_token: None,
+                    expires_at: None,
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
+                },
+                Some("test-account".into()),
+                true,
+            )
+            .await
+            .unwrap();
+        provider.custom_endpoint = false;
+        (provider, captured, server_handle, temp_dir, proxy_guard)
+    }
+
+    #[tokio::test]
+    async fn codex_catalog_drives_unlisted_model_effort_on_both_request_paths() {
+        use zeroclaw_api::model_provider::ThinkingLevel;
+        let (mut provider, captured, server, _state, _proxy) = stream_only_codex_provider(vec![
+            MockCodexReply::Sse(COMPLETED_SSE),
+            MockCodexReply::Sse(COMPLETED_SSE),
+            MockCodexReply::Sse(COMPLETED_SSE),
+        ])
+        .await;
+        provider.reasoning_surface = Some(crate::openai_reasoning::ReasoningSurface::Subscription);
+        provider.reasoning_effort = Some("medium".into());
+        let base = provider.responses_url.strip_suffix("/responses").unwrap();
+        provider.reasoning_catalog.test_url = Some(format!("{base}/models"));
+
+        let messages = [ChatMessage::user("hello")];
+        let request = |level| ProviderChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+            thinking_level: level,
+        };
+        let model = "future-codex-model";
+        provider.chat(request(None), model, None).await.unwrap();
+        provider
+            .chat(request(Some(ThinkingLevel::Off)), model, None)
+            .await
+            .unwrap();
+        let mut stream = provider.stream_chat(
+            request(Some(ThinkingLevel::Max)),
+            model,
+            None,
+            StreamOptions::new(true),
+        );
+        while let Some(chunk) = stream.next().await {
+            chunk.unwrap();
+        }
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0]["reasoning"]["effort"], "medium");
+        assert_eq!(requests[1]["method"], "catalog");
+        assert_eq!(requests[2]["reasoning"]["effort"], "low");
+        assert_eq!(requests[3]["reasoning"]["effort"], "xhigh");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_default_endpoint_retries_streaming_after_empty_stream() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            stream_only_codex_provider(vec![
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+                MockCodexReply::Sse(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"retry ok\"}\n\ndata: [DONE]\n",
+                ),
+            ])
+            .await;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let response = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+            .await
+            .expect("default endpoint should recover with a streaming retry");
+
+        assert_eq!(response.text.as_deref(), Some("retry ok"));
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "expected one retry request");
+        assert_eq!(requests[0]["stream"], true);
+        // `stream: false` is rejected by this backend with 400
+        // "Stream must be set to true", so the retry must stream too.
+        assert_eq!(requests[1]["stream"], true);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_default_endpoint_reports_streaming_retry_failure() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            stream_only_codex_provider(vec![
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+            ])
+            .await;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let err = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+            .await
+            .expect_err("two empty streams must fail");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("streaming retry failed") && !message.contains("non-streaming"),
+            "error should name the streaming retry: {message}"
+        );
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "exactly one retry, no third request");
+        assert!(requests.iter().all(|request| request["stream"] == true));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_default_endpoint_streaming_retry_http_error_is_not_retried_again() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            stream_only_codex_provider(vec![
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+                MockCodexReply::Status(axum::http::StatusCode::TOO_MANY_REQUESTS, "rate limited"),
+            ])
+            .await;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let err = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+            .await
+            .expect_err("an HTTP error on the streaming retry must fail");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("OpenAI Codex API error (429"),
+            "retry HTTP status should surface through api_error: {message}"
+        );
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "exactly one retry, no third request");
+        assert!(requests.iter().all(|request| request["stream"] == true));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_custom_endpoint_reports_non_streaming_retry_failure() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            mock_codex_provider(vec![
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+            ])
+            .await;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let err = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+            .await
+            .expect_err("two empty responses must fail");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("non-streaming retry failed"),
+            "custom endpoints keep the non-streaming retry: {message}"
+        );
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "exactly one retry, no third request");
         assert_eq!(requests[0]["stream"], true);
         assert_eq!(requests[1]["stream"], false);
 
@@ -2288,6 +3301,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5-codex",
@@ -2321,6 +3335,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5-codex",
@@ -2330,6 +3345,393 @@ mod tests {
             .expect_err("HTTP errors should not be retried");
 
         assert_eq!(captured.lock().unwrap().len(), 1);
+
+        server_handle.abort();
+    }
+
+    /// Construct the default backend with an isolated synthetic OAuth profile,
+    /// then redirect only the transport URL to the local server. The constructor's
+    /// endpoint policy and credential selection remain unchanged.
+    async fn mock_default_codex_provider(
+        replies: Vec<MockCodexReply>,
+    ) -> (
+        OpenAiCodexModelProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+        crate::RuntimeProxyTestGuard,
+    ) {
+        let (mock, captured, server_handle, temp_dir, proxy_guard) =
+            mock_codex_provider(replies).await;
+        let options = ModelProviderRuntimeOptions {
+            zeroclaw_dir: Some(temp_dir.path().to_path_buf()),
+            secrets_encrypt: false,
+            ..ModelProviderRuntimeOptions::default()
+        };
+        let mut provider = OpenAiCodexModelProvider::new("test", &options, None).unwrap();
+        assert!(!provider.custom_endpoint);
+        provider.responses_url = mock.responses_url;
+        provider
+            .auth
+            .store_openai_tokens(
+                "default",
+                crate::auth::profiles::TokenSet {
+                    access_token: "test-codex-oauth-token".to_string(),
+                    refresh_token: None,
+                    id_token: None,
+                    expires_at: None,
+                    token_type: None,
+                    scope: None,
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
+                },
+                Some("test-account".to_string()),
+                true,
+            )
+            .await
+            .expect("store the synthetic OAuth profile without provisioning an install key");
+        let credentials = provider.resolve_credentials().await.unwrap();
+        assert!(!credentials.use_gateway_api_key_auth);
+        assert_eq!(credentials.bearer_token, "test-codex-oauth-token");
+        assert_eq!(credentials.account_id.as_deref(), Some("test-account"));
+        assert!(!temp_dir.path().join(".secret_key").exists());
+        (provider, captured, server_handle, temp_dir, proxy_guard)
+    }
+
+    async fn mock_codex_provider_with_cache_affinity(
+        replies: Vec<MockCodexReply>,
+    ) -> (
+        OpenAiCodexModelProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+        crate::RuntimeProxyTestGuard,
+    ) {
+        let (provider, captured, server_handle, temp_dir, proxy_guard) =
+            mock_default_codex_provider(replies).await;
+        provider
+            .auth
+            .install_secrets()
+            .keyed_digest_or_create(b"zeroclaw.test.provision", b"")
+            .expect("provision the install key");
+        (provider, captured, server_handle, temp_dir, proxy_guard)
+    }
+
+    fn expected_prompt_cache_key(provider: &OpenAiCodexModelProvider, session_key: &str) -> String {
+        crate::conversation_affinity::keyed_token(
+            provider.auth.install_secrets(),
+            PROMPT_CACHE_KEY_DOMAIN,
+            session_key,
+        )
+        .expect("the test install has a secret key")
+    }
+
+    fn ok_reply() -> MockCodexReply {
+        MockCodexReply::Json(serde_json::json!({
+            "output_text": "ok",
+            "output": []
+        }))
+    }
+
+    #[tokio::test]
+    async fn cache_affinity_is_on_for_the_chatgpt_backend_only() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let secrets = zeroclaw_config::secrets::SecretStore::new(temp_dir.path(), false);
+        secrets
+            .keyed_digest_or_create(b"zeroclaw.test.provision", b"")
+            .unwrap();
+        for endpoint in [
+            None,
+            Some(DEFAULT_CODEX_RESPONSES_URL),
+            Some("https://example.com/v1"),
+        ] {
+            let options = ModelProviderRuntimeOptions {
+                provider_api_url: endpoint.map(str::to_string),
+                zeroclaw_dir: Some(temp_dir.path().to_path_buf()),
+                secrets_encrypt: false,
+                ..ModelProviderRuntimeOptions::default()
+            };
+            let provider = OpenAiCodexModelProvider::new("test", &options, None).unwrap();
+            let key = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                .scope(Some("gw_one".to_string()), async {
+                    provider.prompt_cache_key()
+                })
+                .await;
+            let is_default = endpoint.is_none_or(|url| url == DEFAULT_CODEX_RESPONSES_URL);
+            assert_eq!(key.is_some(), is_default, "endpoint: {endpoint:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_endpoint_sends_no_prompt_cache_key() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            mock_codex_provider(vec![ok_reply()]).await;
+        let messages = vec![ChatMessage::user("hello")];
+
+        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .scope(
+                Some("gw_one".to_string()),
+                provider.chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    "gpt-5-codex",
+                    None,
+                ),
+            )
+            .await
+            .expect("chat should succeed");
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].get("prompt_cache_key").is_none(),
+            "an operator-configured endpoint must not receive a conversation key; got: {}",
+            requests[0]
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn install_without_a_secret_key_sends_no_prompt_cache_key() {
+        let (provider, captured, server_handle, temp_dir, _proxy_guard) =
+            mock_default_codex_provider(vec![ok_reply()]).await;
+        let messages = vec![ChatMessage::user("hello")];
+
+        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .scope(
+                Some("gw_one".to_string()),
+                provider.chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    "gpt-5-codex",
+                    None,
+                ),
+            )
+            .await
+            .expect("chat should succeed");
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].get("prompt_cache_key").is_none(),
+            "without an install key no conversation identifier may be sent; got: {}",
+            requests[0]
+        );
+        assert!(
+            !temp_dir.path().join(".secret_key").exists(),
+            "a request must not provision the install key"
+        );
+
+        server_handle.abort();
+    }
+
+    fn probe_request(prompt_cache_key: Option<String>) -> ResponsesRequest {
+        ResponsesRequest {
+            model: "gpt-5-codex".to_string(),
+            input: Vec::new(),
+            instructions: None,
+            store: false,
+            stream: true,
+            text: ResponsesTextOptions {
+                verbosity: "medium".to_string(),
+            },
+            reasoning: ResponsesReasoningOptions {
+                effort: "medium".to_string(),
+                summary: "auto".to_string(),
+            },
+            include: Vec::new(),
+            tools: None,
+            tool_choice: None,
+            parallel_tool_calls: None,
+            prompt_cache_key,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_id_header_mirrors_the_prompt_cache_key() {
+        let (provider, _captured, server_handle, _temp_dir, _proxy_guard) =
+            mock_codex_provider(Vec::new()).await;
+
+        let keyed = probe_request(Some("0123456789abcdef".to_string()));
+        let with_key = provider
+            .responses_request_builder("test-key", None, None, true, &keyed)
+            .build()
+            .expect("request");
+        assert_eq!(
+            with_key
+                .headers()
+                .get("session-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("0123456789abcdef")
+        );
+
+        let unkeyed = probe_request(None);
+        let without_key = provider
+            .responses_request_builder("test-key", None, None, true, &unkeyed)
+            .build()
+            .expect("request");
+        assert!(without_key.headers().get("session-id").is_none());
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn chat_sends_one_prompt_cache_key_per_conversation() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            mock_codex_provider_with_cache_affinity(vec![
+                ok_reply(),
+                ok_reply(),
+                ok_reply(),
+                ok_reply(),
+            ])
+            .await;
+        let messages = vec![ChatMessage::user("hello")];
+        let chat = || {
+            provider.chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+        };
+
+        // Session keys embed channel and user identifiers.
+        let one = "telegram_1001_user_a";
+        let two = "telegram_1002_user_b";
+        for session_key in [one, one, two] {
+            zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                .scope(Some(session_key.to_string()), chat())
+                .await
+                .expect("chat should succeed");
+        }
+        chat().await.expect("chat should succeed");
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            requests[0]["prompt_cache_key"],
+            expected_prompt_cache_key(&provider, one)
+        );
+        assert_eq!(
+            requests[1]["prompt_cache_key"], requests[0]["prompt_cache_key"],
+            "every call of one conversation must carry the same key"
+        );
+        assert_eq!(
+            requests[2]["prompt_cache_key"],
+            expected_prompt_cache_key(&provider, two)
+        );
+        assert_ne!(
+            requests[2]["prompt_cache_key"], requests[0]["prompt_cache_key"],
+            "conversations must not share a key"
+        );
+        assert!(
+            requests[3].get("prompt_cache_key").is_none(),
+            "a call outside a conversation must not send a key; got: {}",
+            requests[3]
+        );
+        // The identifiers inside a session key must not leave the process.
+        for body in requests.iter() {
+            let wire = body.to_string();
+            assert!(!wire.contains(one) && !wire.contains(two), "{wire}");
+            assert!(!wire.contains("user_a"), "{wire}");
+        }
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn non_streaming_retry_keeps_the_prompt_cache_key() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            mock_codex_provider_with_cache_affinity(vec![
+                MockCodexReply::Sse("data: not-json\n\ndata: [DONE]\n"),
+                MockCodexReply::Json(serde_json::json!({
+                    "output_text": "fallback ok",
+                    "output": []
+                })),
+            ])
+            .await;
+        let messages = vec![ChatMessage::user("hello")];
+
+        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .scope(
+                Some("gw_one".to_string()),
+                provider.chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    "gpt-5-codex",
+                    None,
+                ),
+            )
+            .await
+            .expect("provider should retry with stream=false");
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "expected one retry request");
+        assert_eq!(
+            requests[0]["prompt_cache_key"],
+            expected_prompt_cache_key(&provider, "gw_one")
+        );
+        assert_eq!(
+            requests[0]["prompt_cache_key"],
+            requests[1]["prompt_cache_key"]
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_chat_carries_the_conversation_prompt_cache_key() {
+        // The streaming path builds its request inside a spawned task, where
+        // the conversation scope is not visible. A key resolved there would
+        // silently be dropped, so assert the wire body.
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            mock_codex_provider_with_cache_affinity(vec![MockCodexReply::Sse(
+                "data: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"done\"}}\n\ndata: [DONE]\n",
+            )])
+            .await;
+        let messages = vec![ChatMessage::user("hello")];
+
+        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .scope(Some("gw_one".to_string()), async {
+                let mut events = provider.stream_chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    "gpt-5-codex",
+                    None,
+                    StreamOptions::new(true),
+                );
+                while events.next().await.is_some() {}
+            })
+            .await;
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]["prompt_cache_key"],
+            expected_prompt_cache_key(&provider, "gw_one")
+        );
 
         server_handle.abort();
     }
@@ -2369,9 +3771,85 @@ mod tests {
             "high".to_string()
         );
         assert_eq!(
+            clamp_reasoning_effort("gpt-5.1-codex-mini", "minimal"),
+            "medium".to_string()
+        );
+        assert_eq!(
+            clamp_reasoning_effort("gpt-5.1", "minimal"),
+            "low".to_string()
+        );
+        assert_eq!(
+            clamp_reasoning_effort("gpt-5.1-codex", "minimal"),
+            "low".to_string()
+        );
+        assert_eq!(
+            clamp_reasoning_effort("gpt-5.1-codex", "xhigh"),
+            "high".to_string()
+        );
+        assert_eq!(
+            clamp_reasoning_effort("gpt-5.1-codex-max", "xhigh"),
+            "xhigh".to_string()
+        );
+        assert_eq!(
             clamp_reasoning_effort("gpt-5.3-codex", "xhigh"),
             "xhigh".to_string()
         );
+    }
+
+    #[tokio::test]
+    async fn turn_effort_clamps_fit_model_bounds_on_both_request_paths() {
+        use futures_util::StreamExt as _;
+
+        let (mut provider, captured, server, _temp_dir, _proxy_guard) =
+            mock_codex_provider((0..6).map(|_| MockCodexReply::Sse(COMPLETED_SSE)).collect()).await;
+        provider.reasoning_effort = Some("high".into());
+        let messages = [ChatMessage::user("hello")];
+        let cases: [(&'static str, &'static str, &'static str); 3] = [
+            ("gpt-5.1", "minimal", "low"),
+            ("gpt-5.1-codex", "minimal", "low"),
+            ("gpt-5.1-codex-mini", "low", "medium"),
+        ];
+        let mut seen = 0;
+        for (model, effort, expected) in cases {
+            zeroclaw_api::REASONING_EFFORT_OVERRIDE
+                .scope(Some(effort), async {
+                    provider
+                        .chat(
+                            ProviderChatRequest {
+                                messages: &messages,
+                                tools: None,
+                                thinking: None,
+                                thinking_level: None,
+                            },
+                            model,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    let mut stream = provider.stream_chat(
+                        ProviderChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                            thinking_level: None,
+                        },
+                        model,
+                        None,
+                        StreamOptions::new(true),
+                    );
+                    while let Some(chunk) = stream.next().await {
+                        chunk.unwrap();
+                    }
+                })
+                .await;
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), seen + 2, "{model}: both request paths");
+            for body in &requests[seen..] {
+                assert_eq!(body["reasoning"]["effort"], expected, "{model}");
+            }
+            seen += 2;
+        }
+        server.abort();
     }
 
     #[test]
@@ -2550,8 +4028,8 @@ data: [DONE]
                 content: "Thanks".into(),
             },
         ];
-        let (instructions, input) = build_responses_input(&messages);
-        assert_eq!(instructions, "You are helpful.");
+        let (instructions, input) = build_responses_input(&messages, "gpt-5");
+        assert_eq!(instructions.as_deref(), Some("You are helpful."));
         assert_eq!(input.len(), 3);
 
         let json: Vec<Value> = input
@@ -2572,9 +4050,315 @@ data: [DONE]
             role: "user".into(),
             content: "Hello".into(),
         }];
-        let (instructions, input) = build_responses_input(&messages);
-        assert_eq!(instructions, DEFAULT_CODEX_INSTRUCTIONS);
+        let (instructions, input) = build_responses_input(&messages, "gpt-5");
+        assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
         assert_eq!(input.len(), 1);
+    }
+
+    #[test]
+    fn build_responses_input_preserves_declared_tool_images() {
+        let image = TOOL_IMAGE;
+        let messages = vec![ChatMessage::tool(
+            serde_json::json!({
+                "tool_call_id": "call_image",
+                "content": "Tool caption",
+                "attachments": [{"kind": "image", "target": image}],
+            })
+            .to_string(),
+        )];
+
+        for model in ["gpt-5", "gpt-6.2-sol"] {
+            let (instructions, input) = build_responses_input(&messages, model);
+            let tool_index = if model == "gpt-6.2-sol" {
+                assert!(instructions.is_none());
+                assert_eq!(input[0]["role"], "developer");
+                1
+            } else {
+                assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
+                0
+            };
+
+            assert_eq!(input.len(), tool_index + 1);
+            assert_eq!(
+                input[tool_index],
+                serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": "call_image",
+                    "output": [
+                        {"type": "input_text", "text": "Tool caption"},
+                        {"type": "input_image", "image_url": image},
+                    ],
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn tool_image_output_preserves_text_and_attachment_order() {
+        for text in ["", " \ncaption [IMAGE:quoted.png]\n "] {
+            let output = responses_tool_output(&serde_json::json!({
+                "content": text,
+                "attachments": [
+                    {"kind": "image", "target": TOOL_IMAGE},
+                    {"kind": "document", "target": "notes.txt"},
+                    {"kind": "image", "target": "data:image/jpeg;base64,c2Vjb25k"},
+                ],
+            }));
+            let blocks = output.as_array().unwrap();
+            let image_start = usize::from(!text.is_empty());
+            assert_eq!(blocks.len(), image_start + 2);
+            if !text.is_empty() {
+                assert_eq!(
+                    blocks[0],
+                    serde_json::json!({"type": "input_text", "text": text})
+                );
+            }
+            assert_eq!(blocks[image_start]["image_url"], TOOL_IMAGE);
+            assert_eq!(
+                blocks[image_start + 1]["image_url"],
+                "data:image/jpeg;base64,c2Vjb25k"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_image_output_keeps_legacy_and_malformed_carriers_as_text() {
+        let text = format!("literal [IMAGE:{TOOL_IMAGE}]");
+        for attachments in [
+            Value::Null,
+            serde_json::json!([]),
+            serde_json::json!({"kind": "image", "target": TOOL_IMAGE}),
+            serde_json::json!([{"kind": "image"}, {"kind": "unknown", "target": TOOL_IMAGE}]),
+            serde_json::json!([{"kind": "document", "target": TOOL_IMAGE}]),
+        ] {
+            assert_eq!(
+                responses_tool_output(&serde_json::json!({
+                    "content": text,
+                    "attachments": attachments,
+                })),
+                Value::String(text.clone())
+            );
+        }
+        assert_eq!(
+            responses_tool_output(&serde_json::json!({"content": text})),
+            text
+        );
+        for content in [Value::Null, serde_json::json!(42), serde_json::json!({})] {
+            assert_eq!(
+                responses_tool_output(&serde_json::json!({
+                    "content": content,
+                    "attachments": [{"kind": "image", "target": TOOL_IMAGE}],
+                })),
+                ""
+            );
+        }
+    }
+
+    fn image_tool_history(target: &str) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::user("Inspect the tool image."),
+            ChatMessage::assistant(
+                r#"{"tool_calls":[{"id":"call_image","name":"snapshot","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
+                    "tool_call_id": "call_image",
+                    "content": "Tool caption [IMAGE:quoted.png]",
+                    "attachments": [{"kind": "image", "target": target}],
+                })
+                .to_string(),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn tool_images_reach_both_responses_adapters_and_streaming() {
+        use base64::Engine as _;
+        for codex in [true, false] {
+            for streaming in [false, true] {
+                for stale in [false, true] {
+                    let reply = if codex || streaming {
+                        MockCodexReply::Sse(concat!(
+                            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
+                            "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[",
+                            "{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
+                        ))
+                    } else {
+                        MockCodexReply::Json(serde_json::json!({
+                            "output": [{"type": "message", "role": "assistant", "content": [
+                                {"type": "output_text", "text": "ok"},
+                            ]}],
+                        }))
+                    };
+                    let (codex_provider, captured, server, dir, _proxy_guard) =
+                        mock_codex_provider(vec![reply]).await;
+                    let _server = scopeguard::guard(server, |server| server.abort());
+                    let path = dir.path().join("image.png");
+                    std::fs::write(
+                        &path,
+                        base64::engine::general_purpose::STANDARD
+                            .decode(TOOL_IMAGE.split_once(',').unwrap().1)
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let mut messages = image_tool_history(path.to_str().unwrap());
+                    messages.push(ChatMessage::assistant(
+                        r#"{"tool_calls":[{"id":"call_text","name":"echo","arguments":"{}"}]}"#,
+                    ));
+                    messages.push(ChatMessage::tool(
+                        r#"{"tool_call_id":"call_text","content":"later text","attachments":[]}"#,
+                    ));
+                    if stale {
+                        messages.push(ChatMessage::user("Next turn."));
+                    }
+                    let provider: Box<dyn ModelProvider> = if codex {
+                        Box::new(codex_provider)
+                    } else {
+                        // The runtime prepares images before the API-key Responses boundary.
+                        messages = multimodal::prepare_messages_for_provider(
+                            &messages,
+                            &Default::default(),
+                        )
+                        .await
+                        .unwrap()
+                        .messages;
+                        Box::new(
+                            crate::openai::OpenAiResponsesModelProvider::builder("test")
+                                .api_url(&codex_provider.responses_url)
+                                .credential(Some("test-key"))
+                                .build(),
+                        )
+                    };
+                    let request = ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    };
+                    if streaming {
+                        let mut events = provider.stream_chat(
+                            request,
+                            "test-model",
+                            None,
+                            StreamOptions::new(true),
+                        );
+                        let mut final_seen = false;
+                        while let Some(event) = events.next().await {
+                            final_seen |= matches!(event.unwrap(), StreamEvent::Final);
+                        }
+                        assert!(final_seen);
+                    } else {
+                        assert_eq!(
+                            provider
+                                .chat(request, "test-model", None)
+                                .await
+                                .unwrap()
+                                .text
+                                .as_deref(),
+                            Some("ok")
+                        );
+                    }
+                    let bodies = captured.lock().unwrap();
+                    assert_eq!(bodies.len(), 1);
+                    let input = bodies[0]["input"].as_array().unwrap();
+                    assert_eq!(input.len(), if stale { 6 } else { 5 });
+                    assert_eq!(input[2]["call_id"], "call_image");
+                    assert_eq!(input[4]["output"], "later text");
+                    if stale {
+                        assert_eq!(input[2]["output"], "Tool caption [IMAGE:quoted.png]");
+                        continue;
+                    }
+                    assert_eq!(
+                        input[2]["output"][0],
+                        serde_json::json!({
+                            "type": "input_text", "text": "Tool caption [IMAGE:quoted.png]",
+                        })
+                    );
+                    let image = &input[2]["output"][1];
+                    assert_eq!(image["type"], "input_image");
+                    let data_uri = image["image_url"].as_str().unwrap();
+                    assert!(data_uri.starts_with("data:image/png;base64,"));
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(data_uri.split_once(',').unwrap().1)
+                        .unwrap();
+                    let decoded = image::load_from_memory(&bytes).unwrap().to_rgb8();
+                    assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0]);
+                    assert_eq!(input[2]["output"].as_array().unwrap().len(), 2);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_images_respect_preparation_omissions_and_turn_lifetime() {
+        for (target, stale) in [(TOOL_IMAGE, true), ("data:image/png;base64,invalid", false)] {
+            let mut messages = image_tool_history(target);
+            if stale {
+                messages.push(ChatMessage::user("Next turn."));
+            }
+            let prepared =
+                multimodal::prepare_messages_for_provider(&messages, &Default::default())
+                    .await
+                    .unwrap();
+            let (_, input) = build_responses_input(&prepared.messages, "gpt-5");
+            assert!(!prepared.contains_images);
+            assert_eq!(input[2]["call_id"], "call_image");
+            let output = input[2]["output"]
+                .as_str()
+                .expect("omitted images leave a string result");
+            assert!(output.starts_with("Tool caption [IMAGE:quoted.png]"));
+            if !stale {
+                assert_ne!(
+                    output, "Tool caption [IMAGE:quoted.png]",
+                    "normalization reports the rejected image"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_image_rejection_is_not_retried_as_text() {
+        for codex in [true, false] {
+            for streaming in [false, true] {
+                let (codex_provider, captured, server, _dir, _proxy_guard) =
+                    mock_codex_provider(vec![MockCodexReply::Status(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        r#"{"error":{"message":"image input rejected"}}"#,
+                    )])
+                    .await;
+                let _server = scopeguard::guard(server, |server| server.abort());
+                let provider: Box<dyn ModelProvider> = if codex {
+                    Box::new(codex_provider)
+                } else {
+                    Box::new(
+                        crate::openai::OpenAiResponsesModelProvider::builder("test")
+                            .api_url(&codex_provider.responses_url)
+                            .credential(Some("test-key"))
+                            .build(),
+                    )
+                };
+                let messages = image_tool_history(TOOL_IMAGE);
+                let request = ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                };
+                let error = if streaming {
+                    let mut events =
+                        provider.stream_chat(request, "test-model", None, StreamOptions::new(true));
+                    events.next().await.unwrap().unwrap_err().to_string()
+                } else {
+                    provider
+                        .chat(request, "test-model", None)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                };
+                assert!(error.contains("image input rejected"), "{error}");
+                assert_eq!(captured.lock().unwrap().len(), 1);
+            }
+        }
     }
 
     #[test]
@@ -2589,8 +4373,8 @@ data: [DONE]
                 content: "Go".into(),
             },
         ];
-        let (instructions, input) = build_responses_input(&messages);
-        assert_eq!(instructions, DEFAULT_CODEX_INSTRUCTIONS);
+        let (instructions, input) = build_responses_input(&messages, "gpt-5");
+        assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
         assert_eq!(input.len(), 2);
         assert_eq!(input[0]["type"], "function_call_output");
         assert_eq!(input[0]["call_id"], "call_123");
@@ -2605,7 +4389,7 @@ data: [DONE]
             content: "legacy plain text result".into(),
         }];
 
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["type"], "message");
@@ -2625,7 +4409,7 @@ data: [DONE]
             content: r#"{"content":"legacy result","status":"ok"}"#.into(),
         }];
 
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["type"], "message");
@@ -2651,7 +4435,7 @@ data: [DONE]
                 .to_string(),
             }];
 
-            let (_, input) = build_responses_input(&messages);
+            let (_, input) = build_responses_input(&messages, "gpt-5");
 
             assert_eq!(input.len(), 1);
             assert_eq!(input[0]["type"], "message");
@@ -2672,7 +4456,7 @@ data: [DONE]
         let messages = vec![ChatMessage::assistant(
             r#"{"content":"Using shell","tool_calls":[{"id":"call_abc","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#,
         )];
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 2);
         assert_eq!(input[0]["type"], "message");
@@ -2726,7 +4510,7 @@ data: [DONE]
             ),
         ];
 
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
         assert_eq!(input.len(), 3);
         assert_eq!(input[0]["type"], "reasoning");
         assert_eq!(input[0]["encrypted_content"], "enc_reasoning");
@@ -2782,7 +4566,7 @@ data: [DONE]
         let messages = vec![ChatMessage::user(
             "Describe this\n\n[IMAGE:data:image/png;base64,abc]",
         )];
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["role"], "user");
@@ -2802,7 +4586,7 @@ data: [DONE]
     #[test]
     fn build_responses_input_preserves_text_only_messages() {
         let messages = vec![ChatMessage::user("Hello without images")];
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["content"].as_array().unwrap().len(), 1);
@@ -2817,7 +4601,7 @@ data: [DONE]
         let messages = vec![ChatMessage::user(
             "Compare these: [IMAGE:data:image/png;base64,img1] and [IMAGE:data:image/jpeg;base64,img2]",
         )];
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["content"].as_array().unwrap().len(), 3); // text + 2 images
@@ -2827,6 +4611,35 @@ data: [DONE]
         assert_eq!(json[0]["type"], "input_text");
         assert_eq!(json[1]["type"], "input_image");
         assert_eq!(json[2]["type"], "input_image");
+    }
+
+    #[test]
+    fn stream_idle_bound_follows_configured_timeout_secs() {
+        let bound_for = |provider_timeout_secs| {
+            let options = ModelProviderRuntimeOptions {
+                provider_timeout_secs,
+                secrets_encrypt: false,
+                ..ModelProviderRuntimeOptions::default()
+            };
+            OpenAiCodexModelProvider::new("test", &options, None)
+                .expect("provider should initialize")
+                .stream_idle_bound()
+        };
+        let secs = |s| std::time::Duration::from_secs(s);
+
+        assert_eq!(
+            bound_for(Some(3600)),
+            crate::StreamIdleBound::Configurable(secs(3600))
+        );
+        // Unset or below the floor keeps the 300 s default.
+        assert_eq!(
+            bound_for(None),
+            crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT)
+        );
+        assert_eq!(
+            bound_for(Some(120)),
+            crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT)
+        );
     }
 
     #[test]
@@ -2884,5 +4697,83 @@ data: [DONE]
 
         let item = build_function_call_item(call);
         assert_eq!(item["arguments"], r#"{"command":"pwd"}"#);
+    }
+}
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    #[tokio::test]
+    async fn codex_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::RESPONSES_OK),
+            fixture::Reply::json(200, fixture::RESPONSES_OK),
+        ])
+        .await;
+        let state = tempfile::tempdir().unwrap();
+        let options = ModelProviderRuntimeOptions {
+            provider_api_url: Some(server.url.clone()),
+            zeroclaw_dir: Some(state.path().to_owned()),
+            ..Default::default()
+        };
+        let provider =
+            OpenAiCodexModelProvider::new("fixture", &options, Some("fixture-key")).unwrap();
+        fixture::assert_two_requests(&provider, &server).await;
+    }
+
+    #[tokio::test]
+    async fn denied_stream_decode_recovery_preserves_the_cause() {
+        let server = fixture::server(vec![
+            fixture::Reply::stream("data: not-json\n\n"),
+            fixture::Reply::json(200, fixture::RESPONSES_OK),
+        ])
+        .await;
+        let state = tempfile::tempdir().unwrap();
+        let options = ModelProviderRuntimeOptions {
+            provider_api_url: Some(server.url.clone()),
+            zeroclaw_dir: Some(state.path().to_owned()),
+            ..Default::default()
+        };
+        let provider =
+            OpenAiCodexModelProvider::new("fixture", &options, Some("fixture-key")).unwrap();
+        let budget = crate::traits::GenerationAttemptBudget::new(1);
+        let error = fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, None))
+            .await
+            .unwrap_err();
+        assert!(
+            error.is::<crate::traits::GenerationAttemptBudgetExhausted>(),
+            "{error:#}"
+        );
+        assert_ne!(
+            error.root_cause().to_string(),
+            crate::traits::GenerationAttemptBudgetExhausted::default().to_string()
+        );
+        assert_eq!(server.requests.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stream_decode_recovery_spends_the_second_slot() {
+        let server = fixture::server(vec![
+            fixture::Reply::stream("data: not-json\n\n"),
+            fixture::Reply::json(200, fixture::RESPONSES_OK),
+        ])
+        .await;
+        let state = tempfile::tempdir().unwrap();
+        let options = ModelProviderRuntimeOptions {
+            provider_api_url: Some(server.url.clone()),
+            zeroclaw_dir: Some(state.path().to_owned()),
+            ..Default::default()
+        };
+        let provider =
+            OpenAiCodexModelProvider::new("fixture", &options, Some("fixture-key")).unwrap();
+        let budget = crate::traits::GenerationAttemptBudget::new(2);
+        let response = fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, None))
+            .await
+            .unwrap();
+        assert_eq!(response.text.as_deref(), Some("ok"));
+        assert_eq!(budget.remaining(), 0);
+        assert_eq!(server.requests.lock().len(), 2);
     }
 }

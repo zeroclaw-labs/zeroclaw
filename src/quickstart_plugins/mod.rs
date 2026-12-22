@@ -227,12 +227,11 @@ pub(crate) enum RowExit {
 /// so before the registry is contacted and offers nothing to pick.
 pub(crate) async fn open_row(config: &Config, row: &mut PluginsRow) -> anyhow::Result<RowExit> {
     let registry = RegistryClient::new(RegistryTimeouts::default())?;
-    let registry_url = crate::plugin_registry::registry_url(None);
     Box::pin(open_row_with(
         config,
         row,
         &registry,
-        &registry_url,
+        || crate::plugin_registry::registry_url(None),
         &mut TerminalPrompter,
     ))
     .await
@@ -242,7 +241,7 @@ async fn open_row_with<P: QuickstartPrompter>(
     config: &Config,
     row: &mut PluginsRow,
     registry: &RegistryClient,
-    registry_url: &str,
+    registry_url: impl Fn() -> anyhow::Result<String>,
     prompter: &mut P,
 ) -> anyhow::Result<RowExit> {
     if let Some(line) = unreadable_plugins_section_line(config) {
@@ -252,7 +251,11 @@ async fn open_row_with<P: QuickstartPrompter>(
         return Ok(RowExit::Done);
     }
     let index = loop {
-        match registry.fetch_index(registry_url).await {
+        let fetched = match registry_url() {
+            Ok(url) => registry.fetch_index(&url).await,
+            Err(error) => Err(error),
+        };
+        match fetched {
             Ok(index) => break index,
             Err(error) => {
                 prompter.say(&registry_unavailable_line(&error));
@@ -278,11 +281,9 @@ async fn open_row_with<P: QuickstartPrompter>(
             }
         }
     };
-    if let Err(error) = zeroclaw::plugins::registry::write_cached_registry_index(
-        &config.data_dir,
-        registry_url,
-        &index,
-    ) {
+    if let Err(error) =
+        zeroclaw::plugins::registry::write_cached_registry_collection(&config.data_dir, &index)
+    {
         // The cache only speeds up later listings; a failure to refresh it
         // must not block the choice.
         ::zeroclaw_log::record!(
@@ -308,8 +309,8 @@ async fn open_row_with<P: QuickstartPrompter>(
         }
     };
     let installed = host.list_plugins();
-    let catalog = zeroclaw::plugins::catalog::package_catalog(&installed, Some(&index));
-    let choices = plugin_choices(&catalog);
+    let catalog = zeroclaw::plugins::catalog::origin_package_catalog(&installed, Some(&index));
+    let choices = model::origin_plugin_choices(&catalog);
     if choices.is_empty() {
         prompter.say(&qta("cli-quickstart-plugins-none-available", &[]));
         row.visited = true;
@@ -320,7 +321,12 @@ async fn open_row_with<P: QuickstartPrompter>(
     let labels: Vec<String> = choices.iter().map(choice_label).collect();
     let checked: Vec<bool> = choices
         .iter()
-        .map(|choice| row.selected.iter().any(|kept| kept.name == choice.name))
+        .map(|choice| {
+            row.selected.iter().any(|kept| {
+                kept.name == choice.name
+                    && kept.registry_origin.as_deref() == choice.registry_origin.as_deref()
+            })
+        })
         .collect();
     match prompter.multi_select(
         &qta("cli-quickstart-plugins-select-prompt", &[]),
@@ -328,6 +334,15 @@ async fn open_row_with<P: QuickstartPrompter>(
         &checked,
     ) {
         Ok(Some(picked)) => {
+            let mut names = std::collections::HashSet::new();
+            for index in &picked {
+                if let Some(choice) = choices.get(*index)
+                    && !names.insert(choice.name.as_str())
+                {
+                    prompter.say(&qta("cli-plugin-registry-selection-conflict", &[]));
+                    return Ok(RowExit::Done);
+                }
+            }
             row.selected = picked
                 .into_iter()
                 .filter_map(|index| choices.get(index).cloned())
@@ -379,7 +394,23 @@ fn registry_unavailable_line(error: &anyhow::Error) -> String {
 }
 
 fn choice_label(choice: &PluginChoice) -> String {
-    let name = terminal_safe(&choice.name);
+    let name = match choice
+        .registry_entry
+        .as_ref()
+        .and_then(|_| choice.registry_origin.as_deref())
+    {
+        Some(origin) => qta(
+            "cli-plugin-registry-origin",
+            &[
+                ("name", &terminal_safe(&choice.name)),
+                (
+                    "origin",
+                    &zeroclaw::plugins::registry::registry_origin_label(origin),
+                ),
+            ],
+        ),
+        None => terminal_safe(&choice.name),
+    };
     let version = terminal_safe(&choice.version);
     let description = choice
         .description
@@ -615,8 +646,11 @@ impl CreatePhase {
 async fn load_failure_line(config: &Config, host: &PluginHost, name: &str) -> Option<String> {
     let info = host.get_plugin(name)?;
     let limits = zeroclaw_runtime::plugin_runtime::plugin_limits(config);
-    match crate::installed_plugin_load_status(host, &info, limits).await {
+    match crate::installed_plugin_load_status(host, &info, limits, config).await {
         Ok(status) if !status.is_load_failure() => None,
+        // The readiness lines report a refused configuration themselves: the
+        // resolver's reason, then any required settings the row lacks.
+        Ok(crate::PluginLoadStatus::ConfigRefused { .. }) => None,
         // An installed package name is lowercase letters, digits, `.`, `-`
         // and `_`, which every supported shell passes as written.
         Ok(_) => Some(qta(
@@ -920,7 +954,7 @@ fn tool_row(
 /// Whether `zeroclaw plugin list` prints update steps for `row` of
 /// `manifest`'s package, with `config` as it stands: the lines it prints for
 /// one row under an accepted deployment
-/// ([`crate::instance_row_egress_gap_lines`]), which apply the row's own
+/// ([`crate::instance_row_egress_gap_lines`]), which apply the shared
 /// transport rule. Under a deployment-wide refusal it prints that refusal
 /// once, for every plugin, and no row's steps
 /// ([`crate::egress_deployment_gap_line`]).
@@ -1464,18 +1498,53 @@ async fn install_one<P: QuickstartPrompter>(
     {
         // An admitted package name is lowercase letters, digits, `.`, `-`
         // and `_`, which every supported shell passes as written.
-        let command = zeroclaw_command(
-            config,
-            &format!("plugin install {} --no-verify", admitted.manifest().name),
-        );
-        prompter.say(&indented(&qta(
-            "cli-quickstart-plugins-load-check-failed",
-            &[
-                ("name", &display_name),
-                ("error", &terminal_safe_detail(&format!("{error:#}"))),
-                ("command", &command),
-            ],
-        )));
+        let command = if let Some(origin) = choice.registry_origin.as_deref() {
+            zeroclaw::plugins::registry::registry_install_command_for(
+                crate::plugins::egress_ceremony::ShellDialect::host(),
+                entry,
+                Some(origin),
+                Some(crate::egress_command_config_dir(config)),
+                true,
+            )
+        } else {
+            Some(zeroclaw_command(
+                config,
+                &format!("plugin install {} --no-verify", admitted.manifest().name),
+            ))
+        };
+        if let Some(command) = command {
+            prompter.say(&indented(&qta(
+                "cli-quickstart-plugins-load-check-failed",
+                &[
+                    ("name", &display_name),
+                    ("error", &terminal_safe_detail(&format!("{error:#}"))),
+                    ("command", &command),
+                ],
+            )));
+        } else {
+            let display_name = choice.registry_origin.as_deref().map_or_else(
+                || display_name.clone(),
+                |origin| {
+                    qta(
+                        "cli-plugin-registry-origin",
+                        &[
+                            ("name", &display_name),
+                            (
+                                "origin",
+                                &zeroclaw::plugins::registry::registry_origin_label(origin),
+                            ),
+                        ],
+                    )
+                },
+            );
+            prompter.say(&indented(&qta(
+                "cli-quickstart-plugins-load-check-command-unavailable",
+                &[
+                    ("name", &display_name),
+                    ("error", &terminal_safe_detail(&format!("{error:#}"))),
+                ],
+            )));
+        }
         return Ok(PackageOutcome::Failed {
             name,
             stage: FailureStage::LoadCheck,
@@ -1941,8 +2010,8 @@ fn install_unverified<P: QuickstartPrompter>(name: &str, prompter: &mut P) -> Pr
 /// Whether creating `row`, the default tool binding's row of `manifest`'s
 /// package, grants anything the operator must decide on: only when the
 /// declaration `plugin install` would seed into it is not empty. That rule,
-/// `http_client` and a declaration for a tool row, is
-/// [`declared_hosts_for_row`]'s; this does not restate it.
+/// a governed transport and a declaration, is [`declared_hosts_for_row`]'s;
+/// this does not restate it.
 fn asks_for_egress(manifest: &PluginManifest, row: &PluginInstanceRow) -> bool {
     !canonical_hosts(&declared_hosts_for_row(manifest, row)).is_empty()
 }
@@ -1983,22 +2052,12 @@ fn egress_decision<P: QuickstartPrompter>(
 
 /// The line for `row`, a row this run created, when `manifest` requests a
 /// transport the egress authority governs and the row was not offered a
-/// declaration to grant ([`asks_for_egress`]): its config entry grants
-/// nothing, and the line says what grants reach. `None` when the manifest
-/// requests no such transport, or the question decided the grant.
-///
-/// The manifest's own `[egress]` declaration tells the two cases apart, not
-/// the row's, which for a tool row counts only with `http_client`
-/// ([`declared_hosts_for_row`]):
-///
-/// - Nothing declared: the grant is the deployment's own hosts, which only
-///   the operator knows. The command carries no placeholder host, which would
-///   be written into the grant as printed; it refuses until the operator
-///   appends them.
-/// - Hosts declared for another transport, such as `websocket_client` or
-///   `socket_client` alone: the line names them, canonical and terminal-safe,
-///   as the summary listed them, and gives the command that grants exactly
-///   them. Running it stays the operator's act.
+/// declaration to grant ([`asks_for_egress`]): nothing usable is declared, so
+/// its config entry grants nothing. The grant is the deployment's own hosts,
+/// which only the operator knows. The command carries no placeholder host,
+/// which would be written into the grant as printed; it refuses until the
+/// operator appends them. `None` when the manifest requests no such
+/// transport, or the question decided the grant.
 fn ungranted_transport_line(
     config: &Config,
     manifest: &PluginManifest,
@@ -2007,30 +2066,16 @@ fn ungranted_transport_line(
     if !manifest_has_governed_transport(manifest) || asks_for_egress(manifest, row) {
         return None;
     }
-    let name = terminal_safe(&manifest.name);
-    let config_dir = crate::egress_command_config_dir(config);
-    let declared = canonical_hosts(&manifest.egress.hosts);
-    if declared.is_empty() {
-        let command = config_set_command_to_complete_for(
-            ShellDialect::host(),
-            config_dir,
-            &egress_hosts_path(&row.key),
-        );
-        return Some(qta(
-            "cli-quickstart-plugins-no-declared-hosts",
-            &[("name", &name), ("command", &command)],
-        ));
-    }
-    let hosts: Vec<String> = declared.iter().map(|host| terminal_safe(host)).collect();
+    let command = config_set_command_to_complete_for(
+        ShellDialect::host(),
+        crate::egress_command_config_dir(config),
+        &egress_hosts_path(&row.key),
+    );
     Some(qta(
-        "cli-quickstart-plugins-declared-hosts-not-granted",
+        "cli-quickstart-plugins-no-declared-hosts",
         &[
-            ("name", &name),
-            ("hosts", &hosts.join(", ")),
-            (
-                "command",
-                &egress_set_command(config_dir, &row.key, &declared),
-            ),
+            ("name", &terminal_safe(&manifest.name)),
+            ("command", &command),
         ],
     ))
 }
@@ -2302,8 +2347,8 @@ fn create_row_command(config: &Config, instance_key: &str) -> String {
 /// The optional line that follows [`create_row_command`]: the command that
 /// grants the destinations the manifest declares, which resolves once the row
 /// exists. `declared` is the declaration `plugin install` would seed into the
-/// row, [`declared_hosts_for_row`], which for a tool row counts only with
-/// `http_client`. `None` when it is empty, since there is nothing to grant.
+/// row, [`declared_hosts_for_row`]. `None` when it is empty, since there is
+/// nothing to grant.
 fn declared_grant_line(
     config: &Config,
     name: &str,
@@ -3359,14 +3404,12 @@ permissions = ["http_client"]
         server.verify().await;
     }
 
-    /// Destinations declared for a transport the tool row is not seeded for,
-    /// a WebSocket or a socket without `http_client`: nothing is asked and the
-    /// created row grants nothing, as with nothing declared. The line names
-    /// the declared hosts, as the summary listed them, and gives the command
-    /// that grants exactly those, never the line that says nothing is
-    /// declared.
+    /// Destinations declared for a WebSocket or a socket without `http_client`
+    /// are offered as HTTP destinations are: the network access question is
+    /// asked, starting closed, and granting seeds the created row with them.
+    /// The line that says nothing is declared is never printed.
     #[tokio::test]
-    async fn destinations_declared_for_another_transport_get_their_grant_command() {
+    async fn destinations_declared_for_a_websocket_or_socket_get_the_network_question() {
         const WS_HOST: &str = "ws.example.com";
         for transport in ["websocket_client", "socket_client"] {
             let manifest = format!(
@@ -3382,9 +3425,13 @@ permissions = ["http_client"]
             let server = MockServer::start().await;
             let selection = serve_manifest(&server, &manifest).await;
             let mut workspace = Workspace::new();
-            // Install the unsigned package anyway, then decline activation.
-            let mut prompter =
-                ScriptedPrompter::new([Answer::Confirm(Some(true)), Answer::Confirm(Some(false))]);
+            // Install the unsigned package anyway, grant the declared
+            // destination, then decline activation.
+            let mut prompter = ScriptedPrompter::new([
+                Answer::Confirm(Some(true)),
+                Answer::Select(Some(GRANT)),
+                Answer::Confirm(Some(false)),
+            ]);
 
             let phase = run(&mut workspace, &selection, &mut prompter)
                 .await
@@ -3398,15 +3445,20 @@ permissions = ["http_client"]
                 }],
                 "{transport}"
             );
+            assert_eq!(
+                prompter.select_defaults,
+                vec![WITHHOLD],
+                "{transport}: the network access question is asked, starting closed"
+            );
             assert!(
-                prompter.choice_lists.is_empty() && prompter.fields.is_empty(),
-                "{transport}: no network access or settings question"
+                prompter.fields.is_empty(),
+                "{transport}: no settings question"
             );
             let key = instance_key_of(&manifest);
             assert_eq!(
                 workspace.row(&key).map(|row| row.egress_hosts.clone()),
-                Some(Vec::new()),
-                "{transport}: the row is created with an empty grant"
+                Some(vec![WS_HOST.to_string()]),
+                "{transport}: granting seeds the created row with the declared host"
             );
             let output = prompter.output();
             assert!(
@@ -3415,27 +3467,6 @@ permissions = ["http_client"]
                     &[("list", WS_HOST)]
                 ))),
                 "{transport}: the summary lists the declared host: {output}"
-            );
-            let grant = egress_set_command(
-                crate::egress_command_config_dir(&workspace.config),
-                &key,
-                &[WS_HOST.to_string()],
-            );
-            assert!(
-                grant.contains("--config-dir") && grant.contains(&egress_hosts_path(&key)),
-                "{grant}"
-            );
-            assert!(
-                prompter.said.contains(&indented(&qta(
-                    "cli-quickstart-plugins-declared-hosts-not-granted",
-                    &[
-                        ("name", FIXTURE_NAME),
-                        ("hosts", WS_HOST),
-                        ("command", &grant)
-                    ],
-                ))),
-                "{transport}: the line names the declared host and the command that grants \
-                 it: {output}"
             );
             let nothing_declared = qta(
                 "cli-quickstart-plugins-no-declared-hosts",
@@ -3479,7 +3510,8 @@ permissions = ["http_client"]
                 name: FIXTURE_NAME.to_string()
             }]
         );
-        assert!(workspace.installed_packages().is_empty());
+        let installed = workspace.installed_packages();
+        assert!(installed.is_empty(), "{installed:?}");
         assert!(workspace.config.plugins.entries.is_empty());
         assert_eq!(workspace.config_bytes(), before);
         assert_eq!(
@@ -3740,7 +3772,8 @@ permissions = ["http_client"]
             prompter.confirm_prompts.is_empty(),
             "refused before the summary, so nothing is asked"
         );
-        assert!(workspace.installed_packages().is_empty());
+        let installed = workspace.installed_packages();
+        assert!(installed.is_empty(), "{installed:?}");
         assert_eq!(workspace.config_bytes(), before);
         server.verify().await;
     }
@@ -3951,7 +3984,8 @@ permissions = ["http_client"]
                 reason: Refusal::NoIntegrityHash,
             }]
         );
-        assert!(workspace.installed_packages().is_empty());
+        let installed = workspace.installed_packages();
+        assert!(installed.is_empty(), "{installed:?}");
         assert_eq!(workspace.config_bytes(), before);
         assert!(
             server
@@ -4041,6 +4075,127 @@ permissions = ["http_client"]
     }
 
     #[tokio::test]
+    async fn selected_origin_load_failure_retry_keeps_raw_origin_and_version() {
+        let server = MockServer::start().await;
+        serve_valid_archive(&server, 1).await;
+        let mut workspace = Workspace::new();
+        workspace.config.plugins.limits.max_instances = 1;
+        let mut picked = selection(fixture_entry(&server, Some(archive_digest())));
+        let origin = format!("{}{INDEX_PATH}", server.uri());
+        picked[0].registry_origin = Some(origin.clone());
+        let mut prompter = ScriptedPrompter::new([]);
+        let phase = run(&mut workspace, &picked, &mut prompter).await.unwrap();
+        assert!(matches!(
+            phase.outcomes[0],
+            PackageOutcome::Failed {
+                stage: FailureStage::LoadCheck,
+                ..
+            }
+        ));
+        let expected = zeroclaw::plugins::registry::registry_install_command_for(
+            crate::plugins::egress_ceremony::ShellDialect::host(),
+            picked[0].registry_entry.as_ref().unwrap(),
+            Some(&origin),
+            Some(crate::egress_command_config_dir(&workspace.config)),
+            true,
+        )
+        .expect("ordinary registry retry is copy-ready");
+        assert!(prompter.output().contains(&expected));
+        assert!(expected.contains(&format!("{FIXTURE_NAME}@{FIXTURE_VERSION}")));
+        assert!(expected.contains("--registry") && expected.contains("--no-verify"));
+        assert_eq!(workspace.installed_packages(), [] as [String; 0]);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn private_origin_load_failure_identifies_source_without_a_retry_recipe() {
+        let server = MockServer::start().await;
+        serve_valid_archive(&server, 1).await;
+        let mut workspace = Workspace::new();
+        workspace.config.plugins.limits.max_instances = 1;
+        let mut picked = selection(fixture_entry(&server, Some(archive_digest())));
+        let origin = "https://registry.invalid/index?channel=sample-private";
+        picked[0].registry_origin = Some(origin.into());
+        let mut prompter = ScriptedPrompter::new([]);
+        let phase = run(&mut workspace, &picked, &mut prompter).await.unwrap();
+        assert!(matches!(
+            phase.outcomes[0],
+            PackageOutcome::Failed {
+                stage: FailureStage::LoadCheck,
+                ..
+            }
+        ));
+        let output = prompter.output();
+        assert!(output.contains(&zeroclaw::plugins::registry::registry_origin_label(origin)));
+        assert!(!output.contains("sample-private"));
+        assert!(!output.contains("--no-verify"));
+        assert_eq!(workspace.installed_packages(), [] as [String; 0]);
+        server.verify().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_load_failure_retains_failure_without_unsafe_registry_retry() {
+        let server = MockServer::start().await;
+        serve_valid_archive(&server, 1).await;
+        let mut workspace = Workspace::new();
+        workspace.config.plugins.limits.max_instances = 1;
+        let mut picked = selection(fixture_entry(&server, Some(archive_digest())));
+        picked[0].registry_origin =
+            Some("https://registry.invalid/100%20team&echo=ZC_REGISTRY_MARKER".into());
+        let mut prompter = ScriptedPrompter::new([]);
+        let phase = run(&mut workspace, &picked, &mut prompter).await.unwrap();
+        assert!(matches!(
+            phase.outcomes[0],
+            PackageOutcome::Failed {
+                stage: FailureStage::LoadCheck,
+                ..
+            }
+        ));
+        let output = prompter.output();
+        assert!(!output.contains("ZC_REGISTRY_MARKER"));
+        assert!(!output.contains("--no-verify"));
+        assert!(!output.contains("# PowerShell only"));
+        assert_eq!(workspace.installed_packages(), [] as [String; 0]);
+        server.verify().await;
+    }
+
+    #[test]
+    fn successful_choice_labels_do_not_disclose_credentials_or_collapse_publishers() {
+        let mut choices = selection(PluginRegistryEntry {
+            name: "calendar".into(),
+            version: "1".into(),
+            description: None,
+            author: None,
+            capabilities: vec!["tool".into()],
+            url: "https://download.invalid/p.zip".into(),
+            sha256: None,
+        });
+        let mut a = choices.remove(0);
+        let mut b = a.clone();
+        a.registry_origin =
+            Some("https://alice:password-a@same.invalid/index?token=secret-a#private-a".into());
+        b.registry_origin =
+            Some("https://alice:password-b@same.invalid/index?token=secret-b#private-b".into());
+        let a_label = choice_label(&a);
+        let b_label = choice_label(&b);
+        assert_ne!(a_label, b_label);
+        for label in [a_label, b_label] {
+            assert!(label.contains("calendar") && label.contains("registry:"));
+            for secret in [
+                "alice",
+                "password",
+                "token",
+                "secret",
+                "private",
+                "same.invalid",
+            ] {
+                assert!(!label.contains(secret));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_package_that_does_not_load_names_the_install_that_accepts_it() {
         let server = MockServer::start().await;
         serve_valid_archive(&server, 1).await;
@@ -4071,7 +4226,8 @@ permissions = ["http_client"]
             "the refusal names the install that accepts the package anyway, addressed to \
              this configuration: {output}"
         );
-        assert!(workspace.installed_packages().is_empty());
+        let installed = workspace.installed_packages();
+        assert!(installed.is_empty(), "{installed:?}");
         assert!(workspace.config.plugins.entries.is_empty());
         assert_eq!(workspace.config_bytes(), before);
         server.verify().await;
@@ -4168,67 +4324,105 @@ permissions = ["http_client"]
         );
     }
 
+    /// A package whose row the runtime refuses is reported once, by the
+    /// readiness lines with the resolver's reason, and not also as a package
+    /// that does not load, so `load_failure_line` stays silent for it.
     #[tokio::test]
-    async fn an_installed_package_missing_its_row_names_destinations_it_does_not_grant() {
-        const WS_HOST: &str = "ws.example.com";
-        let manifest = format!(
-            "name = \"{FIXTURE_NAME}\"\n\
-             version = \"0.1.0\"\n\
-             wasm_path = \"tool-fixture.wasm\"\n\
-             capabilities = [\"tool\"]\n\
-             permissions = [\"websocket_client\"]\n\
-             \n\
-             [egress]\n\
-             hosts = [\"{WS_HOST}\"]\n"
-        );
-        let server = MockServer::start().await;
-        serve_valid_archive(&server, 0).await;
+    async fn a_refused_configuration_is_not_reported_as_a_load_failure() {
         let mut workspace = Workspace::new();
-        install_with_manifest(&workspace, FIXTURE_NAME, &manifest);
-        let selection = selection(fixture_entry(&server, Some(archive_digest())));
-        // No network access question for this transport; activation declined.
-        let mut prompter = ScriptedPrompter::new([Answer::Confirm(Some(false))]);
+        let manifest = "name = \"tool-fixture\"\nversion = \"0.1.0\"\n\
+                        wasm_path = \"tool-fixture.wasm\"\ncapabilities = [\"tool\"]\n\
+                        permissions = []\n";
+        install_with_manifest(&workspace, FIXTURE_NAME, manifest);
+        workspace
+            .config
+            .plugins
+            .entries
+            .push(crate::config::schema::PluginEntryConfig {
+                name: instance_key_of(manifest),
+                config: HashMap::from([("label".to_string(), "masked".to_string())]),
+                ..Default::default()
+            });
+        let host =
+            crate::plugin_host_with_configured_security(&workspace.config).expect("plugin host");
+        let info = host
+            .get_plugin(FIXTURE_NAME)
+            .expect("the package is installed");
+        let limits = zeroclaw_runtime::plugin_runtime::plugin_limits(&workspace.config);
 
-        let phase = run(&mut workspace, &selection, &mut prompter)
+        let status = crate::installed_plugin_load_status(&host, &info, limits, &workspace.config)
             .await
-            .expect("the phase completes");
+            .expect("the verdict is reported");
+        assert!(
+            matches!(status, crate::PluginLoadStatus::ConfigRefused { .. }),
+            "{status:?}"
+        );
+        assert_eq!(
+            Box::pin(load_failure_line(&workspace.config, &host, FIXTURE_NAME)).await,
+            None
+        );
+        let lines = package_readiness(&workspace.config, &host, FIXTURE_NAME, None);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("has configured values but declares no config_schema")),
+            "the readiness lines report the refusal: {lines:#?}"
+        );
+    }
 
-        prompter.assert_done();
-        assert_eq!(
-            phase.outcomes,
-            vec![PackageOutcome::AlreadyInstalled {
-                name: FIXTURE_NAME.to_string(),
-                seeded_row: true,
-            }]
-        );
-        assert!(
-            prompter.choice_lists.is_empty(),
-            "no network access question"
-        );
-        let key = instance_key_of(&manifest);
-        assert_eq!(
-            workspace.row(&key).map(|row| row.egress_hosts.clone()),
-            Some(Vec::new()),
-            "the missing row is created with an empty grant"
-        );
-        let grant = egress_set_command(
-            crate::egress_command_config_dir(&workspace.config),
-            &key,
-            &[WS_HOST.to_string()],
-        );
-        assert!(
-            prompter.said.contains(&indented(&qta(
-                "cli-quickstart-plugins-declared-hosts-not-granted",
-                &[
-                    ("name", FIXTURE_NAME),
-                    ("hosts", WS_HOST),
-                    ("command", &grant)
-                ],
-            ))),
-            "the created row's ungranted destinations are named with their grant command: {}",
-            prompter.output()
-        );
-        server.verify().await;
+    /// An installed package that requests only a WebSocket or a socket and is
+    /// missing its row gets the fresh-install question for its declared
+    /// destinations, as an HTTP package does, and granting creates the row
+    /// with them.
+    #[tokio::test]
+    async fn an_installed_non_http_package_missing_its_row_gets_the_fresh_install_decision() {
+        const WS_HOST: &str = "ws.example.com";
+        for transport in ["websocket_client", "socket_client"] {
+            let manifest = format!(
+                "name = \"{FIXTURE_NAME}\"\n\
+                 version = \"0.1.0\"\n\
+                 wasm_path = \"tool-fixture.wasm\"\n\
+                 capabilities = [\"tool\"]\n\
+                 permissions = [\"{transport}\"]\n\
+                 \n\
+                 [egress]\n\
+                 hosts = [\"{WS_HOST}\"]\n"
+            );
+            let server = MockServer::start().await;
+            serve_valid_archive(&server, 0).await;
+            let mut workspace = Workspace::new();
+            install_with_manifest(&workspace, FIXTURE_NAME, &manifest);
+            let selection = selection(fixture_entry(&server, Some(archive_digest())));
+            // The egress decision, then activation declined.
+            let mut prompter =
+                ScriptedPrompter::new([Answer::Select(Some(GRANT)), Answer::Confirm(Some(false))]);
+
+            let phase = run(&mut workspace, &selection, &mut prompter)
+                .await
+                .expect("the phase completes");
+
+            prompter.assert_done();
+            assert_eq!(
+                phase.outcomes,
+                vec![PackageOutcome::AlreadyInstalled {
+                    name: FIXTURE_NAME.to_string(),
+                    seeded_row: true,
+                }],
+                "{transport}"
+            );
+            assert_eq!(
+                prompter.select_defaults,
+                vec![WITHHOLD],
+                "{transport}: the fresh-install question is asked, starting closed"
+            );
+            let key = instance_key_of(&manifest);
+            assert_eq!(
+                workspace.row(&key).map(|row| row.egress_hosts.clone()),
+                Some(vec![WS_HOST.to_string()]),
+                "{transport}: granting creates the missing row with the declared host"
+            );
+            server.verify().await;
+        }
     }
 
     #[tokio::test]
@@ -4514,7 +4708,7 @@ permissions = ["http_client"]
 
     /// The status of an installed package whose legacy row `plugin list` does
     /// not report gives the rename without the `plugin list` command. That is
-    /// a tool without `http_client`, whose row `plugin list` never reports,
+    /// a tool without a governed transport, whose row `plugin list` never reports,
     /// and any tool under a deployment-wide refusal, which `plugin list`
     /// reports once in place of every row's steps. No command that creates or
     /// grants a row is printed either way.
@@ -4660,7 +4854,8 @@ type = "string"
         );
         assert_eq!(workspace.config_bytes(), before);
         assert_eq!(phase.apply_failed_headline(&workspace.config), None);
-        assert!(phase.readiness_lines(&workspace.config).await.is_empty());
+        let readiness = phase.readiness_lines(&workspace.config).await;
+        assert!(readiness.is_empty(), "{readiness:?}");
         server.verify().await;
     }
 
@@ -4680,6 +4875,7 @@ type = "string"
             description: None,
             state,
             registry_entry: None,
+            registry_origin: None,
         };
         // The selection as the Plugins row recorded it: one pick listed as
         // installed when it was made, one as available. Neither package is
@@ -4764,8 +4960,8 @@ wasm_path = "tool-fixture.wasm"
 capabilities = ["tool"]
 permissions = ["http_client"]
 "#;
-        // A declaration without `http_client`, the one transport it counts
-        // with: the row is owed, and nothing is granted from it.
+        // A declaration without a governed transport, the only transports it
+        // counts with: the row is owed, and nothing is granted from it.
         let offline = r#"name = "offline-tool"
 version = "0.1.0"
 wasm_path = "tool-fixture.wasm"
@@ -4829,7 +5025,8 @@ capabilities = ["tool"]
 
         // Each row the instance is owed comes with the command that creates
         // it with an empty grant. Only the manifest that declares a
-        // destination `http_client` can reach adds the separate grant line.
+        // destination a governed transport can reach adds the separate grant
+        // line.
         for (name, manifest, granted) in [
             ("net-tool", networked, true),
             ("open-tool", undeclared, false),
@@ -4861,7 +5058,7 @@ capabilities = ["tool"]
             assert_eq!(
                 text.contains(&format!("plugins.entries.{key}.egress_hosts")),
                 granted,
-                "{name}: a grant command only for a declaration `http_client` reaches: {text}"
+                "{name}: a grant command only for a declaration a transport reaches: {text}"
             );
         }
         assert!(
@@ -5055,7 +5252,7 @@ capabilities = ["tool"]
                 &workspace.config,
                 &mut row,
                 &registry,
-                &registry_url,
+                || Ok(registry_url.clone()),
                 &mut prompter,
             )
             .await
@@ -5088,7 +5285,8 @@ capabilities = ["tool"]
             );
             assert!(workspace.config.plugins.entries.is_empty());
             assert_eq!(workspace.config_bytes(), before);
-            assert!(phase.readiness_lines(&workspace.config).await.is_empty());
+            let readiness = phase.readiness_lines(&workspace.config).await;
+            assert!(readiness.is_empty(), "{readiness:?}");
             assert!(
                 server
                     .received_requests()
@@ -5119,6 +5317,9 @@ capabilities = ["tool"]
         let onepassword = r#"api_key = "op://zeroclaw/provider/openai-api-key""#;
         let text = format!(
             r#"schema_version = {version}
+
+[tools]
+optional = []
 
 [providers.models.openai.default]
 model = "gpt-5"
@@ -6764,6 +6965,108 @@ enum = ["", "auto"]
     }
 
     #[tokio::test]
+    async fn multiple_origins_remain_visible_and_create_downloads_only_the_selected_origin() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        for server in [&a, &b] {
+            let entry = fixture_entry(server, Some(archive_digest()));
+            serve_index(
+                server,
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "plugins": [entry] })),
+                1,
+            )
+            .await;
+        }
+        serve_valid_archive(&a, 0).await;
+        serve_valid_archive(&b, 1).await;
+        let origins = [
+            format!("{}{INDEX_PATH}", a.uri()),
+            format!("{}{INDEX_PATH}", b.uri()),
+        ];
+        let selected = serde_json::to_string(&origins).unwrap();
+        let mut workspace = Workspace::new();
+        let registry = RegistryClient::new(RegistryTimeouts::default()).unwrap();
+        let mut row = PluginsRow::default();
+        // Catalog ordering is deterministic by (name, origin).
+        let chosen = usize::from(origins[1] > origins[0]);
+        let mut prompter = ScriptedPrompter::new([Answer::MultiSelect(Some(vec![chosen]))]);
+        open_row_with(
+            &workspace.config,
+            &mut row,
+            &registry,
+            || Ok(selected.clone()),
+            &mut prompter,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prompter.choice_lists[0].len(), 2);
+        for origin in &origins {
+            assert!(prompter.choice_lists[0].iter().any(|line| {
+                line.contains(&zeroclaw::plugins::registry::registry_origin_label(origin))
+            }));
+        }
+        assert_eq!(row.selected.len(), 1);
+        assert_eq!(
+            row.selected[0].registry_origin.as_deref(),
+            Some(origins[1].as_str())
+        );
+        let mut answers = install_answers(WITHHOLD);
+        answers.push(Answer::Confirm(Some(false)));
+        let mut create = ScriptedPrompter::new(answers);
+        let phase = run(&mut workspace, &row.selected, &mut create)
+            .await
+            .unwrap();
+        create.assert_done();
+        assert_eq!(
+            phase.outcomes,
+            vec![PackageOutcome::Installed {
+                name: FIXTURE_NAME.to_string()
+            }]
+        );
+        a.verify().await;
+        b.verify().await;
+    }
+
+    #[tokio::test]
+    async fn selecting_two_publishers_of_one_name_is_refused_before_create() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        for server in [&a, &b] {
+            let entry = fixture_entry(server, Some(archive_digest()));
+            serve_index(
+                server,
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "plugins": [entry] })),
+                1,
+            )
+            .await;
+            serve_valid_archive(server, 0).await;
+        }
+        let selected = serde_json::to_string(&[
+            format!("{}{INDEX_PATH}", a.uri()),
+            format!("{}{INDEX_PATH}", b.uri()),
+        ])
+        .unwrap();
+        let workspace = Workspace::new();
+        let registry = RegistryClient::new(RegistryTimeouts::default()).unwrap();
+        let mut row = PluginsRow::default();
+        let mut prompter = ScriptedPrompter::new([Answer::MultiSelect(Some(vec![0, 1]))]);
+        open_row_with(
+            &workspace.config,
+            &mut row,
+            &registry,
+            || Ok(selected.clone()),
+            &mut prompter,
+        )
+        .await
+        .unwrap();
+        assert_eq!(row.selected, [] as [PluginChoice; 0]);
+        assert!(prompter.output().contains("only one registry"));
+        assert_eq!(workspace.installed_packages(), [] as [String; 0]);
+        a.verify().await;
+        b.verify().await;
+    }
+
+    #[tokio::test]
     async fn the_plugins_row_offers_registry_tools_and_keeps_the_pick() {
         let server = MockServer::start().await;
         let entry = fixture_entry(&server, Some(archive_digest()));
@@ -6783,7 +7086,7 @@ enum = ["", "auto"]
             &workspace.config,
             &mut row,
             &registry,
-            &registry_url,
+            || Ok(registry_url.clone()),
             &mut prompter,
         )
         .await
@@ -6807,6 +7110,30 @@ enum = ["", "auto"]
     }
 
     #[tokio::test]
+    async fn invalid_registry_settings_offer_retry_then_continue_without_plugins() {
+        let workspace = Workspace::new();
+        let registry = RegistryClient::new(RegistryTimeouts::default()).expect("client");
+        let mut row = PluginsRow::default();
+        let mut prompter =
+            ScriptedPrompter::new([Answer::Select(Some(0)), Answer::Select(Some(1))]);
+
+        let exit = open_row_with(
+            &workspace.config,
+            &mut row,
+            &registry,
+            || crate::plugin_registry::registry_url(Some("invalid")),
+            &mut prompter,
+        )
+        .await
+        .expect("a registry selection error must not end Quickstart");
+
+        prompter.assert_done();
+        assert_eq!(exit, RowExit::Done);
+        assert!(row.visited() && row.selected.is_empty());
+        assert_eq!(prompter.said.len(), 2);
+    }
+
+    #[tokio::test]
     async fn an_unreachable_registry_offers_retry_then_continues_without_plugins() {
         let server = MockServer::start().await;
         serve_index(&server, ResponseTemplate::new(500), 2).await;
@@ -6821,7 +7148,7 @@ enum = ["", "auto"]
             &workspace.config,
             &mut row,
             &registry,
-            &registry_url,
+            || Ok(registry_url.clone()),
             &mut prompter,
         )
         .await
@@ -6830,7 +7157,7 @@ enum = ["", "auto"]
         prompter.assert_done();
         assert_eq!(exit, RowExit::Done);
         assert!(row.visited(), "continuing without plugins is a choice");
-        assert!(row.selected.is_empty());
+        assert!(row.selected.is_empty(), "{:?}", row.selected);
         assert!(prompter.output().contains("HTTP 500"));
         server.verify().await;
     }
@@ -6881,6 +7208,7 @@ enum = ["", "auto"]
             description: None,
             state,
             registry_entry: None,
+            registry_origin: None,
         };
         row.selected = vec![
             choice("fresh", ChoiceState::Available),
@@ -6907,7 +7235,7 @@ enum = ["", "auto"]
     fn every_plugins_step_string_formats_with_its_placeables() {
         let english = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("crates/zeroclaw-runtime/locales/en/cli.ftl"),
+                .join("crates/zeroclaw-i18n/locales/en/cli.ftl"),
         )
         .expect("read the English CLI catalogue");
         let english = english.as_str();

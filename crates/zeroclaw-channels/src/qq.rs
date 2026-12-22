@@ -131,8 +131,9 @@ fn marker_kind_to_qq_file_type(marker: &str, target: &str) -> Option<QQMediaFile
     }
 }
 
-/// Find the matching closing bracket, handling nested brackets.
-fn find_matching_close(s: &str) -> Option<usize> {
+/// Split the text after an opening `[` at its matching `]`, handling nested
+/// brackets. Returns the text inside and the text after the `]`.
+fn split_at_matching_close(s: &str) -> Option<(&str, &str)> {
     let mut depth = 1usize;
     for (i, ch) in s.char_indices() {
         match ch {
@@ -140,7 +141,8 @@ fn find_matching_close(s: &str) -> Option<usize> {
             ']' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i);
+                    let (inner, closing) = s.split_at_checked(i)?;
+                    return Some((inner, closing.strip_prefix(']')?));
                 }
             }
             _ => {}
@@ -155,24 +157,17 @@ fn find_matching_close(s: &str) -> Option<usize> {
 fn parse_qq_attachment_markers(content: &str) -> (String, Vec<QQMediaAttachment>) {
     let mut cleaned = String::with_capacity(content.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0;
+    let mut rest = content;
 
-    while cursor < content.len() {
-        let Some(open_rel) = content[cursor..].find('[') else {
-            cleaned.push_str(&content[cursor..]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
+
+        let Some((marker, after_close)) = split_at_matching_close(after_open) else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-
-        let open = cursor + open_rel;
-        cleaned.push_str(&content[cursor..open]);
-
-        let Some(close_rel) = find_matching_close(&content[open + 1..]) else {
-            cleaned.push_str(&content[open..]);
-            break;
-        };
-
-        let close = open + 1 + close_rel;
-        let marker = &content[open + 1..close];
 
         let parsed = marker.split_once(':').and_then(|(kind, target)| {
             let target = target.trim();
@@ -189,11 +184,14 @@ fn parse_qq_attachment_markers(content: &str) -> (String, Vec<QQMediaAttachment>
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&content[open..=close]);
+            cleaned.push('[');
+            cleaned.push_str(marker);
+            cleaned.push(']');
         }
 
-        cursor = close + 1;
+        rest = after_close;
     }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
 }
@@ -258,7 +256,6 @@ fn fix_qq_url(url: &str) -> String {
 /// Generate a message sequence number for QQ API requests.
 /// Based on timestamp low bits XOR random, range 0~65535.
 fn next_msg_seq() -> u32 {
-    #[allow(clippy::cast_possible_truncation)]
     let time_part = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -274,6 +271,18 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Heartbeat period, in milliseconds, announced by a gateway Hello (opcode
+/// 10). A missing, malformed or zero value falls back to 41250; the
+/// heartbeat timer cannot run on a zero period.
+fn hello_heartbeat_interval_ms(hello: &serde_json::Value) -> u64 {
+    hello
+        .get("d")
+        .and_then(|d| d.get("heartbeat_interval"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&interval_ms| interval_ms > 0)
+        .unwrap_or(41250)
 }
 
 /// Deduplication set capacity — evict half of entries when full.
@@ -299,7 +308,7 @@ pub struct QQChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Cached access token + expiry timestamp.
     token_cache: Arc<RwLock<Option<(String, u64)>>>,
@@ -313,7 +322,7 @@ pub struct QQChannel {
     proxy_url: Option<String>,
     /// Optional voice transcription manager for QQ audio attachments that do
     /// not already carry QQ platform ASR text.
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// Session ID from the last READY event, used for gateway resume (opcode 6).
     session_id: Arc<RwLock<Option<String>>>,
     /// Last sequence number received, used for gateway resume (opcode 6).
@@ -370,7 +379,7 @@ impl QQChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -380,7 +389,7 @@ impl QQChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         _config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -464,7 +473,6 @@ impl QQChannel {
                     if attempt < AUTH_RETRY_MAX_ATTEMPTS {
                         // Add jitter: 75%-125% of base backoff
                         let jitter_factor = 0.75 + (rand::random::<f64>() * 0.5);
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         let sleep_ms = (backoff_ms as f64 * jitter_factor) as u64;
                         tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(AUTH_RETRY_MAX_BACKOFF_MS);
@@ -723,11 +731,10 @@ impl QQChannel {
 
     fn normalized_voice_source_id(url: &str) -> String {
         let fixed = fix_qq_url(url);
-        let end = fixed
-            .char_indices()
-            .find_map(|(idx, ch)| (ch == '?' || ch == '#').then_some(idx))
-            .unwrap_or(fixed.len());
-        fixed[..end].to_string()
+        fixed
+            .split_once(['?', '#'])
+            .map_or(fixed.as_str(), |(base, _)| base)
+            .to_string()
     }
 
     fn voice_attachment_source_id(att: &serde_json::Value) -> Option<String> {
@@ -1003,22 +1010,19 @@ impl QQChannel {
             self.send_media_message(recipient, &file_info, in_reply_to)
                 .await?;
         } else {
-            // Local file upload
-            let path = Path::new(target);
-            if !path.exists() {
-                anyhow::bail!("QQ attachment path not found: {target}");
-            }
-
-            let metadata = tokio::fs::metadata(path).await?;
-            if metadata.len() > QQ_MAX_UPLOAD_BYTES {
-                anyhow::bail!(
-                    "QQ attachment too large ({} bytes, max {}): {target}",
-                    metadata.len(),
-                    QQ_MAX_UPLOAD_BYTES
-                );
-            }
-
-            let file_bytes = tokio::fs::read(path).await?;
+            // Local file upload — open and read bounded bytes from one capability-scoped handle.
+            let ws = self.workspace_dir.clone();
+            let target_owned = target.to_string();
+            let opened = tokio::task::spawn_blocking(move || {
+                crate::util::read_workspace_attachment_limited(
+                    ws.as_deref(),
+                    &target_owned,
+                    QQ_MAX_UPLOAD_BYTES,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::Error::msg(format!("QQ attachment read task failed: {e}")))??;
+            let file_bytes = opened.bytes;
             let (scope_label, target_id) = Self::resolve_recipient(recipient);
             let scope = if scope_label == "groups" {
                 "group"
@@ -1234,7 +1238,7 @@ impl QQChannel {
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("");
-        let unique = &Uuid::new_v4().to_string()[..8];
+        let unique: String = Uuid::new_v4().to_string().chars().take(8).collect();
         let safe_name = if ext.is_empty() {
             format!("{stem}_{unique}")
         } else {
@@ -1397,7 +1401,6 @@ impl Channel for QQChannel {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         ::zeroclaw_log::record!(
             INFO,
@@ -1438,11 +1441,7 @@ impl Channel for QQChannel {
             anyhow::Error::msg("no hello frame")
         })??;
         let hello_data: serde_json::Value = serde_json::from_str(&hello.to_string())?;
-        let heartbeat_interval = hello_data
-            .get("d")
-            .and_then(|d| d.get("heartbeat_interval"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(41250);
+        let heartbeat_interval = hello_heartbeat_interval_ms(&hello_data);
 
         // Check if we can resume a previous session
         let stored_session = self.session_id.read().await.clone();
@@ -1893,6 +1892,27 @@ mod tests {
             Arc::new(Vec::new),
         );
         assert_eq!(ch.name(), "qq");
+    }
+
+    #[test]
+    fn hello_heartbeat_interval_uses_the_announced_period() {
+        let hello = json!({"op": 10, "d": {"heartbeat_interval": 45000}});
+        assert_eq!(hello_heartbeat_interval_ms(&hello), 45000);
+    }
+
+    #[tokio::test]
+    async fn hello_with_zero_or_missing_heartbeat_interval_uses_the_default() {
+        for hello in [
+            json!({"op": 10, "d": {"heartbeat_interval": 0}}),
+            json!({"op": 10, "d": {}}),
+            json!({"op": 10, "d": {"heartbeat_interval": "soon"}}),
+        ] {
+            let interval_ms = hello_heartbeat_interval_ms(&hello);
+            assert_eq!(interval_ms, 41250, "{hello}");
+            // The heartbeat task feeds this (plus a grace of a tenth, capped
+            // at 5 s) straight to tokio, which panics on a zero period.
+            let _ = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
+        }
     }
 
     #[test]
@@ -2347,6 +2367,7 @@ allowed_users = ["user1"]
             assemblyai: None,
             google: None,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url,
                 bearer_token: Some("test_token".to_string()),
                 max_audio_bytes: 25_000_000,

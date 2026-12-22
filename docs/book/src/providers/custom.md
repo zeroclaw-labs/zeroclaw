@@ -12,7 +12,7 @@ If the service speaks OpenAI chat-completions, this is a config-only change. The
 
 This is the same `OpenAiCompatibleModelProvider` runtime impl used by `groq`, `mistral`, `xai`, and every other vendor with its own canonical slot in the [catalog](./catalog.md). The difference is which family slot you use: `custom` is the catch-all for endpoints not represented by a vendor slot.
 
-For a gateway that cannot accept image-bearing tool results, omit those payloads while retaining the surrounding tool text. Tool images are declared in an `attachments` array on the native tool-result carrier, so omitting them never edits the result text. This policy governs the native `role = "tool"` carrier's `attachments` array only; prompt-mode tool results (the count-line carrier delivered in a user message) resolve their declared images through a separate path and are unaffected by the setting. To opt in:
+Gateways that cannot accept image-bearing tool results are handled by default: `tool_result_image_policy` defaults to `"relocate"`, which moves the declared image out of the tool result into a following user message such gateways accept, so a vision model still sees it with no extra config. Override it only for different handling: `"image_url"` keeps the image inside the tool message (for gateways that accept it), or `"omit"` drops those payloads while retaining the surrounding tool text. Tool images are declared in an `attachments` array on the native tool-result carrier, so omitting them never edits the result text. This policy governs the native `role = "tool"` carrier's `attachments` array only; prompt-mode tool results (the count-line carrier delivered in a user message) resolve their declared images through a separate path and are unaffected by the setting. To opt into `omit`:
 
 ```toml
 [providers.models.custom.gateway]
@@ -20,6 +20,43 @@ uri = "https://gateway.example.com/v1"
 model = "my-model"
 tool_result_image_policy = "omit"
 ```
+
+### Example: Rapid-MLX on Apple Silicon
+
+[Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) serves MLX models on Apple Silicon Macs behind an OpenAI-compatible API, so it uses the `custom` slot. Start the server:
+
+<div class="os-tabs-src">
+
+#### sh
+
+```sh
+rapid-mlx serve qwen3.5-4b-4bit --port 8000
+```
+
+</div>
+
+Then point a `custom` alias at it and reference that alias from an agent's `model_provider` (here `custom.rapidmlx`). No API key is needed for the default localhost server:
+
+```toml
+[providers.models.custom.rapidmlx]
+uri = "http://127.0.0.1:8000/v1"
+model = "qwen3.5-4b-4bit"
+```
+
+### Native tool calling
+
+This section applies to `custom` aliases on the **chat-completions** wire (`wire_api` unset or `"chat_completions"`). The `custom` slot defaults to **text-fallback**: ZeroClaw describes the tools in the system prompt and parses the model's `<tool_call>` XML from the reply instead of sending OpenAI `tools` in the request. A gateway that speaks the OpenAI tool-calling protocol should opt in per alias:
+
+```toml
+[providers.models.custom.gateway]
+uri = "https://gateway.example.com/v1"
+model = "my-model"
+native_tools = true
+```
+
+With `native_tools = true` the request carries `tools`, and tool results are replayed as native `role = "tool"` messages. Leave it unset (or `false`) for an endpoint that only understands the text protocol. Do not force `runtime_profiles.<profile>.tool_dispatcher = "native"` on a chat-completions alias that does not set `native_tools = true`: the dispatcher then expects native tool calls that the request never carries.
+
+A `custom` alias with `wire_api = "responses"` is not affected by any of the above. The factory selects the Responses provider before `native_tools` is consulted, so the alias ignores `native_tools` and retains native tool support; setting `native_tools = false` does not disable that support.
 
 ### Connection warmup
 
@@ -29,15 +66,9 @@ Chat-completion requests continue to use POST; warmup does not invoke inference 
 
 ### Recipe: Tsubasa (Chat Completions)
 
-Tsubasa exposes an OpenAI-compatible Chat Completions API. Use the `custom`
-slot; there is no built-in `tsubasa` family. Both public model ids share a
-**32,768-token** combined input/output budget, so set `context_window` and
-`max_tokens` explicitly instead of relying on ZeroClaw's 32,000-token
-unknown-model fallback.
+Tsubasa exposes an OpenAI-compatible Chat Completions API through the `custom` slot. The [Tsubasa integration catalog](https://github.com/PalmAndWand/tsubasa-integrations) reports a **32,768-token** combined input/output budget for both public model IDs. This recipe sets explicit input and output limits using that published budget. ZeroClaw's unknown-model fallback is 32,000 input tokens.
 
-Checked so far: Chat Completions transport (JSON and streaming) and rejected
-credentials against the documented endpoint. This recipe does **not** claim
-native tool quality, vision, reasoning, or a verified end-to-end agent session.
+The reported validation covers controlled Chat Completions transport (JSON and streaming) and rejected credentials. Native tool quality, vision, reasoning, and end-to-end live agent use remain unverified.
 
 ```toml
 [providers.models.custom.tsubasa_fast]
@@ -45,7 +76,8 @@ uri            = "https://api.tsubasa.sh/v1"
 model          = "tsubasa-fast"
 api_key        = "op://platform/tsubasa/api-key"
 wire_api       = "chat_completions"
-context_window = 32768
+native_tools   = false
+context_window = 24576
 max_tokens     = 8192
 
 [providers.models.custom.tsubasa_pro]
@@ -53,7 +85,8 @@ uri            = "https://api.tsubasa.sh/v1"
 model          = "tsubasa-pro"
 api_key        = "op://platform/tsubasa/api-key"
 wire_api       = "chat_completions"
-context_window = 32768
+native_tools   = false
+context_window = 24576
 max_tokens     = 8192
 
 [runtime_profiles.tsubasa]
@@ -64,10 +97,7 @@ model_provider  = "custom.tsubasa_fast"
 runtime_profile = "tsubasa"
 ```
 
-`max_context_tokens = 24576` reserves the configured 8,192 output tokens inside
-the 32,768 combined window. ZeroClaw does not subtract `max_tokens` from the
-input budget automatically, so leave this profile attached rather than treating
-it as optional.
+ZeroClaw uses `context_window = 24576` as the hard input limit based on its token count, and `max_tokens = 8192` as the requested output cap. Their sum is the reported 32,768-token combined budget. Keep the runtime profile attached so `max_context_tokens = 24576` sets the matching proactive history-trimming target. A newest complete turn can exceed that target, but the hard input limit is checked before dispatch. Confirm the model limits for your deployment and leave additional headroom if its token counting differs.
 
 Point `api_key` at your secrets store (see
 [Configuration → Credentials](./configuration.md#credentials)). Config loading
@@ -189,6 +219,31 @@ zeroclaw agent -a <alias> -m "hello"          # smoke-test against the agent at 
 ```
 
 </div>
+
+## Rust request construction
+
+`zeroclaw_api::model_provider::ChatRequest` includes an optional neutral
+`thinking_level` independent of its legacy `thinking` token-budget payload.
+Initialize `thinking_level: None` for an unrelated request. When rebuilding an
+existing request, copy its `thinking_level` (or use a struct update) so routing,
+fallback and recovery preserve the selected level. Exhaustive destructuring
+must include `thinking_level` or `..`. Providers that do not support it can
+ignore the field.
+
+`ThinkingLevel` is canonical in `zeroclaw_api::model_provider`; existing config
+and runtime re-exports retain their paths and serialized values. Rust callers
+of `default_budget_tokens()` must import
+`zeroclaw_config::scattered_types::ThinkingLevelBudget`, which keeps the budget
+policy in configuration. Existing TOML keys, values and budgets are unchanged.
+
+Downstream literals of the runtime's `ThinkingParams` also need its new
+`native_level` field. Use `apply_thinking_level_with_config` to resolve it from
+the existing opt-in and selected level; use `None` for a context without an
+explicit native level.
+
+The future returned by `zeroclaw_runtime::agent::loop_::run_tool_call_loop`
+now explicitly guarantees `Send`. It still borrows the supplied turn data
+for the same lifetime.
 
 ## Implementing a new `ModelProvider` trait
 

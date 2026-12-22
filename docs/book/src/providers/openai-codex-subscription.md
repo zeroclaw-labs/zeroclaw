@@ -81,6 +81,54 @@ API-key verification and Codex-subscription verification are independent.
 The alias half (`coding`, `review`) is operator-chosen; pick whatever fits.
 Reference it from an agent with `model_provider = "openai.coding"`.
 
+## Check subscription usage
+
+Use the configured native Codex route to check quota before starting a turn:
+
+```bash
+zeroclaw auth usage --model-provider openai.coding
+zeroclaw auth usage --model-provider openai.coding --json
+```
+
+The command uses ZeroClaw's stored Codex OAuth profile and reports the five-hour
+and weekly usage percentages and UTC reset times when available. In JSON, a
+missing window or field is `null`, not zero. The lookup sends one read-only
+request to an undocumented ChatGPT usage endpoint. It does not start inference,
+refresh credentials, or accept a custom endpoint. If the access token has
+expired, run `zeroclaw auth refresh --model-provider openai-codex` separately.
+If the selected profile stores its access token as an `op://` reference, the
+local CLI resolves it with 1Password’s `op read`.
+
+### In the web dashboard
+
+Operators can open **Codex usage** beside the chat model picker. **Check Codex
+usage** makes one read-only check on the current chat socket; nothing is polled
+or stored. The panel shows the chat route, percentage used and local reset time
+for each window, and when the check ran. Missing windows and failed checks are
+not shown as 0%. Starting another check clears the previous result, even if
+an account has been relinked under the same alias. An out-of-band relink does
+not notify the dashboard; check again for the newly linked account.
+
+Before the first message on a new or reconnected chat socket, the gateway can
+check the agent’s configured primary route without starting a turn or
+initializing the agent. Once the socket has an agent, it checks the installed
+primary route, including a successful model switch, not the model picker’s
+saved selection. The browser cannot supply a route, profile, account, or
+endpoint to the check. Usage is unavailable while a turn is active, when the
+route depends on the next prompt, or when a configuration change makes the
+socket’s installed route stale. Reconnect if the configuration changed. The
+check does not predict which provider might serve a turn after fallback.
+
+Results go only to the initiating chat socket, not into chat history or an HTTP
+cache. The gateway requires a still-paired operator bearer or a currently
+admitted administrator dashboard session before any usage lookup. Scoped
+accounts and open (pairing-disabled) gateways cannot read the shared account.
+The dashboard uses the same usage endpoint as the CLI, but accepts only a
+plaintext or locally encrypted access token. If the selected token is a
+1Password reference, the check reports usage unavailable without invoking
+`op read`; use the local CLI instead. Account IDs, credentials, and raw
+upstream errors are never returned.
+
 ## Models
 
 The `responses` wire API hits the Codex backend directly, so the `model` value
@@ -127,6 +175,37 @@ Served catalog (2026-06-02; verify against the endpoint before pinning):
 To avoid editing config on every model bump, resolve roles to current served
 IDs dynamically (enumerate `codex/models`, pick the newest match per role)
 rather than pinning a version.
+
+### System prompt placement on GPT-6.2 and newer
+
+For OpenAI `gpt-6.2` and newer (`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.10`,
+`gpt-7`), the Responses request omits the top-level `instructions` key. This
+also applies with an exact `openai/`, `openai.` or `<region>.openai.` qualifier;
+other prefixes keep the legacy shape. The same nonempty system prompt (or the
+Codex fallback identity when there is no system message) is sent once, as the
+first `input` item: a typed `message` with `role: "developer"` and one
+`input_text` part. An explicitly empty system prompt adds no developer item.
+`gpt-6.1` and older keep their previous `instructions` behavior. The same rule
+applies to the API-key `openai` Responses provider, streaming and non-streaming.
+
+OpenAI's [GPT-6.2 migration guide](https://developers.openai.com/api/docs/guides/latest-model#gpt-6.2-astra-update-api-and-model-parameters)
+recommends putting reusable instructions in a `developer` message at the start
+of `input`. Starting with GPT-6.2, the Responses API appends top-level
+`instructions` after `input`, beyond eligible cache breakpoints. Earlier input
+can still hit the cache even when those trailing instructions do not. See
+[OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching#how-prefix-matching-works)
+for how prefix matching works.
+
+[Hermes's Codex OAuth tests](https://github.com/NousResearch/hermes-agent/pull/157705)
+provide separate evidence for the subscription endpoint. ZeroClaw's automated
+request tests verify the wire format, not cache-hit rates, latency, or
+subscription allowance.
+
+Scope: the rule keys on the model ID only, so a custom or compatible Responses
+endpoint serving such an ID also receives the developer-message shape. Replayed
+history here contains only message, reasoning, function-call and
+function-call-output items (no compaction checkpoint items), so the developer
+item is always first.
 
 ## Cost and routing
 
@@ -183,6 +262,30 @@ exhausted (`429`), token refresh in backoff (see below), or an unavailable
 model string. The fallback is per-token, so it should be the exception. Which
 providers sit in that fallback set is environment-specific; configure it in
 your own routing, not here.
+
+### Prompt cache affinity
+
+An agent turn re-sends the same system prompt and history on every tool
+iteration. In the measured Codex-backend comparison, identifying the conversation
+improved cache reuse. That measurement covers cached input tokens; its effect on
+a ChatGPT plan's included allowance has not been measured.
+On the ChatGPT Codex backend ZeroClaw therefore sends a per-conversation key
+with every request made inside a conversation, as the `prompt_cache_key` body
+field and the `session-id` header. A custom `uri` endpoint receives neither.
+
+The key is derived from the session key with the install's secret key
+(`.secret_key`), so the channel and user identifiers a session key contains are
+not sent, and the backend cannot confirm a guessed session key against it. It is
+the same after a daemon restart and different on every install. An install with
+no secret key sends no key, and so do requests made outside a conversation, such
+as a cron job.
+
+To check it, look at `cached_input_tokens` beside `input_tokens` in the cost
+log (see [Cost tracking](../ops/cost-tracking.md)); the field is omitted when a
+call had no cache hit. Within one conversation, calls after the first normally
+show most of their input as cached. An idle gap, a prompt below the provider's
+minimum cacheable size, or a history trim that rewrites the prefix is a
+legitimate miss.
 
 ## Subscription tiers and limits
 

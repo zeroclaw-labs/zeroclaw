@@ -120,6 +120,16 @@ pub struct ChannelApprovalRequest {
     /// count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<ApprovalPosition>,
+    /// Thread of the originating conversation, for channels that post the
+    /// prompt inside it. Only meaningful for the origin recipient: routed
+    /// approvals clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_ts: Option<String>,
+    /// Whether this request is the dedicated strict confirmation for a
+    /// session-prompt mutation. This is explicit so downstream adapters do
+    /// not infer policy from the presence or absence of `raw_arguments`.
+    #[serde(default)]
+    pub strict_session_prompt_approval: bool,
 }
 
 impl ChannelApprovalRequest {
@@ -148,6 +158,15 @@ pub enum ChannelApprovalResponse {
     /// Deny this call and supply an edited replacement for the arguments.
     #[serde(rename = "deny_with_edit")]
     DenyWithEdit { replacement: String },
+}
+
+/// How a person closed a question shown by [`Channel::request_answer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskOutcome {
+    /// The reply text, or the chosen option.
+    Answered(String),
+    /// The question was closed without an answer.
+    Dismissed,
 }
 
 /// An approval response together with the back-channel that produced it.
@@ -474,6 +493,42 @@ pub struct SendMessage {
     /// a voice note even if the peer's default modality is text.
     /// Ignored when `suppress_voice` is also `true`.
     pub force_voice: bool,
+    /// Link-preview choice for this message. Only Slack's `send` reads it;
+    /// other channels, and Slack's streaming drafts, ignore it.
+    pub unfurl: LinkUnfurl,
+}
+
+/// Whether the platform should generate link and media previews for one
+/// outbound message, mirroring Slack's `unfurl_links` and `unfurl_media`.
+///
+/// `None` leaves the platform's own default in place, so a channel sends
+/// nothing for an unset field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkUnfurl {
+    /// Previews of linked web pages.
+    pub links: Option<bool>,
+    /// Previews of linked media, such as images and video.
+    pub media: Option<bool>,
+}
+
+/// What happens when someone votes on a poll this channel posted.
+///
+/// A poll that gathers opinions and one that opens a sale need opposite
+/// behaviour in the same chat, so this travels per poll rather than as a
+/// channel setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PollVoteReply {
+    /// Votes are recorded as ordinary context and start no turn. The default,
+    /// because a poll in a busy group would otherwise have the agent
+    /// answering every voter.
+    #[default]
+    Ignore,
+    /// Each vote starts a turn in the chat the poll was posted in.
+    InChat,
+    /// Each vote starts a turn addressed to the voter privately, leaving the
+    /// rest of the chat out of whatever follows.
+    Direct,
 }
 
 /// A native poll to post in a chat.
@@ -489,6 +544,8 @@ pub struct PollRequest {
     pub options: Vec<String>,
     /// How many options one voter may pick. `1` is a single-choice poll.
     pub selectable_count: u32,
+    /// What a vote on this poll should do. See [`PollVoteReply`].
+    pub vote_reply: PollVoteReply,
 }
 
 impl PollRequest {
@@ -504,7 +561,14 @@ impl PollRequest {
             question: question.into(),
             options,
             selectable_count: 1,
+            vote_reply: PollVoteReply::Ignore,
         }
+    }
+
+    #[must_use]
+    pub fn with_vote_reply(mut self, vote_reply: PollVoteReply) -> Self {
+        self.vote_reply = vote_reply;
+        self
     }
 
     #[must_use]
@@ -630,6 +694,7 @@ impl SendMessage {
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            unfurl: LinkUnfurl::default(),
         }
     }
 
@@ -662,6 +727,7 @@ impl SendMessage {
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            unfurl: LinkUnfurl::default(),
         }
     }
 
@@ -692,6 +758,12 @@ impl SendMessage {
     /// Attach files to this message.
     pub fn with_attachments(mut self, attachments: Vec<MediaAttachment>) -> Self {
         self.attachments = attachments;
+        self
+    }
+
+    /// Set the link-preview choice for this message.
+    pub fn with_unfurl(mut self, unfurl: LinkUnfurl) -> Self {
+        self.unfurl = unfurl;
         self
     }
 }
@@ -866,6 +938,50 @@ impl fmt::Display for FinalizePartialDelivery {
 
 impl std::error::Error for FinalizePartialDelivery {}
 
+/// An in-progress acknowledgement a channel already posted for an inbound
+/// message, reported to the orchestrator so it withdraws exactly the emoji the
+/// channel added and waits for the channel's own add to land first.
+///
+/// The channel is the canonical source of the emoji it actually added, so the
+/// orchestrator resolves it here instead of recomputing it: a configured value
+/// that changed between receipt and cleanup would otherwise withdraw a
+/// different emoji and strand the reaction the channel left on the message.
+///
+/// The wait for [`completion`](Self::completion) is deliberately deferred: it
+/// is awaited only during cleanup, never before the reply, so a stalled
+/// reaction endpoint can never delay the agent's answer.
+pub struct InboundAck {
+    /// The in-progress acknowledgement emoji the channel posted for the
+    /// message.
+    pub emoji: String,
+    /// Resolves once the channel's own add has finished. `None` when the
+    /// channel has no separate add task to wait for.
+    pub completion: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Error a [`Channel::finalize_draft`] implementation returns when it could not
+/// deliver any part of the final answer and the platform has asked it not to
+/// send again yet (for example a Telegram flood limit with `retry_after`).
+/// Nothing is on the wire, but a caller that falls back to resending the whole
+/// answer would only extend the platform's penalty. Callers must treat this as
+/// failed delivery and must NOT resend.
+#[derive(Debug)]
+pub struct FinalizeUndelivered {
+    pub reason: String,
+}
+
+impl fmt::Display for FinalizeUndelivered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "final answer not delivered and must not be resent: {}",
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for FinalizeUndelivered {}
+
 /// Core channel trait — implement for any messaging platform.
 ///
 /// Every `Channel` is `Attributable`: the orchestrator's spawn site opens
@@ -875,6 +991,39 @@ impl std::error::Error for FinalizePartialDelivery {}
 pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// Human-readable channel name
     fn name(&self) -> &str;
+
+    /// Atomically admit durable ingress before runtime work. False suppresses a replay.
+    /// Default channels keep their existing behavior. An admitted unknown outcome
+    /// must never be blindly replayed after a crash.
+    async fn admit_inbound(&self, _message: &ChannelMessage) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    /// Records only that shared processing returned, not action or delivery success.
+    async fn inbound_returned(&self, _message: &ChannelMessage) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Record a returned dispatcher control path, independently of agent history.
+    async fn inbound_control_returned(
+        &self,
+        _message: &ChannelMessage,
+        _control: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Durable per-message receipts must not be merged into another message's turn.
+    fn requires_individual_ingress(&self) -> bool {
+        false
+    }
+
+    /// Bind original ingress to the canonical runtime history; no execution status copy.
+    async fn inbound_runtime_bound(
+        &self,
+        _message: &ChannelMessage,
+        _agent: &str,
+        _history_key: &str,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// Send a message through this channel
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()>;
@@ -1161,6 +1310,42 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Prepare audio for the current assistant text phase without delivering it.
+    /// The caller supplies sanitized, leak-checked text and skips this hook when
+    /// outbound hooks still need to approve or rewrite the completed response.
+    /// Finalization remains authoritative: adapters must discard speculative
+    /// audio that does not match the approved final text. Draft cancellation
+    /// must also cancel preparation. Status, reasoning and tool events never
+    /// enter this method. A forced voice turn bypasses the adapter's ordinary
+    /// chat preference. Default: no audio preparation.
+    async fn prepare_voice_draft(
+        &self,
+        _recipient: &str,
+        _message_id: &str,
+        _text: &str,
+        _force_voice: bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Update a previously sent draft message with the in-progress answer plus
+    /// the model's reasoning, rendered in this channel's own markup.
+    ///
+    /// Only channels that opted into reasoning disclosure are called with a
+    /// non-empty `reasoning`. Reasoning is draft-only chrome: it must never
+    /// reach the finalized message, which is written by [`Self::finalize_draft`]
+    /// from the answer alone. The default ignores the reasoning and edits the
+    /// draft with the plain answer, exactly like [`Self::update_draft`].
+    async fn update_draft_with_reasoning(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        answer: &str,
+        _reasoning: &str,
+    ) -> anyhow::Result<()> {
+        self.update_draft(recipient, message_id, answer).await
+    }
+
     /// Show a progress/status update (e.g. tool execution status).
     async fn update_draft_progress(
         &self,
@@ -1264,6 +1449,25 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Whether force-voice routing can retain this adapter's prepared draft.
+    fn supports_voice_draft_finalization(&self) -> bool {
+        false
+    }
+
+    /// Finalize with an explicit voice request, retaining speculative audio.
+    /// Adapters opting in must honor both flags; suppression takes precedence.
+    async fn finalize_draft_with_modality(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        text: &str,
+        suppress_voice: bool,
+        _force_voice: bool,
+    ) -> anyhow::Result<()> {
+        self.finalize_draft(recipient, message_id, text, suppress_voice)
+            .await
+    }
+
     /// Cancel and remove a previously sent draft message if the channel supports it.
     async fn cancel_draft(&self, _recipient: &str, _message_id: &str) -> anyhow::Result<()> {
         Ok(())
@@ -1287,6 +1491,37 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         _emoji: &str,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Whether this channel posts its own acknowledgement reaction on inbound
+    /// messages instead of going through [`Channel::add_reaction`].
+    ///
+    /// Such a channel owns a reaction on the message that the orchestrator
+    /// never added, so cleanup must still call [`Channel::remove_reaction`]
+    /// when the configured in-progress emoji is empty: an empty value means
+    /// the orchestrator adds nothing, not that the channel has nothing to
+    /// clear. Channels that react only through `add_reaction` keep the
+    /// default `false`, so an empty in-progress emoji skips both calls.
+    fn posts_native_ack(&self) -> bool {
+        false
+    }
+
+    /// The in-progress acknowledgement this channel already posted to
+    /// `message_id` when the message arrived, if the channel fast-acks inbound
+    /// messages.
+    ///
+    /// The channel is the canonical source of the emoji it actually added, so
+    /// the orchestrator resolves it here instead of recomputing it: a
+    /// configured value that changed between receipt and cleanup would
+    /// otherwise withdraw a different emoji and strand the reaction the
+    /// channel left on the message. The default returns `None`, and the
+    /// orchestrator then resolves and withdraws the in-progress emoji itself.
+    ///
+    /// The returned [`InboundAck::completion`] is awaited only during cleanup,
+    /// never before the reply, so a stalled reaction endpoint cannot delay the
+    /// answer.
+    async fn inbound_ack(&self, _message_id: &str) -> Option<InboundAck> {
+        None
     }
 
     /// Pin a message in the channel.
@@ -1364,11 +1599,18 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     ///
     /// The convention in-tree is to put the real body here and let
     /// [`Channel::request_approval`] delegate to it, so the logic lives once.
+    /// Strict session-prompt confirmations default to unsupported: a legacy
+    /// approval implementation cannot guarantee literal, side-effect-free
+    /// delivery of the exact preview. Override this method to provide that
+    /// guarantee before accepting strict requests.
     async fn request_approval_attributed(
         &self,
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<AttributedApprovalResponse>> {
+        if crate::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         Ok(self
             .request_approval(recipient, request)
             .await?
@@ -1468,10 +1710,38 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
 
     /// Whether this channel can answer free-form (no-choices) `ask_user`
     /// questions via the standard `send` + `listen` flow. Channels that only
-    /// handle structured choices return `false` so callers fail fast with a
-    /// useful error instead of timing out on `listen`.
+    /// handle structured choices return `false`: callers then fail fast with a
+    /// useful error on a free-form question instead of timing out on `listen`,
+    /// and treat `Ok(None)` from [`Self::request_choice`] as the prompt being
+    /// closed without a choice rather than as a cue to fall back. Such a
+    /// channel must therefore return `Err` from `request_choice` when it cannot
+    /// show a choice prompt at all.
     fn supports_free_form_ask(&self) -> bool {
         true
+    }
+
+    /// Whether this channel handles questions through
+    /// [`Self::request_answer`]. Callers then use it instead of
+    /// [`Self::request_choice`] and the `send` + `listen` flow.
+    fn supports_request_answer(&self) -> bool {
+        false
+    }
+
+    /// Show a question and wait for the reply. Empty `choices` means
+    /// free-form. Only called when [`Self::supports_request_answer`] is true.
+    ///
+    /// Unlike `send` + `listen`, the implementation ties each reply to its own
+    /// question, so concurrent questions cannot swap answers.
+    ///
+    /// When `timeout` elapses without a reply, return an error that downcasts
+    /// to `tokio::time::error::Elapsed`, so callers can report a timeout.
+    async fn request_answer(
+        &self,
+        _question: &str,
+        _choices: &[String],
+        _timeout: std::time::Duration,
+    ) -> anyhow::Result<AskOutcome> {
+        anyhow::bail!("channel does not support request_answer")
     }
 }
 
@@ -1562,6 +1832,93 @@ mod tests {
 
     fn msg_from(sender: &str) -> ChannelMessage {
         ChannelMessage::new("1", sender, "", "hi", "stub", 0)
+    }
+
+    /// Legacy-only approval adapter used to prove the strict default never
+    /// delegates to an unaudited delivery path.
+    #[derive(Default)]
+    struct LegacyApprovalChannel {
+        approval_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::attribution::Attributable for LegacyApprovalChannel {
+        fn role(&self) -> crate::attribution::Role {
+            crate::attribution::Role::Channel(crate::attribution::ChannelKind::Webhook)
+        }
+
+        fn alias(&self) -> &str {
+            "legacy-approval"
+        }
+    }
+
+    #[async_trait]
+    impl Channel for LegacyApprovalChannel {
+        fn name(&self) -> &str {
+            "legacy-approval"
+        }
+
+        async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn request_approval(
+            &self,
+            _recipient: &str,
+            _request: &ChannelApprovalRequest,
+        ) -> anyhow::Result<Option<ChannelApprovalResponse>> {
+            self.approval_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Some(ChannelApprovalResponse::Approve))
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_approval_default_denies_strict_without_delivery_and_preserves_ordinary() {
+        let channel = LegacyApprovalChannel::default();
+        let mut request = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("room", &request)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            channel
+                .approval_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Disabling the special gate retains the legacy operator decision.
+        request.strict_session_prompt_approval = false;
+        let response = channel
+            .request_approval_attributed("room", &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.response, ChannelApprovalResponse::Approve);
+        assert_eq!(response.source, ApprovalSource::Operator);
+        assert_eq!(
+            channel
+                .approval_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
     }
 
     #[test]

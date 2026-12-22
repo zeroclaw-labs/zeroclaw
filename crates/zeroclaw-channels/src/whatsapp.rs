@@ -254,7 +254,7 @@ pub struct WhatsAppChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
@@ -1079,6 +1079,10 @@ impl Channel for WhatsAppChannel {
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
+        // The text transport has no verified literal confirmation renderer.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         let token = crate::util::new_approval_token();
         let text = crate::util::build_yesno_approval_prompt(
             &token,
@@ -1145,6 +1149,68 @@ impl Channel for WhatsAppChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let channel = WhatsAppChannel::new(
+            "test-token".into(),
+            "123".into(),
+            "verify".into(),
+            "strict-denial-test",
+            Arc::new(Vec::new),
+        );
+        let request = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("123", &request)
+                .await
+                .expect("strict denial")
+                .is_none()
+        );
+        assert!(
+            !PENDING_APPROVALS
+                .lock()
+                .await
+                .values()
+                .any(|pending| pending.alias == "strict-denial-test")
+        );
+    }
+
+    #[tokio::test]
+    async fn consumed_webhook_reply_with_dead_receiver_is_not_unknown_chat() {
+        let token = "receiver-gone";
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        PENDING_APPROVALS.lock().await.insert(
+            token.to_string(),
+            PendingApproval {
+                sender: tx,
+                alias: "test".to_string(),
+                destination: "+123".to_string(),
+            },
+        );
+        let channel = WhatsAppChannel::new(
+            "access-token".to_string(),
+            "endpoint".to_string(),
+            "verify-token".to_string(),
+            "test",
+            Arc::new(|| vec!["+123".to_string()]),
+        );
+
+        assert!(
+            channel
+                .resolve_pending_approval(token, ChannelApprovalResponse::Approve, "+123", "+123",)
+                .await
+        );
+        assert!(!PENDING_APPROVALS.lock().await.contains_key(token));
+    }
 
     fn make_channel() -> WhatsAppChannel {
         WhatsAppChannel::new(
