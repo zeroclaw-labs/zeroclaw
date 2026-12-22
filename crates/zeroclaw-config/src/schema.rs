@@ -3235,6 +3235,42 @@ pub struct AtmorouterModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── AIGROW ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AigrowEndpoint {
+    #[default]
+    Default,
+}
+
+impl AigrowEndpoint {
+    /// Canonical AIGROW endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `AigrowModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://aigrow.gg/v1";
+}
+
+impl ModelEndpoint for AigrowEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.aigrow"]
+pub struct AigrowModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── OVH ──
 
 #[derive(
@@ -4549,6 +4585,7 @@ impl_default_family_endpoint! {
     InferenceNetModelProviderConfig,
     MartllmModelProviderConfig,
     AtmorouterModelProviderConfig,
+    AigrowModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,

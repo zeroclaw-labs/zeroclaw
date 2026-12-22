@@ -846,6 +846,18 @@ model = "zai/glm-5.4"
 api_key = "..."
 ```
 
+**AIGROW**: slot `aigrow`. Independent reseller of prepaid API access to
+Claude, GPT, Gemini, Grok, Qwen and Kimi models, with no free tier.
+OpenAI-compatible endpoint `https://aigrow.gg/v1` with bearer-token auth.
+`GET https://aigrow.gg/v1/models` lists available model IDs without a key.
+Model IDs have no vendor prefix, for example `claude-sonnet-5.5`.
+
+```toml
+[providers.models.aigrow.default]
+model = "claude-sonnet-5.5"
+api_key = "..."
+```
+
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
 

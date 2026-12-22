@@ -2457,6 +2457,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("inference_net", "Inference.net", false),
             ("martllm", "MartLLM", false),
             ("atmorouter", "AtmoRouter", false),
+            ("aigrow", "AIGROW", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -3115,6 +3116,21 @@ model = "{MODEL}"
         assert!(
             create_model_provider("atmorouter", Some("provider-test-credential")).is_ok(),
             "AtmoRouter should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn aigrow_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let aigrow = providers
+            .iter()
+            .find(|provider| provider.name == "aigrow")
+            .expect("AIGROW provider should be listed");
+        assert_eq!(aigrow.display_name, "AIGROW");
+        assert_eq!(canonicalize_v2_model_provider_name("aigrow"), "aigrow");
+        assert!(
+            create_model_provider("aigrow", Some("provider-test-credential")).is_ok(),
+            "AIGROW should construct through the OpenAI-compatible family factory"
         );
     }
 
