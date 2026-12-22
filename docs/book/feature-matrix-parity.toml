@@ -289,6 +289,10 @@ hermes = "none"
 openclaw = "supported"
 hermes = "supported"
 
+[channels.webapp]
+openclaw = "none"
+hermes = "none"
+
 # ── Provider slots ──────────────────────────────────────────────────────────
 # Source-walked from each upstream tree: OpenClaw extensions/ provider plugins,
 # extensions/acpx native CLI agents and the models.providers custom route;
