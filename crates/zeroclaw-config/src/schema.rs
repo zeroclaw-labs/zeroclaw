@@ -3569,6 +3569,22 @@ impl ModelEndpoint for GeminiEndpoint {
         }
     }
 }
+/// Wire API surface for a `[providers.models.gemini.<alias>]` entry.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiApiMode {
+    /// Classic Gemini `generateContent` / `streamGenerateContent` REST surface.
+    #[default]
+    GenerateContent,
+    /// Modern Gemini Interactions API (`/v1beta/interactions` and
+    /// `/v1beta/interactions:createPerUserQuota`), supporting structured step
+    /// streaming and per-user quota OAuth.
+    Interactions,
+}
+
 /// OAuth mode for `[providers.models.gemini.<alias>]` when `auth_mode = "o_auth"`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
@@ -3597,6 +3613,11 @@ pub struct GeminiModelProviderConfig {
     /// OAuth integration instead of the `api_key` field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_mode: Option<AuthMode>,
+    /// Wire API surface: `generate_content` (default) or `interactions`.
+    /// When `oauth_mode = "per_user_quota"`, the provider routes through the
+    /// Interactions API `interactions:createPerUserQuota` endpoint automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_mode: Option<GeminiApiMode>,
     /// OAuth flow mode when `auth_mode = "o_auth"`:
     /// - `code_assist` (default when `oauth_client_secret` is set): Cloud Code
     ///   Assist Enterprise (`cloud-platform`).
@@ -20132,6 +20153,15 @@ pub struct MattermostConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub purpose_as_instructions: bool,
+    /// Inbound file budget per post in MiB (0 disables downloads, maximum 20).
+    /// Voice transcription has its own limits.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub max_file_size_mb: u64,
+    /// Days to keep downloaded files in the agent workspace (minimum 1).
+    #[tab(Behavior)]
+    #[serde(default = "default_channel_file_retention_days")]
+    pub file_retention_days: u32,
 }
 
 impl Default for MattermostConfig {
@@ -20155,6 +20185,8 @@ impl Default for MattermostConfig {
             reply_queue_depth_max: 0,
             approval_timeout_secs: default_channel_approval_timeout_secs(),
             purpose_as_instructions: false,
+            max_file_size_mb: 0,
+            file_retention_days: default_channel_file_retention_days(),
         }
     }
 }
@@ -23031,7 +23063,7 @@ impl ChannelConfig for WeComConfig {
     }
 }
 
-fn default_wecom_ws_file_retention_days() -> u32 {
+fn default_channel_file_retention_days() -> u32 {
     7
 }
 
@@ -23084,7 +23116,7 @@ pub struct WeComWsConfig {
     #[serde(default)]
     pub bot_name: Option<String>,
     /// File retention days for downloaded WeCom attachments under the workspace cache.
-    #[serde(default = "default_wecom_ws_file_retention_days")]
+    #[serde(default = "default_channel_file_retention_days")]
     pub file_retention_days: u32,
     /// Maximum accepted file size in MiB for WeCom attachment download attempts.
     #[serde(default = "default_wecom_ws_max_file_size_mb")]
@@ -23110,7 +23142,7 @@ impl Default for WeComWsConfig {
             allowed_users: Vec::new(),
             allowed_groups: Vec::new(),
             bot_name: None,
-            file_retention_days: default_wecom_ws_file_retention_days(),
+            file_retention_days: default_channel_file_retention_days(),
             max_file_size_mb: default_wecom_ws_max_file_size_mb(),
             stream_mode: default_wecom_ws_stream_mode(),
             proxy_url: None,
@@ -23721,6 +23753,13 @@ pub struct NostrConfig {
     #[tab(Advanced)]
     #[serde(default = "default_nostr_relays")]
     pub relays: Vec<String>,
+    /// Relay URLs to advertise publicly as the bot's DM inbox (NIP-17 kind
+    /// 10050), signed by the bot key and sent to every relay in `relays`.
+    /// NIP-17 clients send DMs only to advertised relays, so list relays the
+    /// bot also reads through `relays`. Default: empty, advertises nothing.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub inbox_relays: Vec<String>,
 
     /// React to each NIP-17 DM on receipt with one gift-wrapped NIP-25
     /// reaction picked at random, like Telegram's ack. NIP-04 DMs get none.
@@ -39718,18 +39757,21 @@ auto_save = true
     async fn gemini_alias_parses_oauth_mode() {
         let minimal: GeminiModelProviderConfig =
             toml::from_str(r#"model = "gemini-2.5-flash""#).expect("minimal Gemini alias");
+        assert_eq!(minimal.api_mode, None);
         assert_eq!(minimal.oauth_mode, None);
 
         let full: GeminiModelProviderConfig = toml::from_str(
             r#"
                 model = "gemini-4-hydrogen"
                 auth_mode = "o_auth"
+                api_mode = "interactions"
                 oauth_mode = "per_user_quota"
                 oauth_client_id = "desktop-client.apps.googleusercontent.com"
             "#,
         )
-        .expect("Gemini alias with oauth_mode");
+        .expect("Gemini alias with api_mode and oauth_mode");
         assert_eq!(full.auth_mode, Some(AuthMode::OAuth));
+        assert_eq!(full.api_mode, Some(GeminiApiMode::Interactions));
         assert_eq!(full.oauth_mode, Some(GeminiOAuthMode::PerUserQuota));
     }
 
@@ -43531,6 +43573,19 @@ bot_token = "xoxb-tok"
 "#;
         let parsed: SlackConfig = toml::from_str(toml_str).unwrap();
         assert!(parsed.channel_ids.is_empty());
+    }
+
+    #[test]
+    async fn mattermost_file_downloads_are_opt_in() {
+        let parsed: MattermostConfig = toml::from_str("url = 'https://mm.example.com'").unwrap();
+        assert_eq!(parsed.max_file_size_mb, 0);
+        assert_eq!(parsed.file_retention_days, 7);
+        let configured: MattermostConfig = toml::from_str(
+            "url = 'https://mm.example.com'\nmax_file_size_mb = 10\nfile_retention_days = 3",
+        )
+        .unwrap();
+        assert_eq!(configured.max_file_size_mb, 10);
+        assert_eq!(configured.file_retention_days, 3);
     }
 
     #[test]
@@ -54874,6 +54929,18 @@ channel = "notion"
         let cfg: NostrConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(cfg.ack_reactions, None);
         assert!(!cfg.effective_ack_reactions());
+    }
+
+    #[test]
+    async fn nostr_config_inbox_relays_are_opt_in() {
+        let cfg: NostrConfig = toml::from_str(
+            r#"
+            private_key = "nsec1test"
+            relays = ["wss://private.example"]
+        "#,
+        )
+        .unwrap();
+        assert!(cfg.inbox_relays.is_empty());
     }
 
     #[test]

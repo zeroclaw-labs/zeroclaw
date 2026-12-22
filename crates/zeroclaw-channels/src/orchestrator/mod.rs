@@ -923,6 +923,9 @@ enum InboundSlot {
     Ready(InboundTurn),
     Debounced {
         turn: InboundTurn,
+        /// Combined content, follow-up attachments, and the IDs of the
+        /// follow-up messages merged into this turn, so per-message ack
+        /// reactions clear them all.
         content: tokio::sync::oneshot::Receiver<DebouncedContent>,
     },
 }
@@ -1564,6 +1567,7 @@ async fn route_inbound_slot(
                     .msg
                     .attachments
                     .extend(combined.follow_up_attachments);
+                turn.turn.msg.merged_message_ids = combined.merged_message_ids;
                 turn
             }
             Err(_) => return,
@@ -1665,6 +1669,9 @@ fn spawn_inbound_routing(
 struct DebouncedContent {
     text: String,
     follow_up_attachments: Vec<zeroclaw_api::media::MediaAttachment>,
+    /// IDs of the follow-up messages merged into this turn, carried to
+    /// completion so their ack reactions clear with the merged turn.
+    merged_message_ids: Vec<String>,
 }
 
 /// Each re-arm replaces the receiver. Keep the follow-up's original media
@@ -1672,6 +1679,9 @@ struct DebouncedContent {
 type DebounceBucketExtension = (
     tokio::sync::oneshot::Receiver<String>,
     tokio::sync::OwnedSemaphorePermit,
+    // Inbound ID of the follow-up that extended the bucket, carried to
+    // completion so its ack reaction is cleared with the merged turn.
+    String,
     Vec<zeroclaw_api::media::MediaAttachment>,
 );
 
@@ -1723,20 +1733,23 @@ fn spawn_debounce_forwarder(
         // aggregate budget just like queued and active turns, and a sustained
         // flood is refused at receive time instead of growing the bucket.
         let mut extension_permits = Vec::new();
+        let mut merged_message_ids = Vec::new();
         loop {
             match pending.await {
                 Ok(combined) => {
                     let _ = slot_tx.send(DebouncedContent {
                         text: combined,
                         follow_up_attachments,
+                        merged_message_ids,
                     });
                     drop(extension_permits);
                     return;
                 }
                 Err(_) => match updates_rx.recv().await {
-                    Some((next, permit, attachments)) => {
+                    Some((next, permit, merged_id, attachments)) => {
                         follow_up_attachments.extend(attachments);
                         extension_permits.push(permit);
+                        merged_message_ids.push(merged_id);
                         pending = next;
                     }
                     // No replacement is coming: the dispatch loop dropped the
@@ -13359,7 +13372,11 @@ async fn process_channel_message_body(
                         let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                     }
                     let _ = channel
-                        .send(&SendMessage::reply_to(&msg, error_text).suppress_voice())
+                        .send(
+                            &SendMessage::reply_to(&msg, error_text)
+                                .suppress_voice()
+                                .error_notice(),
+                        )
                         .await;
                 }
             } else {
@@ -13471,7 +13488,11 @@ async fn process_channel_message_body(
                         let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                     }
                     let _ = channel
-                        .send(&SendMessage::reply_to(&msg, user_msg).suppress_voice())
+                        .send(
+                            &SendMessage::reply_to(&msg, user_msg)
+                                .suppress_voice()
+                                .error_notice(),
+                        )
                         .await;
                 }
             }
@@ -13528,7 +13549,11 @@ async fn process_channel_message_body(
                     let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                 }
                 let _ = channel
-                    .send(&SendMessage::reply_to(&msg, error_text).suppress_voice())
+                    .send(
+                        &SendMessage::reply_to(&msg, error_text)
+                            .suppress_voice()
+                            .error_notice(),
+                    )
                     .await;
             }
         }
@@ -14769,7 +14794,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                     let mut msg = msg;
                     let (rx, pending_work) = match debounce_buckets.get(&debounce_key) {
                         Some(bucket) if extended => {
-                            match bucket.send((rx, pending_work, msg.attachments)) {
+                            match bucket.send((rx, pending_work, msg.id.clone(), msg.attachments)) {
                                 Ok(()) => continue,
                                 // An extended bucket always has a live forwarder
                                 // (it can only retire after consuming the bucket's
@@ -14790,7 +14815,10 @@ async fn run_message_dispatch_loop_until_cancelled(
                                         "debounce forwarder retired before its bucket was delivered"
                                     );
                                     debounce_buckets.remove(&debounce_key);
-                                    let (rx, permit, attachments) = returned.0;
+                                    // The follow-up becomes its own turn:
+                                    // restore its attachments; its own ID
+                                    // needs no merged-ID carry.
+                                    let (rx, permit, _merged_id, attachments) = returned.0;
                                     msg.attachments = attachments;
                                     (rx, permit)
                                 }
@@ -15602,6 +15630,7 @@ fn build_channel_by_id(
                     mm.mention_only.unwrap_or(false),
                 )
                 .with_team_ids(mm.team_ids.clone())
+                .with_attachment_config(config_arc.clone(), &config)
                 .with_discover_dms(mm.discover_dms.unwrap_or(true))
                 .with_listen_mode(mm.listen_mode)
                 .with_approval_timeout_secs(mm.approval_timeout_secs)
@@ -15725,7 +15754,7 @@ fn build_channel_by_id(
                             if !config.tts.enabled {
                                 return None;
                             }
-                            let owner = resolve_agent_tts_owner(&config, &tts_channel_key);
+                            let owner = resolve_channel_owner(&config, &tts_channel_key);
                             Some(zeroclaw_providers::tts::TtsManager::from_config_for_agent(
                                 &config,
                                 owner.as_deref(),
@@ -15873,7 +15902,11 @@ fn build_channel_by_id(
                     alias,
                     peer_resolver,
                 )
-                .with_proxy_url(dt.proxy_url.clone()),
+                .with_proxy_url(dt.proxy_url.clone())
+                .with_ack_reactions_resolver({
+                    let cfg_arc = config_arc.clone();
+                    Arc::new(move || cfg_arc.read().channels.ack_reactions)
+                }),
             ))
         }
         #[cfg(not(feature = "channel-dingtalk"))]
@@ -16901,19 +16934,15 @@ fn build_configured_discord_channel(
     configure_discord_transcription(channel, config, &channel_key)
 }
 
-/// Resolve the enabled agent that owns `channel_key`, for binding that agent's
-/// `tts_provider`. Shares [`build_owner_by_channel_key`] with message dispatch
-/// and with [`resolve_agent_transcription_provider`], so synthesis can never
-/// select a different owner than the one the router delivers to: with two
-/// enabled agents bound to the same channel, sorted last-writer-wins picks one
-/// answer for both.
+/// Use the same ownership decision as dispatch for both bound and legacy
+/// channels, including sorted last-writer-wins for duplicate bindings.
 ///
 /// Returns `None` when no enabled agent owns the channel, which
 /// [`zeroclaw_providers::tts::TtsManager::from_config_for_agent`] treats as "fall back to
 /// the runtime-active agent" — collapsing that to an empty string would
 /// silently drop the fallback.
-#[cfg(feature = "channel-matrix")]
-fn resolve_agent_tts_owner(config: &Config, channel_key: &str) -> Option<String> {
+#[cfg(any(feature = "channel-matrix", feature = "channel-mattermost"))]
+pub(crate) fn resolve_channel_owner(config: &Config, channel_key: &str) -> Option<String> {
     let enabled_agents = enabled_agent_aliases(config);
     build_owner_by_channel_key(config, &enabled_agents, &[channel_key.to_string()])
         .get(channel_key)
@@ -16993,7 +17022,7 @@ pub(crate) fn build_configured_matrix_channel(
             if !config.tts.enabled {
                 return None;
             }
-            let owner = resolve_agent_tts_owner(&config, &tts_channel_key);
+            let owner = resolve_channel_owner(&config, &tts_channel_key);
             Some(zeroclaw_providers::tts::TtsManager::from_config_for_agent(
                 &config,
                 owner.as_deref(),
@@ -17019,6 +17048,8 @@ fn collect_configured_channels(
     collect_configured_channels_with_authority(
         config_arc,
         &authority,
+        #[cfg(feature = "channel-mattermost")]
+        None,
         matrix_skip_context,
         tool_specs,
         sop_engine,
@@ -17030,6 +17061,7 @@ fn collect_configured_channels(
 fn collect_configured_channels_with_authority(
     config_arc: &zeroclaw_config::live::LiveConfigHandle,
     authority: &zeroclaw_runtime::LiveConfigAuthority,
+    #[cfg(feature = "channel-mattermost")] dispatch_config: Option<&Config>,
     matrix_skip_context: &str,
     tool_specs: &[(String, String)],
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
@@ -17364,6 +17396,9 @@ fn collect_configured_channels_with_authority(
                         mm.mention_only.unwrap_or(false),
                     )
                     .with_team_ids(mm.team_ids.clone())
+                    // Supervised dispatch selected its workspace before provider
+                    // warmup. A one-shot collector has only the current guard.
+                    .with_attachment_config(config_arc.clone(), dispatch_config.unwrap_or(&config))
                     .with_discover_dms(mm.discover_dms.unwrap_or(true))
                     .with_proxy_url(mm.proxy_url.clone())
                     .with_transcription_manager(
@@ -18131,7 +18166,11 @@ fn collect_configured_channels_with_authority(
                     alias.clone(),
                     peer_resolver,
                 )
-                .with_proxy_url(dt.proxy_url.clone()),
+                .with_proxy_url(dt.proxy_url.clone())
+                .with_ack_reactions_resolver({
+                    let cfg_arc = config_arc.clone();
+                    Arc::new(move || cfg_arc.read().channels.ack_reactions)
+                }),
             ),
         });
     }
@@ -19872,6 +19911,8 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 collect_configured_channels_with_authority(
                     &config_arc,
                     &authority,
+                    #[cfg(feature = "channel-mattermost")]
+                    Some(&config),
                     "runtime startup",
                     &tool_specs,
                     sop_engine.clone(),
@@ -19913,6 +19954,19 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                                 .is_some_and(|ns| ns.effective_ack_reactions())
                         })
                     };
+                    let inbox_relays: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                        let cfg_arc = config_arc.clone();
+                        let alias = alias.clone();
+                        Arc::new(move || {
+                            cfg_arc
+                                .read()
+                                .channels
+                                .nostr
+                                .get(&alias)
+                                .map(|ns| ns.inbox_relays.clone())
+                                .unwrap_or_default()
+                        })
+                    };
                     configured_channels.push(ConfiguredChannel {
                         display_name: "Nostr",
                         alias: Some(alias.clone()),
@@ -19920,6 +19974,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                             NostrChannel::new(&private_key, relays, alias, peer_resolver)
                                 .await?
                                 .with_ack_reactions(ack_reactions)
+                                .with_inbox_relays(inbox_relays)
                                 .with_data_dir(nostr_data_dir.clone()),
                         ),
                     });
@@ -58508,6 +58563,7 @@ api_key = "other-key"
                 subject: None,
                 internal_sop_event: None,
                 references: Vec::new(),
+                merged_message_ids: Vec::new(),
                 voice_origin: false,
             },
             CancellationToken::new(),
@@ -59444,6 +59500,107 @@ This is an example JSON object for profile settings."#;
     }
 
     #[cfg(feature = "channel-mattermost")]
+    #[tokio::test]
+    async fn mattermost_file_only_post_reaches_provider_and_replies_in_thread() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(
+            r#"
+            [channels.mattermost.default]
+            enabled = true
+            url = "http://localhost"
+            bot_token = "test-token"
+            max_file_size_mb = 1
+            [peer_groups.room]
+            channel = "mattermost.default"
+            external_peers = ["peer"]
+            [agents.owner]
+            enabled = true
+            channels = ["mattermost.default"]
+        "#,
+        )
+        .unwrap();
+        config.channels.mattermost.get_mut("default").unwrap().url = server.uri();
+        config.agents.get_mut("owner").unwrap().workspace.path = Some(workspace.path().into());
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
+        let channel = collect_configured_channels(&live, "test", &[], None, None, None)
+            .into_iter()
+            .find(|c| c.channel.name() == "mattermost")
+            .unwrap()
+            .channel;
+        for (endpoint, body) in [
+            (
+                "users/me",
+                serde_json::json!({"id":"bot","username":"zerobot"}),
+            ),
+            (
+                "users/me/channels",
+                serde_json::json!([{"id":"room","type":"D"}]),
+            ),
+            (
+                "channels/room/posts",
+                serde_json::json!({"posts":{"post":{
+                    "id":"post", "channel_id":"room", "user_id":"peer", "create_at":i64::MAX,
+                    "message":"", "file_ids":["report"]
+                }}}),
+            ),
+        ] {
+            Mock::given(path(format!("/api/v4/{endpoint}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/api/v4/files/report"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"rows")
+                    .insert_header("Content-Disposition", "attachment; filename=\"report.csv\""),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v4/posts"))
+            .and(body_partial_json(serde_json::json!({
+                "channel_id":"room", "root_id":"post", "message":"response-1"
+            })))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"id":"reply"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let msg = tokio::select! {
+            result = channel.listen(tx) => panic!("listener exited: {result:?}"),
+            msg = tokio::time::timeout(Duration::from_secs(10), rx.recv()) => msg.unwrap().unwrap(),
+        };
+        let target = msg.attachments[0].marker_target().unwrap().to_owned();
+        assert!(target.ends_with("_report.csv"));
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let ctx = peer_prompt_test_context(
+            HashMap::from([("mattermost".into(), channel)]),
+            provider.clone(),
+            Arc::new(config),
+            Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]),
+            ),
+        );
+        process_channel_message(ctx, msg, CancellationToken::new()).await;
+        assert!(
+            provider
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .any(|(role, text)| role == "user" && text.contains(&target))
+        );
+    }
+
+    #[cfg(feature = "channel-mattermost")]
     #[test]
     fn collect_configured_channels_includes_mattermost_when_configured() {
         let mut config = Config::default();
@@ -59468,6 +59625,7 @@ This is an example JSON object for profile settings."#;
                 reply_queue_depth_max: 0,
                 approval_timeout_secs: 300,
                 purpose_as_instructions: false,
+                ..Default::default()
             },
         );
         // A channel is only collected when an enabled agent references it.
@@ -59519,6 +59677,7 @@ This is an example JSON object for profile settings."#;
                 reply_queue_depth_max: 0,
                 approval_timeout_secs: 300,
                 purpose_as_instructions: false,
+                ..Default::default()
             },
         );
         config.agents.clear();
@@ -60569,7 +60728,7 @@ This is an example JSON object for profile settings."#;
 
         assert_eq!(dispatch_owner, Some("zeta"));
         assert_eq!(
-            resolve_agent_tts_owner(&config, "matrix.default").as_deref(),
+            resolve_channel_owner(&config, "matrix.default").as_deref(),
             dispatch_owner,
             "synthesis must bind the same owning agent the router delivers to"
         );
@@ -60601,7 +60760,7 @@ This is an example JSON object for profile settings."#;
             Some("legacy")
         );
         assert_eq!(
-            resolve_agent_tts_owner(&config, "matrix.default").as_deref(),
+            resolve_channel_owner(&config, "matrix.default").as_deref(),
             Some("legacy")
         );
     }
@@ -60624,7 +60783,7 @@ This is an example JSON object for profile settings."#;
             },
         );
 
-        assert_eq!(resolve_agent_tts_owner(&config, "matrix.default"), None);
+        assert_eq!(resolve_channel_owner(&config, "matrix.default"), None);
     }
 
     #[cfg(feature = "voice-wake")]
@@ -62280,6 +62439,7 @@ This is an example JSON object for profile settings."#;
                 subject: None,
                 internal_sop_event: None,
                 references: Vec::new(),
+                merged_message_ids: Vec::new(),
                 voice_origin: false,
             },
             CancellationToken::new(),
