@@ -66,6 +66,8 @@ The knowledge graph (the `[knowledge]` tool store) follows the same attribution 
 
 Pre-attribution rows have no owner and fail closed. Startup assigns them automatically when exactly one agent is enabled. In a multi-agent install, the tool remains unavailable until `knowledge.legacy_owner_agent` names an enabled agent. The runtime warns with the alias and assigned row count; remove the key after the initial migration so later unowned imports or rollback-written rows are not silently assigned to that alias. After assignment, normal allowlists control any sharing.
 
+SQLite and Postgres update an existing key for the same owner in place. SQLite checks `memory.policy.max_entries_per_namespace` and `memory.policy.max_entries_per_category` independently in the write transaction. If you lower a limit below the current count, you can still edit active entries in that scope. Adding an entry or moving one into a full or over-limit scope requires a free slot. Read-only namespaces still reject updates. Postgres reports zero entries per scope during preflight and does not enforce these limits.
+
 ## Rename and delete lifecycle
 
 Use the gateway dashboard's agent controls or the dedicated `zeroclaw agents` CLI for rename and delete. In the standard build with `gateway` and `agent-runtime` enabled, both surfaces run the initial reference and owned-state cascades; directly removing or re-keying `agents.<alias>` in TOML or through a generic config setter does not. A reduced-feature CLI still updates config references but warns that owned state was not cascaded, so use a build with both features enabled for lifecycle operations.

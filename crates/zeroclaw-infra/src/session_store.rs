@@ -361,6 +361,16 @@ impl Drop for JsonlDeletionAdmission {
 }
 
 impl SessionStore {
+    fn mutation_guard(&self) -> std::io::Result<parking_lot::MutexGuard<'_, MutationState>> {
+        let guard = self.mutation_lock.lock();
+        if guard.migrated || guard.receipt_state_uncertain {
+            return Err(std::io::Error::other(
+                "JSONL session store is inactive after SQLite migration",
+            ));
+        }
+        Ok(guard)
+    }
+
     /// Create a new session store, ensuring the sessions directory exists.
     pub fn new(workspace_dir: &Path) -> std::io::Result<Self> {
         let sessions_dir = workspace_dir.join("sessions");
@@ -507,16 +517,6 @@ impl SessionStore {
     pub fn append(&self, session_key: &str, message: &ChatMessage) -> std::io::Result<()> {
         let _guard = self.mutation_guard()?;
         self.append_unlocked(session_key, message)
-    }
-
-    fn mutation_guard(&self) -> std::io::Result<parking_lot::MutexGuard<'_, MutationState>> {
-        let guard = self.mutation_lock.lock();
-        if guard.migrated || guard.receipt_state_uncertain {
-            return Err(std::io::Error::other(
-                "JSONL session store is inactive after SQLite migration",
-            ));
-        }
-        Ok(guard)
     }
 
     fn append_unlocked(&self, session_key: &str, message: &ChatMessage) -> std::io::Result<()> {
@@ -1600,6 +1600,15 @@ mod tests {
         assert_eq!(messages[0].content, "hello");
         assert_eq!(messages[1].role, "assistant");
         assert_eq!(messages[1].content, "hi there");
+    }
+
+    /// One line per message with no transaction around them: a failure part
+    /// way can leave part of an exchange behind, so the store promises nothing.
+    #[test]
+    fn append_exchange_is_not_declared_atomic() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        assert!(!store.append_exchange_is_atomic());
     }
 
     #[test]

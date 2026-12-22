@@ -3844,6 +3844,7 @@ impl AcpServer {
             trust: TrustClass::Untrusted,
             origin: TurnOrigin::Interactive,
             internal_principal: None,
+            thread_ts: None,
         });
 
         match tx.try_send(steering_input) {
