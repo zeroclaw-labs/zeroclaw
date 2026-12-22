@@ -724,7 +724,6 @@ pub struct ToolResultMessage {
 fn is_false(value: &bool) -> bool {
     !*value
 }
-}
 
 /// A message in a multi-turn conversation, including tool interactions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
