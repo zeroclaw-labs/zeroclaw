@@ -1565,19 +1565,6 @@ impl Agent {
             .and_then(|cfg| cfg.config.as_deref())
     }
 
-    /// Whether this agent's turns carry the recalled `[Memory context]` block
-    /// (`[agents.<alias>.memory] auto_recall`). Read from the config generation
-    /// that `sync_config_generation` republishes at each turn boundary, so a
-    /// mid-session change applies from the next turn; agents built without a
-    /// full config, or whose alias it does not list, keep their own copy.
-    fn memory_auto_recall(&self) -> bool {
-        self.full_config()
-            .and_then(|config| config.agents.get(self.agent_alias.as_str()))
-            .map_or(self.config.memory.auto_recall, |agent| {
-                agent.memory.auto_recall
-            })
-    }
-
     fn turn_pacing(&self) -> zeroclaw_config::schema::PacingConfig {
         self.provider_switch_config
             .as_ref()
@@ -1869,13 +1856,19 @@ impl Agent {
 
     /// Memory injection settings for the turn about to start.
     ///
-    /// The external rerank endpoint and its guard (`allow_private_endpoint`,
-    /// `security.nat64_prefixes`) decide where recalled memory text is sent,
-    /// so they are security policy: they follow the live config the tools
-    /// read, even for direct ACP/WS agents whose model state stays on the
-    /// construction generation until reconnect. An agent with no live config
-    /// keeps the settings it was built with.
-    fn memory_inject_cfg_for_turn(&self) -> crate::agent::memory_inject::MemoryInjectConfig {
+    /// Automatic recall and its destination are a single per-turn memory
+    /// policy. Read both from the same live snapshot, even for direct ACP/WS
+    /// agents whose model generation stays pinned until reconnect: a reload
+    /// that disables recall must not send memory to a newly configured
+    /// external endpoint. Agents with no live config keep their built settings.
+    fn memory_injection_for_turn(&self) -> (crate::agent::memory_inject::MemoryInjectConfig, bool) {
+        let auto_recall = |config: Option<&zeroclaw_config::schema::Config>| {
+            config
+                .and_then(|config| config.agents.get(self.agent_alias.as_str()))
+                .map_or(self.config.memory.auto_recall, |agent| {
+                    agent.memory.auto_recall
+                })
+        };
         let live = self
             .provider_switch_config
             .as_ref()
@@ -1883,13 +1876,19 @@ impl Agent {
         match live {
             Some(live) => {
                 let config = live.read();
-                crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
-                    &config.memory,
-                    config.effective_memory_recall_limit(&self.agent_alias),
-                    &config.security.nat64_prefixes,
+                (
+                    crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
+                        &config.memory,
+                        config.effective_memory_recall_limit(&self.agent_alias),
+                        &config.security.nat64_prefixes,
+                    ),
+                    auto_recall(Some(&config)),
                 )
             }
-            None => self.memory_inject_cfg.clone(),
+            None => (
+                self.memory_inject_cfg.clone(),
+                auto_recall(self.full_config()),
+            ),
         }
     }
 
@@ -1905,7 +1904,7 @@ impl Agent {
     /// no live model source here: they remain wholly on their construction
     /// generation until reconnect instead of partially adopting a reload.
     /// Memory injection settings are not part of the generation; see
-    /// `memory_inject_cfg_for_turn`, which reads them per turn.
+    /// `memory_injection_for_turn`, which reads them per turn.
     pub fn sync_config_generation(&mut self) {
         let Some(live) = self
             .provider_switch_config
@@ -5007,12 +5006,11 @@ impl Agent {
             &self.config.resolved.tool_receipts,
         );
         let agent_alias_for_loop = self.observer_agent_alias();
-        let turn_memory_inject_cfg = self.memory_inject_cfg_for_turn();
+        let (turn_memory_inject_cfg, memory_auto_recall) = self.memory_injection_for_turn();
         let sop_memory_owner = self.sop_step_memory_owner();
         let execution_tree_budget =
             ExecutionTreeBudget::from_limit(self.config.resolved.max_execution_tree_iterations);
         let native_level = self.native_thinking_level();
-        let memory_auto_recall = self.memory_auto_recall();
         let turn_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
             Some(cost_context.clone()),
             crate::agent::tool_receipts::scope_receipts(
@@ -5725,7 +5723,7 @@ impl Agent {
         let cost_context = self.tool_loop_cost_tracking_context();
         let agent_alias_for_loop = self.observer_agent_alias();
         // Resolved once for the turn; every steering round uses the same settings.
-        let turn_memory_inject_cfg = self.memory_inject_cfg_for_turn();
+        let (turn_memory_inject_cfg, memory_auto_recall) = self.memory_injection_for_turn();
 
         // Built once per turn so the HMAC key is stable across steering rounds
         // and the same collector accumulates every round's receipts. `None`
@@ -5805,7 +5803,6 @@ impl Agent {
                 crate::agent::turn::InitialIngressSubject::AlreadyAdmitted
             };
             let sop_memory_owner = self.sop_step_memory_owner();
-            let memory_auto_recall = self.memory_auto_recall();
             let round_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 Some(cost_context.clone()),
                 crate::agent::tool_receipts::scope_receipts(
@@ -23155,6 +23152,183 @@ model_provider = "custom.only"
         );
     }
 
+    /// A connected ACP/WS agent keeps its model generation pinned, but a
+    /// published recall disable must prevent the next turn from exporting
+    /// memory to the (possibly newly configured) rerank endpoint.
+    #[tokio::test]
+    async fn pinned_bridge_turn_stops_external_rerank_after_live_recall_disable() {
+        use crate::live_config_authority::LiveConfigAuthority;
+        use wiremock::{
+            Mock, MockServer, Request, ResponseTemplate,
+            matchers::{method, path},
+        };
+        use zeroclaw_config::schema::WireApi;
+
+        let temp = tempfile::tempdir().expect("test install");
+        let server = MockServer::start().await;
+        let rerank_response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": [
+                {"index": 0, "relevance_score": 0.9},
+                {"index": 1, "relevance_score": 0.8}
+            ]
+        }));
+        Mock::given(method("POST"))
+            .and(path("/v1/rerank"))
+            .respond_with(rerank_response.clone())
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/rerank-reloaded"))
+            .respond_with(rerank_response)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                if body["stream"] == true {
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            serde_json::json!({
+                                "choices": [{"delta": {"content": "Noted."}, "finish_reason": "stop"}]
+                            })
+                        ))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "choices": [{"message": {"content": "Noted."}}]
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let mut startup =
+            direct_live_generation_config(temp.path(), "old", "old-model", 32_000, 12);
+        let model = &mut startup.providers.models.custom.get_mut("old").unwrap().base;
+        model.uri = Some(format!("{}/v1", server.uri()));
+        model.api_key = Some("synthetic-test-key".into());
+        model.native_tools = Some(false);
+        model.wire_api = Some(WireApi::ChatCompletions);
+        startup.memory.backend = "sqlite".into();
+        startup.memory.auto_save = false;
+        startup.memory.min_relevance_score = 0.0;
+        startup.memory.rerank_enabled = true;
+        startup.memory.rerank_strategy = "external".into();
+        startup.memory.rerank_threshold = 2;
+        startup.memory.external_rerank.endpoint = format!("{}/v1/rerank", server.uri());
+        startup.memory.external_rerank.allow_private_endpoint = true;
+        startup.reliability.provider_retries = 0;
+        let authority = LiveConfigAuthority::new(startup.clone());
+        let mut agent =
+            Agent::from_live_config_with_session_cwd_and_mcp_backchannel_with_capability(
+                authority.live_handle(),
+                "direct",
+                Some(temp.path()),
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                Some(authority.execution_capability()),
+            )
+            .await
+            .expect("construct pinned bridge Agent");
+        let memory_session = "pinned-recall-session";
+        agent.set_memory_session_id(Some(memory_session.into()));
+        for (key, content) in [
+            ("probe-alpha", "quasarwidget code PINNED-ALPHA"),
+            ("probe-bravo", "quasarwidget code PINNED-BRAVO"),
+        ] {
+            agent
+                .memory
+                .store(key, content, MemoryCategory::Core, Some(memory_session))
+                .await
+                .expect("seed recall candidate in this session");
+        }
+
+        let prompt = "list the quasarwidget codes";
+        let (events, _rx) = tokio::sync::mpsc::channel(128);
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            agent.turn_streamed_for_bridge(prompt, events, None, None),
+        )
+        .await
+        .expect("first bridge turn completes")
+        .expect("first bridge turn succeeds");
+        assert_eq!(first.response, "Noted.");
+        let first_requests = server.received_requests().await.unwrap();
+        let first_rerank: Vec<_> = first_requests
+            .iter()
+            .filter(|request| request.url.path() == "/v1/rerank")
+            .collect();
+        assert_eq!(
+            first_rerank.len(),
+            1,
+            "the control turn reaches the external reranker"
+        );
+        let payload = String::from_utf8_lossy(&first_rerank[0].body);
+        assert!(payload.contains("PINNED-ALPHA") && payload.contains("PINNED-BRAVO"));
+
+        let mut reloaded = startup;
+        reloaded
+            .agents
+            .get_mut("direct")
+            .unwrap()
+            .memory
+            .auto_recall = false;
+        reloaded.memory.external_rerank.endpoint = format!("{}/v1/rerank-reloaded", server.uri());
+        reloaded
+            .providers
+            .models
+            .custom
+            .get_mut("old")
+            .unwrap()
+            .base
+            .model = Some("new-model".into());
+        authority.publish_for_test(reloaded);
+
+        let (events, _rx) = tokio::sync::mpsc::channel(128);
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            agent.turn_streamed_for_bridge(prompt, events, None, None),
+        )
+        .await
+        .expect("second bridge turn completes")
+        .expect("second bridge turn succeeds");
+        assert_eq!(second.response, "Noted.");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/v1/rerank")
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/v1/rerank-reloaded")
+                .count(),
+            0,
+            "a live recall disable must prevent external egress on the next connected turn"
+        );
+        let model_calls: Vec<_> = requests
+            .iter()
+            .filter(|request| request.url.path() == "/v1/chat/completions")
+            .map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).unwrap())
+            .collect();
+        assert_eq!(model_calls.len(), 2, "both turns must reach the model");
+        assert!(
+            model_calls
+                .iter()
+                .all(|request| request["model"] == "old-model"),
+            "the connected session must still use its pinned model generation"
+        );
+    }
+
     fn external_rerank_startup_config() -> zeroclaw_config::schema::Config {
         let mut startup = generation_config(200_000, "large-v1");
         startup.memory.rerank_enabled = true;
@@ -23186,7 +23360,7 @@ model_provider = "custom.only"
                         live: follows_model_reloads.then(|| live.handle()),
                     }),
                 );
-                let in_flight = agent.memory_inject_cfg_for_turn();
+                let (in_flight, _) = agent.memory_injection_for_turn();
                 let settings = in_flight
                     .external_rerank
                     .clone()
@@ -23207,7 +23381,8 @@ model_provider = "custom.only"
                     in_flight.external_rerank.is_some(),
                     "{case}: a turn already in flight keeps its settings"
                 );
-                let next = agent.memory_inject_cfg_for_turn().external_rerank;
+                let (next, _) = agent.memory_injection_for_turn();
+                let next = next.external_rerank;
                 if revoke_private {
                     assert!(
                         !next
@@ -23237,59 +23412,66 @@ model_provider = "custom.only"
                 startup.effective_memory_recall_limit(""),
                 &startup.security.nat64_prefixes,
             );
-        assert!(agent.memory_inject_cfg_for_turn().external_rerank.is_some());
+        let (settings, _) = agent.memory_injection_for_turn();
+        assert!(settings.external_rerank.is_some());
     }
 
-    /// `auto_recall` follows the live config from the next turn boundary, like
-    /// the rest of the agent's per-turn settings, instead of the copy taken
-    /// when the agent was built.
+    /// The recall switch must follow the same live policy as the endpoint
+    /// for both pinned ACP/WS sessions and sessions that follow model reloads.
     #[test]
     fn memory_auto_recall_follows_live_config_at_turn_boundary() {
-        fn config_with_recall(auto_recall: bool) -> zeroclaw_config::schema::Config {
-            let mut cfg = zeroclaw_config::schema::Config::default();
-            cfg.agents.insert(
+        for (follows_model_reloads, has_live_tool_policy) in
+            [(true, false), (true, true), (false, true)]
+        {
+            let mut startup = external_rerank_startup_config();
+            startup.agents.insert(
                 "recaller".into(),
-                zeroclaw_config::schema::AliasedAgentConfig {
-                    memory: zeroclaw_config::multi_agent::AgentMemoryConfig {
-                        auto_recall,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
+                zeroclaw_config::schema::AliasedAgentConfig::default(),
             );
-            cfg
+            let live = zeroclaw_config::live::LiveConfig::new(startup.clone());
+            let mut agent = build_test_agent(
+                "custom.large",
+                "large-v1",
+                Some(ProviderSwitchConfig {
+                    config: Some(Arc::new(live.snapshot())),
+                    live_config: has_live_tool_policy.then(|| live.handle()),
+                    live: follows_model_reloads.then(|| live.handle()),
+                }),
+            );
+            agent.agent_alias = "recaller".into();
+            let (in_flight, in_flight_auto_recall) = agent.memory_injection_for_turn();
+
+            let mut reloaded = startup;
+            reloaded
+                .agents
+                .get_mut("recaller")
+                .unwrap()
+                .memory
+                .auto_recall = false;
+            reloaded.memory.external_rerank.endpoint =
+                "https://new-rerank.example.test/v1/rerank".into();
+            live.publish(live.next_revision().unwrap(), reloaded)
+                .unwrap();
+            agent.sync_config_generation();
+
+            let (next, next_auto_recall) = agent.memory_injection_for_turn();
+            assert!(in_flight_auto_recall);
+            assert_eq!(
+                in_flight.external_rerank.unwrap().endpoint,
+                "https://rerank.example.test/v1/rerank"
+            );
+            assert!(!next_auto_recall, "the next turn must skip recall");
+            assert_eq!(
+                next.external_rerank.unwrap().endpoint,
+                "https://new-rerank.example.test/v1/rerank"
+            );
         }
-
-        let live = zeroclaw_config::live::LiveConfig::new(config_with_recall(true));
-        let mut agent = build_test_agent(
-            "custom.large",
-            "large-v1",
-            Some(ProviderSwitchConfig {
-                config: Some(Arc::new(live.snapshot())),
-                live_config: None,
-                live: Some(live.handle()),
-            }),
-        );
-        agent.agent_alias = "recaller".into();
-        assert!(agent.memory_auto_recall());
-
-        live.publish(live.next_revision().unwrap(), config_with_recall(false))
-            .unwrap();
-        assert!(
-            agent.memory_auto_recall(),
-            "a turn already in flight keeps its generation"
-        );
-
-        agent.sync_config_generation();
-        assert!(
-            !agent.memory_auto_recall(),
-            "the next turn must see auto_recall = false from the live config"
-        );
 
         // Without a full config the agent's own copy still applies.
         let mut configless = build_test_agent("custom.large", "large-v1", None);
         configless.config.memory.auto_recall = false;
-        assert!(!configless.memory_auto_recall());
+        let (_, auto_recall) = configless.memory_injection_for_turn();
+        assert!(!auto_recall);
     }
 
     /// A mid-session `config/set` must be observed by provider rebuilding and by
