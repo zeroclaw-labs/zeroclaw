@@ -6,7 +6,10 @@
 //! only, expanded when a provider reports multiple model attempts in one
 //! response. This deliberately carries no request payload or error text.
 
-use super::{AccountedAttempt, AttemptUsageOutcome, InvalidUsageReason, UNATTRIBUTED_MODEL};
+use super::{
+    AccountedAttempt, AttemptChargeability, AttemptUsageOutcome, InvalidUsageReason,
+    UNATTRIBUTED_MODEL,
+};
 use crate::traits::{ChatResponse, StreamEvent, StreamResult, TokenUsage};
 use futures_util::StreamExt as _;
 use parking_lot::Mutex;
@@ -355,6 +358,7 @@ pub(crate) struct IterationRecord {
     pub(crate) model: Option<String>,
     pub(crate) usage: Option<TokenUsage>,
     pub(crate) well_formed: bool,
+    pub(crate) chargeability: AttemptChargeability,
 }
 
 /// The returned attempt and whether its two usage observations agree.
@@ -363,6 +367,7 @@ pub(crate) struct TerminalRecord {
     pub(crate) model: Option<String>,
     pub(crate) settled: bool,
     pub(crate) observation: Option<TokenUsage>,
+    pub(crate) chargeability: AttemptChargeability,
 }
 
 /// Payload-free usage observations attached by the wire owner after decoding.
@@ -403,14 +408,22 @@ fn unfinished_observation(outcome: AttemptUsageOutcome) -> AttemptUsageOutcome {
 
 /// Project one transport leaf into its reported model attempts. `None` is an
 /// unknown model, distinct from a real model named `(unattributed)`.
-fn expanded_outcomes(node: &Node) -> Vec<(Option<String>, AttemptUsageOutcome)> {
+struct ExpandedOutcome {
+    model: Option<String>,
+    outcome: AttemptUsageOutcome,
+    chargeability: AttemptChargeability,
+}
+
+fn expanded_outcomes(node: &Node) -> Vec<ExpandedOutcome> {
     let Some(chain) = &node.chain else {
-        return vec![(
-            Some(node.model.clone()),
-            node.outcome
+        return vec![ExpandedOutcome {
+            model: Some(node.model.clone()),
+            outcome: node
+                .outcome
                 .clone()
                 .unwrap_or(AttemptUsageOutcome::OutcomeUnknown { observed: None }),
-        )];
+            chargeability: AttemptChargeability::Billable,
+        }];
     };
 
     let mut attempts = Vec::with_capacity(chain.prior.len() + 1);
@@ -427,7 +440,11 @@ fn expanded_outcomes(node: &Node) -> Vec<(Option<String>, AttemptUsageOutcome)> 
         if !node.finalized || node.native_incomplete {
             outcome = unfinished_observation(outcome);
         }
-        attempts.push((entry.model.clone(), outcome));
+        attempts.push(ExpandedOutcome {
+            model: entry.model.clone(),
+            outcome,
+            chargeability: entry.chargeability,
+        });
     }
 
     let mut terminal = if node.native_incomplete || chain.terminal.settled {
@@ -452,7 +469,11 @@ fn expanded_outcomes(node: &Node) -> Vec<(Option<String>, AttemptUsageOutcome)> 
             None => unfinished_observation(classify_usage(chain.terminal.observation.clone())),
         };
     }
-    attempts.push((chain.terminal.model.clone(), terminal));
+    attempts.push(ExpandedOutcome {
+        model: chain.terminal.model.clone(),
+        outcome: terminal,
+        chargeability: chain.terminal.chargeability,
+    });
     attempts
 }
 
@@ -579,15 +600,22 @@ impl CallAccountingCollector {
                 let provider_ref = node.provider_ref.clone();
                 expanded_outcomes(&node)
                     .into_iter()
-                    .map(move |(model, outcome)| {
-                        let model_attributed = model.is_some();
-                        AccountedAttempt::new(
-                            provider_ref.clone(),
-                            model.unwrap_or_else(|| UNATTRIBUTED_MODEL.to_string()),
-                            model_attributed,
-                            outcome,
-                        )
-                    })
+                    .map(
+                        move |ExpandedOutcome {
+                                  model,
+                                  outcome,
+                                  chargeability,
+                              }| {
+                            let model_attributed = model.is_some();
+                            AccountedAttempt::new(
+                                provider_ref.clone(),
+                                model.unwrap_or_else(|| UNATTRIBUTED_MODEL.to_string()),
+                                model_attributed,
+                                outcome,
+                                chargeability,
+                            )
+                        },
+                    )
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -1251,8 +1279,8 @@ pub(crate) fn current_billable_usage() -> Option<TokenUsage> {
                 if node.composite || node.suppressed {
                     continue;
                 }
-                for (_, outcome) in expanded_outcomes(node) {
-                    let usage = match outcome {
+                for expanded in expanded_outcomes(node) {
+                    let usage = match expanded.outcome {
                         AttemptUsageOutcome::Complete(usage)
                         | AttemptUsageOutcome::OutcomeUnknown {
                             observed: Some(usage),
@@ -1361,19 +1389,67 @@ mod tests {
                     model: Some(UNATTRIBUTED_MODEL.to_string()),
                     usage: Some(chain_usage(10, 1)),
                     well_formed: true,
+                    chargeability: AttemptChargeability::Billable,
                 },
                 IterationRecord {
                     model: None,
                     usage: Some(chain_usage(20, 2)),
                     well_formed: true,
+                    chargeability: AttemptChargeability::Billable,
                 },
             ],
             terminal: TerminalRecord {
                 model: Some(UNATTRIBUTED_MODEL.to_string()),
                 settled: true,
                 observation: Some(chain_usage(30, 3)),
+                chargeability: AttemptChargeability::Billable,
             },
         }
+    }
+
+    #[tokio::test]
+    async fn chain_chargeability_survives_close_and_rejected_projection() {
+        use crate::dispatch::AccountedCallReport;
+
+        let collector = CallAccountingCollector::default();
+        collector
+            .scope(async {
+                let lease = AttemptLease::begin("provider".into(), "route".into()).unwrap();
+                let mut chain = test_chain();
+                chain.prior[0].chargeability = AttemptChargeability::NotBilled;
+                chain.prior[1].chargeability = AttemptChargeability::Unknown;
+                lease.poll_scope(|| {
+                    attach_current_attempt_usage_chain(chain);
+                    finish_current_attempt_after_completed_response(Some(chain_usage(30, 3)));
+                });
+                collector.mark_logical_success();
+            })
+            .await;
+        let (attempts, route) = collector.close();
+        assert_eq!(
+            attempts
+                .iter()
+                .map(AccountedAttempt::chargeability)
+                .collect::<Vec<_>>(),
+            vec![
+                AttemptChargeability::NotBilled,
+                AttemptChargeability::Unknown,
+                AttemptChargeability::Billable
+            ]
+        );
+        let report = AccountedCallReport::new(None).with_attempts(attempts, route);
+        let rejected = report.rejected_attempts();
+        assert_eq!(rejected.len(), 2);
+        assert_eq!(rejected[0].chargeability(), AttemptChargeability::NotBilled);
+        assert_eq!(rejected[1].chargeability(), AttemptChargeability::Unknown);
+        assert_eq!(
+            rejected[0]
+                .clone()
+                .with_usage(chain_usage(10, 1))
+                .chargeability(),
+            AttemptChargeability::NotBilled
+        );
+        assert!(collector.close().0.is_empty());
     }
 
     #[tokio::test]
@@ -1391,6 +1467,7 @@ mod tests {
                             model: None,
                             settled: false,
                             observation: None,
+                            chargeability: AttemptChargeability::Billable,
                         },
                     });
                     finish_current_attempt_after_completed_response(Some(chain_usage(30, 3)));

@@ -1,3 +1,4 @@
+use crate::dispatch::AttemptChargeability;
 use crate::dispatch::accounting::{IterationRecord, TerminalRecord, UsageChain};
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
@@ -785,8 +786,17 @@ where
 /// deserialized: it is unstable and may describe flagged content.
 #[derive(Debug, Deserialize)]
 struct NativeStopDetails {
-    #[serde(default)]
-    category: Option<String>,
+    #[serde(default, deserialize_with = "present_refusal_category")]
+    category: Option<Option<String>>,
+}
+
+fn present_refusal_category<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]
@@ -955,6 +965,12 @@ struct NativeContentIn {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
+    from: Option<serde_json::Value>,
+    #[serde(default)]
+    to: Option<serde_json::Value>,
+    #[serde(default)]
+    trigger: Option<serde_json::Value>,
+    #[serde(default)]
     text: Option<String>,
     #[serde(default)]
     thinking: Option<String>,
@@ -967,6 +983,29 @@ struct NativeContentIn {
     name: Option<String>,
     #[serde(default)]
     input: Option<serde_json::Value>,
+}
+
+fn refusal_chargeability(category: Option<&serde_json::Value>) -> AttemptChargeability {
+    match category {
+        Some(serde_json::Value::Null) => AttemptChargeability::NotBilled,
+        Some(serde_json::Value::String(value)) => match value.as_str() {
+            "bio" | "frontier_llm" | "reasoning_extraction" => AttemptChargeability::Billable,
+            "cyber" | "cryptanalysis" | "general_harms" => AttemptChargeability::NotBilled,
+            _ => AttemptChargeability::Unknown,
+        },
+        _ => AttemptChargeability::Unknown,
+    }
+}
+
+fn content_has_output(block: &NativeContentIn) -> bool {
+    block.kind != "fallback" && !(block.kind == "text" && block.text.as_deref() == Some(""))
+}
+
+fn fallback_category(block: &NativeContentIn) -> Option<&serde_json::Value> {
+    let trigger = block.trigger.as_ref()?.as_object()?;
+    (trigger.get("type")?.as_str()? == "refusal")
+        .then(|| trigger.get("category"))
+        .flatten()
 }
 
 /// Typed builder for [`AnthropicModelProvider`].
@@ -2638,6 +2677,7 @@ impl AnthropicModelProvider {
                 cache_create,
             )),
             well_formed,
+            chargeability: AttemptChargeability::Billable,
         }
     }
 
@@ -2727,7 +2767,7 @@ impl AnthropicModelProvider {
 
     /// Project a decoded response into physical usage observations without
     /// inferring a missing attempt or adding the returned attempt twice.
-    fn usage_chain(response: &NativeChatResponse) -> Option<UsageChain> {
+    fn usage_chain(response: &NativeChatResponse, requested_model: &str) -> Option<UsageChain> {
         let top = Self::normalize_usage(response.usage.as_ref());
         let top_model = response
             .model
@@ -2750,6 +2790,7 @@ impl AnthropicModelProvider {
                         model: top_model.map(str::to_string),
                         settled: false,
                         observation: top,
+                        chargeability: AttemptChargeability::Billable,
                     },
                 });
         };
@@ -2774,6 +2815,7 @@ impl AnthropicModelProvider {
                     model: None,
                     settled: false,
                     observation: top,
+                    chargeability: AttemptChargeability::Billable,
                 },
             });
         }
@@ -2791,12 +2833,109 @@ impl AnthropicModelProvider {
                 .as_deref()
                 .is_some_and(|entry| Some(entry) == top_model)
             && Self::usage_equal(terminal.usage.as_ref(), top.as_ref());
+        let blocks = response.content.as_deref().unwrap_or_default();
+        let fallback_positions: Vec<_> = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| (block.kind == "fallback").then_some(index))
+            .collect();
+        let aligned = fallback_positions.len() == entries.len()
+            && entries.iter().enumerate().all(|(index, entry)| {
+                let Some(prior_model) = entry.model.as_deref() else {
+                    return false;
+                };
+                let block = &blocks[fallback_positions[index]];
+                let from = block
+                    .from
+                    .as_ref()
+                    .and_then(|v| v.get("model"))
+                    .and_then(|v| v.as_str());
+                let to = block
+                    .to
+                    .as_ref()
+                    .and_then(|v| v.get("model"))
+                    .and_then(|v| v.as_str());
+                let next = entries
+                    .get(index + 1)
+                    .and_then(|entry| entry.model.as_deref())
+                    .or_else(|| {
+                        (index + 1 == entries.len())
+                            .then_some(model.as_deref())
+                            .flatten()
+                    });
+                (from == Some(prior_model) || (index == 0 && from == Some(requested_model)))
+                    && to == next
+                    && next.is_some()
+            });
+        for (index, entry) in entries.iter_mut().enumerate() {
+            let output = entry.usage.as_ref().and_then(|usage| usage.output_tokens);
+            entry.chargeability = match output {
+                Some(n) if n > 0 => AttemptChargeability::Billable,
+                None => AttemptChargeability::Unknown,
+                _ if !aligned => AttemptChargeability::Unknown,
+                _ => {
+                    let start = index
+                        .checked_sub(1)
+                        .map_or(0, |previous| fallback_positions[previous] + 1);
+                    let position = fallback_positions[index];
+                    if blocks[start..position].iter().any(content_has_output) {
+                        AttemptChargeability::Billable
+                    } else {
+                        refusal_chargeability(fallback_category(&blocks[position]))
+                    }
+                }
+            };
+        }
+        let observation = Self::merge_terminal_usage(top.as_ref(), terminal.usage.as_ref());
+        let terminal_chargeability = if entries.is_empty() && fallback_positions.is_empty()
+            || response.stop_reason.as_deref() != Some("refusal")
+            || top
+                .as_ref()
+                .and_then(|u| u.output_tokens)
+                .is_some_and(|n| n > 0)
+            || terminal
+                .usage
+                .as_ref()
+                .and_then(|u| u.output_tokens)
+                .is_some_and(|n| n > 0)
+        {
+            AttemptChargeability::Billable
+        } else if observation.as_ref().and_then(|u| u.output_tokens).is_none() {
+            AttemptChargeability::Unknown
+        } else {
+            let after_last = fallback_positions.last().map_or(0, |position| position + 1);
+            if blocks[after_last..].iter().any(content_has_output) {
+                if entries.iter().skip(1).any(|entry| {
+                    entry
+                        .usage
+                        .as_ref()
+                        .and_then(|usage| usage.output_tokens)
+                        .is_some_and(|n| n > 0)
+                }) {
+                    AttemptChargeability::Unknown
+                } else {
+                    AttemptChargeability::Billable
+                }
+            } else {
+                let category = response
+                    .stop_details
+                    .as_ref()
+                    .and_then(|details| details.category.as_ref())
+                    .map(|value| {
+                        value.as_ref().map_or(serde_json::Value::Null, |s| {
+                            serde_json::Value::String(s.clone())
+                        })
+                    });
+                refusal_chargeability(category.as_ref())
+            }
+        };
         Some(UsageChain {
             prior: entries,
             terminal: TerminalRecord {
                 model,
                 settled,
-                observation: Self::merge_terminal_usage(top.as_ref(), terminal.usage.as_ref()),
+                observation,
+                chargeability: terminal_chargeability,
             },
         })
     }
@@ -2831,10 +2970,13 @@ impl AnthropicModelProvider {
                         "fallback_blocks": fallback_blocks,
                         "fallbacks_sent": fallbacks_sent,
                     })),
-                "anthropic usage chain is incomplete"
+                "anthropic usage chain diagnostic"
             );
         };
         for (index, entry) in chain.prior.iter().enumerate() {
+            if entry.chargeability == AttemptChargeability::Unknown {
+                log("undetermined_chargeability", Some(index));
+            }
             let incomplete = entry.usage.as_ref().is_none_or(|usage| {
                 usage.input_tokens.is_none()
                     || usage.output_tokens.is_none()
@@ -2868,6 +3010,9 @@ impl AnthropicModelProvider {
                 _ => "unsettled_terminal",
             };
             log(reason, count.checked_sub(1));
+        }
+        if chain.terminal.chargeability == AttemptChargeability::Unknown {
+            log("undetermined_chargeability", count.checked_sub(1));
         }
     }
 
@@ -3086,7 +3231,7 @@ impl AnthropicModelProvider {
         let category = response
             .stop_details
             .as_ref()
-            .and_then(|details| details.category.clone());
+            .and_then(|details| details.category.clone().flatten());
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -4046,7 +4191,7 @@ impl AnthropicModelProvider {
         }
 
         let native_response: NativeChatResponse = response.json().await?;
-        if let Some(chain) = Self::usage_chain(&native_response) {
+        if let Some(chain) = Self::usage_chain(&native_response, model) {
             Self::log_usage_chain_diagnostics(&native_response, &chain, fallbacks_sent);
             crate::dispatch::accounting::attach_current_attempt_usage_chain(chain);
         }
@@ -10804,7 +10949,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             "usage": {"input_tokens": 10, "output_tokens": 2}
         }))
         .unwrap();
-        assert!(AnthropicModelProvider::usage_chain(&single).is_none());
+        assert!(AnthropicModelProvider::usage_chain(&single, "model-a").is_none());
 
         let chain: NativeChatResponse = serde_json::from_value(serde_json::json!({
             "model": "model-b",
@@ -10814,10 +10959,275 @@ data: {\"type\":\"message_stop\"}\n\n";
             ]}
         }))
         .unwrap();
-        let usage = AnthropicModelProvider::usage_chain(&chain).expect("fallback chain");
+        let usage = AnthropicModelProvider::usage_chain(&chain, "model-a").expect("fallback chain");
         assert_eq!(usage.prior.len(), 1);
         assert_eq!(usage.terminal.model.as_deref(), Some("model-b"));
         assert!(usage.terminal.settled);
+    }
+
+    fn refusal_chain_fixture(trigger: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "model": "model-b", "stop_reason": "end_turn",
+            "content": [
+                {"type": "fallback", "from": {"model": "model-a"},
+                 "to": {"model": "model-b"}, "trigger": trigger},
+                {"type": "text", "text": "done"}
+            ],
+            "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
+                {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+                {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 264}
+            ]}
+        })
+    }
+
+    fn fixture_chain(value: serde_json::Value, requested: &str) -> UsageChain {
+        let response = serde_json::from_value(value).expect("fixture decodes");
+        AnthropicModelProvider::usage_chain(&response, requested).expect("chain")
+    }
+
+    #[test]
+    fn fallback_chargeability_classifies_categories_without_losing_usage() {
+        for (category, expected) in [
+            (serde_json::json!("bio"), AttemptChargeability::Billable),
+            (
+                serde_json::json!("frontier_llm"),
+                AttemptChargeability::Billable,
+            ),
+            (
+                serde_json::json!("reasoning_extraction"),
+                AttemptChargeability::Billable,
+            ),
+            (serde_json::json!("cyber"), AttemptChargeability::NotBilled),
+            (
+                serde_json::json!("cryptanalysis"),
+                AttemptChargeability::NotBilled,
+            ),
+            (
+                serde_json::json!("general_harms"),
+                AttemptChargeability::NotBilled,
+            ),
+            (serde_json::Value::Null, AttemptChargeability::NotBilled),
+            (
+                serde_json::json!("unrecognized"),
+                AttemptChargeability::Unknown,
+            ),
+            (serde_json::json!(123), AttemptChargeability::Unknown),
+        ] {
+            let chain = fixture_chain(
+                refusal_chain_fixture(serde_json::json!({
+                    "type": "refusal", "category": category
+                })),
+                "model-a",
+            );
+            assert_eq!(chain.prior[0].chargeability, expected);
+            assert_eq!(
+                chain.prior[0].usage.as_ref().unwrap().input_tokens,
+                Some(535)
+            );
+            assert_eq!(chain.terminal.chargeability, AttemptChargeability::Billable);
+        }
+        for trigger in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"type": "other", "category": "cyber"}),
+            serde_json::json!({"type": "refusal"}),
+            serde_json::json!(42),
+        ] {
+            assert_eq!(
+                fixture_chain(refusal_chain_fixture(trigger), "model-a").prior[0].chargeability,
+                AttemptChargeability::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_chargeability_requires_matching_hops_but_preserves_output_evidence() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["content"][0]["from"]["model"] = serde_json::json!("alias-a");
+        assert_eq!(
+            fixture_chain(body.clone(), "alias-a").prior[0].chargeability,
+            AttemptChargeability::NotBilled
+        );
+        assert_eq!(
+            fixture_chain(body.clone(), "different").prior[0].chargeability,
+            AttemptChargeability::Unknown
+        );
+        body["content"][0]["to"]["model"] = serde_json::json!("wrong");
+        assert_eq!(
+            fixture_chain(body.clone(), "alias-a").prior[0].chargeability,
+            AttemptChargeability::Unknown
+        );
+        body["usage"]["iterations"][0]["output_tokens"] = serde_json::json!(10);
+        assert_eq!(
+            fixture_chain(body, "alias-a").prior[0].chargeability,
+            AttemptChargeability::Billable
+        );
+    }
+
+    #[test]
+    fn fallback_terminal_refusal_distinguishes_absent_and_null_category() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["stop_reason"] = serde_json::json!("refusal");
+        body["content"] = serde_json::json!([body["content"][0].clone()]);
+        body["usage"]["output_tokens"] = serde_json::json!(0);
+        body["usage"]["iterations"][1]["output_tokens"] = serde_json::json!(0);
+        for (details, expected) in [
+            (
+                serde_json::json!({"category": null}),
+                AttemptChargeability::NotBilled,
+            ),
+            (
+                serde_json::json!({"category": "cyber"}),
+                AttemptChargeability::NotBilled,
+            ),
+            (
+                serde_json::json!({"category": "bio"}),
+                AttemptChargeability::Billable,
+            ),
+            (serde_json::json!({}), AttemptChargeability::Unknown),
+            (serde_json::Value::Null, AttemptChargeability::Unknown),
+        ] {
+            body["stop_details"] = details;
+            assert_eq!(
+                fixture_chain(body.clone(), "model-a")
+                    .terminal
+                    .chargeability,
+                expected
+            );
+        }
+        body["usage"]["output_tokens"] = serde_json::json!(1);
+        assert_eq!(
+            fixture_chain(body, "model-a").terminal.chargeability,
+            AttemptChargeability::Billable
+        );
+    }
+
+    #[test]
+    fn fallback_chargeability_requires_every_hop_to_align() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["model"] = serde_json::json!("model-c");
+        body["content"] = serde_json::json!([
+            {"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"},
+             "trigger": {"type": "refusal", "category": "cyber"}},
+            {"type": "fallback", "from": {"model": "model-b"}, "to": {"model": "model-c"},
+             "trigger": {"type": "refusal", "category": "bio"}},
+            {"type": "text", "text": "done"}
+        ]);
+        body["usage"]["iterations"] = serde_json::json!([
+            {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+            {"type": "message", "model": "model-b", "input_tokens": 100, "output_tokens": 0},
+            {"type": "fallback_message", "model": "model-c", "input_tokens": 412, "output_tokens": 264}
+        ]);
+        let valid = fixture_chain(body.clone(), "model-a");
+        assert_eq!(
+            valid
+                .prior
+                .iter()
+                .map(|entry| entry.chargeability)
+                .collect::<Vec<_>>(),
+            vec![
+                AttemptChargeability::NotBilled,
+                AttemptChargeability::Billable
+            ]
+        );
+        let mut missing = body.clone();
+        missing["content"].as_array_mut().unwrap().remove(1);
+        assert!(
+            fixture_chain(missing, "model-a")
+                .prior
+                .iter()
+                .all(|entry| entry.chargeability == AttemptChargeability::Unknown)
+        );
+        body["content"][1]["from"]["model"] = serde_json::json!("wrong");
+        let invalid = fixture_chain(body.clone(), "model-a");
+        assert!(
+            invalid
+                .prior
+                .iter()
+                .all(|entry| entry.chargeability == AttemptChargeability::Unknown)
+        );
+        body["usage"]["iterations"][0]["output_tokens"] = serde_json::json!(1);
+        let partial = fixture_chain(body, "model-a");
+        assert_eq!(
+            partial.prior[0].chargeability,
+            AttemptChargeability::Billable
+        );
+        assert_eq!(
+            partial.prior[1].chargeability,
+            AttemptChargeability::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn accounted_fallback_preserves_refusal_chargeability() {
+        let body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        let outcome = accounted_messages_response(body, true).await;
+        assert!(outcome.result.is_ok());
+        let attempts = outcome.accounting.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].chargeability(), AttemptChargeability::NotBilled);
+        assert_eq!(attempts[1].chargeability(), AttemptChargeability::Billable);
+        assert_eq!(
+            outcome.accounting.rejected_attempts()[0].chargeability(),
+            AttemptChargeability::NotBilled
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_chargeability_missing_output_remains_invalid() {
+        use crate::dispatch::{AttemptUsageOutcome, InvalidUsageReason};
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["usage"]["iterations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_tokens");
+        let outcome = accounted_messages_response(body, true).await;
+        assert!(outcome.result.is_ok());
+        let first = &outcome.accounting.attempts()[0];
+        assert_eq!(first.chargeability(), AttemptChargeability::Unknown);
+        assert!(matches!(
+            first.outcome(),
+            AttemptUsageOutcome::Invalid {
+                reason: InvalidUsageReason::MissingOutput,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn abandoned_fallback_chargeability_is_drained_once() {
+        use crate::dispatch::{AccountedChatScope, ProviderDispatch};
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["stop_reason"] = serde_json::json!("max_tokens");
+        let (addr, server) = spawn_messages_server(body).await;
+        let provider = refusal_test_provider(addr);
+        let scope = AccountedChatScope::new();
+        let messages = [ChatMessage::user("hello")];
+        let result = scope
+            .scope(ProviderDispatch::from_ref(&provider).chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "model-a",
+                None,
+            ))
+            .await;
+        assert!(result.is_err());
+        let attempts = scope.take_abandoned_anthropic_incomplete();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].chargeability(), AttemptChargeability::NotBilled);
+        assert_eq!(attempts[1].chargeability(), AttemptChargeability::Billable);
+        assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+        server.abort();
     }
 
     #[test]
