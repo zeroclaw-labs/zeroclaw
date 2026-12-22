@@ -737,10 +737,15 @@ const GEMINI_IMPORT_PILOT_NOTICE: &str = concat!(
     "  https://aistudio.google.com/docs/google-ai-plan-in-other-apps\n",
     "\n",
     "Before continuing, verify that:\n",
-    "  - Your account and OAuth client are eligible under Google's active pilot terms.\n",
-    "  - You understand pilot requests draw from a separate monthly allowance under\n",
-    "    Google's Unpaid Services data terms (do not route confidential enterprise\n",
-    "    code through personal pilot tokens).\n",
+    "  - Google restricts this pilot to listed eligible apps as well as eligible\n",
+    "    accounts and allowlisted OAuth clients; ZeroClaw is not currently on\n",
+    "    Google's listed eligible-apps roster.\n",
+    "  - Confirming this prompt (or passing `--yes`) is only your local\n",
+    "    acknowledgement and does not grant Google approval or make an unlisted\n",
+    "    app eligible under Google's terms.\n",
+    "  - Pilot requests draw from a separate monthly allowance under Google's\n",
+    "    Unpaid Services data terms (do not route confidential enterprise code\n",
+    "    through personal pilot tokens).\n",
     "================================================================================",
 );
 
@@ -749,12 +754,14 @@ const GEMINI_IMPORT_PERSONAL_WARNING: &str = concat!(
     "WARNING: IMPORTING GEMINI OAUTH TOKEN WITHOUT CODE ASSIST ENTERPRISE SCOPE\n",
     "================================================================================\n",
     "The imported file does not declare the `cloud-platform` Code Assist Enterprise\n",
-    "scope. Using a personal Google login outside Google's active third-party pilot\n",
-    "can violate Google's Terms of Service:\n",
+    "scope. Google restricts personal Google AI plan OAuth in third-party apps to\n",
+    "listed eligible apps and eligible accounts/clients under its active pilot\n",
+    "(ZeroClaw is not currently on Google's listed eligible-apps roster):\n",
     "  https://aistudio.google.com/docs/google-ai-plan-in-other-apps\n",
     "\n",
-    "Continue only if this token was issued for an eligible Google AI plan pilot\n",
-    "or an authorized Gemini API / Enterprise OAuth client.\n",
+    "Confirming this prompt (or passing `--yes`) does not confer vendor approval.\n",
+    "Continue only if you have confirmed app, account, and OAuth client eligibility\n",
+    "under Google's current terms.\n",
     "================================================================================",
 );
 
@@ -819,6 +826,8 @@ struct RenderedPilotImportPrompt {
     prompt: String,
     aborted: String,
     confirmation_required: String,
+    read_failed: String,
+    task_failed: String,
 }
 
 fn render_pilot_import_prompt(
@@ -853,25 +862,39 @@ fn render_pilot_import_prompt(
         &[("profile", profile), ("path", &path_display)],
         format!(
             "Importing this personal/pilot Gemini OAuth token requires confirmation. \
-             Review {GEMINI_PERSONAL_PILOT_DOCS_URL} and re-run interactively or pass `--yes` \
+             Review {GEMINI_PERSONAL_PILOT_DOCS_URL} (note: ZeroClaw is not currently on \
+             Google's listed eligible-apps roster, and `--yes` does not confer vendor approval) \
+             and re-run interactively or pass `--yes` \
              (`zeroclaw auth login --model-provider gemini --profile {profile} --import {path_display} --yes`)."
         ),
     );
     let prompt = cli_msg(
         "cli-auth-gemini-import-confirm-prompt",
         &[],
-        "Continue importing this Gemini OAuth token? [y/N]: ".to_string(),
+        "Continue importing this Gemini OAuth token? [y/N]:".to_string(),
     );
     let aborted = cli_msg(
         "cli-auth-gemini-import-aborted",
         &[],
         "Gemini OAuth import aborted; existing auth profiles were not modified.".to_string(),
     );
+    let read_failed = cli_msg(
+        "cli-auth-gemini-import-confirm-read-failed",
+        &[],
+        "Failed to read Gemini import confirmation response from stdin".to_string(),
+    );
+    let task_failed = cli_msg(
+        "cli-auth-gemini-import-confirm-task-failed",
+        &[],
+        "Failed to complete Gemini import confirmation prompt".to_string(),
+    );
     RenderedPilotImportPrompt {
         notice,
         prompt,
         aborted,
         confirmation_required,
+        read_failed,
+        task_failed,
     }
 }
 
@@ -892,13 +915,13 @@ fn run_pilot_import_confirmation<R: std::io::BufRead, W: std::io::Write>(
         anyhow::bail!("{}", rendered.confirmation_required);
     }
 
-    write!(writer, "{}", rendered.prompt)?;
+    write!(writer, "{} ", rendered.prompt)?;
     writer.flush()?;
 
     let mut answer = String::new();
     reader
         .read_line(&mut answer)
-        .context("Failed to read confirmation response from stdin")?;
+        .with_context(|| rendered.read_failed.clone())?;
     let trimmed = answer.trim();
     if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
         return Ok(());
@@ -980,6 +1003,7 @@ pub(crate) async fn confirm_gemini_pilot_import_stdio(
         format_cli,
     );
 
+    let task_failed = rendered.task_failed.clone();
     tokio::task::spawn_blocking(move || {
         let mut stdin = std::io::stdin().lock();
         let mut stderr = std::io::stderr().lock();
@@ -992,7 +1016,7 @@ pub(crate) async fn confirm_gemini_pilot_import_stdio(
         )
     })
     .await
-    .context("Failed to join Gemini import confirmation prompt task")?
+    .with_context(|| task_failed)?
 }
 
 pub(crate) fn parse_gemini_import_file(
@@ -1733,6 +1757,8 @@ mod tests {
         .expect_err("non-interactive pilot import without --yes must fail closed");
         let notice_text = String::from_utf8(out).unwrap();
         assert!(notice_text.contains(GEMINI_PERSONAL_PILOT_DOCS_URL));
+        assert!(notice_text.contains("ZeroClaw is not currently on"));
+        assert!(notice_text.contains("does not grant Google approval"));
         assert!(err.to_string().contains("--yes"));
         assert!(err.to_string().contains(GEMINI_PERSONAL_PILOT_DOCS_URL));
 
@@ -1835,7 +1861,52 @@ mod tests {
         .expect_err("unscoped Gemini import without --yes must require confirmation");
         let warning_text = String::from_utf8(out).unwrap();
         assert!(warning_text.contains("cloud-platform"));
+        assert!(warning_text.contains("ZeroClaw is not currently on"));
         assert!(warning_text.contains(GEMINI_PERSONAL_PILOT_DOCS_URL));
         assert!(err.to_string().contains("--yes"));
+
+        // 4. Stdin read failure routes through Fluent key and preserves underlying cause.
+        struct FailingBufReader;
+        impl std::io::Read for FailingBufReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated stdin failure",
+                ))
+            }
+        }
+        impl std::io::BufRead for FailingBufReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated stdin failure",
+                ))
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+        let mut out = Vec::new();
+        let mut failing_in = FailingBufReader;
+        let err = confirm_gemini_pilot_import(
+            &parsed_pilot,
+            &GeminiImportConfirmOptions {
+                import_path: &pilot_file,
+                profile: "ultra",
+                alias_is_per_user_quota: true,
+                assume_yes: false,
+                is_interactive_tty: true,
+                format_cli: Some(&|key, _args, _fallback| format!("KEY:{key}")),
+            },
+            &mut failing_in,
+            &mut out,
+        )
+        .expect_err("stdin I/O failure must propagate");
+        assert_eq!(
+            err.to_string(),
+            "KEY:cli-auth-gemini-import-confirm-read-failed"
+        );
+        assert!(
+            format!("{err:#}").contains("simulated stdin failure"),
+            "underlying I/O cause must be preserved: {err:#}"
+        );
     }
 }

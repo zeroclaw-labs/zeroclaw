@@ -1431,8 +1431,10 @@ cli-auth-gemini-per-user-quota-notice =
     `POST /v1beta/interactions:createPerUserQuota`.
 
     Requirements & Terms (https://aistudio.google.com/docs/google-ai-plan-in-other-apps):
-      - Requires a Google-allowlisted Desktop OAuth `oauth_client_id`.
-      - Requires an eligible personal Google AI Ultra subscription.
+      - Google restricts this pilot to listed eligible apps, eligible personal
+        Google AI Ultra accounts, and Google-allowlisted Desktop OAuth clients.
+        ZeroClaw is not currently on Google's listed eligible-apps roster.
+      - Proceeding does not confer Google approval or make an unlisted app eligible.
       - Pilot requests draw from a separate monthly third-party allowance and are
         governed by Google's Unpaid Services data terms (prompts/code may be used
         to improve models; do not route confidential enterprise code here).
@@ -1446,26 +1448,35 @@ cli-auth-gemini-import-pilot-notice =
       https://aistudio.google.com/docs/google-ai-plan-in-other-apps
 
     Before continuing, verify that:
-      - Your account and OAuth client are eligible under Google's active pilot terms.
-      - You understand pilot requests draw from a separate monthly allowance under
-        Google's Unpaid Services data terms (do not route confidential enterprise
-        code through personal pilot tokens).
+      - Google restricts this pilot to listed eligible apps as well as eligible
+        accounts and allowlisted OAuth clients; ZeroClaw is not currently on
+        Google's listed eligible-apps roster.
+      - Confirming this prompt (or passing `--yes`) is only your local
+        acknowledgement and does not grant Google approval or make an unlisted
+        app eligible under Google's terms.
+      - Pilot requests draw from a separate monthly allowance under Google's
+        Unpaid Services data terms (do not route confidential enterprise code
+        through personal pilot tokens).
     ================================================================================
 cli-auth-gemini-import-personal-warning =
     ================================================================================
     WARNING: IMPORTING GEMINI OAUTH TOKEN WITHOUT CODE ASSIST ENTERPRISE SCOPE
     ================================================================================
     The imported file does not declare the `cloud-platform` Code Assist Enterprise
-    scope. Using a personal Google login outside Google's active third-party pilot
-    can violate Google's Terms of Service:
+    scope. Google restricts personal Google AI plan OAuth in third-party apps to
+    listed eligible apps and eligible accounts/clients under its active pilot
+    (ZeroClaw is not currently on Google's listed eligible-apps roster):
       https://aistudio.google.com/docs/google-ai-plan-in-other-apps
 
-    Continue only if this token was issued for an eligible Google AI plan pilot
-    or an authorized Gemini API / Enterprise OAuth client.
+    Confirming this prompt (or passing `--yes`) does not confer vendor approval.
+    Continue only if you have confirmed app, account, and OAuth client eligibility
+    under Google's current terms.
     ================================================================================
-cli-auth-gemini-import-confirm-prompt = Continue importing this Gemini OAuth token? [y/N]: 
+cli-auth-gemini-import-confirm-prompt = Continue importing this Gemini OAuth token? [y/N]:
 cli-auth-gemini-import-aborted = Gemini OAuth import aborted; existing auth profiles were not modified.
-cli-auth-gemini-import-confirmation-required = Importing this personal/pilot Gemini OAuth token requires confirmation. Review https://aistudio.google.com/docs/google-ai-plan-in-other-apps and re-run interactively or pass `--yes` (`zeroclaw auth login --model-provider gemini --profile {$profile} --import {$path} --yes`).
+cli-auth-gemini-import-confirmation-required = Importing this personal/pilot Gemini OAuth token requires confirmation. Review https://aistudio.google.com/docs/google-ai-plan-in-other-apps (note: ZeroClaw is not currently on Google's listed eligible-apps roster, and `--yes` does not confer vendor approval) and re-run interactively or pass `--yes` (`zeroclaw auth login --model-provider gemini --profile {$profile} --import {$path} --yes`).
+cli-auth-gemini-import-confirm-read-failed = Failed to read Gemini import confirmation response from stdin
+cli-auth-gemini-import-confirm-task-failed = Failed to complete Gemini import confirmation prompt
 cli-auth-xai-device-code-started = xAI device-code login started.
 cli-auth-oauth-visit = Visit: {$uri}
 cli-auth-oauth-code = Code:  {$code}
