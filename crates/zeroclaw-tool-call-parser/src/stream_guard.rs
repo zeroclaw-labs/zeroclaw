@@ -11,8 +11,8 @@ use crate::{
     ToolProtocolEnvelopeKind, classify_tool_protocol_envelope, contains_parseable_tool_call,
     contains_tool_call_opener, contains_tool_protocol_tag_call,
     embedded_tool_protocol_envelope_mentions_known_tool, has_reply_example_context,
-    looks_like_malformed_tool_protocol_envelope_for_known_tools, looks_like_tool_protocol_envelope,
-    looks_like_tool_protocol_example, names_known_tool, opener_starts_value,
+    is_code_quoted_bracket, looks_like_malformed_tool_protocol_envelope_for_known_tools,
+    looks_like_tool_protocol_envelope, looks_like_tool_protocol_example, names_known_tool,
     strip_trailing_terminal_markers, tool_protocol_envelope_mentions_known_tool,
     unframed_embedded_protocol_mentions_known_tool,
 };
@@ -462,14 +462,13 @@ fn quoted_result_fence_end(candidate: &str, finalizing: bool) -> Option<(usize, 
     Some((end, body.trim()))
 }
 
-/// Position within JSON structure after scanning some text: the nesting
-/// depth of values left open, and whether a string literal is open.
-/// Mirrors the parser's unclosed-value scan: the same [`opener_starts_value`]
-/// decides which openers count, closers inside string literals do not count,
-/// and a line break ends a string.
-/// Only the depth decides whether a value is open: a lone quote in prose
-/// (an inch mark, an unpaired quotation) opens no value, exactly as the
-/// completed check reads it, so it cannot cost a real example its framing.
+/// Position within bracketed structure after scanning some text: how many
+/// brackets are left open, and whether a string literal is. Counts exactly
+/// what the parser's `unmatched_openers` counts, so text whose opener has left
+/// the retained window is judged as the completed check judges it. Only the
+/// depth decides whether text is inside something: a lone quote in prose (an
+/// inch mark, an unpaired quotation) opens nothing, so it cannot cost a real
+/// example its framing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct JsonValueState {
     depth: usize,
@@ -484,14 +483,10 @@ impl JsonValueState {
 }
 
 /// Advance `state` over `text`, calling `at` with the byte offset just
-/// past each character and the state after it. `lookahead` is the text
-/// that follows `text`, consulted for the byte after an opener at the very
-/// end; with nothing to consult, the opener is taken as opening a value,
-/// which errs towards holding.
+/// past each character and the state after it.
 fn scan_json_value_state(
     mut state: JsonValueState,
     text: &str,
-    lookahead: &str,
     mut at: impl FnMut(usize, JsonValueState),
 ) -> JsonValueState {
     let bytes = text.as_bytes();
@@ -507,15 +502,8 @@ fn scan_json_value_state(
         } else {
             match ch {
                 '"' => state.in_string = true,
-                '{' | '[' => {
-                    let following = bytes[offset + 1..]
-                        .iter()
-                        .chain(lookahead.as_bytes())
-                        .copied();
-                    if opener_starts_value(ch, following).unwrap_or(true) {
-                        state.depth += 1;
-                    }
-                }
+                '{' | '[' | '}' | ']' if is_code_quoted_bracket(bytes, offset) => {}
+                '{' | '[' => state.depth += 1,
                 '}' | ']' => state.depth = state.depth.saturating_sub(1),
                 _ => {}
             }
@@ -548,16 +536,11 @@ impl StreamTextGuard {
             return &self.recent_prose;
         }
         let mut closes_at = None;
-        scan_json_value_state(
-            self.recent_prose_start,
-            &self.recent_prose,
-            "",
-            |end, state| {
-                if closes_at.is_none() && state.is_outside() {
-                    closes_at = Some(end);
-                }
-            },
-        );
+        scan_json_value_state(self.recent_prose_start, &self.recent_prose, |end, state| {
+            if closes_at.is_none() && state.is_outside() {
+                closes_at = Some(end);
+            }
+        });
         closes_at.map_or("", |end| &self.recent_prose[end..])
     }
 
@@ -915,12 +898,18 @@ impl StreamTextGuard {
         let keep = EXAMPLE_FRAMING_WINDOW * 2;
         if self.recent_prose.len() > keep {
             let mut cut = self.recent_prose.len() - keep;
-            while !self.recent_prose.is_char_boundary(cut) {
+            // A bracket is read together with the backticks around it, so the
+            // cut never falls right after either.
+            let after_bracket_or_tick =
+                |cut: usize| b"`{}[]".contains(&self.recent_prose.as_bytes()[cut - 1]);
+            while cut < self.recent_prose.len()
+                && (!self.recent_prose.is_char_boundary(cut) || after_bracket_or_tick(cut))
+            {
                 cut += 1;
             }
-            let (head, tail) = self.recent_prose.split_at(cut);
+            let head = &self.recent_prose[..cut];
             self.recent_prose_start =
-                scan_json_value_state(self.recent_prose_start, head, tail, |_, _| {});
+                scan_json_value_state(self.recent_prose_start, head, |_, _| {});
             self.recent_prose.drain(..cut);
         }
     }
@@ -1611,6 +1600,24 @@ mod embedded_protocol_stream_tests {
             assert!(suppressed, "{text:?}");
             assert!(!forwarded.contains("tool_calls"), "{forwarded:?}");
         }
+
+        // The opener may have left the retained window long before, with a
+        // bracket pair of its own after it.
+        let far = "x".repeat(crate::EXAMPLE_FRAMING_WINDOW * 3);
+        for text in [
+            format!("Record: {{note: {far} {{id}}. For example this, call: {envelope}}}"),
+            format!("Notes: [Done. {far} {{id}}. For example this, {envelope}]"),
+        ] {
+            let (suppressed, forwarded) = stream(&text);
+            assert!(suppressed, "{text:?}");
+            assert!(!forwarded.contains("tool_calls"), "{forwarded:?}");
+        }
+        let framed = format!(
+            "An object opens with `{{`. {far}. For example, a call looks like this: {envelope}"
+        );
+        let (suppressed, forwarded) = stream(&framed);
+        assert!(!suppressed, "{forwarded:?}");
+        assert_eq!(forwarded, framed);
 
         // The plural wrapper is a documented example, and covers only itself.
         let example = [

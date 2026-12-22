@@ -625,7 +625,8 @@ pub fn example_framing_precedes(prose_before: &str) -> bool {
     // terminators they carry. That holds in looser notation too (`{note: `).
     // Balanced brackets in a sentence (inline code, a mention of `[]`) do not
     // count, and nor does a brace that opens no value.
-    if open_json_value_start(prose_before).is_some() {
+    let open = unmatched_openers(prose_before);
+    if open.iter().any(|opener| opener.starts_value) {
         return false;
     }
     // Bracketed data that closed but does not parse is still data. Like a value
@@ -676,22 +677,35 @@ pub fn example_framing_precedes(prose_before: &str) -> bool {
         .rev()
         .find(|(_, c)| is_clause_terminator(*c))
         .map_or(0, |(idx, c)| idx + c.len_utf8());
+    // Any bracket still open before the clause, value or not, puts the clause
+    // inside something. In the clause itself a stray one (`[0, 10)`) is
+    // allowed after the phrase.
+    if open
+        .iter()
+        .any(|opener| opener.offset < window_start + clause_start)
+    {
+        return false;
+    }
     plain_words_frame(&window[clause_start..clause.len()])
 }
 
-/// Where the outermost JSON value that `prose` leaves open at its end starts,
-/// if it leaves one open: an opener that [`opener_starts_value`] accepts and
-/// no closer has matched. Openers and closers inside string literals do not
-/// count; a JSON string cannot span a line, so a quote left open in prose
-/// stops mattering at the next line break.
-fn open_json_value_start(prose: &str) -> Option<usize> {
-    let bytes = prose.as_bytes();
-    // Every opener, and whether it starts a value: a closer must take its own
-    // opener off, not one further out.
-    let mut open: Vec<(usize, bool)> = Vec::new();
+/// A bracket that no closer has matched.
+struct OpenBracket {
+    offset: usize,
+    /// Whether it starts a JSON-like value ([`opener_starts_value`]).
+    starts_value: bool,
+}
+
+/// The brackets that `text` leaves open at its end, outermost first. Openers
+/// and closers inside string literals do not count; a JSON string cannot span
+/// a line, so a quote left open in prose stops mattering at the next line
+/// break. A bracket named on its own in inline code does not count either.
+fn unmatched_openers(text: &str) -> Vec<OpenBracket> {
+    let bytes = text.as_bytes();
+    let mut open: Vec<OpenBracket> = Vec::new();
     let mut in_string = false;
     let mut escaped = false;
-    for (offset, ch) in prose.char_indices() {
+    for (offset, ch) in text.char_indices() {
         if in_string {
             if escaped {
                 escaped = false;
@@ -704,70 +718,86 @@ fn open_json_value_start(prose: &str) -> Option<usize> {
         }
         match ch {
             '"' => in_string = true,
-            '{' | '[' => {
-                let following = bytes[offset + 1..].iter().copied();
-                let starts_value = opener_starts_value(ch, following).unwrap_or(false);
-                open.push((offset, starts_value));
-            }
+            '{' | '[' | '}' | ']' if is_code_quoted_bracket(bytes, offset) => {}
+            '{' | '[' => open.push(OpenBracket {
+                offset,
+                starts_value: opener_starts_value(ch, &bytes[offset + 1..]),
+            }),
             '}' | ']' => {
                 open.pop();
             }
             _ => {}
         }
     }
-    open.iter()
-        .find(|(_, starts_value)| *starts_value)
-        .map(|&(offset, _)| offset)
+    open
+}
+
+/// Whether the bracket at `offset` stands alone in inline code (`` `{` ``):
+/// the text names the character, it does not open or close anything.
+pub(crate) fn is_code_quoted_bracket(bytes: &[u8], offset: usize) -> bool {
+    offset > 0 && bytes[offset - 1] == b'`' && bytes.get(offset + 1) == Some(&b'`')
+}
+
+/// Where the outermost JSON-like value that `text` leaves open starts.
+fn open_json_value_start(text: &str) -> Option<usize> {
+    unmatched_openers(text)
+        .iter()
+        .find(|opener| opener.starts_value)
+        .map(|opener| opener.offset)
 }
 
 /// Whether the bracket `opener` starts a JSON-like value, judged by the bytes
 /// `following` it: an object when a key follows, in quotes or bare as in
 /// `{note: ...`, and an array when a string or another opener follows. A
-/// bracket in prose (`{id}`, `[0, 10)`) does neither. `None` when the text
-/// ends before that shows.
-pub(crate) fn opener_starts_value(
-    opener: char,
-    following: impl Iterator<Item = u8>,
-) -> Option<bool> {
-    let mut following = following.skip_while(u8::is_ascii_whitespace);
-    let first = following.next()?;
+/// bracket in prose (`{id}`, `[0, 10)`) does neither.
+fn opener_starts_value(opener: char, following: &[u8]) -> bool {
+    let following = following.trim_ascii_start();
+    let Some(&first) = following.first() else {
+        return false;
+    };
     if opener == '[' {
-        return Some(matches!(first, b'"' | b'{' | b'['));
+        return matches!(first, b'"' | b'{' | b'[');
     }
-    if matches!(first, b'"' | b'\'') {
-        return Some(true);
-    }
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return Some(false);
-    }
-    following
-        .find(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' ')))
-        .map(|b| b == b':')
+    matches!(first, b'"' | b'\'')
+        || ((first.is_ascii_alphabetic() || first == b'_')
+            && following
+                .iter()
+                .find(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' ')))
+                == Some(&b':'))
 }
 
 /// Whether a clause introduces an example in plain words. What can be data is
 /// open-ended, so this asks what an introduction looks like instead: a clause
 /// with a quote mark or markup in it may be quoting its phrase and never
-/// counts, and neither does a phrase inside brackets. Refusing a genuine
+/// counts, and neither does a phrase inside brackets or inline code. Refusing a genuine
 /// introduction costs a retry; accepting quoted words shows a leaked call.
 fn plain_words_frame(clause: &str) -> bool {
     if quote_marks(clause).next().is_some() || contains_markup_tag(clause) {
         return false;
     }
-    let mut plain = String::with_capacity(clause.len());
+    has_explicit_example_phrase(&outside_brackets_and_code(clause))
+}
+
+/// `text` without what its brackets and its inline code hold. A closer with
+/// no opener ends something that began earlier, so the text up to it was
+/// inside. With a backtick left over there is no telling which text is code,
+/// so nothing is left.
+fn outside_brackets_and_code(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
     let mut depth = 0usize;
-    for ch in clause.chars() {
+    let mut in_code = false;
+    for ch in text.chars() {
         match ch {
+            '`' => in_code = !in_code,
+            _ if in_code => {}
             '{' | '[' => depth += 1,
-            // A closer with no opener ends something that began before the
-            // clause, so the text up to it was inside.
             '}' | ']' if depth == 0 => plain.clear(),
             '}' | ']' => depth -= 1,
             _ if depth == 0 => plain.push(ch),
             _ => {}
         }
     }
-    has_explicit_example_phrase(&plain)
+    if in_code { String::new() } else { plain }
 }
 
 /// The byte offset and length of every quote mark in `text`, in any of the
@@ -839,8 +869,8 @@ fn bracketed_data_regions(text: &str) -> Vec<(usize, usize)> {
 
 /// Whether the text after a leading ```json fence explains that fence as an
 /// example. Only its prose counts: data in it, closed or cut off, cannot turn
-/// the fence into documentation, and neither can quoted words or a line with
-/// markup in it. A quoted word beside the phrase is fine here ("an example of
+/// the fence into documentation, and neither can words in quotes, brackets or
+/// inline code, or a line with markup in it. A quoted word beside the phrase is fine here ("an example of
 /// the "shell" call"), because the text is an explanation, not a lead-in.
 fn trailing_prose_frames_fence(visible_text: &str) -> bool {
     let end = open_json_value_start(visible_text).unwrap_or(visible_text.len());
@@ -861,7 +891,10 @@ fn trailing_prose_frames_fence(visible_text: &str) -> bool {
     prose
         .lines()
         .filter(|line| !contains_markup_tag(line))
-        .any(|line| has_explicit_example_phrase(&without_quoted_words(line)))
+        .any(|line| {
+            let unquoted = without_quoted_words(line);
+            has_explicit_example_phrase(&outside_brackets_and_code(&unquoted))
+        })
 }
 
 /// `line` without the text between its quote marks, taken in pairs. A mark
@@ -5032,7 +5065,13 @@ Done!"#,
             format!("Record: {{'note': 'for example', Now run: {ENVELOPE}"),
             format!("Record: {{note: Done. For example this, bad: x, call: {ENVELOPE}}}"),
             format!("Record: {{note: For {{id}}. For example this, call: {ENVELOPE}}}"),
+            // The bracket opened before the clause the phrase is in.
+            format!("Notes: [Done. For example this, {ENVELOPE}]"),
+            format!("Record: {{Done. For example this: {ENVELOPE}}}"),
+            format!("Record: {{名前: Done. For example, call: {ENVELOPE}}}"),
             // Quoted words with no bracket around them, or another kind.
+            format!("The note is `for example` Now run: {ENVELOPE}"),
+            format!("The note is `Done. For example this` Now run: {ENVELOPE}"),
             format!(r#"The note says "for example" Now run: {ENVELOPE}"#),
             format!(r#"The note says "Done. For example" Now run: {ENVELOPE}"#),
             format!(r#"Row: ("note", "for example") Now run: {ENVELOPE}"#),
@@ -5050,6 +5089,8 @@ Done!"#,
         for prose in [
             "For example, to call the `shell` tool you write: ",
             "You can call a tool (for example, like this): ",
+            "Objects open with `{` and lists with `[`. For example, a call looks like this: ",
+            "See [the guide](#calls) for {id}. For example, a call looks like this: ",
             "If x < 3, for example, the call looks like this: ",
             "Par exemple, l'appel de l'outil : ",
             "Here's an example of the assistant's call: ",
@@ -5064,6 +5105,10 @@ Done!"#,
             (r#"That is an example of the "shell" call."#, true),
             (r#"The note says "for example" here."#, false),
             (r#"Row: ("note", "for example")"#, false),
+            ("Record: [for example, undefined]", false),
+            ("Record: [for example, undefined", false),
+            ("The note is `for example`.", false),
+            ("That is an example of the `shell` call.", true),
             (r#"Record: {note: "for example", bad:"#, false),
             ("<note>for example</note>", false),
         ] {
