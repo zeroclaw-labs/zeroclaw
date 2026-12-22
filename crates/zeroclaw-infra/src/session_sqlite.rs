@@ -571,7 +571,7 @@ impl SqliteSessionBackend {
     }
 
     fn prompt_owner(&self, session_key: &str) -> std::io::Result<SessionPromptOwner> {
-        let mut conn = self.conn.lock();
+        let conn = self.conn.lock();
         let incarnation = match Self::current_prompt_incarnation(&conn, session_key)? {
             Some(incarnation) => incarnation,
             None => {
