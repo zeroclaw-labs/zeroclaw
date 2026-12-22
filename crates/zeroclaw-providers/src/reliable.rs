@@ -1961,21 +1961,68 @@ fn reliable_terminal_error_with_cause(
     }
 }
 
+/// Optional wire carriers stay `Some` only when every contributing attempt
+/// reported them. Mixed absences collapse to `None`; overflow / non-finite
+/// sums also become `None`. Reported zero is preserved when unanimous.
+pub(crate) fn merge_reported_usage_carriers(target: &mut TokenUsage, source: &TokenUsage) {
+    target.reasoning_tokens =
+        sum_unanimous_reported_u64(target.reasoning_tokens, source.reasoning_tokens);
+    target.provider_total_tokens =
+        sum_unanimous_reported_u64(target.provider_total_tokens, source.provider_total_tokens);
+    target.provider_cost_usd =
+        sum_unanimous_reported_f64(target.provider_cost_usd, source.provider_cost_usd);
+}
+
+fn sum_unanimous_reported_u64(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(a), Some(b)) => a.checked_add(b),
+        _ => None,
+    }
+}
+
+fn sum_unanimous_reported_f64(left: Option<f64>, right: Option<f64>) -> Option<f64> {
+    match (left, right) {
+        (Some(a), Some(b)) => {
+            let sum = a + b;
+            sum.is_finite().then_some(sum)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<&TokenUsage>) {
     let Some(usage) = usage else {
         return;
     };
-    let accumulated = total.get_or_insert_with(TokenUsage::default);
-    for (target, value) in [
-        (&mut accumulated.input_tokens, usage.input_tokens),
-        (&mut accumulated.output_tokens, usage.output_tokens),
-        (
-            &mut accumulated.cached_input_tokens,
-            usage.cached_input_tokens,
-        ),
-    ] {
-        if let Some(value) = value {
-            *target = Some(target.unwrap_or(0).saturating_add(value));
+    match total {
+        None => {
+            *total = Some(TokenUsage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cached_input_tokens: usage.cached_input_tokens,
+                // RejectedAttemptUsage adds cache writes separately for native limits.
+                cache_creation_input_tokens: None,
+                reasoning_tokens: usage.reasoning_tokens,
+                provider_total_tokens: usage.provider_total_tokens,
+                provider_cost_usd: usage.provider_cost_usd.filter(|cost| cost.is_finite()),
+            });
+        }
+        Some(accumulated) => {
+            for (target, value) in [
+                (&mut accumulated.input_tokens, usage.input_tokens),
+                (&mut accumulated.output_tokens, usage.output_tokens),
+                (
+                    &mut accumulated.cached_input_tokens,
+                    usage.cached_input_tokens,
+                ),
+            ] {
+                if let Some(value) = value {
+                    // Preserve reported-zero: only missing (`None`) stays absent until
+                    // a concrete count arrives.
+                    *target = Some(target.unwrap_or(0).saturating_add(value));
+                }
+            }
+            merge_reported_usage_carriers(accumulated, usage);
         }
     }
 }
@@ -2623,6 +2670,619 @@ impl ReliableModelProvider {
                 "Empty completion; retries exhausted"
             }
         );
+    }
+}
+
+impl ReliableModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ChatResponse> {
+        mark_current_dispatch_composite();
+        let models = self.model_chain(model);
+        let cap_mode = cap_recovery_current();
+        let witnessed = match cap_mode.as_ref() {
+            Some(CapRecovery::Witnessed(cursor)) => Some(cursor),
+            _ => None,
+        };
+        let cap_selection = if let Some(cursor) = witnessed {
+            let Some(CapRouteStep::Reliable {
+                owner,
+                model_slot,
+                entry_index,
+                requested,
+                current,
+                served,
+                candidate,
+                sole,
+            }) = cursor.step()
+            else {
+                return Err(cursor.mismatch());
+            };
+            if !owner.matches(&self.cap_route_owner)
+                || requested != model
+                || models
+                    .get(*model_slot)
+                    .is_none_or(|actual| actual != current)
+                || self.model_providers.get(*entry_index).is_none_or(|entry| {
+                    entry.served_model(current) != served || entry.candidate_name() != candidate
+                })
+            {
+                return Err(cursor.mismatch());
+            }
+            let still_sole =
+                cursor.sole && *sole && models.len() == 1 && self.eligible_provider_count() == 1;
+            Some((
+                (*model_slot, *entry_index),
+                still_sole,
+                cursor.has_reliable_child(),
+            ))
+        } else {
+            None
+        };
+        if cap_mode.is_some() {
+            mark_cap_walk();
+        }
+        let mut failures = FailureEvents::default();
+        let mut streamed_refusal = cap_mode
+            .is_none()
+            .then(take_stream_refusal_recovery)
+            .flatten();
+        let mut refusal_seen = streamed_refusal.clone();
+        let mut final_cause_is_semantic_empty =
+            cap_mode.is_none() && stream_recovery_was_semantic_empty();
+        let mut terminal_provider_keys = HashSet::new();
+        let mut effective_messages = request.messages.to_vec();
+        let mut context_truncated = false;
+        let mut rejected_attempt_usage = RejectedAttemptUsage {
+            legacy: streamed_refusal
+                .as_ref()
+                .and_then(|refusal| refusal.usage.as_deref().cloned()),
+            ..Default::default()
+        };
+        // A streamed refusal is already a terminal typed failure for its
+        // exact physical candidate. Retain it while skipping that candidate's
+        // non-streaming replay; a later distinct failure deliberately
+        // overwrites this cause below.
+        let mut final_cause = streamed_refusal
+            .as_ref()
+            .cloned()
+            .map(anyhow::Error::new)
+            .or_else(|| witnessed.map(|cursor| anyhow::Error::new(cursor.origin().1.clone())));
+        rejected_attempt_usage.includes_native_limit = final_cause
+            .as_ref()
+            .is_some_and(|cause| crate::anthropic_incomplete_from_error(cause).is_some());
+        let mut final_cause_provider = streamed_refusal
+            .as_ref()
+            .and_then(|refusal| refusal.attempted_candidate.clone())
+            .or_else(|| witnessed.map(|cursor| cursor.origin().0.to_owned()));
+
+        let has_other_candidate = models.len().saturating_mul(self.eligible_provider_count()) > 1;
+
+        for (model_slot, current_model) in models.iter().enumerate() {
+            for (entry_index, entry) in self.model_providers.iter().enumerate() {
+                if budget.is_some_and(|budget| budget.remaining() == 0) {
+                    return Err(crate::bounded::exhausted(provider_exhausted(
+                        reliable_terminal_error_with_cause(
+                            final_cause_provider
+                                .as_deref()
+                                .or_else(|| self.configured_provider_identity()),
+                            failures,
+                            rejected_attempt_usage,
+                            final_cause_is_semantic_empty,
+                            final_cause,
+                        ),
+                    )));
+                }
+                if !Self::provider_allowed_for_turn(entry) {
+                    Self::log_provider_policy_skip(entry);
+                    continue;
+                }
+                let skip_streamed_refusal = streamed_refusal.as_ref().is_some_and(|refusal| {
+                    refusal.requested_model == *current_model
+                        && model_slot == 0
+                        && refusal.attempted_candidate_index.map_or_else(
+                            || {
+                                refusal
+                                    .attempted_candidate
+                                    .as_deref()
+                                    .map_or(entry_index == 0, |candidate| {
+                                        candidate == entry.candidate_name()
+                                    })
+                            },
+                            |index| index == entry_index,
+                        )
+                });
+                if skip_streamed_refusal {
+                    final_cause_provider = Some(entry.candidate_name().to_string());
+                    streamed_refusal = None;
+                    continue;
+                }
+                let key = (model_slot, entry_index);
+                let mut child_mode = cap_mode.as_ref().map(|_| CapRecovery::Fresh);
+                let retry_limit = if let Some((selected, sole, delegated)) = cap_selection {
+                    if key < selected || (key == selected && !sole && !delegated) {
+                        continue;
+                    }
+                    if key == selected {
+                        let Some(cursor) = witnessed else { continue };
+                        let mut child = cursor.clone().next();
+                        child.sole = sole;
+                        child_mode = Some(CapRecovery::Witnessed(child));
+                        if delegated { 0 } else { self.max_retries }
+                    } else {
+                        self.max_retries
+                    }
+                } else if cap_mode.is_some() {
+                    self.max_retries
+                } else {
+                    let Some(limit) =
+                        self.effective_retry_limit(model_slot, entry_index, has_other_candidate)
+                    else {
+                        final_cause_provider = Some(entry.candidate_name().to_string());
+                        continue;
+                    };
+                    limit
+                };
+                if terminal_provider_keys.contains(&entry.cooldown_key) {
+                    continue;
+                }
+                let provider_name = entry.display_name.as_str();
+                let served_model = entry.served_model(current_model);
+                if self.provider_should_skip_for_cooldown(entry) {
+                    self.log_cooldown_skip(provider_name, served_model);
+                    Self::record_cooldown_skip_failure(&mut failures, self.max_retries + 1);
+                    continue;
+                }
+
+                let mut backoff_ms = self.base_backoff_ms;
+                let mut last_error_detail: Option<String> = None;
+                let mut last_diagnostic: Option<ProviderErrorDiagnostic> = None;
+
+                for attempt in 0..=retry_limit {
+                    if budget.is_some_and(|budget| budget.remaining() == 0) {
+                        return Err(crate::bounded::exhausted(provider_exhausted(
+                            reliable_terminal_error_with_cause(
+                                final_cause_provider
+                                    .as_deref()
+                                    .or_else(|| self.configured_provider_identity()),
+                                failures,
+                                rejected_attempt_usage,
+                                final_cause_is_semantic_empty,
+                                final_cause,
+                            ),
+                        )));
+                    }
+                    commit_safeguard_fallback(None);
+                    let req = ChatRequest {
+                        messages: &effective_messages,
+                        tools: request.tools,
+                        thinking_level: request.thinking_level,
+                        thinking: request.thinking,
+                    };
+                    let dispatch_model = if matches!(child_mode, Some(CapRecovery::Witnessed(_))) {
+                        served_model
+                    } else {
+                        current_model
+                    };
+                    let (result, actual) = cap_recovery_branch(
+                        child_mode.clone(),
+                        with_exact_dispatch_route(
+                            entry.cooldown_key.clone(),
+                            served_model.to_string(),
+                            async {
+                                let dispatch = ProviderDispatch::from_ref(entry.provider());
+                                match budget {
+                                    Some(budget) => {
+                                        dispatch
+                                            .chat_with_attempt_budget(
+                                                req,
+                                                dispatch_model,
+                                                temperature,
+                                                policy,
+                                                budget,
+                                            )
+                                            .await
+                                    }
+                                    None => {
+                                        dispatch
+                                            .chat_with_tool_round_policy(
+                                                req,
+                                                dispatch_model,
+                                                temperature,
+                                                policy,
+                                            )
+                                            .await
+                                    }
+                                }
+                            },
+                        ),
+                    )
+                    .await;
+                    if cap_mode.is_some() && actual.is_none() {
+                        if let Err(error) = result
+                            && error.downcast_ref::<CapRouteMismatch>().is_some()
+                        {
+                            return Err(error);
+                        }
+                        break;
+                    }
+                    let actual_provider = actual.as_ref().map_or_else(
+                        || entry.candidate_name(),
+                        |attempt| attempt.provider.as_str(),
+                    );
+                    match result {
+                        Ok(mut resp) => {
+                            if is_empty_completion(&resp) {
+                                if budget.is_some() {
+                                    final_cause_is_semantic_empty = true;
+                                    final_cause_provider = Some(entry.candidate_name().to_string());
+                                }
+                                if let Some(usage) = resp.usage.clone()
+                                    && !has_reliable_call_accounting()
+                                {
+                                    rejected_attempt_usage.record(Some(&usage));
+                                }
+                                if attempt < retry_limit
+                                    && budget.is_none_or(|budget| budget.remaining() > 0)
+                                {
+                                    self.backoff_after_empty_completion(
+                                        &mut failures,
+                                        provider_name,
+                                        served_model,
+                                        attempt,
+                                        &mut backoff_ms,
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                self.record_empty_completion_failure(
+                                    &mut failures,
+                                    provider_name,
+                                    served_model,
+                                    attempt,
+                                    false,
+                                );
+                                final_cause_is_semantic_empty = true;
+                                break;
+                            }
+                            if !has_reliable_call_accounting() {
+                                combine_response_usage(&mut resp, rejected_attempt_usage);
+                            }
+                            if let Some(actual) = actual {
+                                let diverged = cap_selection.map_or(
+                                    model_slot != 0 || entry_index != 0,
+                                    |(selected, _, _)| key != selected,
+                                );
+                                record_refusal_rescue(&refusal_seen, model, &actual.model);
+                                record_cap_accepted(
+                                    actual,
+                                    witnessed,
+                                    self.configured_provider_identity().unwrap_or_default(),
+                                    model,
+                                    diverged,
+                                );
+                                return Ok(resp);
+                            }
+                            if attempt > 0
+                                || served_model != model
+                                || model_slot != 0
+                                || entry_index != 0
+                                || context_truncated
+                                || self
+                                    .model_providers
+                                    .first()
+                                    .map(|entry| entry.display_name.as_str())
+                                    != Some(provider_name)
+                            {
+                                ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"model_provider": provider_name, "model": served_model, "attempt": attempt, "original_model": model, "context_truncated": context_truncated})), "ModelProvider recovered (failover/retry)");
+                                let primary = self
+                                    .model_providers
+                                    .first()
+                                    .map(|entry| entry.candidate_name())
+                                    .unwrap_or("");
+                                let primary_provider = self
+                                    .model_providers
+                                    .first()
+                                    .map(|entry| entry.display_name.as_str())
+                                    .unwrap_or("");
+                                let fallback_record = ProviderFallbackRecord::new_if_true_fallback(
+                                    primary_provider,
+                                    model,
+                                    provider_name,
+                                    served_model,
+                                    model_slot != 0 || entry_index != 0,
+                                    primary,
+                                    entry.candidate_name(),
+                                );
+                                record_successful_provider_fallback(fallback_record.as_ref());
+                                record_accepted_attempt(
+                                    entry,
+                                    current_model,
+                                    fallback_record
+                                        .as_ref()
+                                        .map(ProviderFallbackRecord::attribution),
+                                );
+                            } else {
+                                record_successful_provider_fallback(None);
+                                record_accepted_attempt(entry, current_model, None);
+                            }
+                            record_refusal_rescue(&refusal_seen, model, served_model);
+                            return Ok(resp);
+                        }
+                        Err(e) => {
+                            if budget.is_some()
+                                && (e.is::<zeroclaw_api::model_provider::BoundedChatUnsupported>() || e.chain().any(|source| source.is::<zeroclaw_api::model_provider::BoundedChatUnsupported>()))
+                            {
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
+                                break;
+                            }
+                            if budget.is_some() && (e.is::<zeroclaw_api::model_provider::GenerationAttemptBudgetExhausted>() || e.chain().any(|source| source.is::<zeroclaw_api::model_provider::GenerationAttemptBudgetExhausted>())) {
+                                return Err(crate::bounded::exhausted(provider_exhausted(reliable_terminal_error_with_cause(
+                                    Some(entry.candidate_name()), failures, rejected_attempt_usage,
+                                    false, Some(e),
+                                ))));
+                            }
+                            if e.downcast_ref::<CapRouteMismatch>().is_some() {
+                                return Err(e);
+                            }
+                            if let Some(recoverable) =
+                                record_anthropic_incomplete_usage(&e, &mut rejected_attempt_usage)
+                            {
+                                push_failure(
+                                    &mut failures,
+                                    attempt + 1,
+                                    retry_limit + 1,
+                                    "anthropic_incomplete",
+                                    None,
+                                );
+                                if !recoverable {
+                                    return Err(reliable_terminal_error_with_cause(
+                                        Some(actual_provider),
+                                        failures,
+                                        rejected_attempt_usage,
+                                        false,
+                                        Some(e),
+                                    ));
+                                }
+                                final_cause = Some(e);
+                                final_cause_provider = Some(actual_provider.to_owned());
+                                final_cause_is_semantic_empty = false;
+                                break;
+                            }
+                            remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
+                            if actual.as_ref().is_some_and(|attempt| attempt.delegated) {
+                                final_cause_is_semantic_empty =
+                                    is_semantic_empty_completion_error(&e);
+                                final_cause_provider = Some(actual_provider.to_owned());
+                                final_cause = Some(e);
+                                break;
+                            }
+                            if is_semantic_empty_completion_error(&e) {
+                                if budget.is_some() {
+                                    final_cause_is_semantic_empty = true;
+                                    final_cause_provider = Some(entry.candidate_name().to_string());
+                                }
+                                if attempt < retry_limit
+                                    && budget.is_none_or(|budget| budget.remaining() > 0)
+                                {
+                                    self.backoff_after_empty_completion(
+                                        &mut failures,
+                                        provider_name,
+                                        served_model,
+                                        attempt,
+                                        &mut backoff_ms,
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                self.record_empty_completion_failure(
+                                    &mut failures,
+                                    provider_name,
+                                    served_model,
+                                    attempt,
+                                    false,
+                                );
+                                final_cause_is_semantic_empty = true;
+                                break;
+                            }
+                            final_cause_is_semantic_empty = false;
+                            // Context window exceeded: truncate history and retry
+                            if is_context_window_exceeded(&e)
+                                && !is_non_retryable(&e)
+                                && !context_truncated
+                                && (cap_mode.is_none() || attempt < retry_limit)
+                                && can_retry_after_context_trim(
+                                    attempt,
+                                    retry_limit,
+                                    final_cause.as_ref(),
+                                )
+                            {
+                                let diagnostic = provider_error_diagnostic(&e);
+                                push_failure(
+                                    &mut failures,
+                                    attempt + 1,
+                                    self.max_retries + 1,
+                                    "context_window",
+                                    Some(&diagnostic),
+                                );
+                                let dropped = truncate_for_context(&mut effective_messages);
+                                if dropped > 0 {
+                                    record_provider_context_truncation();
+                                    context_truncated = true;
+                                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "model": served_model, "dropped": dropped, "remaining": effective_messages.len()})), "Context window exceeded; truncated history and retrying");
+                                    if budget.is_some() {
+                                        final_cause = Some(e);
+                                        final_cause_provider =
+                                            Some(entry.candidate_name().to_string());
+                                    }
+                                    continue; // Retry with truncated messages (counts as an attempt)
+                                }
+                                // No complete older turn can be removed safely.
+                                let truncation_limit =
+                                    context_truncation_limit(&effective_messages);
+                                let context_error = context_failure_aggregate(
+                                    &format!(
+                                        "Request exceeds model context window and cannot be reduced without \
+                                         breaking message/tool pairing ({truncation_limit}). Try using a model \
+                                         with a larger context window, reducing the number of tools/skills, or \
+                                         enabling compact_context in config."
+                                    ),
+                                    &failures,
+                                );
+                                return Err(reliable_terminal_error_with_cause(
+                                    Some(entry.candidate_name()),
+                                    failures,
+                                    rejected_attempt_usage,
+                                    false,
+                                    Some(e),
+                                )
+                                .context(context_error));
+                            }
+
+                            let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
+                            // Typed terminal decisions and business quota
+                            // win; overload wording only downgrades
+                            // heuristic non-retryable text (see
+                            // `is_terminal_provider_failure`).
+                            let non_retryable = is_terminal_provider_failure(&e);
+                            let rate_limited = is_rate_limited(&e);
+                            let failure_reason = failure_reason(rate_limited, non_retryable);
+                            let error_detail = compact_error_detail(&e);
+                            let diagnostic = provider_error_diagnostic(&e);
+                            last_error_detail = Some(error_detail.clone());
+                            last_diagnostic = Some(diagnostic.clone());
+
+                            push_failure(
+                                &mut failures,
+                                attempt + 1,
+                                self.max_retries + 1,
+                                failure_reason,
+                                Some(&diagnostic),
+                            );
+
+                            if rate_limited
+                                && !non_retryable_rate_limit
+                                && let Some(new_key) = self.rotate_key()
+                            {
+                                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
+                                     but cannot apply (ModelProvider trait has no set_api_key). \
+                                     Retrying with original key.", api_key_tail(new_key)));
+                            }
+
+                            if non_retryable {
+                                ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(
+                                        module_path!(),
+                                        ::zeroclaw_log::Action::Note
+                                    )
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                    .with_attrs(
+                                        provider_failure_attrs(
+                                            provider_name,
+                                            served_model,
+                                            &error_detail,
+                                            &diagnostic,
+                                        )
+                                    ),
+                                    "Non-retryable error, moving on"
+                                );
+                                if has_typed_non_retryable_marker(&e) {
+                                    terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
+                                }
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
+                                break;
+                            }
+
+                            if rate_limited && self.model_providers.len() > 1 {
+                                self.cool_down_rate_limited_provider(entry, served_model, &e);
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
+                                break;
+                            }
+
+                            if attempt < retry_limit
+                                && budget.is_none_or(|budget| budget.remaining() > 0)
+                            {
+                                let wait = self.compute_backoff(backoff_ms, &e);
+                                ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(
+                                        module_path!(),
+                                        ::zeroclaw_log::Action::Note
+                                    )
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                    .with_attrs(
+                                        provider_retry_attrs(
+                                            provider_name,
+                                            served_model,
+                                            attempt + 1,
+                                            wait,
+                                            failure_reason,
+                                            &error_detail,
+                                            &diagnostic,
+                                        )
+                                    ),
+                                    "ModelProvider call failed, retrying"
+                                );
+                                tokio::time::sleep(Duration::from_millis(wait)).await;
+                                backoff_ms = (backoff_ms.saturating_mul(2)).min(10_000);
+                            }
+                            final_cause = Some(e);
+                            final_cause_provider = Some(entry.candidate_name().to_string());
+                        }
+                    }
+                }
+
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(provider_exhausted_attrs(
+                            provider_name,
+                            served_model,
+                            last_error_detail.as_deref(),
+                            last_diagnostic.as_ref(),
+                        )),
+                    "Exhausted retries, trying next model_provider/model"
+                );
+            }
+
+            if *current_model != model {
+                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"original_model": model, "fallback_model": *current_model})), "Model fallback exhausted all model_providers, trying next fallback model");
+            }
+        }
+
+        let error = provider_exhausted(reliable_terminal_error_with_cause(
+            final_cause_provider
+                .as_deref()
+                .or_else(|| self.configured_provider_identity()),
+            failures,
+            rejected_attempt_usage,
+            final_cause_is_semantic_empty,
+            final_cause,
+        ));
+        Err(if budget.is_some_and(|budget| budget.remaining() == 0) {
+            crate::bounded::exhausted(error)
+        } else {
+            error
+        })
     }
 }
 
@@ -3876,525 +4536,20 @@ impl ModelProvider for ReliableModelProvider {
         temperature: Option<f64>,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> anyhow::Result<ChatResponse> {
-        mark_current_dispatch_composite();
-        let models = self.model_chain(model);
-        let cap_mode = cap_recovery_current();
-        let witnessed = match cap_mode.as_ref() {
-            Some(CapRecovery::Witnessed(cursor)) => Some(cursor),
-            _ => None,
-        };
-        let cap_selection = if let Some(cursor) = witnessed {
-            let Some(CapRouteStep::Reliable {
-                owner,
-                model_slot,
-                entry_index,
-                requested,
-                current,
-                served,
-                candidate,
-                sole,
-            }) = cursor.step()
-            else {
-                return Err(cursor.mismatch());
-            };
-            if !owner.matches(&self.cap_route_owner)
-                || requested != model
-                || models
-                    .get(*model_slot)
-                    .is_none_or(|actual| actual != current)
-                || self.model_providers.get(*entry_index).is_none_or(|entry| {
-                    entry.served_model(current) != served || entry.candidate_name() != candidate
-                })
-            {
-                return Err(cursor.mismatch());
-            }
-            let still_sole =
-                cursor.sole && *sole && models.len() == 1 && self.eligible_provider_count() == 1;
-            Some((
-                (*model_slot, *entry_index),
-                still_sole,
-                cursor.has_reliable_child(),
-            ))
-        } else {
-            None
-        };
-        if cap_mode.is_some() {
-            mark_cap_walk();
-        }
-        let mut failures = FailureEvents::default();
-        let mut streamed_refusal = cap_mode
-            .is_none()
-            .then(take_stream_refusal_recovery)
-            .flatten();
-        let mut refusal_seen = streamed_refusal.clone();
-        let mut final_cause_is_semantic_empty =
-            cap_mode.is_none() && stream_recovery_was_semantic_empty();
-        let mut terminal_provider_keys = HashSet::new();
-        let mut effective_messages = request.messages.to_vec();
-        let mut context_truncated = false;
-        let mut rejected_attempt_usage = RejectedAttemptUsage {
-            legacy: streamed_refusal
-                .as_ref()
-                .and_then(|refusal| refusal.usage.as_deref().cloned()),
-            ..Default::default()
-        };
-        // A streamed refusal is already a terminal typed failure for its
-        // exact physical candidate. Retain it while skipping that candidate's
-        // non-streaming replay; a later distinct failure deliberately
-        // overwrites this cause below.
-        let mut final_cause = streamed_refusal
-            .as_ref()
-            .cloned()
-            .map(anyhow::Error::new)
-            .or_else(|| witnessed.map(|cursor| anyhow::Error::new(cursor.origin().1.clone())));
-        rejected_attempt_usage.includes_native_limit = final_cause
-            .as_ref()
-            .is_some_and(|cause| crate::anthropic_incomplete_from_error(cause).is_some());
-        let mut final_cause_provider = streamed_refusal
-            .as_ref()
-            .and_then(|refusal| refusal.attempted_candidate.clone())
-            .or_else(|| witnessed.map(|cursor| cursor.origin().0.to_owned()));
+        self.chat_inner(request, model, temperature, policy, None)
+            .await
+    }
 
-        let has_other_candidate = models.len().saturating_mul(self.eligible_provider_count()) > 1;
-
-        for (model_slot, current_model) in models.iter().enumerate() {
-            for (entry_index, entry) in self.model_providers.iter().enumerate() {
-                if !Self::provider_allowed_for_turn(entry) {
-                    Self::log_provider_policy_skip(entry);
-                    continue;
-                }
-                let skip_streamed_refusal = streamed_refusal.as_ref().is_some_and(|refusal| {
-                    refusal.requested_model == *current_model
-                        && model_slot == 0
-                        && refusal.attempted_candidate_index.map_or_else(
-                            || {
-                                refusal
-                                    .attempted_candidate
-                                    .as_deref()
-                                    .map_or(entry_index == 0, |candidate| {
-                                        candidate == entry.candidate_name()
-                                    })
-                            },
-                            |index| index == entry_index,
-                        )
-                });
-                if skip_streamed_refusal {
-                    final_cause_provider = Some(entry.candidate_name().to_string());
-                    streamed_refusal = None;
-                    continue;
-                }
-                let key = (model_slot, entry_index);
-                let mut child_mode = cap_mode.as_ref().map(|_| CapRecovery::Fresh);
-                let retry_limit = if let Some((selected, sole, delegated)) = cap_selection {
-                    if key < selected || (key == selected && !sole && !delegated) {
-                        continue;
-                    }
-                    if key == selected {
-                        let Some(cursor) = witnessed else { continue };
-                        let mut child = cursor.clone().next();
-                        child.sole = sole;
-                        child_mode = Some(CapRecovery::Witnessed(child));
-                        if delegated { 0 } else { self.max_retries }
-                    } else {
-                        self.max_retries
-                    }
-                } else if cap_mode.is_some() {
-                    self.max_retries
-                } else {
-                    let Some(limit) =
-                        self.effective_retry_limit(model_slot, entry_index, has_other_candidate)
-                    else {
-                        final_cause_provider = Some(entry.candidate_name().to_string());
-                        continue;
-                    };
-                    limit
-                };
-                if terminal_provider_keys.contains(&entry.cooldown_key) {
-                    continue;
-                }
-                let provider_name = entry.display_name.as_str();
-                let served_model = entry.served_model(current_model);
-                if self.provider_should_skip_for_cooldown(entry) {
-                    self.log_cooldown_skip(provider_name, served_model);
-                    Self::record_cooldown_skip_failure(&mut failures, self.max_retries + 1);
-                    continue;
-                }
-
-                let mut backoff_ms = self.base_backoff_ms;
-                let mut last_error_detail: Option<String> = None;
-                let mut last_diagnostic: Option<ProviderErrorDiagnostic> = None;
-
-                for attempt in 0..=retry_limit {
-                    commit_safeguard_fallback(None);
-                    let req = ChatRequest {
-                        messages: &effective_messages,
-                        tools: request.tools,
-                        thinking_level: request.thinking_level,
-                        thinking: request.thinking,
-                    };
-                    let dispatch_model = if matches!(child_mode, Some(CapRecovery::Witnessed(_))) {
-                        served_model
-                    } else {
-                        current_model
-                    };
-                    let (result, actual) = cap_recovery_branch(
-                        child_mode.clone(),
-                        with_exact_dispatch_route(
-                            entry.cooldown_key.clone(),
-                            served_model.to_string(),
-                            ProviderDispatch::from_ref(entry.provider())
-                                .chat_with_tool_round_policy(
-                                    req,
-                                    dispatch_model,
-                                    temperature,
-                                    policy,
-                                ),
-                        ),
-                    )
-                    .await;
-                    if cap_mode.is_some() && actual.is_none() {
-                        if let Err(error) = result
-                            && error.downcast_ref::<CapRouteMismatch>().is_some()
-                        {
-                            return Err(error);
-                        }
-                        break;
-                    }
-                    let actual_provider = actual.as_ref().map_or_else(
-                        || entry.candidate_name(),
-                        |attempt| attempt.provider.as_str(),
-                    );
-                    match result {
-                        Ok(mut resp) => {
-                            if is_empty_completion(&resp) {
-                                if let Some(usage) = resp.usage.clone()
-                                    && !has_reliable_call_accounting()
-                                {
-                                    rejected_attempt_usage.record(Some(&usage));
-                                }
-                                if attempt < retry_limit {
-                                    self.backoff_after_empty_completion(
-                                        &mut failures,
-                                        provider_name,
-                                        served_model,
-                                        attempt,
-                                        &mut backoff_ms,
-                                    )
-                                    .await;
-                                    continue;
-                                }
-                                self.record_empty_completion_failure(
-                                    &mut failures,
-                                    provider_name,
-                                    served_model,
-                                    attempt,
-                                    false,
-                                );
-                                final_cause_is_semantic_empty = true;
-                                break;
-                            }
-                            if !has_reliable_call_accounting() {
-                                combine_response_usage(&mut resp, rejected_attempt_usage);
-                            }
-                            if let Some(actual) = actual {
-                                let diverged = cap_selection.map_or(
-                                    model_slot != 0 || entry_index != 0,
-                                    |(selected, _, _)| key != selected,
-                                );
-                                record_refusal_rescue(&refusal_seen, model, &actual.model);
-                                record_cap_accepted(
-                                    actual,
-                                    witnessed,
-                                    self.configured_provider_identity().unwrap_or_default(),
-                                    model,
-                                    diverged,
-                                );
-                                return Ok(resp);
-                            }
-                            if attempt > 0
-                                || served_model != model
-                                || model_slot != 0
-                                || entry_index != 0
-                                || context_truncated
-                                || self
-                                    .model_providers
-                                    .first()
-                                    .map(|entry| entry.display_name.as_str())
-                                    != Some(provider_name)
-                            {
-                                ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"model_provider": provider_name, "model": served_model, "attempt": attempt, "original_model": model, "context_truncated": context_truncated})), "ModelProvider recovered (failover/retry)");
-                                let primary = self
-                                    .model_providers
-                                    .first()
-                                    .map(|entry| entry.candidate_name())
-                                    .unwrap_or("");
-                                let primary_provider = self
-                                    .model_providers
-                                    .first()
-                                    .map(|entry| entry.display_name.as_str())
-                                    .unwrap_or("");
-                                let fallback_record = ProviderFallbackRecord::new_if_true_fallback(
-                                    primary_provider,
-                                    model,
-                                    provider_name,
-                                    served_model,
-                                    model_slot != 0 || entry_index != 0,
-                                    primary,
-                                    entry.candidate_name(),
-                                );
-                                record_successful_provider_fallback(fallback_record.as_ref());
-                                record_accepted_attempt(
-                                    entry,
-                                    current_model,
-                                    fallback_record
-                                        .as_ref()
-                                        .map(ProviderFallbackRecord::attribution),
-                                );
-                            } else {
-                                record_successful_provider_fallback(None);
-                                record_accepted_attempt(entry, current_model, None);
-                            }
-                            record_refusal_rescue(&refusal_seen, model, served_model);
-                            return Ok(resp);
-                        }
-                        Err(e) => {
-                            if e.downcast_ref::<CapRouteMismatch>().is_some() {
-                                return Err(e);
-                            }
-                            if let Some(recoverable) =
-                                record_anthropic_incomplete_usage(&e, &mut rejected_attempt_usage)
-                            {
-                                push_failure(
-                                    &mut failures,
-                                    attempt + 1,
-                                    retry_limit + 1,
-                                    "anthropic_incomplete",
-                                    None,
-                                );
-                                if !recoverable {
-                                    return Err(reliable_terminal_error_with_cause(
-                                        Some(actual_provider),
-                                        failures,
-                                        rejected_attempt_usage,
-                                        false,
-                                        Some(e),
-                                    ));
-                                }
-                                final_cause = Some(e);
-                                final_cause_provider = Some(actual_provider.to_owned());
-                                final_cause_is_semantic_empty = false;
-                                break;
-                            }
-                            remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
-                            if actual.as_ref().is_some_and(|attempt| attempt.delegated) {
-                                final_cause_is_semantic_empty =
-                                    is_semantic_empty_completion_error(&e);
-                                final_cause_provider = Some(actual_provider.to_owned());
-                                final_cause = Some(e);
-                                break;
-                            }
-                            if is_semantic_empty_completion_error(&e) {
-                                if attempt < retry_limit {
-                                    self.backoff_after_empty_completion(
-                                        &mut failures,
-                                        provider_name,
-                                        served_model,
-                                        attempt,
-                                        &mut backoff_ms,
-                                    )
-                                    .await;
-                                    continue;
-                                }
-                                self.record_empty_completion_failure(
-                                    &mut failures,
-                                    provider_name,
-                                    served_model,
-                                    attempt,
-                                    false,
-                                );
-                                final_cause_is_semantic_empty = true;
-                                break;
-                            }
-                            final_cause_is_semantic_empty = false;
-                            // Context window exceeded: truncate history and retry
-                            if is_context_window_exceeded(&e)
-                                && !is_non_retryable(&e)
-                                && !context_truncated
-                                && (cap_mode.is_none() || attempt < retry_limit)
-                                && can_retry_after_context_trim(
-                                    attempt,
-                                    retry_limit,
-                                    final_cause.as_ref(),
-                                )
-                            {
-                                let diagnostic = provider_error_diagnostic(&e);
-                                push_failure(
-                                    &mut failures,
-                                    attempt + 1,
-                                    self.max_retries + 1,
-                                    "context_window",
-                                    Some(&diagnostic),
-                                );
-                                let dropped = truncate_for_context(&mut effective_messages);
-                                if dropped > 0 {
-                                    record_provider_context_truncation();
-                                    context_truncated = true;
-                                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "model": served_model, "dropped": dropped, "remaining": effective_messages.len()})), "Context window exceeded; truncated history and retrying");
-                                    continue; // Retry with truncated messages (counts as an attempt)
-                                }
-                                // No complete older turn can be removed safely.
-                                let truncation_limit =
-                                    context_truncation_limit(&effective_messages);
-                                let context_error = context_failure_aggregate(
-                                    &format!(
-                                        "Request exceeds model context window and cannot be reduced without \
-                                         breaking message/tool pairing ({truncation_limit}). Try using a model \
-                                         with a larger context window, reducing the number of tools/skills, or \
-                                         enabling compact_context in config."
-                                    ),
-                                    &failures,
-                                );
-                                return Err(reliable_terminal_error_with_cause(
-                                    Some(entry.candidate_name()),
-                                    failures,
-                                    rejected_attempt_usage,
-                                    false,
-                                    Some(e),
-                                )
-                                .context(context_error));
-                            }
-
-                            let non_retryable_rate_limit = is_non_retryable_rate_limit(&e);
-                            // Typed terminal decisions and business quota
-                            // win; overload wording only downgrades
-                            // heuristic non-retryable text (see
-                            // `is_terminal_provider_failure`).
-                            let non_retryable = is_terminal_provider_failure(&e);
-                            let rate_limited = is_rate_limited(&e);
-                            let failure_reason = failure_reason(rate_limited, non_retryable);
-                            let error_detail = compact_error_detail(&e);
-                            let diagnostic = provider_error_diagnostic(&e);
-                            last_error_detail = Some(error_detail.clone());
-                            last_diagnostic = Some(diagnostic.clone());
-
-                            push_failure(
-                                &mut failures,
-                                attempt + 1,
-                                self.max_retries + 1,
-                                failure_reason,
-                                Some(&diagnostic),
-                            );
-
-                            if rate_limited
-                                && !non_retryable_rate_limit
-                                && let Some(new_key) = self.rotate_key()
-                            {
-                                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
-                                     but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", api_key_tail(new_key)));
-                            }
-
-                            if non_retryable {
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                    .with_attrs(
-                                        provider_failure_attrs(
-                                            provider_name,
-                                            served_model,
-                                            &error_detail,
-                                            &diagnostic,
-                                        )
-                                    ),
-                                    "Non-retryable error, moving on"
-                                );
-                                if has_typed_non_retryable_marker(&e) {
-                                    terminal_provider_keys.insert(entry.cooldown_key.clone());
-                                }
-                                // A quota refusal that states its reset time
-                                // keeps the provider out until then, not only
-                                // for this call.
-                                if rate_limited
-                                    && self.model_providers.len() > 1
-                                    && parse_stated_reset_ms(&e).is_some()
-                                {
-                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
-                                }
-                                final_cause = Some(e);
-                                final_cause_provider = Some(entry.candidate_name().to_string());
-                                break;
-                            }
-
-                            if rate_limited && self.model_providers.len() > 1 {
-                                self.cool_down_rate_limited_provider(entry, served_model, &e);
-                                final_cause = Some(e);
-                                final_cause_provider = Some(entry.candidate_name().to_string());
-                                break;
-                            }
-
-                            if attempt < retry_limit {
-                                let wait = self.compute_backoff(backoff_ms, &e);
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                    .with_attrs(
-                                        provider_retry_attrs(
-                                            provider_name,
-                                            served_model,
-                                            attempt + 1,
-                                            wait,
-                                            failure_reason,
-                                            &error_detail,
-                                            &diagnostic,
-                                        )
-                                    ),
-                                    "ModelProvider call failed, retrying"
-                                );
-                                tokio::time::sleep(Duration::from_millis(wait)).await;
-                                backoff_ms = (backoff_ms.saturating_mul(2)).min(10_000);
-                            }
-                            final_cause = Some(e);
-                            final_cause_provider = Some(entry.candidate_name().to_string());
-                        }
-                    }
-                }
-
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(provider_exhausted_attrs(
-                            provider_name,
-                            served_model,
-                            last_error_detail.as_deref(),
-                            last_diagnostic.as_ref(),
-                        )),
-                    "Exhausted retries, trying next model_provider/model"
-                );
-            }
-
-            if *current_model != model {
-                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"original_model": model, "fallback_model": *current_model})), "Model fallback exhausted all model_providers, trying next fallback model");
-            }
-        }
-
-        Err(provider_exhausted(reliable_terminal_error_with_cause(
-            final_cause_provider
-                .as_deref()
-                .or_else(|| self.configured_provider_identity()),
-            failures,
-            rejected_attempt_usage,
-            final_cause_is_semantic_empty,
-            final_cause,
-        )))
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        self.chat_inner(request, model, temperature, policy, Some(budget))
+            .await
     }
 
     fn supports_streaming(&self) -> bool {
@@ -4759,6 +4914,58 @@ mod tests {
     use std::sync::Arc;
     use zeroclaw_api::tool::ToolSpec;
 
+    #[test]
+    fn accumulate_usage_keeps_optional_carriers_only_when_every_attempt_reports() {
+        let mut total = None;
+        accumulate_usage(
+            &mut total,
+            Some(&TokenUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(2),
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_tokens: Some(30),
+                provider_total_tokens: Some(50),
+                provider_cost_usd: Some(0.01),
+            }),
+        );
+        accumulate_usage(
+            &mut total,
+            Some(&TokenUsage {
+                input_tokens: Some(5),
+                output_tokens: Some(1),
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_tokens: Some(0),
+                provider_total_tokens: Some(12),
+                provider_cost_usd: Some(0.0),
+            }),
+        );
+        let combined = total.as_ref().expect("combined usage");
+        assert_eq!(combined.input_tokens, Some(15));
+        assert_eq!(combined.reasoning_tokens, Some(30));
+        assert_eq!(combined.provider_total_tokens, Some(62));
+        assert_eq!(combined.provider_cost_usd, Some(0.01));
+
+        accumulate_usage(
+            &mut total,
+            Some(&TokenUsage {
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                reasoning_tokens: None,
+                provider_total_tokens: None,
+                provider_cost_usd: None,
+            }),
+        );
+        let combined = total.expect("combined usage after mixed report");
+        assert_eq!(combined.input_tokens, Some(16));
+        assert_eq!(combined.reasoning_tokens, None);
+        assert_eq!(combined.provider_total_tokens, None);
+        assert_eq!(combined.provider_cost_usd, None);
+    }
+
     struct PolicyProbeProvider {
         fail: bool,
         stream_calls: Arc<AtomicUsize>,
@@ -5036,6 +5243,7 @@ mod tests {
                         output_tokens: Some(3),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     })),
                     attempted_candidate: None,
                     attempted_candidate_index: None,
@@ -6143,6 +6351,7 @@ mod tests {
                 output_tokens: Some(5),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             },
             failures: FailureEvents::default(),
             terminal_cause: Some(anyhow::Error::new(TerminalProviderTypedError)),
@@ -6211,6 +6420,7 @@ mod tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -6232,6 +6442,7 @@ mod tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -6279,6 +6490,7 @@ mod tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -6300,6 +6512,7 @@ mod tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -11319,6 +11532,7 @@ mod tests {
                 output_tokens: Some(output),
                 cached_input_tokens: Some(cache_read),
                 cache_creation_input_tokens: Some(cache_write),
+                ..TokenUsage::default()
             },
             calls: Arc::clone(calls),
         })
@@ -12314,6 +12528,7 @@ mod tests {
                         output_tokens: Some(5),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     })),
                     Err(Self::stream_error()),
                 ])
@@ -12603,6 +12818,7 @@ mod tests {
                         output_tokens: Some(3),
                         cached_input_tokens: Some(1),
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     })),
                     attempted_candidate: None,
                     attempted_candidate_index: None,
@@ -13909,6 +14125,7 @@ mod tests {
                     output_tokens: Some(3),
                     cached_input_tokens: Some(1),
                     cache_creation_input_tokens: None,
+                    ..
                 })
             }
         ));
@@ -14001,6 +14218,7 @@ mod tests {
                 output_tokens: Some(3),
                 cached_input_tokens: Some(1),
                 cache_creation_input_tokens: None,
+                ..
             })
         ));
         let rejected = error

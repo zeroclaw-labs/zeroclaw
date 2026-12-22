@@ -38,7 +38,7 @@ RUN <<-EOF
 EOF
 
 # ── Stage: nodejs (reference for Node.js toolchain) ──────────
-FROM docker.io/stagex/pallet-nodejs@sha256:5c96b25c18713976497a21c770057f2179c5014c5a025a02d2df9041d8f861f6 AS nodejs
+FROM docker.io/stagex/pallet-nodejs@sha256:0e5de41cbd30fca6197b3b902ea6376cf086a701a0e2176949880e95fb5407db AS nodejs
 
 # ── Stage: web-build (web dashboard via xtask + npm build) ──
 FROM docker.io/stagex/pallet-rust@sha256:ffaa0e80e1f45d2111dd4edaac64b49307fc946d8a165d5b3249904127cc69ad AS web-build
