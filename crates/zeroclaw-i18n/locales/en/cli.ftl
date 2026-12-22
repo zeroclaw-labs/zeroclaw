@@ -1430,13 +1430,42 @@ cli-auth-gemini-per-user-quota-notice =
     and RFC 9449 DPoP device-bound tokens, routing requests through
     `POST /v1beta/interactions:createPerUserQuota`.
 
-    Requirements & Terms:
+    Requirements & Terms (https://aistudio.google.com/docs/google-ai-plan-in-other-apps):
       - Requires a Google-allowlisted Desktop OAuth `oauth_client_id`.
       - Requires an eligible personal Google AI Ultra subscription.
       - Pilot requests draw from a separate monthly third-party allowance and are
         governed by Google's Unpaid Services data terms (prompts/code may be used
         to improve models; do not route confidential enterprise code here).
     ================================================================================
+cli-auth-gemini-import-pilot-notice =
+    ================================================================================
+    WARNING: IMPORTING PERSONAL / PILOT GEMINI OAUTH TOKEN
+    ================================================================================
+    This token uses Google's personal per-user quota OAuth flow (`per_user_quota` /
+    DPoP) for the Google AI plan in other apps pilot:
+      https://aistudio.google.com/docs/google-ai-plan-in-other-apps
+
+    Before continuing, verify that:
+      - Your account and OAuth client are eligible under Google's active pilot terms.
+      - You understand pilot requests draw from a separate monthly allowance under
+        Google's Unpaid Services data terms (do not route confidential enterprise
+        code through personal pilot tokens).
+    ================================================================================
+cli-auth-gemini-import-personal-warning =
+    ================================================================================
+    WARNING: IMPORTING GEMINI OAUTH TOKEN WITHOUT CODE ASSIST ENTERPRISE SCOPE
+    ================================================================================
+    The imported file does not declare the `cloud-platform` Code Assist Enterprise
+    scope. Using a personal Google login outside Google's active third-party pilot
+    can violate Google's Terms of Service:
+      https://aistudio.google.com/docs/google-ai-plan-in-other-apps
+
+    Continue only if this token was issued for an eligible Google AI plan pilot
+    or an authorized Gemini API / Enterprise OAuth client.
+    ================================================================================
+cli-auth-gemini-import-confirm-prompt = Continue importing this Gemini OAuth token? [y/N]: 
+cli-auth-gemini-import-aborted = Gemini OAuth import aborted; existing auth profiles were not modified.
+cli-auth-gemini-import-confirmation-required = Importing this personal/pilot Gemini OAuth token requires confirmation. Review https://aistudio.google.com/docs/google-ai-plan-in-other-apps and re-run interactively or pass `--yes` (`zeroclaw auth login --model-provider gemini --profile {$profile} --import {$path} --yes`).
 cli-auth-xai-device-code-started = xAI device-code login started.
 cli-auth-oauth-visit = Visit: {$uri}
 cli-auth-oauth-code = Code:  {$code}

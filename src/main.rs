@@ -9227,6 +9227,9 @@ enum AuthCommands {
         /// Supports `openai-codex` (`~/.codex/auth.json`), `gemini` (`~/.gemini/oauth_creds.json`), and `xai` (`~/.grok/auth.json`).
         #[arg(long, value_name = "PATH", conflicts_with = "device_code")]
         import: Option<PathBuf>,
+        /// Skip interactive confirmation prompt when importing a personal/pilot OAuth token
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Complete OAuth by pasting redirect URL or auth code
     PasteRedirect {
@@ -16184,6 +16187,7 @@ async fn run_inline_provider_auth(auth: InlineProviderAuth, config: &mut Config)
                 profile: "default".to_string(),
                 device_code: false,
                 import: codex_import,
+                yes: false,
             };
             handle_auth_command(cmd, config).await
         }
@@ -16502,6 +16506,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
             profile,
             device_code,
             import,
+            yes,
         } => {
             let provider: auth::AuthProvider = model_provider.parse()?;
             let client = reqwest::Client::new();
@@ -16510,6 +16515,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: yes,
             };
             provider
                 .flow()
@@ -16529,6 +16535,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: false,
             };
             let input_str: Option<String> = match input {
                 Some(value) => Some(value),
@@ -16626,6 +16633,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: false,
             };
             let status = provider
                 .flow()
