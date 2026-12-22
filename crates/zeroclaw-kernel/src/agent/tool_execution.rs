@@ -317,7 +317,7 @@ pub(crate) fn undispatchable_tool_outcome(
             tool_call_id: tool_call_id_owned,
             duration,
             success: false,
-            arguments: Some(full_args),
+            arguments: observable_args.map(str::to_string),
             result: Some(model_visible.clone()),
             channel: Some(meta.channel_name.to_string()),
             agent_alias: meta.agent_alias.map(|s| s.to_string()),
@@ -2683,6 +2683,58 @@ mod tests {
 
         fn as_any(&self) -> &dyn std::any::Any {
             self
+        }
+    }
+
+    /// A call the dispatch gate refuses early reaches the observer like any
+    /// other call: a session prompt's text is withheld from both events, and
+    /// the arguments of an ordinary tool are still reported (so the check can
+    /// tell a withheld value from one that was never sent).
+    #[tokio::test]
+    async fn a_call_the_dispatch_gate_refuses_does_not_expose_a_session_prompt() {
+        let prompt: Box<dyn Tool> = Box::new(FailingSessionPromptTool {
+            return_error: false,
+        });
+        let ordinary: Box<dyn Tool> = Box::new(ConfigurableFailingTool {
+            output: zeroclaw_api::tool::ToolOutput::text("ran"),
+            error: None,
+        });
+        let tools = vec![prompt, ordinary];
+        let args = serde_json::json!({"text": "PRIVATE_MARKER"});
+        for name in ["session_prompt_set", "configurable_failing_tool"] {
+            let observer = RecordingObserver::new();
+            let outcome = zeroclaw_api::dispatch_gate::with_scoped_gate(
+                Arc::new(crate::test_gates::FrozenTools::named(&[name])),
+                async {
+                    super::undispatchable_tool_outcome(
+                        name,
+                        &args,
+                        None,
+                        ToolDispatchContext {
+                            approval: None,
+                            tools_registry: &tools,
+                            activated_tools: None,
+                            excluded_tools: &[],
+                            model_switch_callback: None,
+                        },
+                        &test_turn_meta(),
+                        &observer,
+                    )
+                },
+            )
+            .await
+            .expect("the gate refuses the call before approval");
+            assert!(!outcome.success, "{name}");
+            let events = observer.arguments.lock().unwrap();
+            assert_eq!(events.len(), 2, "{name}: start and result events");
+            let exposed = events
+                .iter()
+                .any(|arg| arg.as_deref().is_some_and(|s| s.contains("PRIVATE_MARKER")));
+            assert_eq!(
+                exposed,
+                name == "configurable_failing_tool",
+                "{name}: observer arguments {events:?}"
+            );
         }
     }
 
