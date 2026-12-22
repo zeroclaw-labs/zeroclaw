@@ -44,6 +44,8 @@ mod hardware_probe_feature_graph;
 mod interactive_memory_recall_limit;
 #[cfg(feature = "agent-runtime")]
 mod memory_reindex_cli;
+#[cfg(feature = "agent-runtime")]
+mod migrate_session_ownership_cli;
 mod oidc_enrollment_cli;
 mod otel_dependency_feature_regression;
 mod plugin_feature_graph;
@@ -66,3 +68,6 @@ mod whatsapp_webhook_security;
 mod plugin_info_cli;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_update_cli;
+
+#[cfg(all(windows, feature = "plugins-wasm"))]
+mod plugin_registry_windows_cli;

@@ -25,11 +25,13 @@ pub enum WebSearchProvider {
     SearchApi,
     Perplexity,
     DeepSeek,
+    ContextDev,
+    Codex,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -47,6 +49,8 @@ impl WebSearchProvider {
         Self::SearchApi,
         Self::Perplexity,
         Self::DeepSeek,
+        Self::ContextDev,
+        Self::Codex,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -72,6 +76,8 @@ impl WebSearchProvider {
             Self::SearchApi => "searchapi",
             Self::Perplexity => "perplexity",
             Self::DeepSeek => "deepseek",
+            Self::ContextDev => "contextdev",
+            Self::Codex => "codex",
         }
     }
 
@@ -104,6 +110,8 @@ impl WebSearchProvider {
             "searchapi" | "searchapi-io" | "searchapi_io" => Self::SearchApi,
             "perplexity" | "perplexity-search" | "perplexity_search" => Self::Perplexity,
             "deepseek" => Self::DeepSeek,
+            "contextdev" | "context.dev" | "context-dev" | "context_dev" => Self::ContextDev,
+            "codex" => Self::Codex,
             _ => return None,
         };
         Some(provider)

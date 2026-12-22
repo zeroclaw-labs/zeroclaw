@@ -9,8 +9,10 @@ homepage.workspace = true
 publish = true
 
 [dependencies]
+zeroize.workspace = true
 zeroclaw-log.workspace = true
 zeroclaw-api.workspace = true
+zeroclaw-a2a.workspace = true
 zeroclaw-spawn.workspace = true
 zeroclaw-config = { workspace = true, default-features = false }
 zeroclaw-providers.workspace = true
@@ -29,7 +31,6 @@ fluent = "0.16"
 glob = "0.3"
 hex = "0.4"
 hpke = { version = "0.14.1", default-features = false, features = ["alloc", "getrandom", "x25519", "hkdfsha2", "chacha"] }
-zeroize = "1.8"
 # direct-image decode plus tiff encode/decode. Vision providers accept png,
 # jpeg, webp, and gif only, so read_image transcodes tiff to png before
 # attaching.
@@ -79,6 +80,7 @@ windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_F
 libc = "0.2"
 
 [features]
+task-ssh-broker = ["tokio/signal"]
 default = []
 browser-native = ["tools-external", "dep:fantoccini"]
 tools-external = ["zeroclaw-config/tools-external"]
@@ -120,6 +122,11 @@ tokio-test = "0.4"
 serial_test = "3"
 # flate2 / brotli are regular dependencies (see `http_decode`); the tests reuse
 # them to produce deterministic gzip/deflate/brotli fixtures.
+
+[[bin]]
+name = "zeroclaw-ssh-task"
+path = "src/bin/zeroclaw-ssh-task.rs"
+required-features = ["task-ssh-broker"]
 
 [lints.clippy]
 allow_attributes = "deny"

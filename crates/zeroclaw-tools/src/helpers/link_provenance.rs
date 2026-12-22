@@ -282,7 +282,12 @@ fn without_echoed_hosts(links: Vec<Url>, model_text: &str) -> Vec<String> {
 /// skipped, so "search for attacker.example" cannot make that host's links
 /// count as seen.
 pub fn record_search_results(store: &LinkProvenance, query: &str, output: &str) {
-    store.record_links(without_echoed_hosts(extract_links(output, None), query));
+    record_search_urls(store, query, extract_links(output, None));
+}
+
+/// Structured results already delimit each URL; do not scan fields as free text.
+pub(crate) fn record_search_urls(store: &LinkProvenance, query: &str, links: Vec<Url>) {
+    store.record_links(without_echoed_hosts(links, query));
 }
 
 /// Whether two URLs name the same host, compared as everywhere in the rule
