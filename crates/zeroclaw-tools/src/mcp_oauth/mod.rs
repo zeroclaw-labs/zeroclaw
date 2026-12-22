@@ -23,7 +23,7 @@ pub(crate) fn truncate_untrusted(text: &str) -> String {
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…", &text[..end])
+    format!("{}…", text.get(..end).unwrap_or_default())
 }
 
 pub mod browser;
@@ -61,3 +61,16 @@ pub use tokens::{
     refresh_tokens,
 };
 pub use wiring::shared_oauth_manager;
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_untrusted;
+
+    #[test]
+    fn truncation_preserves_utf8_boundaries() {
+        assert_eq!(truncate_untrusted("short é"), "short é");
+        let prefix = "a".repeat(255);
+        let input = format!("{prefix}émore");
+        assert_eq!(truncate_untrusted(&input), format!("{prefix}…"));
+    }
+}

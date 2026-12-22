@@ -35,7 +35,7 @@ pub struct BearerChallenge {
 /// a bare token followed by whitespace (e.g. `Basic realm=...`) starts the
 /// next challenge and ends the bearer one.
 pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
-    let segments = split_top_level_commas(header.trim());
+    let segments = split_top_level_commas(header.trim())?;
     let mut challenge: Option<BearerChallenge> = None;
     for segment in segments {
         let segment = segment.trim();
@@ -47,9 +47,11 @@ pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
                 // token: `BearerX realm=a` is not a bearer challenge.
                 const SCHEME: &[u8] = b"bearer";
                 let bytes = segment.as_bytes();
-                if bytes.len() >= SCHEME.len() && bytes[..SCHEME.len()].eq_ignore_ascii_case(SCHEME)
+                if bytes
+                    .get(..SCHEME.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SCHEME))
                 {
-                    let tail = &segment[SCHEME.len()..];
+                    let tail = segment.get(SCHEME.len()..)?;
                     if tail.is_empty() || tail.starts_with(char::is_whitespace) {
                         tail.trim()
                     } else {
@@ -108,7 +110,10 @@ fn parse_params_into(input: &str, sink: &mut BearerChallenge) -> bool {
         if i == name_start {
             return false;
         }
-        let name = input[name_start..i].to_ascii_lowercase();
+        let Some(name) = input.get(name_start..i) else {
+            return false;
+        };
+        let name = name.to_ascii_lowercase();
         i = skip_whitespace(bytes, i);
         let value = if i < bytes.len() && bytes[i] == b'=' {
             i += 1;
@@ -129,7 +134,10 @@ fn parse_params_into(input: &str, sink: &mut BearerChallenge) -> bool {
                 if i == value_start {
                     return false;
                 }
-                input[value_start..i].to_string()
+                let Some(value) = input.get(value_start..i) else {
+                    return false;
+                };
+                value.to_string()
             }
         } else {
             // Parameter without a value; tolerate and record as empty.
@@ -141,7 +149,7 @@ fn parse_params_into(input: &str, sink: &mut BearerChallenge) -> bool {
 
 /// Split on commas that sit outside quoted strings (quoted parameter values
 /// may legitimately contain commas).
-fn split_top_level_commas(input: &str) -> Vec<&str> {
+fn split_top_level_commas(input: &str) -> Option<Vec<&str>> {
     let bytes = input.as_bytes();
     let mut segments = Vec::new();
     let mut start = 0;
@@ -156,14 +164,14 @@ fn split_top_level_commas(input: &str) -> Vec<&str> {
             b'\\' if in_quotes => escaped = true,
             b'"' => in_quotes = !in_quotes,
             b',' if !in_quotes => {
-                segments.push(&input[start..i]);
+                segments.push(input.get(start..i)?);
                 start = i + 1;
             }
             _ => {}
         }
     }
-    segments.push(&input[start..]);
-    segments
+    segments.push(input.get(start..)?);
+    Some(segments)
 }
 
 impl BearerChallenge {
@@ -195,17 +203,18 @@ fn parse_quoted(input: &str, i: &mut usize) -> Option<String> {
         match bytes[*i] {
             b'\\' if *i + 1 < bytes.len() => {
                 *i += 1;
-                out.push(input[*i..].chars().next()?);
+                let ch = input.get(*i..)?.chars().next()?;
+                out.push(ch);
                 // Advance by the byte length of the escaped character (it may
                 // be non-ASCII inside the quoted string).
-                *i += input[*i..].chars().next()?.len_utf8();
+                *i += ch.len_utf8();
             }
             b'"' => {
                 *i += 1;
                 return Some(out);
             }
             _ => {
-                let ch = input[*i..].chars().next()?;
+                let ch = input.get(*i..)?.chars().next()?;
                 out.push(ch);
                 *i += ch.len_utf8();
             }
@@ -417,6 +426,8 @@ mod tests {
             challenge.error_description.as_deref(),
             Some("скажи «привіт»")
         );
+        let escaped = parse_bearer_challenge(r#"Bearer realm="a\é,b""#).expect("parses");
+        assert_eq!(escaped.realm.as_deref(), Some("aé,b"));
     }
 
     #[test]
