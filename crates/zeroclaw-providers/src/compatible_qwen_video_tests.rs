@@ -365,20 +365,33 @@ async fn qwen_channel_video_failures_and_history_still_dispatch() {
             .filter(|p| p["type"] == "video_url")
             .collect()
     }
-    fn has_text(value: &serde_json::Value, needle: &str) -> bool {
-        match value {
-            serde_json::Value::String(text) => text.contains(needle),
-            serde_json::Value::Array(values) => values.iter().any(|value| has_text(value, needle)),
-            serde_json::Value::Object(values) => {
-                values.values().any(|value| has_text(value, needle))
-            }
-            _ => false,
-        }
+    fn contains_message_text(body: &serde_json::Value, expected: &str) -> bool {
+        body["messages"].as_array().unwrap().iter().any(|message| {
+            let content = &message["content"];
+            content.as_str().is_some_and(|text| text.contains(expected))
+                || content.as_array().is_some_and(|parts| {
+                    parts.iter().any(|part| {
+                        part["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(expected))
+                    })
+                })
+        })
     }
-    // JSON encoding escapes Windows path separators; check decoded values.
-    assert!(has_text(
-        &serde_json::json!({"content": "C:\\video\\clip.mp4"}),
-        "C:\\video\\clip.mp4"
+    // Inspect decoded message text so escaped Windows paths are preserved,
+    // without accepting occurrences in unrelated JSON fields or video URLs.
+    let windows_path = r"C:\video\clip.mp4";
+    assert!(contains_message_text(
+        &serde_json::json!({"messages": [{"content": windows_path}]}),
+        windows_path
+    ));
+    assert!(contains_message_text(
+        &serde_json::json!({"messages": [{"content": [{"type": "text", "text": windows_path}]}]}),
+        windows_path
+    ));
+    assert!(!contains_message_text(
+        &serde_json::json!({"messages": [{"content": [{"type": "video_url", "video_url": {"url": windows_path}}]}]}),
+        windows_path
     ));
     let unscoped = format!("[VIDEO:{}]", good.display());
     all_entries(provider.as_ref(), &unscoped, "qwen3.8-flash").await;
@@ -400,7 +413,7 @@ async fn qwen_channel_video_failures_and_history_still_dispatch() {
         assert_eq!(captured.len(), 9);
         for body in captured.iter() {
             assert!(videos(body).is_empty());
-            assert!(has_text(body, &unscoped));
+            assert!(contains_message_text(body, &unscoped));
         }
     }
     crate::with_video_read_policy(Some(Arc::new(policy)), async {
@@ -472,7 +485,10 @@ async fn qwen_channel_video_failures_and_history_still_dispatch() {
                     videos(body).is_empty(),
                     "An unavailable reference became a video part"
                 );
-                assert!(has_text(body, &source), "Video text was discarded");
+                assert!(
+                    contains_message_text(body, &source),
+                    "Video text was discarded"
+                );
             }
         }
         // Valid media and an unavailable sibling remain independently usable.

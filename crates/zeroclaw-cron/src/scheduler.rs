@@ -18,6 +18,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use tokio::time::{self, Duration};
 use tokio_util::sync::CancellationToken;
+use zeroclaw_api::conversation_binding::{ConversationBinding, ConversationBindingOwner};
+use zeroclaw_api::model_provider::ChatMessage;
 use zeroclaw_api::runtime_traits::RuntimeAdapter;
 use zeroclaw_config::schema::Config;
 use zeroclaw_config::schema::CronShellOutputFormat;
@@ -26,6 +28,8 @@ use zeroclaw_log::Instrument;
 const MIN_POLL_SECONDS: u64 = 5;
 const SHELL_JOB_TIMEOUT_SECS: u64 = 120;
 const SCHEDULER_COMPONENT: &str = "scheduler";
+/// What a successful agent run reports when the model returned no text.
+const EMPTY_AGENT_REPLY_PLACEHOLDER: &str = "agent job executed";
 const CRON_AGENT_DEFAULT_EXCLUDED_TOOLS: &[&str] = &[
     "cron_add",
     "cron_update",
@@ -67,7 +71,7 @@ pub fn is_no_reply_sentinel(output: &str) -> bool {
 pub enum AnnounceDecision {
     /// Send the output to the configured channel.
     Deliver,
-    /// Suppress delivery: the output is a quiet `NO_REPLY` sentinel.
+    /// Suppress delivery of a quiet acknowledgement.
     SuppressNoReply,
 }
 
@@ -79,12 +83,18 @@ impl AnnounceDecision {
     }
 }
 
-/// Decide whether an announce-mode output should be delivered or suppressed.
-/// Suppresses only the *quiet* `NO_REPLY` forms (see [`is_no_reply_sentinel`]);
-/// failure/refusal kinds and all real content are delivered.
+/// Decide whether an agent's heartbeat response should be announced.
 #[must_use]
 pub fn announce_delivery_decision(output: &str) -> AnnounceDecision {
-    if is_no_reply_sentinel(output) {
+    cron_announce_decision(&JobType::Agent, output)
+}
+
+fn cron_announce_decision(job_type: &JobType, output: &str) -> AnnounceDecision {
+    // Only a standalone agent acknowledgement is quiet. A shell command can
+    // print the same literal, and an agent can follow it with an alert.
+    if is_no_reply_sentinel(output)
+        || (matches!(job_type, JobType::Agent) && output.trim() == "HEARTBEAT_OK")
+    {
         AnnounceDecision::SuppressNoReply
     } else {
         AnnounceDecision::Deliver
@@ -134,7 +144,7 @@ pub enum DeliveryDisposition {
     Delivered,
     /// The delivery attempt failed.
     Failed,
-    /// Delivery was configured but deliberately withheld (NO_REPLY sentinel).
+    /// Delivery was configured but deliberately withheld (quiet acknowledgement).
     Skipped,
 }
 
@@ -501,7 +511,8 @@ async fn run_manual_job_inner(
             finished_at: Utc::now(),
         };
     }
-    let executing_agent = Some(agent_alias);
+    let conversation =
+        resolve_run_conversation(&effective_config, job, &agent_alias, RunTrigger::Manual).await;
     let execution = execute_job_now_with_runtime(
         &effective_config,
         job,
@@ -509,10 +520,14 @@ async fn run_manual_job_inner(
         approved,
         capabilities,
         execution_admission.clone(),
+        conversation.history(),
     )
     .await;
     let finished_at = Utc::now();
     let duration_ms = (finished_at - started_at).num_milliseconds();
+    let persistence =
+        record_execution_in_conversation(&conversation, job, &agent_alias, &execution);
+    let executing_agent = Some(agent_alias);
     let outcome = classify_execution(&effective_config, job, execution, context).await;
 
     let run_principal = zeroclaw_api::ingress::InternalPrincipal::Cron {
@@ -528,9 +543,7 @@ async fn run_manual_job_inner(
         crate::store::RunOutcomes {
             execution: outcome.execution,
             delivery: outcome.delivery.as_str(),
-            // No conversation binding exists yet; every run records the
-            // explicit absence rather than an empty guess.
-            persistence: "not_bound",
+            persistence,
         },
         // Immutable provenance from the same job snapshot the run was
         // dispatched with: what a later rename can no longer rewrite.
@@ -551,11 +564,11 @@ async fn run_manual_job_inner(
         );
     }
 
-    // A quiet `NO_REPLY` result is withheld from live subscribers, as on
+    // A quiet result is withheld from live subscribers, as on
     // channel delivery; run history above still records it.
     if let Some(tx) = event_tx
         && outcome.execution != "skipped_precondition"
-        && announce_delivery_decision(&outcome.output).should_deliver()
+        && cron_announce_decision(&job.job_type, &outcome.output).should_deliver()
     {
         let _ = tx.send(serde_json::json!({
             "type": "cron_result",
@@ -592,6 +605,9 @@ pub async fn run_with_capability(
     cancel: CancellationToken,
     execution_capability: Option<AgentExecutionCapability>,
 ) -> Result<()> {
+    *SCHEDULER_STARTED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     let poll_secs = config.reliability.scheduler_poll_secs.max(MIN_POLL_SECONDS);
 
     crate::health::mark_component_ok(SCHEDULER_COMPONENT);
@@ -640,7 +656,7 @@ pub async fn run_with_capability(
     }
 
     if config.scheduler.catch_up_on_startup {
-        catch_up_overdue_jobs(&config, &event_tx, execution_capability.clone()).await;
+        catch_up_overdue_jobs(&config, &event_tx, execution_capability.clone(), &cancel).await;
     } else {
         ::zeroclaw_log::record!(
             INFO,
@@ -659,6 +675,135 @@ pub async fn run_with_capability(
         Duration::from_secs(poll_secs),
     )
     .await
+}
+
+/// Stable across polls and restarts. Include the installation so copies of
+/// the same declarative job on one host need not fire in phase.
+pub fn dispatch_offset(config: &Config, agent: &str, job_id: Option<&str>) -> Duration {
+    use sha2::{Digest, Sha256};
+    let window = u64::from(config.scheduler.jitter_secs) * 1000;
+    if window == 0 {
+        return Duration::ZERO;
+    }
+    let mut hash = Sha256::new();
+    hash.update(config.data_dir.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(agent.as_bytes());
+    if let Some(id) = job_id {
+        hash.update([0]);
+        hash.update(id.as_bytes());
+    }
+    let [a, b, c, d, ..]: [u8; 32] = hash.finalize().into();
+    Duration::from_millis(u64::from(u32::from_le_bytes([a, b, c, d])) % (window + 1))
+}
+
+/// Only remember the occurrence and its deadline. Never retain a job's
+/// command, an admission or an in-flight claim while waiting for jitter.
+struct ScheduledStart {
+    id: String,
+    owner: Option<String>,
+    created_at: DateTime<Utc>,
+    due: DateTime<Utc>,
+    observed: time::Instant,
+    offset: Duration,
+}
+
+impl ScheduledStart {
+    fn deadline(&self) -> time::Instant {
+        self.observed + self.offset
+    }
+
+    fn current_job(&self, config: &Config) -> Option<CronJob> {
+        let job = match crate::cron::get_job(config, &self.id) {
+            Ok(job) => job,
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(
+                            ::serde_json::json!({"job_id": self.id, "error": error.to_string()})
+                        ),
+                    "Delayed cron job no longer available"
+                );
+                return None;
+            }
+        };
+        (job.enabled
+            && job.created_at == self.created_at
+            && job.next_run == self.due
+            && resolve_owning_agent(config, &job) == self.owner.as_deref()
+            && (job.source != "declarative"
+                || super::store::is_valid_declarative_owner(config, &job.id)))
+        .then_some(job)
+    }
+
+    fn log_start(&self) {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "job_id": self.id,
+                    "jitter_ms": self.offset.as_millis(),
+                    "elapsed_ms": self.observed.elapsed().as_millis()
+                })
+            ),
+            "Scheduled cron dispatch"
+        );
+    }
+}
+
+#[derive(Default)]
+struct PendingStarts(std::collections::VecDeque<ScheduledStart>);
+
+impl PendingStarts {
+    fn refresh(&mut self, config: &Config, jobs: Vec<CronJob>) {
+        // A poll or slot refill must not restart the window. Drop entries
+        // that disappeared from the selection and reset rescheduled ones.
+        let mut previous: std::collections::HashMap<_, _> = self
+            .0
+            .drain(..)
+            .map(|s| (s.id, (s.created_at, s.due, s.observed)))
+            .collect();
+        let now = time::Instant::now();
+        for job in jobs {
+            let observed = previous
+                .remove(&job.id)
+                .filter(|(created, due, _)| *created == job.created_at && *due == job.next_run)
+                .map_or(now, |(_, _, instant)| instant);
+            let owner = resolve_owning_agent(config, &job);
+            let offset = dispatch_offset(config, owner.unwrap_or_default(), Some(&job.id));
+            self.0.push_back(ScheduledStart {
+                owner: owner.map(str::to_owned),
+                id: job.id,
+                created_at: job.created_at,
+                due: job.next_run,
+                observed,
+                offset,
+            });
+        }
+        self.0
+            .make_contiguous()
+            .sort_by_key(ScheduledStart::deadline);
+    }
+
+    fn ready(
+        &mut self,
+        config: &Config,
+    ) -> impl Iterator<Item = (CronJob, Option<ScheduledStart>)> {
+        std::iter::from_fn(|| {
+            while self
+                .0
+                .front()
+                .is_some_and(|s| s.deadline() <= time::Instant::now())
+            {
+                let start = self.0.pop_front()?;
+                if let Some(job) = start.current_job(config) {
+                    return Some((job, Some(start)));
+                }
+            }
+            None
+        })
+    }
 }
 
 /// Poll for due jobs every `poll_every` until `cancel` fires, running at most
@@ -692,9 +837,17 @@ async fn poll_due_jobs(
     // `scheduler.max_tasks`, and the refills after a finished run draw on it.
     // The first tick fires at once, so it is set before anything starts.
     let mut poll_allowance = 0;
+    let mut pending = PendingStarts::default();
+    let mut wake_at = None;
+    let mut execution_selection = None;
+    enum Wake {
+        Poll,
+        Refill,
+        Deadline,
+    }
 
     loop {
-        let (due_by, polled) = tokio::select! {
+        let wake = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 crate::health::mark_component_ok(component);
@@ -711,23 +864,34 @@ async fn poll_due_jobs(
             }
             Some((result, _execution_admission)) = running.next(), if !running.is_empty() => {
                 report_job_result(event_tx, result);
-                (last_poll, false)
+                Wake::Refill
             }
             _ = interval.tick() => {
                 // Keep scheduler liveness fresh even when there are no due jobs.
                 crate::health::mark_component_ok(component);
                 last_poll = Utc::now();
-                (last_poll, true)
+                Wake::Poll
             }
+            () = async {
+                if let Some(at) = wake_at {
+                    time::sleep_until(at).await;
+                }
+            }, if wake_at.is_some() => Wake::Deadline,
         };
+        // Re-arm only if a pending start can use a free slot and allowance.
+        wake_at = None;
 
-        let execution_selection =
-            execution_capability.map(AgentExecutionCapability::capture_selection);
+        // A timer continues the last selection. Preserve the generation
+        // witness so a deleted and recreated agent cannot inherit the run.
+        if !matches!(wake, Wake::Deadline) {
+            execution_selection =
+                execution_capability.map(AgentExecutionCapability::capture_selection);
+        }
         let selection_config = execution_selection
             .as_ref()
             .map(|selection| selection.config_handle().read().clone());
         let config = selection_config.as_ref().unwrap_or(config);
-        if polled {
+        if matches!(wake, Wake::Poll) {
             poll_allowance = config.scheduler.max_tasks.max(1);
         }
         let free_slots = config
@@ -739,41 +903,63 @@ async fn poll_due_jobs(
         if to_start == 0 {
             continue;
         }
-        let jobs = match crate::store::due_jobs_for_execution(config, due_by) {
-            Ok(jobs) => jobs,
-            Err(e) => {
-                crate::health::mark_component_error(component, e.to_string());
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                    "Scheduler query failed"
-                );
-                continue;
+        let timer = matches!(wake, Wake::Deadline);
+        let mut jobs = if timer && config.scheduler.jitter_secs != 0 {
+            // Deadline wakes look up just the ready rows. Only polls and
+            // refills need a new selection, and only polls renew allowance.
+            Vec::new()
+        } else {
+            match crate::store::due_jobs_for_execution(config, last_poll) {
+                Ok(jobs) => jobs,
+                Err(e) => {
+                    crate::health::mark_component_error(component, e.to_string());
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                        "Scheduler query failed"
+                    );
+                    continue;
+                }
             }
         };
+        if config.scheduler.jitter_secs == 0 {
+            pending.0.clear();
+        } else if !timer {
+            pending.refresh(config, std::mem::take(&mut jobs));
+        }
         // Count the jobs that start, not the rows picked. A job that is
         // refused (its target is not admitted, or its agent has no security
         // policy) is released inside `prepare_due_job` and leaves the slot to
         // the next due job. Each event scans the selection once, so a refused
         // job is claimed and released at most once per poll or finished run.
         let mut started = 0;
-        for job in jobs {
-            if started == to_start {
-                break;
-            }
+        for (job, delayed) in jobs
+            .into_iter()
+            .map(|job| (job, None))
+            .chain(pending.ready(config))
+        {
             let Some(claim) = claim_due_job(config, job) else {
                 continue;
             };
             if let Some(run) =
                 prepare_due_job(config, claim, component, execution_selection.as_ref())
             {
+                if let Some(start) = delayed {
+                    start.log_start();
+                }
                 running.push(run);
                 started += 1;
+                if started == to_start {
+                    break;
+                }
             }
         }
         poll_allowance -= started;
+        if started < to_start {
+            wake_at = pending.0.front().map(ScheduledStart::deadline);
+        }
     }
 }
 
@@ -816,6 +1002,7 @@ async fn catch_up_overdue_jobs(
     config: &Config,
     event_tx: &EventBroadcast,
     execution_capability: Option<AgentExecutionCapability>,
+    cancel: &CancellationToken,
 ) {
     let execution_selection = execution_capability
         .as_ref()
@@ -855,15 +1042,46 @@ async fn catch_up_overdue_jobs(
         "Scheduler startup: catching up overdue jobs"
     );
 
-    let jobs = claim_due_jobs(config, jobs);
-    process_due_jobs(
-        config,
-        jobs,
-        SCHEDULER_COMPONENT,
-        event_tx,
-        execution_selection,
-    )
-    .await;
+    if config.scheduler.jitter_secs == 0 {
+        let jobs = claim_due_jobs(config, jobs);
+        process_due_jobs(
+            config,
+            jobs,
+            SCHEDULER_COMPONENT,
+            event_tx,
+            execution_selection,
+        )
+        .await;
+    } else {
+        // Keep the startup selection (all overdue jobs, no max_tasks cap).
+        // Wait upstream of buffer_unordered so only admitted runs use slots.
+        let mut pending = PendingStarts::default();
+        pending.refresh(config, jobs);
+        let starts = stream::iter(pending.0)
+            .then(|start| async move {
+                time::sleep_until(start.deadline()).await;
+                start
+            })
+            .take_until(cancel.cancelled())
+            .filter_map(|start| {
+                let selection = execution_selection.as_ref();
+                let live = selection.map(|s| s.config_handle().read().clone());
+                let config = live.as_ref().unwrap_or(config);
+                let run = start
+                    .current_job(config)
+                    .and_then(|job| claim_due_job(config, job))
+                    .and_then(|job| prepare_due_job(config, job, SCHEDULER_COMPONENT, selection));
+                if run.is_some() {
+                    start.log_start();
+                }
+                std::future::ready(run)
+            })
+            .buffer_unordered(config.scheduler.max_concurrent.max(1));
+        tokio::pin!(starts);
+        while let Some((result, _admission)) = starts.next().await {
+            report_job_result(event_tx, result);
+        }
+    }
 
     ::zeroclaw_log::record!(
         INFO,
@@ -967,7 +1185,8 @@ pub async fn execute_job_now(config: &Config, job: &CronJob) -> (bool, String) {
         );
     }
     claim.execution_started = true;
-    let result = execute_job_now_with_runtime(config, &claim.job, None, false, None, None).await;
+    let result =
+        execute_job_now_with_runtime(config, &claim.job, None, false, None, None, None).await;
     claim.execution_started = false;
     result.into_compatibility_result()
 }
@@ -979,6 +1198,7 @@ async fn execute_job_now_with_runtime(
     approved: bool,
     capabilities: Option<&crate::composition::RuntimeCapabilities>,
     execution_admission: Option<AgentExecutionAdmission>,
+    bound_history: Option<&[ChatMessage]>,
 ) -> CronExecutionOutcome {
     // Reject orphaned declarative jobs: a declarative row whose canonical
     // config declaration has been removed must not execute through any
@@ -1021,6 +1241,7 @@ async fn execute_job_now_with_runtime(
         approved,
         capabilities,
         execution_admission,
+        bound_history,
     ))
     .instrument(span)
     .await
@@ -1035,6 +1256,7 @@ async fn execute_with_precondition(
     approved: bool,
     capabilities: Option<&crate::composition::RuntimeCapabilities>,
     execution_admission: Option<AgentExecutionAdmission>,
+    bound_history: Option<&[ChatMessage]>,
 ) -> CronExecutionOutcome {
     if let Some(admission) = execution_admission.as_ref()
         && let Err(error) = admission.revalidate()
@@ -1072,6 +1294,7 @@ async fn execute_with_precondition(
         approved,
         capabilities,
         execution_admission,
+        bound_history,
     ))
     .await;
     CronExecutionOutcome::Executed { success, output }
@@ -1120,6 +1343,7 @@ async fn execute_job_with_retry(
     approved: bool,
     capabilities: Option<&crate::composition::RuntimeCapabilities>,
     execution_admission: Option<AgentExecutionAdmission>,
+    bound_history: Option<&[ChatMessage]>,
 ) -> (bool, String) {
     if let Some(admission) = execution_admission.as_ref()
         && let Err(error) = admission.revalidate()
@@ -1164,6 +1388,7 @@ async fn execute_job_with_retry(
                     agent_alias,
                     job,
                     execution_admission.clone(),
+                    bound_history,
                 )
                 .await
             }
@@ -1198,6 +1423,7 @@ fn agent_job_turn<'a>(
     agent_alias: &'a str,
     job: &'a CronJob,
     execution_admission: Option<AgentExecutionAdmission>,
+    bound_history: Option<&'a [ChatMessage]>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = (bool, String)> + Send + 'a>> {
     Box::pin(run_agent_job_inner(
         config,
@@ -1206,6 +1432,7 @@ fn agent_job_turn<'a>(
         agent_alias,
         job,
         execution_admission,
+        bound_history,
     ))
 }
 
@@ -1320,6 +1547,13 @@ async fn process_due_jobs(
     }
 }
 
+struct ScheduledJobResult {
+    job_id: String,
+    job_type: JobType,
+    success: bool,
+    output: String,
+}
+
 /// Resolve a claimed job's owner, admission and security policy, and return
 /// its run. A job that cannot be resolved is released and returns `None`.
 /// The run owns everything it uses, so it can outlive the poll that claimed it.
@@ -1329,7 +1563,7 @@ fn prepare_due_job(
     component: &str,
     execution_selection: Option<&AgentExecutionSelection>,
 ) -> Option<
-    impl std::future::Future<Output = ((String, bool, String), Option<AgentExecutionAdmission>)>
+    impl std::future::Future<Output = (ScheduledJobResult, Option<AgentExecutionAdmission>)>
     + Send
     + use<>,
 > {
@@ -1386,7 +1620,7 @@ fn prepare_due_job(
     Some(async move {
         let mut claim = claim;
         claim.execution_started = true;
-        let result = Box::pin(execute_and_persist_job(
+        let (job_id, success, output) = Box::pin(execute_and_persist_job(
             &config,
             security.as_ref(),
             &agent_alias,
@@ -1397,13 +1631,25 @@ fn prepare_due_job(
         ))
         .await;
         claim.execution_started = false;
+        let result = ScheduledJobResult {
+            job_id,
+            job_type: claim.job.job_type.clone(),
+            success,
+            output,
+        };
         (result, execution_admission)
     })
 }
 
 /// Log a failed run, and broadcast its result to dashboard/SSE clients unless
-/// it is a quiet `NO_REPLY`.
-fn report_job_result(event_tx: &EventBroadcast, (job_id, success, output): (String, bool, String)) {
+/// the job returned a quiet acknowledgement.
+fn report_job_result(event_tx: &EventBroadcast, result: ScheduledJobResult) {
+    let ScheduledJobResult {
+        job_id,
+        job_type,
+        success,
+        output,
+    } = result;
     if !success {
         ::zeroclaw_log::record!(
             WARN,
@@ -1413,9 +1659,8 @@ fn report_job_result(event_tx: &EventBroadcast, (job_id, success, output): (Stri
             "Scheduler job '' failed: "
         );
     }
-    // Broadcast cron result to dashboard/SSE clients unless quiet `NO_REPLY`.
     if let Some(tx) = event_tx
-        && announce_delivery_decision(&output).should_deliver()
+        && cron_announce_decision(&job_type, &output).should_deliver()
     {
         let _ = tx.send(serde_json::json!({
             "type": "cron_result",
@@ -1467,6 +1712,8 @@ async fn execute_and_persist_job(
     }
     let started_at = Utc::now();
     let span = zeroclaw_log::attribution_span!(job);
+    let conversation =
+        resolve_run_conversation(&effective_config, job, agent_alias, RunTrigger::Schedule).await;
     let execution = Box::pin(execute_with_precondition(
         &effective_config,
         security,
@@ -1476,6 +1723,7 @@ async fn execute_and_persist_job(
         false,
         None,
         execution_admission.clone(),
+        conversation.history(),
     ))
     .instrument(span)
     .await;
@@ -1489,6 +1737,8 @@ async fn execute_and_persist_job(
         execution,
         CronExecutionOutcome::SkippedByPrecondition { .. }
     );
+    // Record only an executed turn, before delivery can annotate its output.
+    let persistence = record_execution_in_conversation(&conversation, job, agent_alias, &execution);
     let success = Box::pin(persist_execution_result(
         &effective_config,
         job,
@@ -1496,6 +1746,7 @@ async fn execute_and_persist_job(
         execution,
         started_at,
         finished_at,
+        persistence,
     ))
     .await;
 
@@ -1506,9 +1757,298 @@ async fn execute_and_persist_job(
     )
 }
 
+/// The message an agent job runs, attributed to the job. The same text is
+/// what a bound run records in its conversation as the turn's prompt.
+fn cron_prompt_message(job: &CronJob) -> String {
+    let name = job.name.as_deref().unwrap_or("cron-job");
+    let prompt = job.prompt.as_deref().unwrap_or_default();
+    format!("[cron:{} {name}] {prompt}", job.id)
+}
+
+/// What a run does about the conversation its job was created from, decided
+/// once before the run executes so that what the run saw and what it records
+/// can never disagree.
+enum RunConversation {
+    /// No conversation applies to this run.
+    Unbound,
+    /// A conversation is recorded for the job but this run cannot use it. The
+    /// run executes without it and records nothing in it.
+    Unreachable,
+    /// The run executes with `history` as context, and its exchange is
+    /// appended to `binding`. The owner is looked up again for that write:
+    /// the surface may have restarted while the run was executing, and only
+    /// its current instance may write.
+    Bound {
+        binding: ConversationBinding,
+        history: Vec<ChatMessage>,
+    },
+}
+
+impl RunConversation {
+    fn history(&self) -> Option<&[ChatMessage]> {
+        match self {
+            Self::Bound { history, .. } => Some(history),
+            Self::Unbound | Self::Unreachable => None,
+        }
+    }
+}
+
+/// Whether a run was started by the schedule or by a manual trigger.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunTrigger {
+    Schedule,
+    Manual,
+}
+
+/// How long after the scheduler starts a scheduled run will wait for the
+/// surface that owns its conversation to start serving. The scheduler and the
+/// surfaces come up independently, so a job that is overdue when the daemon
+/// starts would otherwise always run before its conversation can be reached.
+/// A surface only starts serving once every agent's provider, memory and
+/// tools are up, which can take a good part of a minute on a small machine.
+/// Once this window has passed, a missing surface is not waited for.
+const CONVERSATION_OWNER_GRACE: Duration = Duration::from_secs(60);
+const CONVERSATION_OWNER_POLL: Duration = Duration::from_millis(250);
+
+/// When the scheduler loop last started in this process.
+static SCHEDULER_STARTED_AT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// What is left of the start-up window in which a scheduled run waits for
+/// its conversation's surface.
+fn conversation_owner_grace_left() -> Duration {
+    SCHEDULER_STARTED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map_or(Duration::ZERO, |started| {
+            CONVERSATION_OWNER_GRACE.saturating_sub(started.elapsed())
+        })
+}
+
+/// The owner serving `agent_alias` on the binding's surface, waiting up to
+/// `grace` for one to appear.
+async fn conversation_owner_for(
+    binding: &ConversationBinding,
+    agent_alias: &str,
+    grace: Duration,
+) -> Option<Arc<dyn ConversationBindingOwner>> {
+    let deadline = time::Instant::now() + grace;
+    loop {
+        if let Some(owner) =
+            zeroclaw_infra::conversation_owners::conversation_owner(binding.surface, agent_alias)
+        {
+            return Some(owner);
+        }
+        if time::Instant::now() >= deadline {
+            return None;
+        }
+        time::sleep(CONVERSATION_OWNER_POLL).await;
+    }
+}
+
+/// Decide, once, what a run of `job` under `agent_alias` does about the
+/// conversation the job was created from, and load that conversation when
+/// the run may use it.
+///
+/// Only a `main` agent job can be bound. A scheduled run uses the recorded
+/// conversation. A manual run uses it only when the trigger comes from that
+/// same conversation, because the trigger receives the run's output: a manual
+/// run started anywhere else executes unbound. Nothing is ever substituted
+/// for a conversation that is missing or cannot be reached.
+async fn resolve_run_conversation(
+    config: &Config,
+    job: &CronJob,
+    agent_alias: &str,
+    trigger: RunTrigger,
+) -> RunConversation {
+    if !matches!(job.job_type, JobType::Agent) || !matches!(job.session_target, SessionTarget::Main)
+    {
+        return RunConversation::Unbound;
+    }
+    let note_unbound = |message: &str| {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_category(::zeroclaw_log::EventCategory::Cron)
+                .with_attrs(::serde_json::json!({
+                    "job_id": job.id,
+                    "agent_alias": agent_alias,
+                    "job_source": job.source,
+                })),
+            message
+        );
+        RunConversation::Unbound
+    };
+    let warn_unreachable = |reason: String| {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_category(::zeroclaw_log::EventCategory::Cron)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "job_id": job.id,
+                    "agent_alias": agent_alias,
+                    "reason": reason,
+                })),
+            "cron main job cannot reach its conversation; running without it"
+        );
+        RunConversation::Unreachable
+    };
+
+    let binding = match crate::cron::job_conversation_binding(config, &job.id) {
+        Ok(Some(binding)) => binding,
+        Ok(None) => {
+            return note_unbound(
+                "cron main job has no recorded conversation; running without conversation context",
+            );
+        }
+        Err(error) => return warn_unreachable(error.to_string()),
+    };
+    if trigger == RunTrigger::Manual
+        && ConversationBinding::of_current_turn(agent_alias).as_ref() != Some(&binding)
+    {
+        return note_unbound(
+            "manual cron run was not started from the job's conversation; running without it",
+        );
+    }
+    // The conversation belongs to the agent the job is stored under. A run
+    // executes under another agent only when that owner is gone and
+    // configuration claims the job for someone else; such a run must not
+    // reach for a conversation under the same key in the claimant's store.
+    if job.agent_alias != agent_alias {
+        return warn_unreachable(
+            "the conversation belongs to the agent the job is stored under".to_string(),
+        );
+    }
+    // A manual run that reaches this point was triggered from the
+    // conversation itself, so its surface is already serving.
+    let grace = match trigger {
+        RunTrigger::Schedule => conversation_owner_grace_left(),
+        RunTrigger::Manual => Duration::ZERO,
+    };
+    let Some(owner) = conversation_owner_for(&binding, agent_alias, grace).await else {
+        return warn_unreachable(format!(
+            "no {} surface is serving this agent's conversations",
+            binding.surface.as_str()
+        ));
+    };
+    match owner.load(&binding) {
+        Ok(history) => RunConversation::Bound { binding, history },
+        Err(error) => warn_unreachable(error.to_string()),
+    }
+}
+
+/// A precondition outcome is not an agent turn and must not be appended to
+/// a bound conversation, even when the precondition skipped successfully.
+fn record_execution_in_conversation(
+    conversation: &RunConversation,
+    job: &CronJob,
+    agent_alias: &str,
+    execution: &CronExecutionOutcome,
+) -> &'static str {
+    let (success, output) = match execution {
+        CronExecutionOutcome::Executed { success, output } => (*success, output.as_str()),
+        CronExecutionOutcome::SkippedByPrecondition { output }
+        | CronExecutionOutcome::PreconditionFailed { output } => (false, output.as_str()),
+    };
+    record_run_in_conversation(conversation, job, agent_alias, success, output)
+}
+
+/// Record a finished run in the conversation it ran with and report the
+/// persistence axis of the run-outcome triple.
+///
+/// - `not_bound`: no conversation applies to this run. A `main` agent job in
+///   that state still executed; it ran without conversation context.
+/// - `persisted`: the run's prompt and reply were appended, contiguously, to
+///   the conversation it ran with.
+/// - `skipped`: the run had its conversation but left nothing to record,
+///   because the turn did not complete or it deliberately said nothing.
+/// - `failed`: a conversation is recorded for the job, but it could not be
+///   reached before the run or written after it.
+fn record_run_in_conversation(
+    conversation: &RunConversation,
+    job: &CronJob,
+    agent_alias: &str,
+    execution_ok: bool,
+    output: &str,
+) -> &'static str {
+    let binding = match conversation {
+        RunConversation::Unbound => return "not_bound",
+        RunConversation::Unreachable => return "failed",
+        RunConversation::Bound { binding, .. } => binding,
+    };
+    if !execution_ok
+        || !cron_announce_decision(&job.job_type, output).should_deliver()
+        || output == EMPTY_AGENT_REPLY_PLACEHOLDER
+    {
+        return "skipped";
+    }
+    let exchange = [
+        ChatMessage::user(cron_prompt_message(job)),
+        ChatMessage::assistant(output),
+    ];
+    // Whoever serves the conversation now writes it. An instance that was
+    // serving when the run started and has since been retired would write
+    // behind its successor's back.
+    let written =
+        zeroclaw_infra::conversation_owners::conversation_owner(binding.surface, agent_alias)
+            .ok_or_else(|| anyhow::Error::msg("the conversation's surface stopped serving"))
+            .and_then(|owner| owner.append(binding, &exchange));
+    match written {
+        Ok(()) => "persisted",
+        Err(error) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_category(::zeroclaw_log::EventCategory::Cron)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "job_id": job.id,
+                        "agent_alias": agent_alias,
+                        "error": error.to_string(),
+                    })),
+                "cron main job: failed to record the run in its conversation"
+            );
+            "failed"
+        }
+    }
+}
+
 fn agent_job_error_message(error: &anyhow::Error) -> String {
     crate::agent::terminal_completion_error_message(error, None)
         .unwrap_or_else(|| crate::i18n::get_required_cli_string("cron-agent-job-failed"))
+}
+
+/// A refusal stops the current request before dispatch, but earlier requests
+/// in the same job may have reached the provider. Report the refusal and its
+/// measurements without inferring a job-wide `provider_attempted` value.
+fn cron_job_error_attributes(
+    job_id: &str,
+    agent_alias: &str,
+    error: &anyhow::Error,
+) -> serde_json::Value {
+    let mut error_attributes = ::serde_json::json!({
+        "job_id": job_id,
+        "agent_alias": agent_alias,
+    });
+    if let Some(exceeded) = crate::agent::context_window_exceeded_from_error(error) {
+        error_attributes["error_kind"] = "context_window_exceeded".into();
+        error_attributes["estimated_tokens"] = exceeded.estimated_tokens.into();
+        error_attributes["model_context_window"] = exceeded.model_context_window.into();
+        error_attributes["raw_estimated_tokens"] = exceeded.raw_estimated_tokens.into();
+        error_attributes["system_tokens"] = exceeded.system_tokens.into();
+        error_attributes["tool_schema_tokens"] = exceeded.tool_schema_tokens.into();
+    } else if let Some(floor) = error.chain().find_map(|source| {
+        source.downcast_ref::<crate::agent::turn::SystemPromptFloorExceedsBudget>()
+    }) {
+        error_attributes["error_kind"] = "system_floor_exceeds_budget".into();
+        error_attributes["system_floor_tokens"] = floor.system_floor_tokens.into();
+        error_attributes["context_token_budget"] = floor.context_token_budget.into();
+    } else {
+        error_attributes["error_kind"] = "agent_error".into();
+        error_attributes["error_bytes"] = error.to_string().len().into();
+    }
+    error_attributes
 }
 
 /// Compatibility adapter: the turn runs through [`crate::agent::run`], and the
@@ -1524,6 +2064,7 @@ fn run_agent_job<'a>(
     agent_alias: &'a str,
     job: &'a CronJob,
     execution_admission: Option<AgentExecutionAdmission>,
+    bound_history: Option<&'a [ChatMessage]>,
 ) -> impl std::future::Future<Output = (bool, String)> + 'a {
     run_agent_job_inner(
         config,
@@ -1532,6 +2073,7 @@ fn run_agent_job<'a>(
         agent_alias,
         job,
         execution_admission,
+        bound_history,
     )
 }
 
@@ -1576,10 +2118,27 @@ pub async fn run_agent_job_with_capabilities(
         false,
         Some(capabilities),
         None,
+        None,
     )
     .await;
     claim.execution_started = false;
     result.into_compatibility_result()
+}
+
+/// A manual trigger can run inline in a channel turn. Only a job admitted
+/// to that conversation may let its tools see the caller's private output.
+/// A bound conversation with no messages still counts as admitted.
+async fn in_job_conversation<F: std::future::Future>(
+    bound_history: Option<&[ChatMessage]>,
+    turn: F,
+) -> F::Output {
+    if bound_history.is_some() {
+        turn.await
+    } else {
+        zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
+            .scope(None, turn)
+            .await
+    }
 }
 
 async fn run_agent_job_inner(
@@ -1589,6 +2148,7 @@ async fn run_agent_job_inner(
     agent_alias: &str,
     job: &CronJob,
     execution_admission: Option<AgentExecutionAdmission>,
+    bound_history: Option<&[ChatMessage]>,
 ) -> (bool, String) {
     if !security.can_act() {
         return (
@@ -1610,10 +2170,7 @@ async fn run_agent_job_inner(
             "blocked by security policy: action budget exhausted".to_string(),
         );
     }
-    let name = job.name.clone().unwrap_or_else(|| "cron-job".to_string());
-    let prompt = job.prompt.clone().unwrap_or_default();
-
-    let prefixed_prompt = format!("[cron:{} {name}] {prompt}", job.id);
+    let prefixed_prompt = cron_prompt_message(job);
     let model_override = job.model.clone();
 
     // Assign a unique run ID for tracing. Isolated jobs also use it in the
@@ -1661,6 +2218,7 @@ async fn run_agent_job_inner(
         // A `[[cron]]` job runs a prompt, not a SOP step. SOP cron triggers
         // are a separate surface driven by the SOP maintenance tick.
         sop_step_scope: None,
+        bound_history: bound_history.map(<[ChatMessage]>::to_vec),
         ..crate::agent::loop_::AgentRunOverrides::default()
     };
     let temperature = config
@@ -1669,7 +2227,7 @@ async fn run_agent_job_inner(
     let run_result = match job.session_target {
         SessionTarget::Main | SessionTarget::Isolated => match capabilities {
             Some(capabilities) => {
-                Box::pin(
+                let turn = Box::pin(
                     crate::agent::run_with_capabilities(
                         config.clone(),
                         capabilities.clone(),
@@ -1687,11 +2245,11 @@ async fn run_agent_job_inner(
                         run_overrides,
                     )
                     .instrument(subagent_span),
-                )
-                .await
+                );
+                in_job_conversation(bound_history, turn).await
             }
             None => {
-                Box::pin(
+                let turn = Box::pin(
                     crate::agent::run(
                         config.clone(),
                         agent_alias,
@@ -1707,8 +2265,8 @@ async fn run_agent_job_inner(
                         run_overrides,
                     )
                     .instrument(subagent_span),
-                )
-                .await
+                );
+                in_job_conversation(bound_history, turn).await
             }
         },
     };
@@ -1717,28 +2275,13 @@ async fn run_agent_job_inner(
         Ok(response) => (
             true,
             if response.trim().is_empty() {
-                "agent job executed".to_string()
+                EMPTY_AGENT_REPLY_PLACEHOLDER.to_string()
             } else {
                 response
             },
         ),
         Err(e) => {
-            let mut error_attributes = ::serde_json::json!({
-                "job_id": job.id,
-                "agent_alias": agent_alias,
-            });
-            if let Some(exceeded) = crate::agent::context_window_exceeded_from_error(&e) {
-                error_attributes["error_kind"] = "context_window_exceeded".into();
-                error_attributes["estimated_tokens"] = exceeded.estimated_tokens.into();
-                error_attributes["model_context_window"] = exceeded.model_context_window.into();
-                error_attributes["raw_estimated_tokens"] = exceeded.raw_estimated_tokens.into();
-                error_attributes["system_tokens"] = exceeded.system_tokens.into();
-                error_attributes["tool_schema_tokens"] = exceeded.tool_schema_tokens.into();
-                error_attributes["provider_attempted"] = false.into();
-            } else {
-                error_attributes["error_kind"] = "agent_error".into();
-                error_attributes["error_bytes"] = e.to_string().len().into();
-            }
+            let error_attributes = cron_job_error_attributes(&job.id, agent_alias, &e);
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -1776,6 +2319,7 @@ async fn persist_execution_result(
     execution: CronExecutionOutcome,
     started_at: DateTime<Utc>,
     finished_at: DateTime<Utc>,
+    persistence: &'static str,
 ) -> bool {
     let duration_ms = (finished_at - started_at).num_milliseconds();
     let outcome = classify_execution(config, job, execution, CronDeliveryContext::Scheduled).await;
@@ -1803,9 +2347,7 @@ async fn persist_execution_result(
         crate::store::RunOutcomes {
             execution: outcome.execution,
             delivery: outcome.delivery.as_str(),
-            // No conversation binding exists yet; every run records the
-            // explicit absence rather than an empty guess.
-            persistence: "not_bound",
+            persistence,
         },
         // Immutable provenance from the same job snapshot the run was
         // dispatched with: what a later rename can no longer rewrite.
@@ -1840,6 +2382,7 @@ async fn persist_execution_result(
                 job_state_at,
                 &outcome.status,
                 Some(&outcome.output),
+                crate::cron::types::persistence_ties_output(persistence),
                 RunCompletionAction::Disable,
             ) {
                 ::zeroclaw_log::record!(
@@ -1859,6 +2402,7 @@ async fn persist_execution_result(
                 job_state_at,
                 &outcome.status,
                 Some(&outcome.output),
+                crate::cron::types::persistence_ties_output(persistence),
                 action,
             ) {
                 ::zeroclaw_log::record!(
@@ -1884,6 +2428,7 @@ async fn persist_job_result(
     output: &str,
     started_at: DateTime<Utc>,
     finished_at: DateTime<Utc>,
+    persistence: &'static str,
 ) -> bool {
     persist_execution_result(
         config,
@@ -1895,6 +2440,7 @@ async fn persist_job_result(
         },
         started_at,
         finished_at,
+        persistence,
     )
     .await
 }
@@ -1944,13 +2490,13 @@ async fn deliver_if_configured(
         return Ok(DeliveryDisposition::NotRequired);
     }
 
-    if !announce_delivery_decision(output).should_deliver() {
+    if !cron_announce_decision(&job.job_type, output).should_deliver() {
         ::zeroclaw_log::record!(
             DEBUG,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_outcome(::zeroclaw_log::EventOutcome::Success)
                 .with_attrs(::serde_json::json!({"job_id": job.id})),
-            "Cron job returned NO_REPLY sentinel — skipping delivery"
+            "Cron job returned a quiet acknowledgement — skipping delivery"
         );
         return Ok(DeliveryDisposition::Skipped);
     }
@@ -1981,6 +2527,7 @@ async fn deliver_if_configured(
         channel,
         target,
         delivery.thread_id.as_deref(),
+        delivery.unfurl(),
         output,
     )
     .await
@@ -2306,6 +2853,62 @@ mod tests {
             last_status: None,
             last_output: None,
         }
+    }
+
+    #[test]
+    fn jitter_is_bounded_stable_and_scoped_to_the_install_agent_and_job() {
+        let mut config = Config {
+            data_dir: "install-a".into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            dispatch_offset(&config, TEST_AGENT, Some("a")),
+            Duration::ZERO
+        );
+        assert_eq!(dispatch_offset(&config, TEST_AGENT, None), Duration::ZERO);
+        config.scheduler.jitter_secs = 30;
+        let offset = dispatch_offset(&config, TEST_AGENT, Some("a"));
+        assert_eq!(
+            offset,
+            dispatch_offset(&config.clone(), TEST_AGENT, Some("a"))
+        );
+        assert_ne!(offset, dispatch_offset(&config, TEST_AGENT, Some("b")));
+        assert_ne!(offset, dispatch_offset(&config, "other", Some("a")));
+        let heartbeat = dispatch_offset(&config, TEST_AGENT, None);
+        assert_ne!(offset, heartbeat);
+        config.data_dir = "install-b".into();
+        assert_ne!(heartbeat, dispatch_offset(&config, TEST_AGENT, None));
+        let mut buckets = [0; 31];
+        for i in 0..256 {
+            let delay = dispatch_offset(&config, TEST_AGENT, Some(&format!("job-{i}")));
+            assert!(delay <= Duration::from_secs(30));
+            buckets[delay.as_secs() as usize] += 1;
+        }
+        assert!(buckets.iter().all(|&count| count < 32));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jitter_keeps_absolute_deadlines_and_discards_stale_occurrences() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.scheduler.jitter_secs = 30;
+        let job = cron::add_job(&config, TEST_AGENT, "* * * * *", "echo test").unwrap();
+        let mut pending = PendingStarts::default();
+        pending.refresh(&config, vec![job.clone()]);
+        let deadline = pending.0[0].deadline();
+        time::advance(Duration::from_secs(5)).await;
+        pending.refresh(&config, vec![job.clone()]);
+        assert_eq!(pending.0[0].deadline(), deadline);
+        time::advance(Duration::from_secs(30)).await;
+        assert_eq!(pending.ready(&config).next().unwrap().0.id, job.id);
+        pending.refresh(&config, vec![job.clone()]);
+        crate::cron::store::with_initialized_connection(&config, |conn| {
+            conn.execute("UPDATE cron_jobs SET enabled = 0 WHERE id = ?1", [&job.id])?;
+            Ok(())
+        })
+        .unwrap();
+        time::advance(Duration::from_secs(30)).await;
+        assert!(pending.ready(&config).next().is_none());
     }
 
     #[test]
@@ -3176,6 +3779,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         ))
         .await;
         assert!(success);
@@ -3202,10 +3806,45 @@ mod tests {
             false,
             None,
             None,
+            None,
         ))
         .await;
         assert!(!success);
         assert!(output.contains("always_missing_for_retry_test"));
+    }
+
+    #[test]
+    fn cron_job_error_attributes_classify_refusals_without_inferring_prior_attempts() {
+        let context = anyhow::Error::new(crate::agent::ContextWindowExceeded {
+            estimated_tokens: 65_537,
+            model_context_window: 65_536,
+            raw_estimated_tokens: 65_537,
+            system_tokens: 0,
+            tool_schema_tokens: 0,
+            window_is_compatibility_fallback: false,
+        });
+        let floor = anyhow::Error::new(crate::agent::turn::SystemPromptFloorExceedsBudget {
+            system_floor_tokens: 143_448,
+            context_token_budget: 40_000,
+        });
+        let unknown = anyhow::Error::msg("provider exploded");
+
+        let attrs = cron_job_error_attributes("job-1", "test-agent", &context);
+        assert_eq!(attrs["error_kind"], "context_window_exceeded");
+        assert_eq!(attrs["estimated_tokens"], 65_537);
+        assert!(attrs.get("provider_attempted").is_none());
+        assert_eq!(attrs["job_id"], "job-1");
+        assert_eq!(attrs["agent_alias"], "test-agent");
+
+        let attrs = cron_job_error_attributes("job-1", "test-agent", &floor);
+        assert_eq!(attrs["error_kind"], "system_floor_exceeds_budget");
+        assert_eq!(attrs["system_floor_tokens"], 143_448);
+        assert_eq!(attrs["context_token_budget"], 40_000);
+        assert!(attrs.get("provider_attempted").is_none());
+
+        let attrs = cron_job_error_attributes("job-1", "test-agent", &unknown);
+        assert_eq!(attrs["error_kind"], "agent_error");
+        assert!(attrs.get("provider_attempted").is_none());
     }
 
     #[test]
@@ -3216,6 +3855,7 @@ mod tests {
             raw_estimated_tokens: 65_537,
             system_tokens: 0,
             tool_schema_tokens: 0,
+            window_is_compatibility_fallback: false,
         })
         .context("maximum context length; https://private.invalid/?key=secret");
         let provider =
@@ -3250,8 +3890,15 @@ mod tests {
         job.prompt = Some("Say hello".into());
         let security = test_security(&config);
 
-        let (success, output) =
-            Box::pin(run_agent_job(&config, &security, "test-agent", &job, None)).await;
+        let (success, output) = Box::pin(run_agent_job(
+            &config,
+            &security,
+            "test-agent",
+            &job,
+            None,
+            None,
+        ))
+        .await;
         assert!(!success);
         assert!(!output.trim().is_empty());
         assert!(!output.contains("agent job failed:"));
@@ -3338,8 +3985,10 @@ mod tests {
             ..Default::default()
         };
 
-        let (success, output) =
-            Box::pin(run_agent_job(&config, &security, TEST_AGENT, &job, None)).await;
+        let (success, output) = Box::pin(run_agent_job(
+            &config, &security, TEST_AGENT, &job, None, None,
+        ))
+        .await;
         assert!(!success);
         let expected = crate::i18n::get_required_cli_string("turn-context-window-exceeded-error");
         assert_eq!(output, expected);
@@ -3481,6 +4130,7 @@ mod tests {
             false,
             None,
             admission.clone(),
+            None,
         ))
         .await;
         assert!(success, "retrying cron agent run failed: {output}");
@@ -3492,6 +4142,7 @@ mod tests {
             TEST_AGENT,
             &job,
             admission.clone(),
+            None,
         ))
         .await;
         assert!(
@@ -3501,9 +4152,30 @@ mod tests {
         );
 
         let (concurrent_a, concurrent_b, concurrent_c) = tokio::join!(
-            run_agent_job(&config, &security, TEST_AGENT, &job, admission.clone()),
-            run_agent_job(&config, &security, TEST_AGENT, &job, admission.clone()),
-            run_agent_job(&config, &security, TEST_AGENT, &job, admission.clone()),
+            run_agent_job(
+                &config,
+                &security,
+                TEST_AGENT,
+                &job,
+                admission.clone(),
+                None
+            ),
+            run_agent_job(
+                &config,
+                &security,
+                TEST_AGENT,
+                &job,
+                admission.clone(),
+                None
+            ),
+            run_agent_job(
+                &config,
+                &security,
+                TEST_AGENT,
+                &job,
+                admission.clone(),
+                None
+            ),
         );
         for result in [concurrent_a, concurrent_b, concurrent_c] {
             assert!(result.0, "concurrent cron agent run failed: {:?}", result.1);
@@ -3565,6 +4237,7 @@ mod tests {
             TEST_AGENT,
             &job,
             None,
+            None,
         ))
         .await;
 
@@ -3620,6 +4293,7 @@ mod tests {
                 TEST_AGENT,
                 &job,
                 None,
+                None,
             )),
         )
         .await;
@@ -3654,8 +4328,15 @@ mod tests {
         job.prompt = Some("Say hello".into());
         let security = test_security(&config);
 
-        let (success, output) =
-            Box::pin(run_agent_job(&config, &security, "test-agent", &job, None)).await;
+        let (success, output) = Box::pin(run_agent_job(
+            &config,
+            &security,
+            "test-agent",
+            &job,
+            None,
+            None,
+        ))
+        .await;
         assert!(!success);
         assert!(output.contains("blocked by security policy"));
         assert!(output.contains("read-only"));
@@ -3675,8 +4356,15 @@ mod tests {
         job.prompt = Some("Say hello".into());
         let security = test_security(&config);
 
-        let (success, output) =
-            Box::pin(run_agent_job(&config, &security, "test-agent", &job, None)).await;
+        let (success, output) = Box::pin(run_agent_job(
+            &config,
+            &security,
+            "test-agent",
+            &job,
+            None,
+            None,
+        ))
+        .await;
         assert!(!success);
         assert!(output.contains("blocked by security policy"));
         assert!(output.contains("rate limit exceeded"));
@@ -3945,6 +4633,7 @@ mod tests {
             &job,
             None,
             false,
+            None,
             None,
             None,
         )
@@ -4635,6 +5324,136 @@ mod tests {
             drive_until(poll.as_mut(), within, done).await
         }
 
+        // Pick an id in a known part of the window without depending on
+        // the randomly named temporary installation or on wall-clock sleeps.
+        fn overdue(config: &Config, range: std::ops::Range<u64>, command: &str) -> CronJob {
+            let job = add_every_job(config, 60_000, command);
+            let id = (0..10_000)
+                .map(|i| format!("job-{i}"))
+                .find(|id| {
+                    range.contains(
+                        &(dispatch_offset(config, TEST_AGENT, Some(id)).as_millis() as u64),
+                    )
+                })
+                .unwrap();
+            crate::cron::store::with_initialized_connection(config, |conn| {
+                conn.execute(
+                    "UPDATE cron_jobs SET id = ?1, next_run = '2000-01-01T00:00:00Z' WHERE id = ?2",
+                    [&id, &job.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            cron::get_job(config, &id).unwrap()
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn jitter_cancellation_leaves_waiting_poll_and_catch_up_jobs_unclaimed() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 1).await;
+            config.scheduler.jitter_secs = 30;
+            let job = overdue(&config, 15_000..30_000, "echo waiting");
+            let events = None;
+            let cancel = CancellationToken::new();
+            let component = unique_component("scheduler-jitter");
+            let poll = poll_due_jobs(
+                &config,
+                &events,
+                &cancel,
+                None,
+                &component,
+                Duration::from_secs(1),
+            );
+            tokio::pin!(poll);
+            assert!(
+                time::timeout(Duration::from_secs(6), poll.as_mut())
+                    .await
+                    .is_err()
+            );
+            assert!(!is_claimed(&config, &job));
+            cancel.cancel();
+            poll.await.unwrap();
+
+            let cancel = CancellationToken::new();
+            let startup = catch_up_overdue_jobs(&config, &events, None, &cancel);
+            tokio::pin!(startup);
+            assert!(
+                time::timeout(Duration::from_secs(6), startup.as_mut())
+                    .await
+                    .is_err()
+            );
+            assert!(!is_claimed(&config, &job));
+            cancel.cancel();
+            startup.await;
+            assert!(!is_claimed(&config, &job));
+            assert!(runs_oldest_first(&config, &job).is_empty());
+        }
+
+        #[tokio::test]
+        async fn jitter_poll_uses_the_free_slot_and_does_not_restart_on_each_tick() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 1).await;
+            config.scheduler.jitter_secs = 1;
+            let later = overdue(&config, 600..900, "echo later");
+            let earlier = overdue(&config, 10..100, "sleep 1");
+            assert!(
+                poll_until(&config, TEST_POLL_EVERY, Duration::from_secs(15), || {
+                    !runs_oldest_first(&config, &later).is_empty()
+                })
+                .await
+            );
+            let first = runs_oldest_first(&config, &earlier);
+            let second = runs_oldest_first(&config, &later);
+            assert_eq!((first.len(), second.len()), (1, 1));
+            assert!(first[0].finished_at <= second[0].started_at);
+        }
+
+        #[tokio::test]
+        async fn jitter_deadline_does_not_renew_the_poll_allowance() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 2).await;
+            config.scheduler.max_tasks = 1;
+            config.scheduler.jitter_secs = 1;
+            let one = overdue(&config, 10..100, "echo one");
+            let two = overdue(&config, 200..400, "echo two");
+            let cancel = CancellationToken::new();
+            let component = unique_component("scheduler-jitter-limit");
+            let events = None;
+            let poll = poll_due_jobs(
+                &config,
+                &events,
+                &cancel,
+                None,
+                &component,
+                Duration::from_secs(60),
+            );
+            tokio::pin!(poll);
+            let total =
+                || runs_oldest_first(&config, &one).len() + runs_oldest_first(&config, &two).len();
+            assert!(drive_until(poll.as_mut(), Duration::from_secs(10), || total() == 1).await);
+            assert!(!drive_until(poll.as_mut(), Duration::from_secs(1), || total() > 1).await);
+            cancel.cancel();
+            poll.await.unwrap();
+            assert_eq!(total(), 1);
+        }
+
+        #[tokio::test]
+        async fn jitter_catch_up_staggers_all_overdue_jobs_even_with_one_slot() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 1).await;
+            config.scheduler.max_tasks = 1;
+            config.scheduler.jitter_secs = 1;
+            let later = overdue(&config, 600..900, "echo later");
+            let earlier = overdue(&config, 10..100, "echo earlier");
+            let started = time::Instant::now();
+            catch_up_overdue_jobs(&config, &None, None, &CancellationToken::new()).await;
+            assert!(started.elapsed() >= dispatch_offset(&config, TEST_AGENT, Some(&later.id)));
+            let first = runs_oldest_first(&config, &earlier);
+            let second = runs_oldest_first(&config, &later);
+            assert_eq!((first.len(), second.len()), (1, 1));
+            assert!(first[0].finished_at <= second[0].started_at);
+        }
+
         #[tokio::test]
         async fn a_long_job_does_not_hold_back_other_due_jobs() {
             let tmp = TempDir::new().unwrap();
@@ -4927,6 +5746,7 @@ mod tests {
             "ok",
             started,
             finished,
+            "not_bound",
         )
         .await;
         assert!(success);
@@ -4954,6 +5774,7 @@ mod tests {
             "ok",
             started,
             finished,
+            "not_bound",
         )
         .await;
 
@@ -4982,6 +5803,7 @@ mod tests {
                 &output,
                 started,
                 finished,
+                "not_bound",
             )
             .await;
             assert!(success);
@@ -5027,6 +5849,7 @@ mod tests {
             "ok",
             started,
             finished,
+            "not_bound",
         )
         .await;
 
@@ -5070,6 +5893,7 @@ mod tests {
             "ok",
             started,
             finished,
+            "not_bound",
         )
         .await;
         assert!(success);
@@ -5118,6 +5942,7 @@ mod tests {
             "ok",
             started,
             finished,
+            "not_bound",
         )
         .await;
         assert!(success);
@@ -5157,6 +5982,7 @@ mod tests {
             "boom",
             started,
             finished,
+            "not_bound",
         )
         .await;
         assert!(!success);
@@ -5196,6 +6022,7 @@ mod tests {
             "boom",
             started,
             finished,
+            "not_bound",
         )
         .await;
 
@@ -5248,6 +6075,7 @@ mod tests {
             "ok",
             started,
             finished,
+            "not_bound",
         )
         .await;
         assert!(success);
@@ -5294,6 +6122,7 @@ mod tests {
             "ok",
             started,
             finished,
+            "not_bound",
         )
         .await;
         assert!(success);
@@ -5324,6 +6153,7 @@ mod tests {
             "ok",
             started,
             finished,
+            "not_bound",
         )
         .await;
         assert!(success);
@@ -5350,6 +6180,7 @@ mod tests {
             "boom",
             started,
             finished,
+            "not_bound",
         )
         .await;
         assert!(!success);
@@ -5381,6 +6212,8 @@ mod tests {
                 to: Some("123456".into()),
                 thread_id: None,
                 best_effort: false,
+                unfurl_links: None,
+                unfurl_media: None,
             }),
             false,
             None,
@@ -5398,6 +6231,7 @@ mod tests {
             "ok",
             started,
             finished,
+            "not_bound",
         )
         .await;
         assert!(success);
@@ -5423,6 +6257,8 @@ mod tests {
             to: Some("123456".into()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         let started = Utc::now();
         let finished = started + ChronoDuration::milliseconds(10);
@@ -5435,6 +6271,7 @@ mod tests {
             "ok",
             started,
             finished,
+            "not_bound",
         )
         .await;
         assert!(success);
@@ -5467,6 +6304,8 @@ mod tests {
             to: Some("123456".into()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
 
         let outcome = deliver_and_classify_run_result(
@@ -5514,6 +6353,7 @@ mod tests {
             "ok",
             started,
             finished,
+            "not_bound",
         )
         .await;
         assert!(success);
@@ -5539,6 +6379,685 @@ mod tests {
             deliver_if_configured(&config, &job, "x").await.unwrap(),
             DeliveryDisposition::NotRequired
         );
+    }
+
+    /// A conversation owner over an in-memory history, standing in for the
+    /// surface that serves an agent's conversations.
+    #[derive(Default)]
+    struct RecordingOwner {
+        history: std::sync::Mutex<Vec<ChatMessage>>,
+        fail_load: bool,
+        fail_append: bool,
+    }
+
+    impl RecordingOwner {
+        fn with_history(history: Vec<ChatMessage>) -> Arc<Self> {
+            Arc::new(Self {
+                history: std::sync::Mutex::new(history),
+                ..Self::default()
+            })
+        }
+
+        fn snapshot(&self) -> Vec<(String, String)> {
+            self.history
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|m| (m.role.clone(), m.content.clone()))
+                .collect()
+        }
+    }
+
+    impl ConversationBindingOwner for RecordingOwner {
+        fn load(&self, _binding: &ConversationBinding) -> anyhow::Result<Vec<ChatMessage>> {
+            if self.fail_load {
+                anyhow::bail!("simulated unverifiable conversation history");
+            }
+            Ok(self.history.lock().unwrap().clone())
+        }
+
+        fn append(
+            &self,
+            _binding: &ConversationBinding,
+            messages: &[ChatMessage],
+        ) -> anyhow::Result<()> {
+            if self.fail_append {
+                anyhow::bail!("simulated conversation write failure");
+            }
+            self.history.lock().unwrap().extend_from_slice(messages);
+            Ok(())
+        }
+    }
+
+    /// `test_config` with one more agent. The owner registry is process-wide
+    /// and keyed by agent, so each binding test runs under its own alias.
+    async fn bound_test_config(tmp: &TempDir, alias: &str) -> Config {
+        let mut config = test_config(tmp).await;
+        config.risk_profiles.insert(
+            alias.to_string(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
+        config.runtime_profiles.insert(
+            alias.to_string(),
+            zeroclaw_config::schema::RuntimeProfileConfig::default(),
+        );
+        config.agents.insert(
+            alias.to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: format!("openrouter.{TEST_AGENT}").into(),
+                risk_profile: alias.into(),
+                runtime_profile: alias.into(),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    const BOUND_KEY: &str = "telegram_42_42";
+
+    const BOUND_ROUTE: &str = "telegram";
+
+    fn channel_binding(key: &str) -> ConversationBinding {
+        ConversationBinding {
+            surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+            route: BOUND_ROUTE.to_string(),
+            key: key.to_string(),
+        }
+    }
+
+    fn serving(
+        alias: &str,
+        key: &str,
+    ) -> Option<zeroclaw_api::conversation_binding::ActiveConversation> {
+        Some(zeroclaw_api::conversation_binding::ActiveConversation {
+            surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+            route: BOUND_ROUTE.to_string(),
+            key: key.to_string(),
+            agent_alias: alias.to_string(),
+        })
+    }
+
+    fn add_main_job(
+        config: &Config,
+        alias: &str,
+        binding: Option<&ConversationBinding>,
+    ) -> CronJob {
+        cron::add_agent_job_bound(
+            config,
+            alias,
+            Some("reminder".to_string()),
+            crate::cron::Schedule::Cron {
+                expr: "*/5 * * * *".into(),
+                tz: None,
+            },
+            "Remind me to call Sam",
+            SessionTarget::Main,
+            None,
+            None,
+            false,
+            None,
+            false,
+            binding,
+        )
+        .unwrap()
+    }
+
+    fn publish_owner(
+        alias: &str,
+        owner: Arc<RecordingOwner>,
+    ) -> zeroclaw_infra::conversation_owners::ConversationOwnerLease {
+        zeroclaw_infra::conversation_owners::publish_conversation_owner(
+            zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+            alias,
+            owner,
+        )
+    }
+
+    /// Resolve a scheduled run's conversation and record a finished run in
+    /// it, as the scheduler does around an execution.
+    async fn scheduled_run_outcome(
+        config: &Config,
+        job: &CronJob,
+        alias: &str,
+        execution_ok: bool,
+        output: &str,
+    ) -> &'static str {
+        let conversation = resolve_run_conversation(config, job, alias, RunTrigger::Schedule).await;
+        record_run_in_conversation(&conversation, job, alias, execution_ok, output)
+    }
+
+    #[tokio::test]
+    async fn completed_bound_run_is_appended_as_one_attributed_exchange() {
+        let alias = "binding-append-agent";
+        let tmp = TempDir::new().unwrap();
+        let config = bound_test_config(&tmp, alias).await;
+        let job = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
+        let owner = RecordingOwner::with_history(vec![ChatMessage::user("remind me at five")]);
+        let _lease = publish_owner(alias, Arc::clone(&owner));
+
+        assert_eq!(
+            scheduled_run_outcome(&config, &job, alias, true, "Reminder: call Sam.").await,
+            "persisted"
+        );
+        assert_eq!(
+            owner.snapshot(),
+            vec![
+                ("user".to_string(), "remind me at five".to_string()),
+                (
+                    "user".to_string(),
+                    format!("[cron:{} reminder] Remind me to call Sam", job.id)
+                ),
+                ("assistant".to_string(), "Reminder: call Sam.".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn precondition_outcomes_never_write_a_bound_conversation() {
+        let alias = "binding-precondition-agent";
+        let tmp = TempDir::new().unwrap();
+        let config = bound_test_config(&tmp, alias).await;
+        let job = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
+        let owner = RecordingOwner::with_history(vec![ChatMessage::user("original")]);
+        let _lease = publish_owner(alias, Arc::clone(&owner));
+        let conversation =
+            resolve_run_conversation(&config, &job, alias, RunTrigger::Schedule).await;
+
+        for execution in [
+            CronExecutionOutcome::SkippedByPrecondition {
+                output: "skip".into(),
+            },
+            CronExecutionOutcome::PreconditionFailed {
+                output: "failure".into(),
+            },
+        ] {
+            assert_eq!(
+                record_execution_in_conversation(&conversation, &job, alias, &execution),
+                "skipped"
+            );
+            assert_eq!(
+                owner.snapshot(),
+                [("user".to_string(), "original".to_string())]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn main_job_without_a_recorded_conversation_is_not_bound() {
+        let alias = "binding-unbound-agent";
+        let tmp = TempDir::new().unwrap();
+        let config = bound_test_config(&tmp, alias).await;
+        let job = add_main_job(&config, alias, None);
+        // A surface is serving the agent, but the job names no conversation:
+        // nothing may be chosen on its behalf.
+        let owner = RecordingOwner::with_history(vec![ChatMessage::user("some other chat")]);
+        let _lease = publish_owner(alias, Arc::clone(&owner));
+
+        let conversation =
+            resolve_run_conversation(&config, &job, alias, RunTrigger::Schedule).await;
+        assert!(matches!(conversation, RunConversation::Unbound));
+        assert!(conversation.history().is_none());
+        assert_eq!(
+            record_run_in_conversation(&conversation, &job, alias, true, "done"),
+            "not_bound"
+        );
+        assert_eq!(owner.snapshot().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn binding_is_ignored_unless_the_job_targets_main() {
+        let alias = "binding-isolated-agent";
+        let tmp = TempDir::new().unwrap();
+        let config = bound_test_config(&tmp, alias).await;
+        let mut job = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
+        job.session_target = SessionTarget::Isolated;
+        let owner = RecordingOwner::with_history(Vec::new());
+        let _lease = publish_owner(alias, Arc::clone(&owner));
+
+        assert_eq!(
+            scheduled_run_outcome(&config, &job, alias, true, "done").await,
+            "not_bound"
+        );
+        assert!(owner.snapshot().is_empty());
+    }
+
+    /// What a run recorded must match what it ran with: a conversation that
+    /// could not be reached when the run started is not written to when the
+    /// run ends, even if it has become reachable by then.
+    // Paused clock: if another test started the scheduler moments ago,
+    // the start-up window is open and this run would wait it out for real.
+    #[tokio::test(start_paused = true)]
+    async fn run_that_started_without_its_conversation_never_writes_to_it() {
+        let alias = "binding-late-owner-agent";
+        let tmp = TempDir::new().unwrap();
+        let config = bound_test_config(&tmp, alias).await;
+        let job = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
+
+        // No surface is serving the agent when the run starts.
+        let conversation =
+            resolve_run_conversation(&config, &job, alias, RunTrigger::Schedule).await;
+        assert!(matches!(conversation, RunConversation::Unreachable));
+        assert!(conversation.history().is_none());
+
+        // It comes up later, while the run is executing.
+        let owner = RecordingOwner::with_history(Vec::new());
+        let _lease = publish_owner(alias, Arc::clone(&owner));
+        assert_eq!(
+            record_run_in_conversation(&conversation, &job, alias, true, "done"),
+            "failed"
+        );
+        assert!(owner.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_or_unwritable_conversation_reports_failed_persistence() {
+        let alias = "binding-failed-agent";
+        let tmp = TempDir::new().unwrap();
+        let config = bound_test_config(&tmp, alias).await;
+        let job = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
+
+        // The history exists but cannot be read: the run goes ahead without
+        // it and writes nothing.
+        let unreadable = Arc::new(RecordingOwner {
+            fail_load: true,
+            ..RecordingOwner::default()
+        });
+        let lease = publish_owner(alias, Arc::clone(&unreadable));
+        assert_eq!(
+            scheduled_run_outcome(&config, &job, alias, true, "done").await,
+            "failed"
+        );
+        assert!(unreadable.snapshot().is_empty());
+        drop(lease);
+
+        // The history loads, but the owner refuses the write.
+        let unwritable = Arc::new(RecordingOwner {
+            fail_append: true,
+            ..RecordingOwner::default()
+        });
+        let _lease = publish_owner(alias, Arc::clone(&unwritable));
+        assert_eq!(
+            scheduled_run_outcome(&config, &job, alias, true, "done").await,
+            "failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_or_quiet_runs_leave_the_conversation_untouched() {
+        let alias = "binding-skipped-agent";
+        let tmp = TempDir::new().unwrap();
+        let config = bound_test_config(&tmp, alias).await;
+        let job = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
+        let owner = RecordingOwner::with_history(Vec::new());
+        let _lease = publish_owner(alias, Arc::clone(&owner));
+
+        // The turn did not complete.
+        assert_eq!(
+            scheduled_run_outcome(&config, &job, alias, false, "agent job failed").await,
+            "skipped"
+        );
+        // The same quiet replies are suppressed for delivery and history.
+        for quiet in ["NO_REPLY", "HEARTBEAT_OK", "  HEARTBEAT_OK\n"] {
+            assert_eq!(
+                scheduled_run_outcome(&config, &job, alias, true, quiet).await,
+                "skipped"
+            );
+        }
+        // The model returned no text.
+        assert_eq!(
+            scheduled_run_outcome(&config, &job, alias, true, EMPTY_AGENT_REPLY_PLACEHOLDER).await,
+            "skipped"
+        );
+        assert!(owner.snapshot().is_empty());
+
+        let alert = "HEARTBEAT_OK\ndisk full";
+        assert_eq!(
+            scheduled_run_outcome(&config, &job, alias, true, alert).await,
+            "persisted"
+        );
+        assert_eq!(owner.snapshot()[1].1, alert);
+    }
+
+    /// The scheduler and the surfaces start independently. Inside the
+    /// start-up window a scheduled run waits for its surface; with no window
+    /// left it does not wait at all.
+    #[tokio::test(start_paused = true)]
+    async fn surface_that_starts_within_the_grace_is_waited_for() {
+        let alias = "binding-grace-agent";
+        let binding = channel_binding(BOUND_KEY);
+        let owner = RecordingOwner::with_history(Vec::new());
+
+        assert!(
+            conversation_owner_for(&binding, alias, Duration::ZERO)
+                .await
+                .is_none()
+        );
+        let waited = time::Instant::now();
+        assert!(
+            conversation_owner_for(&binding, alias, Duration::from_secs(2))
+                .await
+                .is_none()
+        );
+        assert!(waited.elapsed() >= Duration::from_secs(2));
+
+        let publisher = zeroclaw_spawn::spawn!({
+            let owner = Arc::clone(&owner);
+            async move {
+                time::sleep(Duration::from_secs(3)).await;
+                publish_owner(alias, owner)
+            }
+        });
+        let found = conversation_owner_for(&binding, alias, CONVERSATION_OWNER_GRACE).await;
+        let _lease = publisher.await.unwrap();
+        assert!(found.is_some());
+    }
+
+    /// The surface restarted while the run was executing: the write goes
+    /// through the instance serving now, and nowhere when none is.
+    #[tokio::test]
+    async fn finished_run_is_written_by_the_surface_serving_at_that_moment() {
+        let alias = "binding-restart-agent";
+        let tmp = TempDir::new().unwrap();
+        let config = bound_test_config(&tmp, alias).await;
+        let job = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
+        let retired = RecordingOwner::with_history(Vec::new());
+        let lease = publish_owner(alias, Arc::clone(&retired));
+        let conversation =
+            resolve_run_conversation(&config, &job, alias, RunTrigger::Schedule).await;
+        assert!(conversation.history().is_some());
+
+        let successor = RecordingOwner::with_history(Vec::new());
+        let successor_lease = publish_owner(alias, Arc::clone(&successor));
+        drop(lease);
+        assert_eq!(
+            record_run_in_conversation(&conversation, &job, alias, true, "done"),
+            "persisted"
+        );
+        assert!(retired.snapshot().is_empty());
+        assert_eq!(successor.snapshot().len(), 2);
+
+        drop(successor_lease);
+        assert_eq!(
+            record_run_in_conversation(&conversation, &job, alias, true, "done"),
+            "failed"
+        );
+        assert_eq!(successor.snapshot().len(), 2);
+    }
+
+    // Paused clock: if another test started the scheduler moments ago,
+    // the start-up window is open and this run would wait it out for real.
+    #[tokio::test(start_paused = true)]
+    async fn conversation_owner_is_resolved_for_the_executing_agent_only() {
+        let alias = "binding-owner-scope-agent";
+        let tmp = TempDir::new().unwrap();
+        let config = bound_test_config(&tmp, alias).await;
+        let job = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
+        // Another agent's surface holds a conversation under the same key.
+        let other = RecordingOwner::with_history(vec![ChatMessage::user("another agent's chat")]);
+        let _lease = publish_owner("binding-owner-scope-other", Arc::clone(&other));
+
+        let conversation =
+            resolve_run_conversation(&config, &job, alias, RunTrigger::Schedule).await;
+        assert!(matches!(conversation, RunConversation::Unreachable));
+        assert_eq!(
+            record_run_in_conversation(&conversation, &job, alias, true, "done"),
+            "failed"
+        );
+        assert_eq!(other.snapshot().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn binding_is_not_honoured_for_an_agent_that_only_claims_the_job() {
+        let creator = "binding-claim-creator";
+        let claimant = "binding-claim-claimant";
+        let tmp = TempDir::new().unwrap();
+        let config = bound_test_config(&tmp, creator).await;
+        let job = add_main_job(&config, creator, Some(&channel_binding(BOUND_KEY)));
+        // The claimant serves a conversation under the same key.
+        let claimants_chat =
+            RecordingOwner::with_history(vec![ChatMessage::user("the claimant's own chat")]);
+        let _lease = publish_owner(claimant, Arc::clone(&claimants_chat));
+
+        let conversation =
+            resolve_run_conversation(&config, &job, claimant, RunTrigger::Schedule).await;
+        assert!(matches!(conversation, RunConversation::Unreachable));
+        assert_eq!(
+            record_run_in_conversation(&conversation, &job, claimant, true, "done"),
+            "failed"
+        );
+        assert_eq!(claimants_chat.snapshot().len(), 1);
+    }
+
+    /// A manual trigger receives the run's output, so it may only bring the
+    /// job's conversation into the run when it is itself part of that
+    /// conversation.
+    #[tokio::test]
+    async fn manual_run_uses_the_conversation_only_when_triggered_from_it() {
+        let alias = "binding-manual-agent";
+        let tmp = TempDir::new().unwrap();
+        let config = bound_test_config(&tmp, alias).await;
+        let job = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
+        let owner = RecordingOwner::with_history(vec![ChatMessage::user("remind me at five")]);
+        let _lease = publish_owner(alias, Arc::clone(&owner));
+        let resolve_from = |serving| {
+            zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION.scope(
+                serving,
+                resolve_run_conversation(&config, &job, alias, RunTrigger::Manual),
+            )
+        };
+
+        // Triggered outside any conversation: the gateway, RPC, the CLI.
+        let outside = resolve_run_conversation(&config, &job, alias, RunTrigger::Manual).await;
+        assert!(matches!(outside, RunConversation::Unbound));
+        assert!(matches!(resolve_from(None).await, RunConversation::Unbound));
+        // Triggered from another conversation of the same agent.
+        assert!(matches!(
+            resolve_from(serving(alias, "telegram_99_99")).await,
+            RunConversation::Unbound
+        ));
+        // Triggered from the same key while serving a different agent.
+        assert!(matches!(
+            resolve_from(serving("another-agent", BOUND_KEY)).await,
+            RunConversation::Unbound
+        ));
+        // Triggered from the job's own conversation.
+        let from_within = resolve_from(serving(alias, BOUND_KEY)).await;
+        assert_eq!(from_within.history().map(<[ChatMessage]>::len), Some(1));
+    }
+
+    #[tokio::test]
+    async fn isolated_manual_turn_cannot_list_the_callers_bound_output() {
+        use zeroclaw_api::tool::Tool;
+
+        let alias = "binding-isolated-manual-agent";
+        let tmp = TempDir::new().unwrap();
+        let config = Arc::new(bound_test_config(&tmp, alias).await);
+        let private = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
+        cron::record_last_run(&config, &private.id, Utc::now(), true, "private reply").unwrap();
+        let list = cron::tools::CronListTool::new(Arc::clone(&config), alias);
+        let mut isolated = test_job("");
+        isolated.agent_alias = alias.into();
+        isolated.job_type = JobType::Agent;
+        isolated.session_target = SessionTarget::Isolated;
+
+        zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
+            .scope(serving(alias, BOUND_KEY), async {
+                let run =
+                    resolve_run_conversation(&config, &isolated, alias, RunTrigger::Manual).await;
+                let listed =
+                    in_job_conversation(run.history(), list.execute(serde_json::json!({})))
+                        .await
+                        .unwrap();
+                assert!(listed.success, "{:?}", listed.error);
+                let view: serde_json::Value = serde_json::from_str(&listed.output).unwrap();
+                assert_eq!(view[0]["last_output_withheld"], true);
+                assert!(view[0]["last_output"].is_null());
+
+                // The caller's scope is restored. An admitted job retains it
+                // even if the conversation has no earlier messages.
+                assert_eq!(
+                    ConversationBinding::of_current_turn(alias),
+                    Some(channel_binding(BOUND_KEY))
+                );
+                let caller = in_job_conversation(Some(&[]), list.execute(serde_json::json!({})))
+                    .await
+                    .unwrap();
+                let view: serde_json::Value = serde_json::from_str(&caller.output).unwrap();
+                assert_eq!(view[0]["last_output"], "private reply");
+            })
+            .await;
+    }
+
+    /// The reported sequence end to end on the cron side: a job bound to a
+    /// conversation runs with that conversation as context, and its exchange
+    /// is in the conversation afterwards.
+    #[tokio::test]
+    async fn bound_main_job_runs_with_its_conversation_and_records_the_run() {
+        use axum::{Json, Router, routing::post};
+        use zeroclaw_config::schema::{ModelProviderConfig, OllamaModelProviderConfig};
+
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let requests_for_handler = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                requests_for_handler.lock().unwrap().push(body);
+                async {
+                    Json(serde_json::json!({
+                        "choices": [{"message": {"content": "Reminder: call Sam."}}]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let alias = "binding-run-agent";
+        let tmp = TempDir::new().unwrap();
+        let mut config = bound_test_config(&tmp, alias).await;
+        config.memory.backend = "none".to_string();
+        config.memory.auto_save = false;
+        config.reliability.scheduler_retries = 0;
+        config.providers.models.ollama.insert(
+            "binding".to_string(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("binding-test-model".to_string()),
+                    timeout_secs: Some(5),
+                    uri: Some(format!("http://{address}")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config.agents.get_mut(alias).unwrap().model_provider = "ollama.binding".into();
+        let security = SecurityPolicy::for_agent(&config, alias).unwrap();
+
+        let mut job = add_main_job(&config, alias, Some(&channel_binding(BOUND_KEY)));
+        job.allowed_tools = Some(vec![]);
+        let cron_prompt = format!("[cron:{} reminder] Remind me to call Sam", job.id);
+        let owner = RecordingOwner::with_history(vec![
+            ChatMessage::user("remind me at five to call Sam"),
+            ChatMessage::assistant("Scheduled."),
+        ]);
+        let _lease = publish_owner(alias, Arc::clone(&owner));
+        let sent_messages = |request: usize| -> Vec<(String, String)> {
+            requests.lock().unwrap()[request]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    (
+                        m["role"].as_str().unwrap_or_default().to_string(),
+                        m["content"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect()
+        };
+
+        let (_, success, output) = Box::pin(execute_and_persist_job(
+            &config,
+            &security,
+            alias,
+            &job,
+            "binding-test",
+            None,
+            None,
+        ))
+        .await;
+        assert!(success, "bound cron run failed: {output}");
+
+        // The provider saw the conversation, then the job's own message.
+        let sent = sent_messages(0);
+        let position = |role: &str, needle: &str| {
+            sent.iter()
+                .position(|(r, c)| r == role && c.contains(needle))
+                .unwrap_or_else(|| panic!("{role} message containing {needle:?} in {sent:?}"))
+        };
+        let asked = position("user", "remind me at five to call Sam");
+        let scheduled = position("assistant", "Scheduled.");
+        let ran = position("user", &cron_prompt);
+        assert!(asked < scheduled && scheduled < ran, "order: {sent:?}");
+        assert_eq!(
+            ran,
+            sent.len() - 1,
+            "the job's message comes last: {sent:?}"
+        );
+
+        // The conversation holds the run as the bare attributed prompt and
+        // the reply, without the per-run context the provider was sent.
+        let recorded = owner.snapshot();
+        assert_eq!(recorded.len(), 4, "{recorded:?}");
+        assert_eq!(recorded[2], ("user".to_string(), cron_prompt.clone()));
+        assert_eq!(
+            recorded[3],
+            ("assistant".to_string(), "Reminder: call Sam.".to_string())
+        );
+        let runs = cron::list_runs(&config, &job.id, 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].execution.as_deref(), Some("ok"));
+        assert_eq!(runs[0].persistence.as_deref(), Some("persisted"));
+
+        // Completion rescheduled the stored row, so refresh the claim snapshot.
+        let job = cron::get_job(&config, &job.id).unwrap();
+
+        // A manual run started outside the conversation gets none of it and
+        // leaves it alone.
+        let manual = run_manual_job(&config, &job, CronDeliveryContext::GatewayManual, &None).await;
+        assert!(manual.success, "manual run failed: {}", manual.output);
+        let sent = sent_messages(1);
+        assert!(
+            !sent.iter().any(|(_, c)| c.contains("remind me at five")),
+            "a manual run from elsewhere must not carry the conversation: {sent:?}"
+        );
+        assert_eq!(owner.snapshot().len(), 4);
+
+        // A manual run started from the conversation itself is part of it.
+        let manual = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
+            .scope(
+                serving(alias, BOUND_KEY),
+                run_manual_job(&config, &job, CronDeliveryContext::ToolManual, &None),
+            )
+            .await;
+        assert!(manual.success, "manual run failed: {}", manual.output);
+        let sent = sent_messages(2);
+        assert!(
+            sent.iter().any(|(_, c)| c.contains("Reminder: call Sam.")),
+            "a run from within the conversation sees the earlier run: {sent:?}"
+        );
+        assert_eq!(owner.snapshot().len(), 6);
+
+        // Newest first.
+        let persistence: Vec<_> = cron::list_runs(&config, &job.id, 10)
+            .unwrap()
+            .into_iter()
+            .map(|run| run.persistence.unwrap_or_default())
+            .collect();
+        assert_eq!(persistence, ["persisted", "not_bound", "persisted"]);
+        server.abort();
     }
 
     #[tokio::test]
@@ -5583,6 +7102,8 @@ mod tests {
             to: Some("123456".into()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         let outcome = deliver_and_classify_run_result(
             &config,
@@ -5643,6 +7164,8 @@ mod tests {
             to: Some("123456".into()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         let started = Utc::now();
         let finished = started + ChronoDuration::milliseconds(10);
@@ -5655,6 +7178,7 @@ mod tests {
             "ok",
             started,
             finished,
+            "not_bound",
         )
         .await;
         assert!(success);
@@ -5716,41 +7240,57 @@ mod tests {
     /// Channel name the recorder counts. Used only by the suppression test.
     const COUNT_CHANNEL: &str = "count-delivery";
 
+    /// Channel name whose link-preview choice the recorder keeps.
+    const UNFURL_CHANNEL: &str = "unfurl-delivery";
+    static UNFURL_SEEN: std::sync::Mutex<Vec<zeroclaw_api::channel::LinkUnfurl>> =
+        std::sync::Mutex::new(Vec::new());
+
     fn register_recording_delivery_fn() {
         // Idempotent: register_delivery_fn is a no-op once the OnceLock is set,
         // so repeated calls across tests are safe and the first writer wins. The
         // handler honours the `fail-delivery` failure contract used by the
         // delivery-classification tests so it composes regardless of order.
-        register_delivery_fn(Box::new(|_config, channel, _target, _thread, output| {
-            Box::pin(async move {
-                if channel == "aborted-manual-delivery" {
-                    MANUAL_ABORT_DELIVERY_ENTERED.notify_one();
-                    std::future::pending::<()>().await;
-                }
-                if channel == "aborted-claim-delivery" {
-                    ABORT_DELIVERY_ENTERED.notify_one();
-                    std::future::pending::<()>().await;
-                }
-                if channel == "paused-admission-delivery" {
-                    DELIVERY_ENTERED.notify_one();
-                    DELIVERY_RELEASE.notified().await;
-                }
-                if channel == "fail-delivery" {
-                    anyhow::bail!("synthetic delivery failure");
-                }
-                if channel == COUNT_CHANNEL {
-                    DELIVERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                if channel == CONTEXT_FAILURE_CHANNEL {
-                    assert_eq!(
-                        output,
-                        crate::i18n::get_required_cli_string("turn-context-window-exceeded-error")
-                    );
-                    CONTEXT_FAILURES_DELIVERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                Ok(())
-            })
-        }));
+        register_delivery_fn(Box::new(
+            |_config, channel, _target, _thread, unfurl, output| {
+                Box::pin(async move {
+                    if channel == UNFURL_CHANNEL {
+                        UNFURL_SEEN
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(unfurl);
+                    }
+                    if channel == "aborted-manual-delivery" {
+                        MANUAL_ABORT_DELIVERY_ENTERED.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    if channel == "aborted-claim-delivery" {
+                        ABORT_DELIVERY_ENTERED.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    if channel == "paused-admission-delivery" {
+                        DELIVERY_ENTERED.notify_one();
+                        DELIVERY_RELEASE.notified().await;
+                    }
+                    if channel == "fail-delivery" {
+                        anyhow::bail!("synthetic delivery failure");
+                    }
+                    if channel == COUNT_CHANNEL {
+                        DELIVERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if channel == CONTEXT_FAILURE_CHANNEL {
+                        assert_eq!(
+                            output,
+                            crate::i18n::get_required_cli_string(
+                                "turn-context-window-exceeded-error"
+                            )
+                        );
+                        CONTEXT_FAILURES_DELIVERED
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Ok(())
+                })
+            },
+        ));
     }
 
     #[tokio::test]
@@ -5767,6 +7307,8 @@ mod tests {
                 to: Some("local-test".into()),
                 thread_id: None,
                 best_effort: false,
+                unfurl_links: None,
+                unfurl_media: None,
             };
             job = cron::update_job(
                 &config,
@@ -5834,8 +7376,34 @@ mod tests {
             to: Some("chat-id".to_string()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         job
+    }
+
+    #[tokio::test]
+    async fn deliver_if_configured_passes_the_jobs_unfurl_choice() {
+        register_recording_delivery_fn();
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let mut job = announce_job();
+        job.delivery.channel = Some(UNFURL_CHANNEL.to_string());
+        job.delivery.unfurl_links = Some(false);
+        job.delivery.unfurl_media = Some(true);
+
+        let disposition = deliver_if_configured(&config, &job, "digest")
+            .await
+            .unwrap();
+
+        assert!(matches!(disposition, DeliveryDisposition::Delivered));
+        assert_eq!(
+            *UNFURL_SEEN.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![zeroclaw_api::channel::LinkUnfurl {
+                links: Some(false),
+                media: Some(true),
+            }]
+        );
     }
 
     #[tokio::test]
@@ -5843,22 +7411,33 @@ mod tests {
         register_recording_delivery_fn();
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp).await;
-        let job = announce_job();
+        let mut job = announce_job();
         use std::sync::atomic::Ordering::SeqCst;
 
+        // Shell output is literal, even if it looks like an agent acknowledgement.
+        let before = DELIVERED.load(SeqCst);
+        deliver_if_configured(&config, &job, "HEARTBEAT_OK")
+            .await
+            .unwrap();
+        assert_eq!(DELIVERED.load(SeqCst), before + 1);
+
+        job.job_type = JobType::Agent;
         // Quiet sentinel forms must NOT trigger delivery.
         for quiet in [
             "NO_REPLY",
             "NO_REPLY: nothing to report",
             "NO_REPLY[INFO]: healthy",
+            "HEARTBEAT_OK",
+            "  HEARTBEAT_OK\n",
         ] {
             let before = DELIVERED.load(SeqCst);
-            deliver_if_configured(&config, &job, quiet).await.unwrap();
+            let disposition = deliver_if_configured(&config, &job, quiet).await.unwrap();
             assert_eq!(
                 DELIVERED.load(SeqCst),
                 before,
                 "quiet sentinel {quiet:?} must be suppressed (no delivery)"
             );
+            assert_eq!(disposition, DeliveryDisposition::Skipped);
         }
 
         // Real content must be delivered.
@@ -5889,6 +7468,11 @@ mod tests {
 
     #[test]
     fn heartbeat_announce_decision_matches_worker_behavior() {
+        assert!(!announce_delivery_decision("HEARTBEAT_OK").should_deliver());
+        assert!(announce_delivery_decision("HEARTBEAT_OK\ndisk full").should_deliver());
+        assert!(announce_delivery_decision("HEARTBEAT_OK: alert").should_deliver());
+        assert!(announce_delivery_decision("expected HEARTBEAT_OK").should_deliver());
+        assert!(!is_no_reply_sentinel("HEARTBEAT_OK"));
         // NO_REPLY heartbeat: suppressed.
         assert!(!announce_delivery_decision("NO_REPLY").should_deliver());
         assert!(!announce_delivery_decision("NO_REPLY[INFO]: all good").should_deliver());
@@ -5912,9 +7496,16 @@ mod tests {
         // failure. The caller (persist_job_result) should record the job
         // execution as successful; the missing handler is logged via
         // tracing::warn for operator visibility.
-        deliver_announcement(&config, "telegram", "chat-id", None, "payload")
-            .await
-            .expect("missing delivery handler should be Ok with a warn log");
+        deliver_announcement(
+            &config,
+            "telegram",
+            "chat-id",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "payload",
+        )
+        .await
+        .expect("missing delivery handler should be Ok with a warn log");
     }
 
     #[test]
@@ -6111,11 +7702,32 @@ mod tests {
 
     // ── Broadcast / EventBroadcast tests ─────────────────────────────
 
+    #[test]
+    fn scheduled_prompt_only_withholds_the_standalone_acknowledgement() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(2);
+        let events = Some(tx);
+        for output in ["HEARTBEAT_OK", "HEARTBEAT_OK: disk full"] {
+            report_job_result(
+                &events,
+                ScheduledJobResult {
+                    job_id: "prompt".into(),
+                    job_type: JobType::Agent,
+                    success: true,
+                    output: output.into(),
+                },
+            );
+        }
+        assert_eq!(rx.try_recv().unwrap()["output"], "HEARTBEAT_OK: disk full");
+        assert!(rx.is_empty());
+    }
+
     #[tokio::test]
     async fn broadcast_sends_cron_result_on_success() {
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp).await;
-        let job = test_job("echo broadcast-ok");
+        // The same output from a shell job is literal, even after scheduling.
+        let mut job = test_job("echo HEARTBEAT_OK");
+        job.shell_output_format = CronShellOutputFormat::Raw;
         // Bind the synthetic test job to test-agent so process_due_jobs's
         // owning-agent lookup succeeds (jobs without an owner are skipped).
         config
@@ -6135,7 +7747,7 @@ mod tests {
         assert_eq!(event["type"], "cron_result");
         assert_eq!(event["job_id"], "test-job");
         assert_eq!(event["success"], true);
-        assert!(event["output"].as_str().unwrap().contains("broadcast-ok"));
+        assert_eq!(event["output"].as_str().unwrap().trim(), "HEARTBEAT_OK");
         assert!(event["timestamp"].as_str().is_some());
     }
 
@@ -6306,6 +7918,8 @@ mod tests {
             to: Some("local-test".into()),
             thread_id: None,
             best_effort: false,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         job = cron::update_job(
             &config,
@@ -6357,6 +7971,8 @@ mod tests {
             to: Some("local-test".into()),
             thread_id: None,
             best_effort: false,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         job = cron::update_job(
             &config,

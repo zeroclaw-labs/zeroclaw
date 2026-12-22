@@ -90,6 +90,7 @@ zeroclaw-providers = { path = "crates/zeroclaw-providers", version = "0.9.1" }
 zeroclaw-memory = { path = "crates/zeroclaw-memory", version = "0.9.1" }
 zeroclaw-channels = { path = "crates/zeroclaw-channels", version = "0.9.1", default-features = false }
 zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.1" }
+zeroclaw-a2a = { path = "crates/zeroclaw-a2a", version = "0.9.1" }
 zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.1", default-features = false }
 zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.1", default-features = false }
 zeroclaw-cron = { path = "crates/zeroclaw-cron", version = "0.9.1" }

@@ -360,6 +360,7 @@ mod tests {
             arguments_summary: summary.into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: true,
         };
         let task = zeroclaw_spawn::spawn!(async move {
@@ -402,6 +403,7 @@ mod tests {
             arguments_summary: "ls /tmp".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -432,6 +434,7 @@ mod tests {
             arguments_summary: "rm -rf /".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         let task = zeroclaw_spawn::spawn!(async move {
@@ -466,6 +469,7 @@ mod tests {
             arguments_summary: "sleep 60".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         let task = zeroclaw_spawn::spawn!(async move {

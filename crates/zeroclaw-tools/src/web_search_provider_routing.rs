@@ -182,6 +182,20 @@ mod tests {
     }
 
     #[test]
+    fn resolves_contextdev_only_when_selected() {
+        for alias in ["contextdev", " Context.dev ", "context-dev", "context_dev"] {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::ContextDev);
+            assert_eq!(resolved.canonical_provider, "contextdev");
+            assert!(!resolved.used_fallback);
+        }
+        assert_eq!(
+            resolve_web_search_provider("default").route,
+            WebSearchProviderRoute::DuckDuckGo
+        );
+    }
+
+    #[test]
     fn resolves_parallel() {
         assert_eq!(
             resolve_web_search_provider("parallel").route,

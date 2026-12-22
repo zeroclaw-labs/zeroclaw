@@ -50,7 +50,7 @@ zeroclaw-spawn.workspace = true
 zeroclaw-tools.workspace = true
 zeroclaw-kernel = { workspace = true, features = ["test-util"] }
 tempfile = "3.26"
-tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "time", "sync"] }
+tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "time", "sync", "test-util"] }
 toml = "1.0"
 
 [lints.clippy]

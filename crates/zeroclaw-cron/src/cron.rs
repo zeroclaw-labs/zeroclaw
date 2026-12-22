@@ -4,8 +4,8 @@ use zeroclaw_api::runtime_traits::RuntimeAdapter;
 use zeroclaw_config::policy::{CommandShell, ShellTarget};
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
-use crate::store;
 pub use crate::tools;
+pub(crate) use crate::{store, types};
 
 #[doc(hidden)]
 pub use crate::port::default_cron_runtime_port;
@@ -25,14 +25,19 @@ pub use crate::{
 pub(crate) use store::finish_agent_claim;
 #[doc(hidden)]
 pub use store::update_job_authorized;
+pub(crate) use store::{
+    JobSnapshot, add_agent_job_bound, job_conversation_binding, job_snapshot_for_agent,
+    list_job_snapshots_by_agent,
+};
 pub use store::{
     RunOutcomes, RunProvenance, add_agent_job, all_overdue_jobs, claim_job, claim_job_for_agent,
     claim_job_for_agent_with_token, clear_stale_locks, due_jobs, get_job, get_job_for_agent,
-    job_not_found, list_jobs, list_jobs_by_agent, list_runs, list_runs_for_agent, record_last_run,
-    record_last_run_with_status, record_run, release_job, release_job_for_token, remove_job,
-    remove_job_for_agent, remove_jobs_by_agent, rename_jobs_by_agent, reschedule_after_run,
-    reschedule_after_run_with_status, resolve_job_id_or_name, skip_missed_run,
-    sync_declarative_jobs, update_job, update_job_for_agent, update_job_reassigning_owner,
+    job_not_found, list_jobs, list_jobs_by_agent, list_recent_runs, list_runs, list_runs_for_agent,
+    record_last_run, record_last_run_with_status, record_run, release_job, release_job_for_token,
+    remove_job, remove_job_for_agent, remove_jobs_by_agent, rename_jobs_by_agent,
+    reschedule_after_run, reschedule_after_run_with_status, resolve_job_id_or_name,
+    skip_missed_run, sync_declarative_jobs, update_job, update_job_for_agent,
+    update_job_reassigning_owner,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use store::{
@@ -711,6 +716,8 @@ mod validate_delivery_tests {
             to: Some("user-42".into()),
             thread_id: Some("conv-99".into()),
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         validate_delivery_config(Some(&delivery)).expect("webhook with thread_id must validate");
     }
@@ -723,6 +730,8 @@ mod validate_delivery_tests {
             to: Some("user-42".into()),
             thread_id: None,
             best_effort: true,
+            unfurl_links: None,
+            unfurl_media: None,
         };
         validate_delivery_config(Some(&delivery)).expect("webhook without thread_id must validate");
     }

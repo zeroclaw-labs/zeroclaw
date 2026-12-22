@@ -554,6 +554,117 @@ impl OpenAiModelProvider {
     }
 }
 
+impl OpenAiModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        let credential = self.credential.as_ref().ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
+                "openai: API key not configured"
+            );
+            anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
+        })?;
+
+        let tools = Self::convert_tools(request.tools);
+        let tools_count = tools.as_ref().map_or(0, Vec::len);
+        let effort = self.profile_effort(
+            model,
+            request.thinking_level,
+            tools_count > 0,
+            ReasoningCall::Turn,
+        );
+        let adjusted_temperature = profile_temperature(
+            temperature.map(|t| Self::adjust_temperature_for_model(model, t)),
+            effort,
+        );
+        let native_request = NativeChatRequest {
+            model: model.to_string(),
+            messages: Self::convert_messages(request.messages),
+            temperature: adjusted_temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            min_p: self.min_p,
+            tool_choice: tools
+                .as_ref()
+                .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
+            parallel_tool_calls: (tools_count > 0
+                && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
+                && self.supports_single_tool_rounds(model))
+            .then_some(false),
+            tools,
+            max_tokens: self.max_tokens,
+            reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
+        };
+        if ::zeroclaw_log::debug_enabled() {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
+                    .with_attrs(::serde_json::json!({
+                        "provider": "openai",
+                        "alias": &self.alias,
+                        "request_api": "chat_completions",
+                        "model": model,
+                        "stream": false,
+                        "tools_count": tools_count,
+                        "tool_choice": native_request.tool_choice.as_deref(),
+                    })),
+                "openai provider request prepared"
+            );
+        }
+
+        let client = match budget {
+            Some(_) => crate::bounded::timeout_client("model_provider.openai", self.timeout_secs)?,
+            None => self.http_client(),
+        };
+        let request = client
+            .post(format!("{}/chat/completions", self.base_url))
+            .header("Authorization", format!("Bearer {credential}"))
+            .json(&native_request);
+        let response = crate::bounded::send(request, budget, None).await?;
+
+        if !response.status().is_success() {
+            return Err(super::api_error("OpenAI", response).await);
+        }
+
+        let native_response: NativeChatResponse = response.json().await?;
+        let usage = native_response.usage.map(|u| TokenUsage {
+            input_tokens: u.prompt_tokens,
+            output_tokens: u.completion_tokens,
+            cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
+            cache_creation_input_tokens: None,
+        });
+        let message = native_response
+            .choices
+            .into_iter()
+            .next()
+            .map(|c| c.message)
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    "openai: empty choices in response"
+                );
+                anyhow::Error::msg("No response from OpenAI")
+            })?;
+        let mut result = Self::parse_native_response(message);
+        result.usage = usage;
+        Ok(result)
+    }
+}
+
 #[async_trait]
 impl ModelProvider for OpenAiModelProvider {
     fn supports_single_tool_rounds(&self, _model: &str) -> bool {
@@ -672,100 +783,20 @@ impl ModelProvider for OpenAiModelProvider {
         temperature: Option<f64>,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
-                "openai: API key not configured"
-            );
-            anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
-        })?;
+        self.chat_inner(request, model, temperature, policy, None)
+            .await
+    }
 
-        let tools = Self::convert_tools(request.tools);
-        let tools_count = tools.as_ref().map_or(0, Vec::len);
-        let effort = self.profile_effort(
-            model,
-            request.thinking_level,
-            tools_count > 0,
-            ReasoningCall::Turn,
-        );
-        let adjusted_temperature = profile_temperature(
-            temperature.map(|t| Self::adjust_temperature_for_model(model, t)),
-            effort,
-        );
-        let native_request = NativeChatRequest {
-            model: model.to_string(),
-            messages: Self::convert_messages(request.messages),
-            temperature: adjusted_temperature,
-            top_p: self.top_p,
-            top_k: self.top_k,
-            min_p: self.min_p,
-            tool_choice: tools
-                .as_ref()
-                .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
-            parallel_tool_calls: (tools_count > 0
-                && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
-                && self.supports_single_tool_rounds(model))
-            .then_some(false),
-            tools,
-            max_tokens: self.max_tokens,
-            reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
-        };
-        if ::zeroclaw_log::debug_enabled() {
-            ::zeroclaw_log::record!(
-                DEBUG,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
-                    .with_attrs(::serde_json::json!({
-                        "provider": "openai",
-                        "alias": &self.alias,
-                        "request_api": "chat_completions",
-                        "model": model,
-                        "stream": false,
-                        "tools_count": tools_count,
-                        "tool_choice": native_request.tool_choice.as_deref(),
-                    })),
-                "openai provider request prepared"
-            );
-        }
-
-        let response = self
-            .http_client()
-            .post(format!("{}/chat/completions", self.base_url))
-            .header("Authorization", format!("Bearer {credential}"))
-            .json(&native_request)
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(super::api_error("OpenAI", response).await);
-        }
-
-        let native_response: NativeChatResponse = response.json().await?;
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
-            cache_creation_input_tokens: None,
-        });
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "openai: empty choices in response"
-                );
-                anyhow::Error::msg("No response from OpenAI")
-            })?;
-        let mut result = Self::parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, policy, Some(budget))
+            .await
     }
 
     fn supports_native_tools(&self) -> bool {
@@ -1334,6 +1365,32 @@ impl OpenAiResponsesModelProvider {
                 effort: effort.as_str().to_owned(),
             });
             request.temperature = profile_temperature(request.temperature, Some(effort));
+        } else {
+            request.temperature = Self::fallback_temperature(
+                &request.model,
+                request.temperature,
+                request
+                    .reasoning
+                    .as_ref()
+                    .map(|reasoning| reasoning.effort.as_str()),
+            );
+        }
+    }
+
+    // Custom Responses aliases may lack a native profile. Only a turn override
+    // selecting reasoning should suppress their configured sampling behavior.
+    fn fallback_temperature(
+        model: &str,
+        temperature: Option<f64>,
+        effort: Option<&str>,
+    ) -> Option<f64> {
+        if zeroclaw_api::reasoning_effort_override().is_some()
+            && super::is_openai_reasoning_model(model)
+            && effort.is_some_and(|value| value != "none")
+        {
+            None
+        } else {
+            temperature
         }
     }
 
@@ -1356,6 +1413,19 @@ impl OpenAiResponsesModelProvider {
         }
     }
 
+    /// `reasoning.effort` for `model`: this turn's effort fitted to a
+    /// reasoning model, else the configured one.
+    fn reasoning_effort_for_model(
+        &self,
+        model: &str,
+        turn_effort: Option<&'static str>,
+    ) -> Option<String> {
+        turn_effort
+            .filter(|_| super::is_openai_reasoning_model(model))
+            .map(|effort| super::turn_reasoning_effort_for_model(model, effort).to_string())
+            .or_else(|| self.reasoning_effort.clone())
+    }
+
     fn build_request(
         &self,
         instructions: Option<String>,
@@ -1367,11 +1437,8 @@ impl OpenAiResponsesModelProvider {
     ) -> ResponsesApiRequest {
         let has_tools = has_responses_tools(tools.as_deref());
         let reasoning = self
-            .reasoning_effort
-            .as_deref()
-            .map(|effort| ResponsesApiReasoning {
-                effort: effort.to_string(),
-            });
+            .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override())
+            .map(|effort| ResponsesApiReasoning { effort });
         ResponsesApiRequest {
             model: model.to_string(),
             input,
@@ -1522,6 +1589,83 @@ impl OpenAiResponsesModelProvider {
     }
 }
 
+impl OpenAiResponsesModelProvider {
+    fn bounded_http_client(&self) -> anyhow::Result<Client> {
+        let builder = Client::builder()
+            .timeout(std::time::Duration::from_secs(self.timeout_secs))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .default_headers(self.build_default_headers());
+        crate::bounded::client(builder, Some("model_provider.openai"))
+    }
+
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        let credential = self.credential.as_ref().ok_or_else(|| {
+            anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
+        })?;
+        let (instructions, input) = build_responses_input(request.messages, model);
+        let instructions = instructions.filter(|text| !text.is_empty());
+        let tools = convert_tools(request.tools);
+        let tools_count = tools.as_ref().map_or(0, Vec::len);
+        let mut req = self.build_request(instructions, input, tools, model, temperature, false);
+        self.apply_profile_effort(&mut req, request.thinking_level, ReasoningCall::Turn);
+        if tools_count > 0
+            && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
+            && self.supports_single_tool_rounds(model)
+        {
+            req.parallel_tool_calls = Some(false);
+        }
+        if ::zeroclaw_log::debug_enabled() {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
+                    .with_attrs(::serde_json::json!({
+                        "provider": "openai",
+                        "alias": &self.alias,
+                        "request_api": "responses",
+                        "model": model,
+                        "stream": false,
+                        "tools_count": tools_count,
+                        "tool_choice": req.tool_choice.as_deref(),
+                        "parallel_tool_calls": req.parallel_tool_calls,
+                    })),
+                "openai responses provider request prepared"
+            );
+        }
+        let client = match budget {
+            Some(_) => self.bounded_http_client()?,
+            None => self.http_client(),
+        };
+        let request = self
+            .apply_opencode_session_header(
+                client
+                    .post(&self.responses_url)
+                    .header("Authorization", format!("Bearer {credential}")),
+            )
+            .json(&req);
+        let response = crate::bounded::send(request, budget, None).await?;
+        if !response.status().is_success() {
+            return Err(super::api_error("OpenAI", response).await);
+        }
+        let body: ResponsesApiBody = response.json().await?;
+        Ok(ProviderChatResponse {
+            text: extract_responses_api_text(&body),
+            tool_calls: extract_responses_api_tool_calls(&body),
+            usage: parse_responses_usage(body.usage.as_ref()),
+            reasoning_content: None,
+        })
+    }
+}
+
 #[async_trait]
 impl ModelProvider for OpenAiResponsesModelProvider {
     fn supports_single_tool_rounds(&self, _model: &str) -> bool {
@@ -1649,57 +1793,20 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         temperature: Option<f64>,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
-        })?;
-        let (instructions, input) = build_responses_input(request.messages, model);
-        let instructions = instructions.filter(|text| !text.is_empty());
-        let tools = convert_tools(request.tools);
-        let tools_count = tools.as_ref().map_or(0, Vec::len);
-        let mut req = self.build_request(instructions, input, tools, model, temperature, false);
-        self.apply_profile_effort(&mut req, request.thinking_level, ReasoningCall::Turn);
-        if tools_count > 0
-            && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
-            && self.supports_single_tool_rounds(model)
-        {
-            req.parallel_tool_calls = Some(false);
-        }
-        if ::zeroclaw_log::debug_enabled() {
-            ::zeroclaw_log::record!(
-                DEBUG,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
-                    .with_attrs(::serde_json::json!({
-                        "provider": "openai",
-                        "alias": &self.alias,
-                        "request_api": "responses",
-                        "model": model,
-                        "stream": false,
-                        "tools_count": tools_count,
-                        "tool_choice": req.tool_choice.as_deref(),
-                        "parallel_tool_calls": req.parallel_tool_calls,
-                    })),
-                "openai responses provider request prepared"
-            );
-        }
-        let response = self
-            .apply_opencode_session_header(
-                self.http_client()
-                    .post(&self.responses_url)
-                    .header("Authorization", format!("Bearer {credential}")),
-            )
-            .json(&req)
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(super::api_error("OpenAI", response).await);
-        }
-        let body: ResponsesApiBody = response.json().await?;
-        Ok(ProviderChatResponse {
-            text: extract_responses_api_text(&body),
-            tool_calls: extract_responses_api_tool_calls(&body),
-            usage: parse_responses_usage(body.usage.as_ref()),
-            reasoning_content: None,
-        })
+        self.chat_inner(request, model, temperature, policy, None)
+            .await
+    }
+
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, policy, Some(budget))
+            .await
     }
 
     fn stream_chat(
@@ -1754,10 +1861,13 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             request.tools.is_some_and(|tools| !tools.is_empty()),
             ReasoningCall::Turn,
         );
-        let reasoning_effort = effort
-            .map(|effort| effort.as_str().to_owned())
-            .or_else(|| self.reasoning_effort.clone());
-        let temperature = profile_temperature(temperature, effort);
+        let reasoning_effort = effort.map(|effort| effort.as_str().to_owned()).or_else(|| {
+            self.reasoning_effort_for_model(&model, zeroclaw_api::reasoning_effort_override())
+        });
+        let temperature = match effort {
+            Some(_) => profile_temperature(temperature, effort),
+            None => Self::fallback_temperature(&model, temperature, reasoning_effort.as_deref()),
+        };
         let max_tokens = self.max_tokens;
         let top_p = self.top_p;
         let top_k = self.top_k;
@@ -1773,11 +1883,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             let tools = convert_tools(tools_owned.as_deref());
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = has_responses_tools(tools.as_deref());
-            let reasoning = reasoning_effort
-                .as_deref()
-                .map(|effort| ResponsesApiReasoning {
-                    effort: effort.to_string(),
-                });
+            let reasoning = reasoning_effort.map(|effort| ResponsesApiReasoning { effort });
             let req = ResponsesApiRequest {
                 model,
                 input,
@@ -2573,7 +2679,7 @@ mod tests {
             serde_json::json!({"type": "object"}),
         )];
 
-        for stream in [false, true] {
+        for (stream, bounded) in [(false, false), (false, true), (true, false)] {
             let (captured, url, server) = capture_responses_bodies(stream).await;
             let provider = OpenAiResponsesModelProvider::builder("test")
                 .api_url(&url)
@@ -2592,6 +2698,21 @@ mod tests {
                     while let Some(event) = events.next().await {
                         event.expect("stream event");
                     }
+                } else if bounded {
+                    use zeroclaw_api::model_provider::{GenerationAttemptBudget, ToolRoundPolicy};
+
+                    let budget = GenerationAttemptBudget::new(1);
+                    provider
+                        .chat_with_attempt_budget(
+                            request,
+                            model,
+                            None,
+                            ToolRoundPolicy::Batch,
+                            &budget,
+                        )
+                        .await
+                        .expect("bounded chat");
+                    assert_eq!(budget.remaining(), 0);
                 } else {
                     provider.chat(request, model, None).await.expect("chat");
                 }
@@ -2603,7 +2724,7 @@ mod tests {
             for body in &bodies[..2] {
                 assert!(
                     body.get("instructions").is_none(),
-                    "stream={stream}: {body}"
+                    "stream={stream}, bounded={bounded}: {body}"
                 );
                 let input = body["input"].as_array().unwrap();
                 assert_eq!(input[0]["type"], "message");
@@ -4013,6 +4134,63 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn responses_request_prefers_turn_reasoning_effort_for_reasoning_models() {
+        let provider = OpenAiResponsesModelProvider::builder("openai")
+            .credential(None)
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+        let effort = |model: &'static str| {
+            let req = provider.build_request(
+                None,
+                vec![serde_json::json!({"role": "user", "content": "hi"})],
+                None,
+                model,
+                None,
+                false,
+            );
+            serde_json::to_value(&req)
+                .expect("ResponsesApiRequest must serialize")
+                .pointer("/reasoning/effort")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+
+        zeroclaw_api::REASONING_EFFORT_OVERRIDE
+            .scope(Some("xhigh"), async {
+                assert_eq!(effort("gpt-5.2").as_deref(), Some("xhigh"));
+                assert_eq!(effort("o3").as_deref(), Some("high"));
+                assert_eq!(
+                    effort("gpt-4o").as_deref(),
+                    Some("low"),
+                    "non-reasoning models keep the configured effort"
+                );
+            })
+            .await;
+        assert_eq!(effort("o3").as_deref(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn custom_responses_turn_reasoning_omits_temperature() {
+        let provider = OpenAiResponsesModelProvider::builder("custom")
+            .reasoning_effort(Some("none".to_string()))
+            .build();
+        let request = |model: &str| {
+            let mut req = provider.build_request(None, vec![], None, model, Some(0.4), false);
+            provider.apply_profile_effort(&mut req, None, ReasoningCall::Turn);
+            req
+        };
+        assert_eq!(request("gpt-5.1").temperature, Some(0.4));
+        zeroclaw_api::REASONING_EFFORT_OVERRIDE
+            .scope(Some("high"), async {
+                let req = request("gpt-5.1");
+                assert_eq!(req.reasoning.unwrap().effort, "high");
+                assert_eq!(req.temperature, None);
+                assert_eq!(request("gpt-4o").temperature, Some(0.4));
+            })
+            .await;
+    }
+
     #[test]
     fn responses_request_omits_reasoning_when_unset() {
         let provider = OpenAiResponsesModelProvider::builder("openai")
@@ -4471,5 +4649,37 @@ mod tests {
             http_reused,
             "consecutive http_client() calls must reuse a pooled TCP connection"
         );
+    }
+}
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    #[tokio::test]
+    async fn chat_completions_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::CHAT_OK),
+            fixture::Reply::json(200, fixture::CHAT_OK),
+        ])
+        .await;
+        let provider = OpenAiModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
+    }
+
+    #[tokio::test]
+    async fn responses_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::RESPONSES_OK),
+            fixture::Reply::json(200, fixture::RESPONSES_OK),
+        ])
+        .await;
+        let provider = OpenAiResponsesModelProvider::builder("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
     }
 }
