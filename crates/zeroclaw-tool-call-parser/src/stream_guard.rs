@@ -464,7 +464,7 @@ fn quoted_result_fence_end(candidate: &str, finalizing: bool) -> Option<(usize, 
 
 /// Position within bracketed structure after scanning some text: how many
 /// brackets are left open, and whether a string literal is. Counts exactly
-/// what the parser's `unmatched_openers` counts, so text whose opener has left
+/// what the parser's `scan_brackets` counts, so text whose opener has left
 /// the retained window is judged as the completed check judges it. Only the
 /// depth decides whether text is inside something: a lone quote in prose (an
 /// inch mark, an unpaired quotation) opens nothing, so it cannot cost a real
@@ -1594,6 +1594,9 @@ mod embedded_protocol_stream_tests {
             format!(r#"Data: [1, "for example", undefined, {envelope}]"#),
             format!("Record: {{note: Done. For example this, bad: x, call: {envelope}}}"),
             format!(r#"The note says "for example" Now run: {envelope}"#),
+            format!(
+                r#"Record: {{args: {{"a":1}}, hint: Done. For example this, call: {envelope}}}"#
+            ),
             format!("<note>for example</note> Now run: {envelope}"),
         ] {
             let (suppressed, forwarded) = stream(&text);
