@@ -3963,6 +3963,8 @@ async fn run_tool_call_loop_scoped<'a>(
                                 );
                             }
                             let msg = ChatMessage::user(steering_input.into_text());
+                            has_new_user_input |=
+                                !msg.content.trim_start().starts_with("[Tool results]");
                             turn_state.push_dual(msg);
                             accepted = true;
                         }
@@ -3974,9 +3976,10 @@ async fn run_tool_call_loop_scoped<'a>(
                     continue;
                 }
 
-                // Close before the final drain, matching `Agent::turn_streamed_with_steering_state`.
-                // Any sender racing after `close()` sees `Closed` and falls back to normal
-                // turn routing; anything that landed before `close()` is caught here.
+                // Close before the final drain, matching
+                // `Agent::turn_streamed_with_steering_state`. Any sender racing
+                // after `close()` sees `Closed` and falls back to normal turn
+                // routing; anything that landed before `close()` is caught here.
                 if let Some(rx) = steering.as_deref_mut() {
                     rx.close();
                 }
