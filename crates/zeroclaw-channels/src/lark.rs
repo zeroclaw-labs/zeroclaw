@@ -216,6 +216,20 @@ const LARK_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum file size we will download and present as text (512 KiB).
 const LARK_FILE_MAX_BYTES: usize = 512 * 1024;
 
+/// Maximum UTF-8 bytes of a text file to inline directly in the message body.
+/// Larger text files (up to `LARK_FILE_MAX_BYTES`) are persisted to `lark_files/`
+/// alongside the truncated preview when `workspace_dir` is configured.
+const LARK_TEXT_INLINE_MAX_BYTES: usize = 50_000;
+
+/// Workspace subdirectory used for persisted inbound Lark/Feishu attachments.
+const LARK_FILES_SUBDIR: &str = "lark_files";
+
+/// Upper bound on a generated filename inside `lark_files/` (below POSIX NAME_MAX).
+const LARK_SAVED_NAME_MAX_BYTES: usize = 200;
+
+/// Upper bound on each sanitized identifier segment (`message_id` / resource key).
+const LARK_SAVED_STEM_PART_MAX_CHARS: usize = 24;
+
 /// Image MIME types we support for inline base64 encoding.
 const LARK_SUPPORTED_IMAGE_MIMES: &[&str] = &[
     "image/png",
@@ -224,6 +238,148 @@ const LARK_SUPPORTED_IMAGE_MIMES: &[&str] = &[
     "image/webp",
     "image/bmp",
 ];
+
+fn lark_image_extension(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        _ => "bin",
+    }
+}
+
+fn lark_stem_part(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(max_chars)
+        .collect()
+}
+
+/// Build a collision-resistant ASCII prefix from `(message_id, resource_key)`.
+fn lark_storage_prefix(message_id: &str, resource_key: &str) -> String {
+    use std::fmt::Write as _;
+
+    let msg_part = lark_stem_part(message_id, LARK_SAVED_STEM_PART_MAX_CHARS);
+    let key_part = lark_stem_part(resource_key, LARK_SAVED_STEM_PART_MAX_CHARS);
+    let mut hasher = Sha256::new();
+    hasher.update(message_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(resource_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex_digest = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        let _ = write!(hex_digest, "{byte:02x}");
+    }
+    match (msg_part.is_empty(), key_part.is_empty()) {
+        (true, true) => format!("lark-{hex_digest}"),
+        (false, true) => format!("{msg_part}-{hex_digest}"),
+        (true, false) => format!("{key_part}-{hex_digest}"),
+        (false, false) => format!("{msg_part}_{key_part}-{hex_digest}"),
+    }
+}
+
+/// Strip directory separators, control characters, and leading dots from a
+/// sender-supplied attachment filename, bounding length without splitting UTF-8
+/// characters while preserving short extensions.
+fn sanitize_lark_file_name(file_name: &str, max_bytes: usize) -> String {
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('.');
+    if cleaned.is_empty() {
+        return "attachment".to_string();
+    }
+    if cleaned.len() <= max_bytes {
+        return cleaned.to_string();
+    }
+    let ext = Path::new(cleaned)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.len() <= 10 && e.len() < max_bytes)
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let keep = cleaned.floor_char_boundary(max_bytes.saturating_sub(ext.len()));
+    format!("{}{ext}", cleaned.get(..keep).unwrap_or_default())
+}
+
+/// Create `{workspace_dir}/lark_files` and return its canonical path, refusing
+/// symlinks and any path that resolves outside the workspace.
+async fn lark_files_dir(workspace_dir: &Path) -> std::io::Result<PathBuf> {
+    let save_dir = workspace_dir.join(LARK_FILES_SUBDIR);
+    // Reject a symlink at `lark_files` before `create_dir_all` so even a
+    // dangling symlink cannot create a directory outside the workspace.
+    if let Ok(meta) = fs::symlink_metadata(&save_dir).await
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::other(
+            "lark_files directory must not be a symlink",
+        ));
+    }
+    fs::create_dir_all(&save_dir).await?;
+    let workspace_root = fs::canonicalize(workspace_dir).await?;
+    let save_dir = fs::canonicalize(&save_dir).await?;
+    if !save_dir.starts_with(&workspace_root) {
+        return Err(std::io::Error::other(
+            "lark_files directory resolves outside the workspace",
+        ));
+    }
+    Ok(save_dir)
+}
+
+/// Persist inbound attachment bytes under `{workspace_dir}/lark_files/`,
+/// never overwriting an existing file. Returns `(canonical_path, safe_name)`.
+async fn save_inbound_lark_bytes(
+    workspace_dir: &Path,
+    message_id: &str,
+    resource_key: &str,
+    file_name: &str,
+    data: &[u8],
+) -> std::io::Result<(PathBuf, String)> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let save_dir = lark_files_dir(workspace_dir).await?;
+    let base_prefix = lark_storage_prefix(message_id, resource_key);
+
+    for attempt in 0..100u32 {
+        let prefix = if attempt == 0 {
+            base_prefix.clone()
+        } else {
+            format!("{base_prefix}-{attempt}")
+        };
+        let max_name_bytes = LARK_SAVED_NAME_MAX_BYTES.saturating_sub(prefix.len() + 1);
+        let safe_name = sanitize_lark_file_name(file_name, max_name_bytes);
+        let path = save_dir.join(format!("{prefix}_{safe_name}"));
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = async {
+            file.write_all(data).await?;
+            file.flush().await
+        }
+        .await;
+        if let Err(e) = written {
+            drop(file);
+            let _ = fs::remove_file(&path).await;
+            return Err(e);
+        }
+        return Ok((path, safe_name));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free file name for the Lark attachment",
+    ))
+}
 
 enum ReadBytesOutcome {
     Complete(Vec<u8>),
@@ -2054,7 +2210,39 @@ impl LarkChannel {
         *cached = None;
     }
 
-    /// Download an image from the Lark API and return an `[IMAGE:data:...]` marker string.
+    /// Best-effort persistence of inbound attachment bytes to `{workspace_dir}/lark_files/`.
+    async fn persist_inbound_file(
+        &self,
+        message_id: &str,
+        resource_key: &str,
+        file_name: &str,
+        data: &[u8],
+    ) -> Option<(PathBuf, String)> {
+        let workspace_dir = self.workspace_dir.as_deref()?;
+        match save_inbound_lark_bytes(workspace_dir, message_id, resource_key, file_name, data)
+            .await
+        {
+            Ok(saved) => Some(saved),
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Save)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "error": zeroclaw_runtime::security::scrub(&e.to_string()),
+                            "resource_key": resource_key,
+                        })),
+                    "failed to persist inbound Lark attachment to workspace"
+                );
+                None
+            }
+        }
+    }
+
+    /// Download an image from the Lark API and return an `[IMAGE:...]` marker string.
+    /// When `workspace_dir` is configured and saving succeeds, persists under
+    /// `{workspace_dir}/lark_files/` and returns `[IMAGE:<path>]`; otherwise
+    /// falls back to `[IMAGE:data:{mime};base64,...]`.
     async fn download_image_as_marker(&self, message_id: &str, image_key: &str) -> Option<String> {
         let url = self.image_resource_url(message_id, image_key);
         let mut retried_token = false;
@@ -2193,13 +2381,24 @@ impl LarkChannel {
                 return None;
             }
 
+            let synth_name = format!("image.{}", lark_image_extension(&mime));
+            if let Some((path, _)) = self
+                .persist_inbound_file(message_id, image_key, &synth_name, &bytes)
+                .await
+            {
+                return Some(format!("[IMAGE:{}]", path.display()));
+            }
+
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
             return Some(format!("[IMAGE:data:{mime};base64,{encoded}]"));
         }
     }
 
     /// Download a file from the Lark API and return a text content marker.
-    /// For text-like files, the content is inlined. For binary files, a summary is returned.
+    /// When `workspace_dir` is configured, images, binary files, and text files
+    /// exceeding `LARK_TEXT_INLINE_MAX_BYTES` are persisted under `lark_files/`.
+    /// On missing `workspace_dir` or save failure, falls back to existing
+    /// in-memory markers.
     async fn download_file_as_content(
         &self,
         message_id: &str,
@@ -2331,17 +2530,23 @@ impl LarkChannel {
             return None;
         }
 
-        // If the content is image-like, return as image marker
+        // If the content is image-like, persist when workspace is configured or fall back to data URI
         if is_image_content_type
             && bytes.len() <= LARK_IMAGE_MAX_BYTES
             && let Some(mime) = lark_detect_image_mime(Some(&content_type), &bytes)
             && LARK_SUPPORTED_IMAGE_MIMES.contains(&mime.as_str())
         {
+            if let Some((path, _)) = self
+                .persist_inbound_file(message_id, file_key, file_name, &bytes)
+                .await
+            {
+                return Some(format!("[IMAGE:{}]", path.display()));
+            }
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
             return Some(format!("[IMAGE:data:{mime};base64,{encoded}]"));
         }
 
-        // If the file looks like text, inline it
+        // If the file looks like text, inline it; persist full bytes when preview truncates
         if bytes.len() <= LARK_FILE_MAX_BYTES
             && !bytes.contains(&0)
             && (content_type.starts_with("text/")
@@ -2353,9 +2558,28 @@ impl LarkChannel {
                 || lark_is_text_filename(file_name))
         {
             let text = String::from_utf8_lossy(&bytes);
-            let truncated = lark_inline_text_file_preview(text);
+            let is_truncated = text.len() > LARK_TEXT_INLINE_MAX_BYTES;
+            let preview = lark_inline_text_file_preview(text);
             let ext = file_name.rsplit('.').next().unwrap_or("text");
-            return Some(format!("[FILE:{file_name}]\n```{ext}\n{truncated}\n```"));
+            if is_truncated
+                && let Some((path, safe_name)) = self
+                    .persist_inbound_file(message_id, file_key, file_name, &bytes)
+                    .await
+            {
+                return Some(format!(
+                    "[Document: {safe_name}] {}\n[FILE:{safe_name}]\n```{ext}\n{preview}\n```",
+                    path.display()
+                ));
+            }
+            return Some(format!("[FILE:{file_name}]\n```{ext}\n{preview}\n```"));
+        }
+
+        // Binary / non-text file: persist to workspace `lark_files/` when available
+        if let Some((path, safe_name)) = self
+            .persist_inbound_file(message_id, file_key, file_name, &bytes)
+            .await
+        {
+            return Some(format!("[Document: {safe_name}] {}", path.display()));
         }
 
         Some(format!(
@@ -4305,8 +4529,8 @@ fn lark_is_text_filename(name: &str) -> bool {
 }
 
 fn lark_inline_text_file_preview(text: Cow<'_, str>) -> String {
-    if text.len() > 50_000 {
-        let end = text.floor_char_boundary(50_000);
+    if text.len() > LARK_TEXT_INLINE_MAX_BYTES {
+        let end = text.floor_char_boundary(LARK_TEXT_INLINE_MAX_BYTES);
         format!("{}...\n[truncated]", text.get(..end).unwrap_or_default())
     } else {
         text.into_owned()
@@ -6480,6 +6704,282 @@ mod tests {
             .await;
         assert!(result.is_none());
         let _ = server_handle.await;
+    }
+
+    #[test]
+    fn sanitize_lark_file_name_strips_traversal_and_control_chars() {
+        assert_eq!(
+            sanitize_lark_file_name("../../etc/passwd.pdf", 120),
+            "passwd.pdf"
+        );
+        assert_eq!(
+            sanitize_lark_file_name("..\\windows\\system32\\secret.xlsx", 120),
+            "secret.xlsx"
+        );
+        assert_eq!(
+            sanitize_lark_file_name("dir/file\0with\nctrl.pdf", 120),
+            "file_with_ctrl.pdf"
+        );
+        assert_eq!(sanitize_lark_file_name("..", 120), "attachment");
+        assert_eq!(sanitize_lark_file_name("foo/bar/../../", 120), "attachment");
+        assert_eq!(sanitize_lark_file_name(".env", 120), "env");
+
+        let truncated = sanitize_lark_file_name("éééééééééééé.pdf", 10);
+        assert!(
+            truncated.len() <= 10,
+            "got {} bytes: {truncated}",
+            truncated.len()
+        );
+        assert!(truncated.ends_with(".pdf"), "lost extension: {truncated}");
+    }
+
+    async fn mount_lark_resource_mock(
+        message_id: &str,
+        resource_key: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-persist-test",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(format!(
+                "/im/v1/messages/{message_id}/resources/{resource_key}"
+            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", content_type)
+                    .set_body_bytes(body),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_persists_binary_pdf_to_workspace() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let pdf_bytes = b"%PDF-1.7 sample document payload".to_vec();
+        let server =
+            mount_lark_resource_mock("om_pdf_1", "fk_pdf_1", "application/pdf", pdf_bytes.clone())
+                .await;
+
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_pdf_1", "fk_pdf_1", "report.pdf")
+            .await
+            .expect("binary pdf should return document marker");
+        let saved_path = result
+            .strip_prefix("[Document: report.pdf] ")
+            .expect("expected [Document: report.pdf] <path> marker");
+        let saved = PathBuf::from(saved_path);
+        let expected_dir = std::fs::canonicalize(workspace.path().join("lark_files"))
+            .expect("canonical lark_files dir");
+        assert_eq!(saved.parent(), Some(expected_dir.as_path()));
+        assert_eq!(std::fs::read(&saved).expect("read saved pdf"), pdf_bytes);
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_sanitizes_path_traversal_filename() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let pdf_bytes = b"%PDF-1.7 traversal check".to_vec();
+        let server =
+            mount_lark_resource_mock("om_trav", "fk_trav", "application/pdf", pdf_bytes.clone())
+                .await;
+
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_trav", "fk_trav", "../../etc/passwd\0.pdf")
+            .await
+            .expect("sanitized pdf should return document marker");
+        let saved_path = result
+            .strip_prefix("[Document: passwd_.pdf] ")
+            .expect("expected sanitized filename in marker");
+        let saved = PathBuf::from(saved_path);
+        let expected_dir = std::fs::canonicalize(workspace.path().join("lark_files"))
+            .expect("canonical lark_files dir");
+        assert_eq!(saved.parent(), Some(expected_dir.as_path()));
+        assert_eq!(std::fs::read(&saved).expect("read saved pdf"), pdf_bytes);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lark_download_file_rejects_symlink_outside_workspace_and_falls_back() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join("lark_files"))
+            .expect("create symlink");
+
+        let pdf_bytes = b"%PDF-1.7 symlink escape attempt".to_vec();
+        let server =
+            mount_lark_resource_mock("om_sym", "fk_sym", "application/pdf", pdf_bytes.clone())
+                .await;
+
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_sym", "fk_sym", "escape.pdf")
+            .await
+            .expect("symlink failure should fall back cleanly");
+        assert_eq!(
+            result,
+            format!(
+                "[ATTACHMENT:escape.pdf | mime=application/pdf | size={} bytes]",
+                pdf_bytes.len()
+            )
+        );
+        assert_eq!(
+            std::fs::read_dir(outside.path())
+                .expect("read outside dir")
+                .count(),
+            0,
+            "nothing must be written outside workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_save_failure_falls_back_cleanly() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        // A regular file blocks creating the `lark_files` directory.
+        std::fs::write(workspace.path().join("lark_files"), b"blocker").expect("write blocker");
+
+        let pdf_bytes = b"%PDF-1.7 fallback check".to_vec();
+        let server_pdf =
+            mount_lark_resource_mock("om_fail", "fk_fail", "application/pdf", pdf_bytes.clone())
+                .await;
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server_pdf.uri());
+
+        let pdf_result = ch
+            .download_file_as_content("om_fail", "fk_fail", "blocked.pdf")
+            .await
+            .expect("save failure should fall back to ATTACHMENT marker");
+        assert_eq!(
+            pdf_result,
+            format!(
+                "[ATTACHMENT:blocked.pdf | mime=application/pdf | size={} bytes]",
+                pdf_bytes.len()
+            )
+        );
+
+        let png = vec![
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 1, 2, 3,
+        ];
+        let server_img =
+            mount_lark_resource_mock("om_img_fail", "img_fail", "image/png", png).await;
+        ch.api_base_override = Some(server_img.uri());
+
+        let img_result = ch
+            .download_image_as_marker("om_img_fail", "img_fail")
+            .await
+            .expect("image save failure should fall back to data URI");
+        assert!(
+            img_result.starts_with("[IMAGE:data:image/png;base64,"),
+            "unexpected fallback marker: {img_result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_without_workspace_preserves_legacy_behavior() {
+        let pdf_bytes = b"%PDF-1.7 no workspace".to_vec();
+        let server =
+            mount_lark_resource_mock("om_nowk", "fk_nowk", "application/pdf", pdf_bytes.clone())
+                .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_nowk", "fk_nowk", "legacy.pdf")
+            .await
+            .expect("legacy behavior should return ATTACHMENT marker");
+        assert_eq!(
+            result,
+            format!(
+                "[ATTACHMENT:legacy.pdf | mime=application/pdf | size={} bytes]",
+                pdf_bytes.len()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_image_persists_to_workspace() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let png = vec![
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 1, 2, 3, 4,
+        ];
+        let server =
+            mount_lark_resource_mock("om_img_ok", "img_ok", "image/png", png.clone()).await;
+
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_image_as_marker("om_img_ok", "img_ok")
+            .await
+            .expect("image should persist to workspace");
+        let saved_path = result
+            .strip_prefix("[IMAGE:")
+            .and_then(|s| s.strip_suffix(']'))
+            .expect("expected [IMAGE:<path>] marker");
+        let saved = PathBuf::from(saved_path);
+        let expected_dir = std::fs::canonicalize(workspace.path().join("lark_files"))
+            .expect("canonical lark_files dir");
+        assert_eq!(saved.parent(), Some(expected_dir.as_path()));
+        assert_eq!(saved.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(std::fs::read(&saved).expect("read saved png"), png);
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_small_text_stays_inlined_and_large_text_persists() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+
+        let small = b"hello world\n".to_vec();
+        let server_small =
+            mount_lark_resource_mock("om_txt_s", "fk_txt_s", "text/plain", small).await;
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server_small.uri());
+
+        let small_result = ch
+            .download_file_as_content("om_txt_s", "fk_txt_s", "note.txt")
+            .await
+            .expect("small text should be inlined");
+        assert_eq!(small_result, "[FILE:note.txt]\n```txt\nhello world\n\n```");
+        assert!(!workspace.path().join("lark_files").exists());
+
+        let large = vec![b'x'; LARK_TEXT_INLINE_MAX_BYTES + 1024];
+        let server_large =
+            mount_lark_resource_mock("om_txt_l", "fk_txt_l", "text/plain", large.clone()).await;
+        ch.api_base_override = Some(server_large.uri());
+
+        let large_result = ch
+            .download_file_as_content("om_txt_l", "fk_txt_l", "big.txt")
+            .await
+            .expect("large text should persist full file and include preview");
+        let (doc_line, rest) = large_result
+            .split_once('\n')
+            .expect("expected document line before inline preview");
+        let saved_path = doc_line
+            .strip_prefix("[Document: big.txt] ")
+            .expect("expected [Document: big.txt] <path> prefix");
+        assert!(rest.starts_with("[FILE:big.txt]\n```txt\n"));
+        assert!(rest.contains("[truncated]"));
+        assert_eq!(std::fs::read(saved_path).expect("read full text"), large);
     }
 
     #[test]
