@@ -253,35 +253,55 @@ async fn committed_residue_exists(
         PathPresence::Absent => {}
     }
 
-    if crate::cron::list_jobs_by_agent(config, alias)
-        .map(|jobs| !jobs.is_empty())
-        .unwrap_or(true)
+    if inspect_lifecycle_path(&crate::cron::cron_db_path(config))
+        .await
+        .is_uninspectable()
     {
         return true;
     }
+    let blocking_config = Arc::new(config.clone());
+    let blocking_alias = alias.to_owned();
+    let sql_residue = tokio::task::spawn_blocking({
+        let config = Arc::clone(&blocking_config);
+        let alias = blocking_alias.clone();
+        move || {
+            if crate::cron::has_owned_state(&config, &alias).unwrap_or(true) {
+                return true;
+            }
 
-    if matches!(lifecycle, CommittedLifecycle::Delete)
-        && crate::control_plane::SqliteTaskStore::count_existing_by_agent(&config.data_dir, alias)
-            .map_or(true, |count| count > 0)
-    {
-        return true;
-    }
-
-    match AcpSessionStore::new(&config.data_dir) {
-        Ok(store) => {
-            if store
-                .list_sessions_by_agent(alias)
-                .map(|sessions| !sessions.is_empty())
-                .unwrap_or(true)
+            if matches!(lifecycle, CommittedLifecycle::Delete)
+                && crate::control_plane::SqliteTaskStore::count_existing_by_agent(
+                    &config.data_dir,
+                    &alias,
+                )
+                .map_or(true, |count| count > 0)
             {
                 return true;
             }
+
+            match AcpSessionStore::new(&config.data_dir) {
+                Ok(store) => store
+                    .list_sessions_by_agent(&alias)
+                    .map(|sessions| !sessions.is_empty())
+                    .unwrap_or(true),
+                Err(_) => true,
+            }
         }
-        Err(_) => return true,
+    })
+    .await
+    .unwrap_or(true);
+    if sql_residue {
+        return true;
     }
 
-    match resolve_memory_for_owned_state(config, mem) {
-        Ok(Some(mem)) => {
+    let resolved_memory = tokio::task::spawn_blocking({
+        let config = Arc::clone(&blocking_config);
+        let mem = mem.cloned();
+        move || resolve_memory_for_owned_state(&config, mem.as_ref())
+    })
+    .await;
+    match resolved_memory {
+        Ok(Ok(Some(mem))) => {
             let residue = match lifecycle {
                 CommittedLifecycle::Delete => mem
                     .export_agent(alias)
@@ -295,41 +315,51 @@ async fn committed_residue_exists(
                 return true;
             }
         }
-        Err(_) => return true,
-        Ok(_) => {}
+        Ok(Ok(None)) => {}
+        _ => return true,
     }
 
     let knowledge_path = config.knowledge.resolved_db_path();
-    match inspect_lifecycle_path(&knowledge_path).await {
-        // Recovery probes can run under config-writer serialization. Never
-        // initialize/migrate the graph here (live effects lock graph -> config).
-        PathPresence::Present => match prepare_knowledge_retirement(config, alias) {
-            Ok(Some(snapshot)) => {
-                if ["nodes", "edges"].iter().any(|key| {
-                    snapshot
-                        .get(key)
-                        .and_then(serde_json::Value::as_array)
-                        .is_none_or(|rows| !rows.is_empty())
-                }) {
-                    return true;
-                }
-            }
-            Err(_) => return true,
-            Ok(None) => {}
-        },
+    let knowledge_present = match inspect_lifecycle_path(&knowledge_path).await {
+        PathPresence::Present => true,
         PathPresence::Uninspectable(_) => return true,
-        PathPresence::Absent => {}
-    }
+        PathPresence::Absent => false,
+    };
 
-    match resolve_session_backend_for_owned_state(config, session_backend) {
-        Ok(Some(backend)) if backend.count_agent_attribution(alias).unwrap_or(1) > 0 => {
-            return true;
+    let session_backend = session_backend.cloned();
+    tokio::task::spawn_blocking(move || {
+        if knowledge_present {
+            // Recovery probes can run under config-writer serialization. Never
+            // initialize/migrate the graph here (live effects lock graph -> config).
+            match prepare_knowledge_retirement(&blocking_config, &blocking_alias) {
+                Ok(Some(snapshot)) => {
+                    if ["nodes", "edges"].iter().any(|key| {
+                        snapshot
+                            .get(key)
+                            .and_then(serde_json::Value::as_array)
+                            .is_none_or(|rows| !rows.is_empty())
+                    }) {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+                Ok(None) => {}
+            }
         }
-        Err(_) => return true,
-        Ok(_) => {}
-    }
 
-    false
+        match resolve_session_backend_for_owned_state(&blocking_config, session_backend.as_ref()) {
+            Ok(Some(backend)) => {
+                backend
+                    .count_agent_attribution(&blocking_alias)
+                    .unwrap_or(1)
+                    > 0
+            }
+            Err(_) => true,
+            Ok(None) => false,
+        }
+    })
+    .await
+    .unwrap_or(true)
 }
 
 /// Does purgeable state still exist for `alias` after its config entry is
@@ -1554,6 +1584,104 @@ mod tests {
             .into();
         std::fs::create_dir_all(config.install_root_dir()).unwrap();
         config
+    }
+
+    async fn committed_cron_history_only_retry(rename: bool) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = knowledge_lifecycle_config(&tmp);
+        let now = chrono::Utc::now();
+
+        assert!(!committed_delete_residue_exists(&config, None, None, "retired").await);
+        assert!(!committed_rename_residue_exists(&config, None, None, "retired").await);
+        assert!(!crate::cron::cron_db_path(&config).exists());
+
+        // As after one-shot completion, nothing remains except run history.
+        for (job, owner) in [("finished-one-shot", "retired"), ("peer-one-shot", "peer")] {
+            crate::cron::record_run(
+                &config,
+                job,
+                now,
+                now + chrono::Duration::milliseconds(5),
+                "ok",
+                crate::cron::RunOutcomes {
+                    execution: "ok",
+                    delivery: "not_required",
+                    persistence: "not_bound",
+                },
+                crate::cron::RunProvenance {
+                    principal: None,
+                    executing_agent: Some(owner),
+                    job_source: Some("imperative"),
+                },
+                Some("done"),
+                5,
+            )
+            .unwrap();
+        }
+        assert!(
+            crate::cron::list_jobs_by_agent(&config, "retired")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(committed_delete_residue_exists(&config, None, None, "retired").await);
+        assert!(committed_rename_residue_exists(&config, None, None, "retired").await);
+
+        if rename {
+            let report = cascade_rename_agent(&config, None, None, "retired", "renamed").await;
+            assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+            let runs = crate::cron::list_runs(&config, "finished-one-shot", 10).unwrap();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].owner_agent.as_deref(), Some("renamed"));
+            assert_eq!(runs[0].executing_agent.as_deref(), Some("retired"));
+            assert!(committed_delete_residue_exists(&config, None, None, "renamed").await);
+        } else {
+            let report =
+                cascade_owned_state(&config, None, None, "retired", &tmp.path().join("retry"))
+                    .await;
+            assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+            assert!(
+                crate::cron::list_runs(&config, "finished-one-shot", 10)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        let peer = crate::cron::list_runs(&config, "peer-one-shot", 10).unwrap();
+        assert_eq!(peer.len(), 1);
+        assert_eq!(peer[0].owner_agent.as_deref(), Some("peer"));
+        assert!(!committed_delete_residue_exists(&config, None, None, "retired").await);
+        assert!(!committed_rename_residue_exists(&config, None, None, "retired").await);
+    }
+
+    #[tokio::test]
+    async fn committed_delete_retries_retained_cron_history() {
+        committed_cron_history_only_retry(false).await;
+    }
+
+    #[tokio::test]
+    async fn committed_rename_retries_retained_cron_history() {
+        committed_cron_history_only_retry(true).await;
+    }
+
+    #[tokio::test]
+    async fn committed_cron_probe_fails_toward_residue() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = knowledge_lifecycle_config(&tmp);
+        let cron_path = crate::cron::cron_db_path(&config);
+        let cron_dir = cron_path.parent().unwrap();
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+
+        // A path whose parent is a file must remain retryable on all platforms.
+        std::fs::write(cron_dir, "blocked").unwrap();
+        assert!(committed_delete_residue_exists(&config, None, None, "retired").await);
+        assert!(committed_rename_residue_exists(&config, None, None, "retired").await);
+
+        // A present but unreadable database must also remain retryable.
+        std::fs::remove_file(cron_dir).unwrap();
+        std::fs::create_dir(cron_dir).unwrap();
+        std::fs::write(cron_path, "invalid database").unwrap();
+        assert!(committed_delete_residue_exists(&config, None, None, "retired").await);
+        assert!(committed_rename_residue_exists(&config, None, None, "retired").await);
     }
 
     /// A successful archive write gates the purge, so it must sync the entry of

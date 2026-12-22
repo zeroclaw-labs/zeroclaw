@@ -659,6 +659,21 @@ pub(crate) fn list_job_snapshots_by_agent(
     Ok(jobs)
 }
 
+/// Whether a committed agent lifecycle operation still has cron state to clean
+/// up, including retained runs whose one-shot jobs have already disappeared.
+pub(crate) fn has_owned_state(config: &Config, agent_alias: &str) -> Result<bool> {
+    let exists = with_read_connection(config, |conn| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cron_jobs WHERE agent_alias = ?1)
+                    OR EXISTS(SELECT 1 FROM cron_runs WHERE owner_agent = ?1)",
+            params![agent_alias],
+            |row| row.get(0),
+        )
+        .context("inspect cron ownership residue")
+    })?;
+    Ok(exists.unwrap_or(false))
+}
+
 /// Delete every cron job owned by `agent_alias` and its run history,
 /// returning the job row count. A job whose owning agent is gone can never
 /// run, so the agent deletion removes it.
@@ -2471,7 +2486,7 @@ fn add_column_if_missing(conn: &Connection, table: &str, name: &str, sql_type: &
     }
 }
 
-fn cron_db_path(config: &Config) -> std::path::PathBuf {
+pub(crate) fn cron_db_path(config: &Config) -> std::path::PathBuf {
     config.data_dir.join("cron").join("jobs.db")
 }
 
@@ -2490,7 +2505,7 @@ fn with_existing_initialized_connection<T>(
     f: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<Option<T>> {
     let db_path = cron_db_path(config);
-    if !db_path.exists() {
+    if !db_path.try_exists().context("inspect existing cron DB")? {
         return Ok(None);
     }
 
