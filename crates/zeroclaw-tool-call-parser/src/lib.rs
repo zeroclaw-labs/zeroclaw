@@ -619,31 +619,104 @@ pub const EXAMPLE_FRAMING_WINDOW: usize = 200;
 /// completed-response check and the streaming guard so both paths reach the
 /// same verdict for the same text.
 pub fn example_framing_precedes(prose_before: &str) -> bool {
-    ProseBrackets::default().frames_after(prose_before)
+    ProseContext::default().frames_after(prose_before)
 }
 
-/// The brackets that the prose of a reply has left open so far, carried from
-/// one stretch of prose to the next. An embedded value that parsed ends a
-/// stretch, but not a record that began before that value.
+/// What the prose of a reply has left open so far, carried from one stretch of
+/// prose to the next. An embedded value that parsed ends a stretch, but not a
+/// record, a quotation or inline code that began before that value.
 #[derive(Default)]
-struct ProseBrackets {
-    open: usize,
+struct ProseContext {
+    brackets: usize,
+    line: LineMarks,
 }
 
-impl ProseBrackets {
+impl ProseContext {
     /// Take in the next stretch of prose and report whether it frames the
     /// object right after it.
     fn frames_after(&mut self, prose: &str) -> bool {
         let brackets = scan_brackets(prose);
-        let enclosing = self.open.saturating_sub(brackets.closers_unmatched);
-        self.open = enclosing + brackets.open.len();
-        enclosing == 0 && prose_frames(prose, &brackets.open)
+        let enclosing = self.brackets.saturating_sub(brackets.closers_unmatched);
+        self.brackets = enclosing + brackets.open.len();
+        let mut data = bracketed_data_regions(prose);
+        // Regions count brackets inside strings too, so a record with one in a
+        // string can seem to start late. The pair that ends with it does not.
+        let ends: Vec<usize> = data.iter().map(|&(_, end)| end).collect();
+        data.extend(
+            brackets
+                .pairs
+                .iter()
+                .filter(|(_, end)| ends.binary_search(end).is_ok()),
+        );
+        let framed = enclosing == 0 && prose_frames(prose, &brackets.open, &data, self.line);
+        self.line = self.line.after_prose(prose, data);
+        framed
     }
 }
 
-/// Whether `prose_before`, which leaves the brackets `open` unmatched, frames
-/// the object that follows it.
-fn prose_frames(prose_before: &str, open: &[OpenBracket]) -> bool {
+/// Which quotation marks, by kind, and whether inline code are open on the
+/// current line. Neither is taken to span a line break, so a stray mark
+/// matters only on its own line.
+#[derive(Clone, Copy, Default)]
+struct LineMarks {
+    quotes: [bool; QUOTE_KINDS],
+    code: bool,
+}
+
+impl LineMarks {
+    fn any_open(self) -> bool {
+        self.code || self.quotes.contains(&true)
+    }
+
+    fn after(mut self, text: &str) -> Self {
+        let line = match text.rfind(['\n', '\r']) {
+            Some(line_break) => {
+                self = Self::default();
+                &text[line_break + 1..]
+            }
+            None => text,
+        };
+        for mark in quote_marks(line) {
+            self.quotes[mark.kind] ^= true;
+        }
+        self.code ^= line.matches('`').count() % 2 == 1;
+        self
+    }
+
+    /// As [`Self::after`], leaving out what the `data` regions hold.
+    fn after_prose(self, text: &str, data: Vec<(usize, usize)>) -> Self {
+        ranges_outside(data, text.len())
+            .into_iter()
+            .fold(self, |marks, (start, end)| marks.after(&text[start..end]))
+    }
+}
+
+/// The parts of `0..end` that none of `regions` covers, in order.
+fn ranges_outside(mut regions: Vec<(usize, usize)>, end: usize) -> Vec<(usize, usize)> {
+    regions.sort_unstable();
+    let mut outside = Vec::new();
+    let mut from = 0usize;
+    for (start, region_end) in regions {
+        if start > from {
+            outside.push((from, start.min(end)));
+        }
+        from = from.max(region_end);
+    }
+    if from < end {
+        outside.push((from, end));
+    }
+    outside
+}
+
+/// Whether `prose_before` frames the object that follows it. It leaves the
+/// brackets `open` unmatched, holds `data` that does not parse, and begins
+/// with `line` still open.
+fn prose_frames(
+    prose_before: &str,
+    open: &[OpenBracket],
+    data: &[(usize, usize)],
+    line: LineMarks,
+) -> bool {
     // Prose that still has a JSON value open at the object is the inside of
     // quoted data that never closed, so never parsed, so was never skipped
     // as data: its strings cannot frame the object, whatever clause
@@ -655,20 +728,24 @@ fn prose_frames(prose_before: &str, open: &[OpenBracket]) -> bool {
     }
     // Bracketed data that closed but does not parse is still data. Like a value
     // that parses, it ends what came before it, so framing must follow it.
-    let after_data = bracketed_data_regions(prose_before)
-        .iter()
-        .map(|&(_, end)| end)
-        .max()
-        .unwrap_or(0);
+    let after_data = data.iter().map(|&(_, end)| end).max().unwrap_or(0);
+    let at_data = line.after_prose(&prose_before[..after_data], data.to_vec());
+    // Data inside inline code (``with `[]` as arguments``) leaves the end of
+    // that code at the front of the prose after it, which starts past it.
+    let mut prose_start = after_data;
+    if at_data.code {
+        match prose_before[after_data..].find(['`', '\n', '\r']) {
+            Some(end) if prose_before.as_bytes()[after_data + end] == b'`' => {
+                prose_start += end + 1;
+            }
+            Some(_) => {}
+            None => return false,
+        }
+    }
     let mut window_start = prose_before
         .len()
         .saturating_sub(EXAMPLE_FRAMING_WINDOW)
-        .max(after_data);
-    // Data in inline code (``with `[]` as arguments``) leaves the backtick that
-    // closes it at the front of the prose after it. It opens nothing.
-    if window_start == after_data && prose_before[window_start..].starts_with('`') {
-        window_start += 1;
-    }
+        .max(prose_start);
     while !prose_before.is_char_boundary(window_start) {
         window_start += 1;
     }
@@ -708,10 +785,14 @@ fn prose_frames(prose_before: &str, open: &[OpenBracket]) -> bool {
         .map_or(0, |(idx, c)| idx + c.len_utf8());
     // Any bracket still open before the clause, value or not, puts the clause
     // inside something. In the clause itself a stray one (`[0, 10)`) is
-    // allowed after the phrase.
-    if open
-        .iter()
-        .any(|opener| opener.offset < window_start + clause_start)
+    // allowed after the phrase. A quotation or inline code still open there
+    // does the same, and would pair up the marks in the clause the wrong way
+    // round.
+    let clause_offset = window_start + clause_start;
+    if open.iter().any(|opener| opener.offset < clause_offset)
+        || at_data
+            .after(&prose_before[after_data..clause_offset])
+            .any_open()
     {
         return false;
     }
@@ -729,6 +810,8 @@ struct OpenBracket {
 struct BracketScan {
     /// Openers without a closer, outermost first.
     open: Vec<OpenBracket>,
+    /// Matched pairs, from the opener to just past the closer.
+    pairs: Vec<(usize, usize)>,
     /// How many closers had no opener: they close something earlier.
     closers_unmatched: usize,
 }
@@ -740,6 +823,7 @@ struct BracketScan {
 fn scan_brackets(text: &str) -> BracketScan {
     let bytes = text.as_bytes();
     let mut open: Vec<OpenBracket> = Vec::new();
+    let mut pairs = Vec::new();
     let mut closers_unmatched = 0usize;
     let mut in_string = false;
     let mut escaped = false;
@@ -761,12 +845,16 @@ fn scan_brackets(text: &str) -> BracketScan {
                 offset,
                 starts_value: opener_starts_value(ch, &bytes[offset + 1..]),
             }),
-            '}' | ']' if open.pop().is_none() => closers_unmatched += 1,
+            '}' | ']' => match open.pop() {
+                Some(opener) => pairs.push((opener.offset, offset + 1)),
+                None => closers_unmatched += 1,
+            },
             _ => {}
         }
     }
     BracketScan {
         open,
+        pairs,
         closers_unmatched,
     }
 }
@@ -809,14 +897,28 @@ fn opener_starts_value(opener: char, following: &[u8]) -> bool {
 /// Whether a clause introduces an example in plain words. What can be data is
 /// open-ended, so this asks what an introduction looks like instead: the
 /// phrase stands in the clause's own words, not in quotes, brackets or inline
-/// code. A clause with markup in it, or with a quote mark left over so there
-/// is no telling which words are quoted, never counts. Refusing a genuine
-/// introduction costs a retry; accepting quoted words shows a leaked call.
+/// code. A clause with markup in it never counts, and neither does one whose
+/// quote marks do not pair up, so that there is no telling which words are
+/// quoted. Refusing a genuine introduction costs a retry; accepting quoted
+/// words shows a leaked call.
 fn plain_words_frame(clause: &str) -> bool {
-    if contains_markup_tag(clause) || quote_marks(clause).count() % 2 == 1 {
-        return false;
+    !contains_markup_tag(clause)
+        && quote_marks_pair_up(clause)
+        && own_words_hold_example_phrase(clause)
+}
+
+/// Whether every quotation in `clause` opens with a mark that can open one and
+/// is closed by a mark of its kind. In `this" and then "run` the marks are
+/// even in number, but the first one closes a quotation from before.
+fn quote_marks_pair_up(clause: &str) -> bool {
+    let mut open = [false; QUOTE_KINDS];
+    for mark in quote_marks(clause) {
+        if !open[mark.kind] && !mark.can_open {
+            return false;
+        }
+        open[mark.kind] ^= true;
     }
-    own_words_hold_example_phrase(clause)
+    !open.contains(&true)
 }
 
 /// Whether an example phrase is left once the words in quotes, brackets and
@@ -847,25 +949,58 @@ fn outside_brackets_and_code(text: &str) -> String {
     if in_code { String::new() } else { plain }
 }
 
-/// The byte offset and length of every quote mark in `text`, in any of the
-/// scripts the framing phrases cover. An apostrophe inside a word is not one.
-fn quote_marks(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+/// How many kinds of quotation marks [`quote_marks`] tells apart.
+const QUOTE_KINDS: usize = 7;
+
+struct QuoteMark {
+    offset: usize,
+    len: usize,
+    /// Marks of one kind open and close each other's quotations.
+    kind: usize,
+    /// Whether it can open a quotation: by its shape, or for a mark used on
+    /// both sides by not following a word or closing punctuation.
+    can_open: bool,
+}
+
+/// Every quote mark in `text`, in any of the scripts the framing phrases
+/// cover. An apostrophe inside a word is not one.
+fn quote_marks(text: &str) -> impl Iterator<Item = QuoteMark> + '_ {
     let mut previous: Option<char> = None;
     let mut chars = text.char_indices().peekable();
     std::iter::from_fn(move || {
         while let Some((offset, ch)) = chars.next() {
-            let within_word = previous.is_some_and(char::is_alphanumeric)
-                && chars.peek().is_some_and(|(_, next)| next.is_alphanumeric());
-            previous = Some(ch);
-            let is_quote = match ch {
-                '"' | '“' | '”' | '„' | '‟' | '«' | '»' | '‹' | '›' | '「' | '」' | '『' | '』'
-                | '‘' | '‚' => true,
-                '\'' | '’' => !within_word,
-                _ => false,
+            let before = previous.replace(ch);
+            let after_word = before.is_some_and(char::is_alphanumeric);
+            let within_word =
+                after_word && chars.peek().is_some_and(|(_, next)| next.is_alphanumeric());
+            let either = !after_word
+                && !before.is_some_and(|c| {
+                    is_clause_terminator(c) && !c.is_whitespace()
+                        || matches!(c, ',' | ';' | ':' | ')' | ']' | '}' | '…')
+                });
+            let (kind, can_open) = match ch {
+                '"' => (0, either),
+                '\'' | '’' if within_word => continue,
+                '\'' | '’' => (1, either),
+                '‘' | '‚' => (1, true),
+                '“' | '”' => (2, either),
+                '„' | '‟' => (2, true),
+                '«' => (3, true),
+                '»' => (3, false),
+                '‹' => (4, true),
+                '›' => (4, false),
+                '「' => (5, true),
+                '」' => (5, false),
+                '『' => (6, true),
+                '』' => (6, false),
+                _ => continue,
             };
-            if is_quote {
-                return Some((offset, ch.len_utf8()));
-            }
+            return Some(QuoteMark {
+                offset,
+                len: ch.len_utf8(),
+                kind,
+                can_open,
+            });
         }
         None
     })
@@ -889,7 +1024,7 @@ fn contains_markup_tag(text: &str) -> bool {
 /// opener left closes data that began before `text`, so the last closer of a
 /// record ends a region however its strings are bracketed.
 fn bracketed_data_regions(text: &str) -> Vec<(usize, usize)> {
-    let mut quotes = quote_marks(text).map(|(offset, _)| offset).peekable();
+    let mut quotes = quote_marks(text).map(|mark| mark.offset).peekable();
     let mut last_quote: Option<usize> = None;
     let mut last_colon: Option<usize> = None;
     let mut openers: Vec<usize> = Vec::new();
@@ -920,42 +1055,35 @@ fn bracketed_data_regions(text: &str) -> Vec<(usize, usize)> {
 /// inline code, or a line with markup in it.
 fn trailing_prose_frames_fence(visible_text: &str) -> bool {
     let end = open_json_value_start(visible_text).unwrap_or(visible_text.len());
-    let mut regions = bracketed_data_regions(&visible_text[..end]);
-    regions.sort_unstable();
-    let mut prose = String::with_capacity(end);
-    let mut from = 0usize;
-    for (start, region_end) in regions {
-        if start > from {
-            prose.push_str(&visible_text[from..start]);
-            prose.push('\n');
-        }
-        from = from.max(region_end);
-    }
-    if from < end {
-        prose.push_str(&visible_text[from..end]);
-    }
-    prose
-        .lines()
+    ranges_outside(bracketed_data_regions(&visible_text[..end]), end)
+        .into_iter()
+        .flat_map(|(start, end)| visible_text[start..end].lines())
         .filter(|line| !contains_markup_tag(line))
         .any(own_words_hold_example_phrase)
 }
 
-/// `line` without the text between its quote marks, taken in pairs. A mark
-/// left without a partner quotes the rest of the line.
+/// `line` without the text between its quote marks, taken in pairs of one kind.
+/// A mark left without a partner quotes the rest of the line.
 fn without_quoted_words(line: &str) -> String {
-    let mut plain = String::with_capacity(line.len());
-    let mut from = 0usize;
-    let mut marks = quote_marks(line);
-    while let Some((open, _)) = marks.next() {
-        plain.push_str(&line[from..open]);
-        plain.push(' ');
-        let Some((close, len)) = marks.next() else {
-            return plain;
-        };
-        from = close + len;
+    let mut opened = [None; QUOTE_KINDS];
+    let mut quoted = Vec::new();
+    for mark in quote_marks(line) {
+        match opened[mark.kind].take() {
+            Some(start) => quoted.push((start, mark.offset + mark.len)),
+            None => opened[mark.kind] = Some(mark.offset),
+        }
     }
-    plain.push_str(&line[from..]);
-    plain
+    quoted.extend(
+        opened
+            .into_iter()
+            .flatten()
+            .map(|start| (start, line.len())),
+    );
+    let own_words: Vec<&str> = ranges_outside(quoted, line.len())
+        .into_iter()
+        .map(|(start, end)| &line[start..end])
+        .collect();
+    own_words.join(" ")
 }
 
 /// Characters that end a clause for example framing: ASCII sentence
@@ -3432,9 +3560,9 @@ fn embedded_protocol_objects_framing(text: &str, excluded: &[(usize, usize)]) ->
     // follows it. A framing phrase before an earlier object must not carry
     // over to a later one either.
     let mut previous_end = 0usize;
-    let mut brackets = ProseBrackets::default();
+    let mut context = ProseContext::default();
     for_each_embedded_json_value(text, &mut |value, start, end| {
-        let framed = brackets.frames_after(&text[previous_end.min(start)..start]);
+        let framed = context.frames_after(&text[previous_end.min(start)..start]);
         let in_tag = excluded
             .iter()
             .any(|&(span_start, span_end)| span_start <= start && start < span_end);
@@ -3538,9 +3666,9 @@ pub fn unframed_embedded_protocol_mentions_known_tool(
     }
     let mut found = false;
     let mut previous_end = 0usize;
-    let mut brackets = ProseBrackets::default();
+    let mut context = ProseContext::default();
     for_each_embedded_json_value(&combined, &mut |value, start, end| {
-        let framed = brackets.frames_after(&combined[previous_end.min(start)..start]);
+        let framed = context.frames_after(&combined[previous_end.min(start)..start]);
         previous_end = previous_end.max(end);
         if found || start < from {
             return;
@@ -5126,6 +5254,29 @@ Done!"#,
             format!("Record: [«for example», undefined] Now run: {ENVELOPE}"),
             format!("Record: [for example, undefined] Now run: {ENVELOPE}"),
             format!("记录：「例如」现在运行：{ENVELOPE}"),
+            // The quotation opened before the clause: marks in the clause then
+            // pair up the wrong way round, or there are none.
+            format!(r#"He wrote "Done. For example this" and then "run: {ENVELOPE}"#),
+            format!(r#"The note says "Done. For example this" is the users' call: {ENVELOPE}"#),
+            format!(r#"Notes: "Done. For example this", call: "{ENVELOPE}""#),
+            format!("Record: {{note: '}}', x: Done. For example this, call: {ENVELOPE}}}"),
+            format!("The note is `Done. For example this` and `run: {ENVELOPE}"),
+            format!("Il écrit « Fini. For example this » puis « run : {ENVELOPE}"),
+            // The same with two kinds of marks, whose number is even.
+            format!(r#"The users' note says "Done. For example this" and then "run: {ENVELOPE}"#),
+            format!(r#"The users' "for example" and the users' call: {ENVELOPE}"#),
+            // The same on another line, far back, or before a parsed value.
+            format!("He wrote \"Done.\nFor example this\" and then \"run: {ENVELOPE}"),
+            format!(
+                r#"He wrote "{}. For example this, run: {ENVELOPE}""#,
+                "x".repeat(EXAMPLE_FRAMING_WINDOW * 3)
+            ),
+            format!(r#"He wrote "Args {{"a":1}} done. For example this, run: {ENVELOPE}""#),
+            format!(r#"He wrote "Args {{a: b}} done. For example this, run: {ENVELOPE}""#),
+            // Inline code that never closed, with and without data before it.
+            format!("`for example Now run: {ENVELOPE}"),
+            format!("[]`for example Now run: {ENVELOPE}"),
+            format!("Lists are `[] for example, run: {ENVELOPE}"),
             format!("<note>for example</note> Now run: {ENVELOPE}"),
         ] {
             assert_detected_never_executed(&text);
@@ -5147,6 +5298,10 @@ Done!"#,
             // The sentence before may quote anything.
             r#"The tool is named "shell". For example, a call looks like this: "#,
             r#"Records: [{"a":1}, x]. For example, a call looks like this: "#,
+            "The user's file is ready. For example, a call looks like this: ",
+            "The screen is 5\" wide.\nFor example, a call looks like this: ",
+            r#"For example, the "read" and 'shell' calls look like this: "#,
+            "例えば、「shell」の呼び出しはこのようになります：",
         ] {
             assert!(example_framing_precedes(prose), "{prose:?}");
         }
@@ -5181,7 +5336,9 @@ Done!"#,
             "For example, the protocol looks like this: ",
             "For example, with `[]` as arguments the call looks like this: ",
             "For example, `{}` is the empty object and the call looks like this: ",
+            "For example, with `args: []` the call looks like this: ",
             "An empty list is `[]`. For example, a call looks like this: ",
+            r#"The list "[]" is empty. For example, a call looks like this: "#,
             "The record was `{note: x}`. For example, a call looks like this: ",
             r#"For example, the "shell" call looks like this: "#,
             "Por ejemplo, el protocolo se ve así: ",
@@ -5200,7 +5357,15 @@ Done!"#,
                 "{text:?}"
             );
         }
-        // The backtick that closes a value is the only one forgiven.
+        // Quoted names in a long sentence before it stay in pairs.
+        for shift in 0..EXAMPLE_FRAMING_WINDOW {
+            let intro = format!(
+                r#"Call the "shell" tool{}. For example, a call looks like this: "#,
+                " x".repeat(shift)
+            );
+            assert!(example_framing_precedes(&intro), "{intro:?}");
+        }
+        // What follows a value inside the same code is still code.
         let quoted = format!("Lists are `[] for example` Now run: {ENVELOPE}");
         assert_detected_never_executed(&quoted);
     }
