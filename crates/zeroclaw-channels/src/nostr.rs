@@ -148,23 +148,22 @@ fn require_accepted<T: std::fmt::Debug>(output: &Output<T>) -> Result<()> {
 }
 
 /// Send `parts` in order and stop at the first failure. Parts already
-/// accepted are not resent. Returns each part's result in order.
-async fn send_parts_in_order<'a, T, F, Fut>(parts: &[&'a str], mut send_part: F) -> Result<Vec<T>>
+/// accepted are not resent.
+async fn send_parts_in_order<'a, F, Fut>(parts: &[&'a str], mut send_part: F) -> Result<()>
 where
     F: FnMut(usize, &'a str) -> Fut,
-    Fut: std::future::Future<Output = Result<T>>,
+    Fut: std::future::Future<Output = Result<()>>,
 {
     let total = parts.len();
-    let mut sent = Vec::with_capacity(total);
     for (index, part) in parts.iter().enumerate() {
-        sent.push(send_part(index, part).await.with_context(|| {
+        send_part(index, part).await.with_context(|| {
             format!(
                 "Nostr reply part {} of {total} not sent; earlier parts were sent",
                 index + 1
             )
-        })?);
+        })?;
     }
-    Ok(sent)
+    Ok(())
 }
 
 /// How long a waiter whose deadline fired waits for a reply that claimed the
@@ -176,14 +175,25 @@ const APPROVAL_CLAIM_GRACE: Duration = Duration::from_secs(5);
 /// the runtime's deny.
 const APPROVAL_NOTICE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Inner ids of one message's DM parts, each recorded before it is published.
+#[derive(Clone, Default)]
+struct SentIds(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl SentIds {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// A tool approval prompt waiting for its requester's reply.
 struct PendingNostrApproval {
     sender: oneshot::Sender<ChannelApprovalResponse>,
     /// Hex public key the prompt was sent to. Only it may answer.
     requester: String,
-    /// Inner ids of the prompt's DM parts, so a reply tagging one of them
-    /// answers this prompt.
-    prompt_ids: Vec<String>,
+    /// The prompt's DM parts: a reply tagging one of them answers it.
+    prompt_ids: SentIds,
 }
 
 /// Pending prompts keyed by their approval number in decimal.
@@ -988,9 +998,9 @@ impl NostrChannel {
         )
     }
 
-    /// Send one DM in `protocol` and return its inner id: the rumor id for
-    /// NIP-17, the event id for NIP-04. `created_at` dates the NIP-17 rumor or
-    /// the NIP-04 event and requires a relay to accept it; `None` uses the
+    /// Send one DM in `protocol`. Its inner id (the rumor id for NIP-17, the
+    /// event id for NIP-04) goes into `ids` first. `created_at` dates the
+    /// rumor or event and requires a relay to accept it; `None` uses the
     /// current time and does not.
     async fn send_part(
         &self,
@@ -998,8 +1008,9 @@ impl NostrChannel {
         protocol: NostrProtocol,
         content: &str,
         created_at: Option<Timestamp>,
-    ) -> Result<String> {
-        let inner_id = match protocol {
+        ids: &SentIds,
+    ) -> Result<()> {
+        match protocol {
             NostrProtocol::Nip17 => {
                 // NIP-17: gift-wrapped private message. The rumor is built
                 // here rather than by `send_private_msg` so its id is known.
@@ -1008,7 +1019,7 @@ impl NostrChannel {
                     builder = builder.custom_created_at(created_at);
                 }
                 let rumor = builder.build(self.public_key);
-                let inner_id = rumor_message_id(&rumor);
+                ids.lock().push(rumor_message_id(&rumor));
                 let signer = self.client.signer().await.context("No signer on client")?;
                 let wrap = EventBuilder::gift_wrap(&signer, &recipient, rumor, [])
                     .await
@@ -1029,7 +1040,6 @@ impl NostrChannel {
                         recipient.to_bech32().unwrap_or_default()
                     )
                 );
-                inner_id
             }
             NostrProtocol::Nip04 => {
                 // NIP-04: legacy encrypted DM (kind 4)
@@ -1043,9 +1053,15 @@ impl NostrChannel {
                 if let Some(created_at) = created_at {
                     builder = builder.custom_created_at(created_at);
                 }
+                let event = self
+                    .client
+                    .sign_event_builder(builder)
+                    .await
+                    .context("Failed to sign NIP-04 message")?;
+                ids.lock().push(event.id.to_hex());
                 let output = self
                     .client
-                    .send_event_builder(builder)
+                    .send_event(&event)
                     .await
                     .context("Failed to send NIP-04 message")?;
                 if created_at.is_some() {
@@ -1059,15 +1075,15 @@ impl NostrChannel {
                         recipient.to_bech32().unwrap_or_default()
                     )
                 );
-                output.val.to_hex()
             }
-        };
+        }
 
-        Ok(inner_id)
+        Ok(())
     }
 
     /// Send `content` to `recipient` in the protocol they last used, split
-    /// into parts when it is too long for one DM. Returns each part's inner id.
+    /// into parts when it is too long for one DM. Each part's inner id goes
+    /// into `ids` before that part is published.
     /// `confirm` makes a DM that no relay accepted an error; a split one always
     /// is.
     async fn send_dm(
@@ -1075,7 +1091,8 @@ impl NostrChannel {
         recipient: PublicKey,
         content: &str,
         confirm: bool,
-    ) -> Result<Vec<String>> {
+        ids: &SentIds,
+    ) -> Result<()> {
         // Look up which protocol this recipient last used; default to NIP-17
         let protocol = {
             let map = self.sender_protocols.read().await;
@@ -1084,15 +1101,15 @@ impl NostrChannel {
 
         let parts = split_reply(content)?;
         if parts.len() <= 1 {
-            return Ok(vec![
-                self.send_part(recipient, protocol, content, confirm.then(Timestamp::now))
-                    .await?,
-            ]);
+            let created_at = confirm.then(Timestamp::now);
+            return self
+                .send_part(recipient, protocol, content, created_at, ids)
+                .await;
         }
         let now = Timestamp::now().as_secs();
         send_parts_in_order(&parts, |index, part| {
             let created_at = Timestamp::from_secs(part_created_at(now, index));
-            self.send_part(recipient, protocol, part, Some(created_at))
+            self.send_part(recipient, protocol, part, Some(created_at), ids)
         })
         .await
     }
@@ -1116,11 +1133,9 @@ impl NostrChannel {
                 let (target, only) = {
                     let pending = self.pending_approvals.lock().await;
                     let tagged = pending.iter().find(|(_, entry)| {
+                        let ids = entry.prompt_ids.lock();
                         entry.requester == responder
-                            && entry
-                                .prompt_ids
-                                .iter()
-                                .any(|id| arrival.reply_to.contains(id))
+                            && ids.iter().any(|id| arrival.reply_to.contains(id))
                     });
                     let mut mine = pending.iter().filter(|(_, e)| e.requester == responder);
                     let only = match (mine.next(), mine.next()) {
@@ -1193,8 +1208,8 @@ impl NostrChannel {
         }
     }
 
-    /// Prompt `requester` (hex) through `send_text` and wait until `deadline`
-    /// for a reply. On timeout the prompt is withdrawn, a timed-out notice is
+    /// Prompt `requester` (hex) through `send_text`, which records the ids of
+    /// what it sends, and wait until `deadline` for a reply. On timeout the prompt is withdrawn, a timed-out notice is
     /// sent, and the result is a deny attributed to the timeout. Dropping the
     /// future withdraws the prompt.
     async fn run_approval<F, Fut>(
@@ -1205,31 +1220,28 @@ impl NostrChannel {
         send_text: F,
     ) -> Result<AttributedApprovalResponse>
     where
-        F: Fn(String) -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<String>>>,
+        F: Fn(String, SentIds) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
     {
         // The number is saved before the prompt goes out, and registered
         // before sending so a fast reply finds the prompt.
         let number = self.take_approval_number()?;
         let key = number.to_string();
         let (tx, mut rx) = oneshot::channel();
+        let prompt_ids = SentIds::default();
         self.pending_approvals.lock().await.insert(
             key.clone(),
             PendingNostrApproval {
                 sender: tx,
                 requester: requester.to_string(),
-                prompt_ids: Vec::new(),
+                prompt_ids: prompt_ids.clone(),
             },
         );
         let text = approval_prompt(number, request);
         let mut guard = PendingApprovalGuard::new(Arc::clone(&self.pending_approvals), key.clone());
 
-        match tokio::time::timeout_at(deadline, send_text(text)).await {
-            Ok(Ok(prompt_ids)) => {
-                if let Some(entry) = self.pending_approvals.lock().await.get_mut(&key) {
-                    entry.prompt_ids = prompt_ids;
-                }
-            }
+        match tokio::time::timeout_at(deadline, send_text(text, prompt_ids)).await {
+            Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 // A reply to a part that did arrive may have claimed the
                 // prompt first; its answer was acknowledged, so it stands.
@@ -1286,8 +1298,8 @@ impl NostrChannel {
         send_text: &F,
     ) -> AttributedApprovalResponse
     where
-        F: Fn(String) -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<String>>>,
+        F: Fn(String, SentIds) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
     {
         let timed_out = AttributedApprovalResponse::from_runtime(
             ChannelApprovalResponse::Deny,
@@ -1301,8 +1313,12 @@ impl NostrChannel {
             .is_some();
         if claimed {
             let notice = approval_notice("channel-nostr-approval-timed-out", number);
-            let sent = tokio::time::timeout(APPROVAL_NOTICE_TIMEOUT, send_text(notice)).await;
-            if !matches!(sent, Ok(Ok(_))) {
+            let sent = tokio::time::timeout(
+                APPROVAL_NOTICE_TIMEOUT,
+                send_text(notice, SentIds::default()),
+            )
+            .await;
+            if !matches!(sent, Ok(Ok(()))) {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -1332,9 +1348,12 @@ impl NostrChannel {
         let recipient =
             PublicKey::parse(recipient).context("Invalid recipient Nostr public key")?;
         let response = self
-            .run_approval(&recipient.to_hex(), request, deadline, |text| async move {
-                self.send_dm(recipient, &text, true).await
-            })
+            .run_approval(
+                &recipient.to_hex(),
+                request,
+                deadline,
+                |text, ids| async move { self.send_dm(recipient, &text, true, &ids).await },
+            )
             .await?;
         Ok(Some(response))
     }
@@ -1358,9 +1377,8 @@ impl Channel for NostrChannel {
     async fn send(&self, message: &SendMessage) -> Result<()> {
         let recipient =
             PublicKey::parse(&message.recipient).context("Invalid recipient Nostr public key")?;
-        self.send_dm(recipient, &message.content, false)
+        self.send_dm(recipient, &message.content, false, &SentIds::default())
             .await
-            .map(|_| ())
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
@@ -1603,7 +1621,7 @@ impl Channel for NostrChannel {
                             && let Ok(recipient) = PublicKey::parse(&sender_hex)
                             && let Err(e) = tokio::time::timeout(
                                 APPROVAL_NOTICE_TIMEOUT,
-                                self.send_dm(recipient, answer, true),
+                                self.send_dm(recipient, answer, true, &SentIds::default()),
                             )
                             .await
                             .map_err(anyhow::Error::from)
@@ -2919,15 +2937,16 @@ mod tests {
 
     type Sent = Arc<std::sync::Mutex<Vec<String>>>;
 
-    /// A prompt sender that records each text and reports one DM part with
-    /// id [`PROMPT_ID`].
+    /// A prompt sender that records each text and sends it as one DM part
+    /// with id [`PROMPT_ID`].
     fn recording_sender(
         sent: &Sent,
-    ) -> impl Fn(String) -> std::future::Ready<Result<Vec<String>>> + use<> {
+    ) -> impl Fn(String, SentIds) -> std::future::Ready<Result<()>> + use<> {
         let sent = Arc::clone(sent);
-        move |text| {
+        move |text, ids: SentIds| {
             sent.lock().unwrap().push(text);
-            std::future::ready(Ok(vec![PROMPT_ID.to_string()]))
+            ids.lock().push(PROMPT_ID.to_string());
+            std::future::ready(Ok(()))
         }
     }
 
@@ -2957,7 +2976,7 @@ mod tests {
                 .lock()
                 .await
                 .iter()
-                .filter(|(_, entry)| !entry.prompt_ids.is_empty())
+                .filter(|(_, entry)| !entry.prompt_ids.lock().is_empty())
                 .map(|(key, _)| key.parse().unwrap())
                 .collect();
             if numbers.len() >= count {
@@ -3314,11 +3333,63 @@ mod tests {
         assert!(is_pending(&ch, number).await);
     }
 
+    /// Start a relay on localhost that never answers an EVENT.
+    async fn spawn_silent_relay() -> String {
+        use futures_util::StreamExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap()); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+        ::zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                ::zeroclaw_spawn::spawn!(async move {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        while ws.next().await.is_some() {}
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn bare_reply_resolves_a_prompt_a_relay_has_not_confirmed() {
+        for protocol in [NostrProtocol::Nip17, NostrProtocol::Nip04] {
+            let ch = NostrChannel::new(
+                &Keys::generate().secret_key().to_secret_hex(),
+                vec![spawn_silent_relay().await],
+                "nostr_test_alias",
+                Arc::new(|| vec!["*".to_string()]),
+            )
+            .await
+            .unwrap();
+            ch.client.wait_for_connection(Duration::from_secs(10)).await;
+            let key = Keys::generate().public_key();
+            ch.sender_protocols.write().await.insert(key, protocol);
+            let requester = key.to_hex();
+            let request = shell_request();
+            let answer = tokio::select! {
+                result = ch.request_approval_attributed(&requester, &request) => {
+                    panic!("sent without a relay reply: {result:?}")
+                }
+                answer = async {
+                    let number = sent_numbers(&ch, 1).await[0];
+                    let ids = ch.pending_approvals.lock().await[&number.to_string()]
+                        .prompt_ids
+                        .lock()
+                        .clone();
+                    let reply = parse_approval_reply("approve").unwrap();
+                    ch.answer_approval_reply(&requester, reply, &arrival(&ids)).await
+                } => answer,
+            };
+            assert_eq!(answer, approval_ack(&ChannelApprovalResponse::Approve, 1));
+        }
+    }
+
     #[tokio::test]
     async fn answer_to_a_partly_sent_prompt_stands() {
         let ch = approval_channel().await;
         let pending = Arc::clone(&ch.pending_approvals);
-        let send = move |_text: String| {
+        let send = move |_text: String, _ids: SentIds| {
             let pending = Arc::clone(&pending);
             async move {
                 let key = pending.lock().await.keys().next().cloned().unwrap();
@@ -3330,7 +3401,7 @@ mod tests {
                 )
                 .await;
                 assert_eq!(resolution, PendingApprovalResolution::Resolved);
-                Err::<Vec<String>, _>(anyhow::Error::msg("later part failed"))
+                Err::<(), _>(anyhow::Error::msg("later part failed"))
             }
         };
         let result = ch
@@ -3398,10 +3469,10 @@ mod tests {
         let saved = Arc::new(std::sync::Mutex::new(Vec::new()));
         let send = {
             let saved = Arc::clone(&saved);
-            move |text: String| {
+            move |text: String, _ids: SentIds| {
                 let state = InboxCursor::load(&path).unwrap().unwrap();
                 saved.lock().unwrap().push((text, state.next_approval));
-                std::future::ready(Ok(vec![PROMPT_ID.to_string()]))
+                std::future::ready(Ok(()))
             }
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
