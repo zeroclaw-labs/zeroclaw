@@ -220,7 +220,7 @@ impl SchemaCleanr {
                         "$ref" | "const" | "anyOf" | "oneOf" => return true,
                         "enum" if strategy == CleaningStrategy::Gemini => {
                             if let Some(values) = value.as_array()
-                                && !values.iter().all(Value::is_string)
+                                && (values.is_empty() || !values.iter().all(Value::is_string))
                             {
                                 return true;
                             }
@@ -248,7 +248,13 @@ impl SchemaCleanr {
             HashMap::new()
         };
 
-        Self::clean_with_defs(schema, &defs, strategy, &mut RefStack::new())
+        let mut cleaned = Self::clean_with_defs(schema, &defs, strategy, &mut RefStack::new());
+        // Runs last: union simplification needs the original literals, and the
+        // description it writes to must already be the merged one.
+        if strategy == CleaningStrategy::Gemini {
+            Self::restrict_enums_to_strings(&mut cleaned);
+        }
+        cleaned
     }
 
     /// Validate that a schema is suitable for LLM tool calling.
@@ -309,14 +315,7 @@ impl SchemaCleanr {
     ) -> Value {
         ref_stack.depth += 1;
         let cleaned = match schema {
-            Value::Object(obj) => {
-                let cleaned = Self::clean_object(obj, defs, strategy, ref_stack);
-                if strategy == CleaningStrategy::Gemini {
-                    Self::restrict_enum_to_strings(cleaned)
-                } else {
-                    cleaned
-                }
-            }
+            Value::Object(obj) => Self::clean_object(obj, defs, strategy, ref_stack),
             Value::Array(arr) => Value::Array(
                 arr.into_iter()
                     .map(|v| Self::clean_with_defs(v, defs, strategy, ref_stack))
@@ -406,28 +405,63 @@ impl SchemaCleanr {
         Value::Object(cleaned)
     }
 
+    /// Apply [`Self::restrict_enum_to_strings`] to every schema in a cleaned
+    /// tree, leaving literal data such as `default` alone.
+    fn restrict_enums_to_strings(schema: &mut Value) {
+        match schema {
+            Value::Object(obj) => {
+                Self::restrict_enum_to_strings(obj);
+                for (key, value) in obj {
+                    match (key.as_str(), value) {
+                        ("default" | "enum" | "example", _) => {}
+                        // Keys in here are property names, not keywords
+                        ("properties", Value::Object(props)) => {
+                            props.values_mut().for_each(Self::restrict_enums_to_strings);
+                        }
+                        (_, value) => Self::restrict_enums_to_strings(value),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(Self::restrict_enums_to_strings),
+            _ => {}
+        }
+    }
+
     /// Gemini accepts `enum` only on string schemas and answers 400 for the
     /// whole request otherwise, so an integer or number enum from an MCP tool
     /// is moved into the description. Dropping the constraint instead of
     /// stringifying the values keeps the argument type the tool expects.
-    fn restrict_enum_to_strings(mut schema: Value) -> Value {
-        let Some(obj) = schema.as_object_mut() else {
-            return schema;
-        };
+    fn restrict_enum_to_strings(obj: &mut Map<String, Value>) {
         let Some(Value::Array(values)) = obj.get("enum") else {
-            return schema;
+            return;
         };
         // null is stripped from type arrays already; do the same for its enum entry
         let non_null: Vec<Value> = values.iter().filter(|v| !v.is_null()).cloned().collect();
-        if non_null.iter().all(Value::is_string) {
-            if non_null.is_empty() {
-                obj.remove("enum");
-            } else {
-                obj.insert("enum".to_string(), Value::Array(non_null));
-            }
-            return schema;
+        if !non_null.is_empty() && non_null.iter().all(Value::is_string) {
+            obj.insert("enum".to_string(), Value::Array(non_null));
+            return;
         }
+        // An untyped schema would accept anything once its enum is gone
+        let literal_type = if values.is_empty() {
+            None
+        } else if non_null.is_empty() {
+            Some("null")
+        } else if non_null.iter().all(|v| v.is_i64() || v.is_u64()) {
+            Some("integer")
+        } else if non_null.iter().all(Value::is_number) {
+            Some("number")
+        } else if non_null.iter().all(Value::is_boolean) {
+            Some("boolean")
+        } else {
+            None
+        };
         obj.remove("enum");
+        if let Some(literal_type) = literal_type {
+            obj.entry("type").or_insert_with(|| json!(literal_type));
+        }
+        if non_null.is_empty() {
+            return;
+        }
         let allowed = non_null
             .iter()
             .map(Value::to_string)
@@ -439,7 +473,6 @@ impl SchemaCleanr {
             _ => note,
         };
         obj.insert("description".to_string(), Value::String(description));
-        schema
     }
 
     /// Resolve a $ref to its definition.
@@ -1672,6 +1705,95 @@ mod tests {
             &schema,
             CleaningStrategy::OpenAI
         ));
+    }
+
+    #[test]
+    fn test_gemini_shared_cleaning_matches_clean_for_empty_enum() {
+        let schema = Arc::new(json!({ "type": "string", "enum": [] }));
+        let shared = SchemaCleanr::clean_shared(&schema, CleaningStrategy::Gemini);
+        assert_eq!(*shared, json!({ "type": "string" }));
+        assert_eq!(*shared, SchemaCleanr::clean_for_gemini((*schema).clone()));
+    }
+
+    /// Union simplification has to see the literals before the Gemini pass
+    /// removes them.
+    #[test]
+    fn test_gemini_simplifies_unions_before_restricting_enums() {
+        for null_branch in [json!({ "const": null }), json!({ "enum": [null] })] {
+            let cleaned = SchemaCleanr::clean_for_gemini(json!({
+                "oneOf": [{ "type": "string" }, null_branch]
+            }));
+            assert_eq!(cleaned, json!({ "type": "string" }));
+        }
+
+        let cleaned = SchemaCleanr::clean_for_gemini(json!({
+            "anyOf": [
+                { "type": "integer", "const": 1 },
+                { "type": "integer", "const": 2 }
+            ]
+        }));
+        assert_eq!(
+            cleaned,
+            json!({ "type": "integer", "description": "Allowed values: 1, 2" })
+        );
+    }
+
+    /// Without a type, a union branch that loses its enum would match anything.
+    #[test]
+    fn test_gemini_types_untyped_literal_branches_of_kept_unions() {
+        let cleaned = SchemaCleanr::clean_for_gemini(json!({
+            "oneOf": [{ "type": "string" }, { "const": 1 }, { "const": null }]
+        }));
+        assert_eq!(
+            cleaned["oneOf"],
+            json!([
+                { "type": "string" },
+                { "type": "integer", "description": "Allowed values: 1" },
+                { "type": "null" }
+            ])
+        );
+    }
+
+    #[test]
+    fn test_gemini_keeps_allowed_values_when_description_is_overridden() {
+        let cleaned = SchemaCleanr::clean_for_gemini(json!({
+            "type": "object",
+            "properties": {
+                "by_ref": { "$ref": "#/$defs/Priority", "description": "Issue priority" },
+                "nullable": {
+                    "anyOf": [{ "type": "integer", "enum": [1, 2] }, { "type": "null" }],
+                    "description": "Retry level"
+                }
+            },
+            "$defs": {
+                "Priority": { "type": "integer", "enum": [0, 1], "description": "Shared" }
+            }
+        }));
+        let props = &cleaned["properties"];
+        assert_eq!(
+            props["by_ref"],
+            json!({ "type": "integer", "description": "Issue priority (Allowed values: 0, 1)" })
+        );
+        assert_eq!(
+            props["nullable"],
+            json!({ "type": "integer", "description": "Retry level (Allowed values: 1, 2)" })
+        );
+    }
+
+    #[test]
+    fn test_gemini_enum_restriction_skips_default_data() {
+        let default = json!({ "enum": [1, 2] });
+        let cleaned = SchemaCleanr::clean_for_gemini(json!({
+            "type": "object",
+            "default": default,
+            // a property may itself be called "default"
+            "properties": { "default": { "type": "integer", "enum": [1, 2] } }
+        }));
+        assert_eq!(cleaned["default"], default);
+        assert_eq!(
+            cleaned["properties"]["default"],
+            json!({ "type": "integer", "description": "Allowed values: 1, 2" })
+        );
     }
 
     #[test]
