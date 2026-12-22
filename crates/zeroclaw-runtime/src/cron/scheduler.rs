@@ -5246,6 +5246,71 @@ mod tests {
             assert_eq!(total(), 1);
         }
 
+        /// With a jitter window the selection and the start are two moments, and
+        /// the stop can be engaged between them. The job is then released at the
+        /// start without running, and stays scheduled for after the `resume`.
+        #[tokio::test]
+        async fn a_stop_engaged_while_a_job_waits_out_its_jitter_releases_it_unrun() {
+            /// Poll once with `allowed` work checks passing and the rest refused,
+            /// long past the job's jitter offset. Returns the runs recorded, whether
+            /// the job still holds its claim, how many work checks were asked, and
+            /// whether its schedule is untouched.
+            async fn wait_out_the_jitter(allowed: usize) -> (usize, bool, usize, bool) {
+                let tmp = TempDir::new().unwrap();
+                let mut config = poll_test_config(&tmp, 1).await;
+                config.scheduler.jitter_secs = 1;
+                let job = overdue(&config, 200..400, "echo waiting");
+                let scheduled = crate::cron::get_job(&config, &job.id).unwrap().next_run;
+                let gate = crate::test_gates::WorkDeniedAfter::new(allowed);
+                let scoped: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = gate.clone();
+                let events = None;
+                let cancel = CancellationToken::new();
+                let component = unique_component("scheduler-jitter-stop");
+                zeroclaw_api::dispatch_gate::with_scoped_gate(scoped, async {
+                    // One poll, so only the first selection asks the stop before the
+                    // job's deadline (a later poll would drop a refused job itself).
+                    let poll = poll_due_jobs(
+                        &config,
+                        &events,
+                        &cancel,
+                        None,
+                        &component,
+                        Duration::from_secs(60),
+                    );
+                    tokio::pin!(poll);
+                    assert!(
+                        !drive_until(poll.as_mut(), Duration::from_secs(3), || false).await,
+                        "the poll runs until it is cancelled"
+                    );
+                    cancel.cancel();
+                    poll.await.unwrap();
+                })
+                .await;
+                let untouched =
+                    crate::cron::get_job(&config, &job.id).unwrap().next_run == scheduled;
+                (
+                    runs_oldest_first(&config, &job).len(),
+                    is_claimed(&config, &job),
+                    gate.checks(),
+                    untouched,
+                )
+            }
+
+            // Control: nothing refused, so the job starts once its offset passes.
+            let (runs, _, _, _) = wait_out_the_jitter(usize::MAX).await;
+            assert_eq!(runs, 1, "without a stop the job runs after its jitter");
+
+            // The selection passes (one check) and the start is refused.
+            let (runs, claimed, checks, untouched) = wait_out_the_jitter(1).await;
+            assert!(
+                checks >= 2,
+                "the start asked the stop after the selection did: {checks} checks"
+            );
+            assert_eq!(runs, 0, "a refused start must not run the job");
+            assert!(!claimed, "a refused start releases the claim");
+            assert!(untouched, "a refused start keeps the job scheduled");
+        }
+
         #[tokio::test]
         async fn jitter_catch_up_staggers_all_overdue_jobs_even_with_one_slot() {
             let tmp = TempDir::new().unwrap();

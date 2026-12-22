@@ -743,6 +743,43 @@ fn mcp_tool_reaches_delegated_agents(
         .any(|server| tools::mcp_tool_name_belongs_to_server(name, server, registry))
 }
 
+/// Refuse to assemble a long-lived session whose stdio MCP servers the emergency
+/// stop would refuse to start.
+///
+/// Assembly connects each granted server once and keeps the result for the life
+/// of the session. A server whose start the stop refuses is logged and left out,
+/// and nothing brings it back after `resume`, so the session would run without
+/// those tools for good. Refusing the assembly instead leaves the caller with an
+/// error it can retry once the stop is lifted. Only stdio servers count: they are
+/// the ones the stop refuses to start, and an agent that grants none is not
+/// affected. A session that already exists is not touched.
+pub fn refuse_mcp_assembly_during_stop(config: &Config, agent_alias: &str) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use zeroclaw_config::schema::McpTransport;
+
+    if !config.mcp.enabled {
+        return Ok(());
+    }
+    let stdio_servers: Vec<String> = config
+        .mcp_servers_for_agent(agent_alias)
+        .into_iter()
+        .filter(|server| server.transport == McpTransport::Stdio)
+        .map(|server| server.name)
+        .collect();
+    if stdio_servers.is_empty() {
+        return Ok(());
+    }
+    zeroclaw_api::dispatch_gate::check_work("MCP session assembly")
+        .map_err(anyhow::Error::new)
+        .with_context(|| {
+            format!(
+                "not assembling a session for agent `{agent_alias}`: its MCP stdio server(s) {} \
+                 cannot start while the emergency stop is engaged",
+                stdio_servers.join(", ")
+            )
+        })
+}
+
 impl ScopedToolRegistry {
     /// Mint a scoped, gated registry from already-built eager tools. The single seam
     /// every construction path goes through.
@@ -2932,6 +2969,101 @@ mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    /// A config whose agent grants the given servers through one bundle.
+    fn config_granting_servers(
+        servers: Vec<zeroclaw_config::schema::McpServerConfig>,
+        mcp_enabled: bool,
+    ) -> Config {
+        use zeroclaw_config::schema::{AliasedAgentConfig, McpBundleConfig, RiskProfileConfig};
+
+        let mut config = Config::default();
+        config.mcp.enabled = mcp_enabled;
+        let names = servers.iter().map(|s| s.name.clone()).collect();
+        config.mcp.servers = servers;
+        config.mcp_bundles.insert(
+            "bundle".into(),
+            McpBundleConfig {
+                servers: names,
+                exclude: Vec::new(),
+            },
+        );
+        config
+            .risk_profiles
+            .insert("test-profile".into(), RiskProfileConfig::default());
+        config.agents.insert(
+            "granted".into(),
+            AliasedAgentConfig {
+                enabled: true,
+                model_provider: "openai.test-provider".into(),
+                risk_profile: "test-profile".into(),
+                mcp_bundles: vec!["bundle".into()],
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    /// A session whose stdio MCP servers the stop would refuse to start is not
+    /// assembled, so it cannot come up for good without those tools. The refusal
+    /// carries the stop's own error under the context, and only an agent that
+    /// grants a stdio server is affected.
+    #[tokio::test]
+    async fn a_session_with_stdio_mcp_is_not_assembled_while_the_stop_refuses_work() {
+        use zeroclaw_config::schema::{McpServerConfig, McpTransport};
+
+        let stdio = || McpServerConfig {
+            name: "local".into(),
+            transport: McpTransport::Stdio,
+            command: "true".into(),
+            ..Default::default()
+        };
+        let http = || McpServerConfig {
+            name: "remote".into(),
+            transport: McpTransport::Http,
+            url: Some("http://127.0.0.1:1/".into()),
+            ..Default::default()
+        };
+        let refusing = || crate::test_gates::WorkDeniedAfter::all();
+        let under_stop = |config: Config| async move {
+            zeroclaw_api::dispatch_gate::with_scoped_gate(refusing(), async {
+                refuse_mcp_assembly_during_stop(&config, "granted")
+            })
+            .await
+        };
+
+        let granting_stdio = config_granting_servers(vec![stdio()], true);
+        let refused = under_stop(granting_stdio.clone())
+            .await
+            .expect_err("a stdio grant is refused");
+        assert!(
+            refused
+                .downcast_ref::<zeroclaw_api::dispatch_gate::DispatchDenied>()
+                .is_some(),
+            "the stop's own error stays under the context: {refused:#}"
+        );
+        let text = format!("{refused:#}");
+        assert!(text.contains("local"), "{text}");
+        assert!(text.contains("granted"), "{text}");
+
+        // The stop does not refuse work: the assembly goes ahead.
+        refuse_mcp_assembly_during_stop(&granting_stdio, "granted")
+            .expect("no stop engaged, nothing refused");
+
+        // Nothing here would be refused at spawn, so the assembly is not either.
+        under_stop(config_granting_servers(vec![http()], true))
+            .await
+            .expect("an HTTP-only grant starts no process");
+        under_stop(config_granting_servers(Vec::new(), true))
+            .await
+            .expect("no grant");
+        under_stop(config_granting_servers(vec![stdio()], false))
+            .await
+            .expect("MCP disabled: nothing is connected");
+        under_stop(granting_stdio)
+            .await
+            .expect_err("calibration: the refusing case still refuses");
     }
 
     fn config_with_bundled_mcp(server_uri: String, server2_uri: String) -> Config {

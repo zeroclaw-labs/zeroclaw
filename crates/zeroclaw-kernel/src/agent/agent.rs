@@ -3552,6 +3552,13 @@ impl Agent {
         principal_allowed_tools: Option<Vec<String>>,
         execution_capability: Option<AgentExecutionCapability>,
     ) -> Result<Self> {
+        // The session keeps the MCP connections made here for its whole life, and
+        // the emergency stop refuses to start a stdio server. Assembling now would
+        // leave the session without those tools for good, so refuse before any
+        // side effect and let the caller retry once the stop is lifted.
+        if initialize_mcp {
+            crate::tools::scoped::refuse_mcp_assembly_during_stop(config, agent_alias)?;
+        }
         let agent_cfg = config
             .agent(agent_alias)
             .with_context(|| format!("agents.{agent_alias} is not configured"))?;
@@ -14479,6 +14486,97 @@ mod tests {
             "openai alias with requires_openai_auth should construct via Codex OAuth path: {}",
             result.err().unwrap()
         );
+    }
+
+    /// A session that would connect a stdio MCP server is not built while the
+    /// stop refuses work: the connection is made once and kept, so building it
+    /// anyway would leave the session without those tools after `resume`. The
+    /// refusal comes before any side effect, and a build that connects no MCP
+    /// is not affected.
+    #[tokio::test]
+    async fn a_session_with_stdio_mcp_is_not_built_while_the_stop_refuses_work() {
+        use tempfile::TempDir;
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, McpBundleConfig, McpServerConfig, McpTransport,
+            ModelProviderConfig, OpenAIModelProviderConfig, RiskProfileConfig,
+        };
+
+        let tmp = TempDir::new().expect("temp dir");
+        let data_dir = tmp.path().join("workspace");
+        std::fs::create_dir_all(&data_dir).expect("workspace dir");
+        let mut config = Config {
+            data_dir: data_dir.clone(),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        config.memory.backend = "none".to_string();
+        config.memory.auto_save = false;
+        config
+            .risk_profiles
+            .insert("test-profile".to_string(), RiskProfileConfig::default());
+        config.providers.models.openai.insert(
+            "test".to_string(),
+            OpenAIModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("gpt-5.4".to_string()),
+                    ..ModelProviderConfig::default()
+                },
+            },
+        );
+        config.mcp.enabled = true;
+        config.mcp.servers = vec![McpServerConfig {
+            name: "local".into(),
+            transport: McpTransport::Stdio,
+            command: "true".into(),
+            ..Default::default()
+        }];
+        config.mcp_bundles.insert(
+            "bundle".into(),
+            McpBundleConfig {
+                servers: vec!["local".into()],
+                exclude: Vec::new(),
+            },
+        );
+        config.agents.insert(
+            "test-agent".to_string(),
+            AliasedAgentConfig {
+                model_provider: "openai.test".into(),
+                risk_profile: "test-profile".into(),
+                mcp_bundles: vec!["bundle".into()],
+                ..AliasedAgentConfig::default()
+            },
+        );
+        let seeded = config.agent_workspace_dir("test-agent");
+        assert!(!seeded.exists(), "the per-agent workspace starts absent");
+
+        let refused = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::all(),
+            Agent::from_config_with_session_cwd_and_mcp(&config, "test-agent", None, true),
+        )
+        .await;
+        let error = match refused {
+            Ok(_) => panic!("a stdio MCP grant must not be assembled under the stop"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_api::dispatch_gate::DispatchDenied>()
+                .is_some(),
+            "the stop's own error stays under the context: {error:#}"
+        );
+        assert!(
+            !seeded.exists(),
+            "the refusal comes before the per-agent workspace is created"
+        );
+
+        // Connecting no MCP is not affected by the stop.
+        zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::all(),
+            Agent::from_config_with_session_cwd_and_mcp(&config, "test-agent", None, false),
+        )
+        .await
+        .map(drop)
+        .expect("a build that connects no MCP is built under the stop");
     }
 
     #[tokio::test]
