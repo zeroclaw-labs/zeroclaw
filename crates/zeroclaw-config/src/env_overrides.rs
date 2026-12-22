@@ -418,6 +418,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn walker_resolves_web_search_gainflow_api_key() {
+        let _guard = super::env_test_lock().await;
+        const NAME: &str = "ZEROCLAW_web_search__gainflow_api_key";
+        let env = EnvSnapshot::clear(&[NAME]);
+        env.set(NAME, "env-key");
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        assert!(applied.paths.contains("web_search.gainflow_api_key"));
+        assert_eq!(
+            config.web_search.gainflow_api_key.as_deref(),
+            Some("env-key")
+        );
+
+        // A blank value stays a recorded override with no key.
+        env.set(NAME, "");
+        let mut config = Config::default();
+        config.web_search.gainflow_api_key = Some("stored-key".to_string());
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        assert!(applied.paths.contains("web_search.gainflow_api_key"));
+        assert_eq!(config.web_search.gainflow_api_key, None);
+    }
+
+    #[tokio::test]
     async fn walker_resolves_grok_cli_stdout_limit() {
         let _guard = super::env_test_lock().await;
         let _v = EnvVarGuard::set(
