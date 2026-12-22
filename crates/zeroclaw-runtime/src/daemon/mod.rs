@@ -4641,6 +4641,7 @@ mod tests {
                 reply_queue_depth_max: 0,
                 approval_timeout_secs: 300,
                 purpose_as_instructions: false,
+                ..Default::default()
             },
         );
         assert!(has_supervised_channels(&config));

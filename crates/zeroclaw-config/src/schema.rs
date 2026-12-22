@@ -20125,6 +20125,15 @@ pub struct MattermostConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub purpose_as_instructions: bool,
+    /// Inbound file budget per post in MiB (0 disables downloads, maximum 20).
+    /// Voice transcription has its own limits.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub max_file_size_mb: u64,
+    /// Days to keep downloaded files in the agent workspace (minimum 1).
+    #[tab(Behavior)]
+    #[serde(default = "default_channel_file_retention_days")]
+    pub file_retention_days: u32,
 }
 
 impl Default for MattermostConfig {
@@ -20148,6 +20157,8 @@ impl Default for MattermostConfig {
             reply_queue_depth_max: 0,
             approval_timeout_secs: default_channel_approval_timeout_secs(),
             purpose_as_instructions: false,
+            max_file_size_mb: 0,
+            file_retention_days: default_channel_file_retention_days(),
         }
     }
 }
@@ -23024,7 +23035,7 @@ impl ChannelConfig for WeComConfig {
     }
 }
 
-fn default_wecom_ws_file_retention_days() -> u32 {
+fn default_channel_file_retention_days() -> u32 {
     7
 }
 
@@ -23077,7 +23088,7 @@ pub struct WeComWsConfig {
     #[serde(default)]
     pub bot_name: Option<String>,
     /// File retention days for downloaded WeCom attachments under the workspace cache.
-    #[serde(default = "default_wecom_ws_file_retention_days")]
+    #[serde(default = "default_channel_file_retention_days")]
     pub file_retention_days: u32,
     /// Maximum accepted file size in MiB for WeCom attachment download attempts.
     #[serde(default = "default_wecom_ws_max_file_size_mb")]
@@ -23103,7 +23114,7 @@ impl Default for WeComWsConfig {
             allowed_users: Vec::new(),
             allowed_groups: Vec::new(),
             bot_name: None,
-            file_retention_days: default_wecom_ws_file_retention_days(),
+            file_retention_days: default_channel_file_retention_days(),
             max_file_size_mb: default_wecom_ws_max_file_size_mb(),
             stream_mode: default_wecom_ws_stream_mode(),
             proxy_url: None,
@@ -43523,6 +43534,19 @@ bot_token = "xoxb-tok"
 "#;
         let parsed: SlackConfig = toml::from_str(toml_str).unwrap();
         assert!(parsed.channel_ids.is_empty());
+    }
+
+    #[test]
+    async fn mattermost_file_downloads_are_opt_in() {
+        let parsed: MattermostConfig = toml::from_str("url = 'https://mm.example.com'").unwrap();
+        assert_eq!(parsed.max_file_size_mb, 0);
+        assert_eq!(parsed.file_retention_days, 7);
+        let configured: MattermostConfig = toml::from_str(
+            "url = 'https://mm.example.com'\nmax_file_size_mb = 10\nfile_retention_days = 3",
+        )
+        .unwrap();
+        assert_eq!(configured.max_file_size_mb, 10);
+        assert_eq!(configured.file_retention_days, 3);
     }
 
     #[test]
