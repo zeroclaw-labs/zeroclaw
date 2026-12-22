@@ -247,10 +247,7 @@ message that never reaches this point, because a policy dropped it or because
 it is passive group context, leaves the state alone. With
 `transcribe_non_ptt_audio` on, other transcribed audio sets it as well.
 
-The state is per chat, not per sender, and the next processed message that is
-not transcribed audio clears it, so a conversation drops back to text once
-someone types. In a group that means whoever spoke last decides, and the spoken
-reply is audible to the whole group.
+The state is per chat, not per sender. The next processed message without transcribed audio clears it, so a conversation drops back to text once someone types. The waiting task also clears the state when it takes a queued reply for synthesis, even if synthesis fails. Later replies then stay text-only until another note is transcribed. In a group, the spoken reply is audible to the whole group.
 
 When the reply is spoken, the chat gets **both**: the text as usual, and a
 voice note alongside it. The chat keeps a readable record, and nothing is only
