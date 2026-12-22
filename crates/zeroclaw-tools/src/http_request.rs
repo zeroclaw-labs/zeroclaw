@@ -16,9 +16,9 @@ const HTTP_REQUEST_PROXY_PINNING_ERROR: &str = "http_request requires direct tra
      proxy.scope = \"services\" and omit tool.http_request and tool.* from proxy.services, or disable the proxy; \
      proxy.scope = \"environment\" is incompatible with pinned HTTP requests";
 
-fn scoped_credential_message(key: &str) -> String {
-    crate::i18n::get_required_tool_string(key)
-}
+use crate::scoped_credentials::{
+    load_scoped_credential_snapshot, resolve_scoped_value, scoped_credential_message,
+};
 
 /// HTTP request tool for API interactions.
 /// Supports GET, POST, PUT, DELETE methods with configurable security.
@@ -51,20 +51,27 @@ struct HttpRequestUrlPolicy {
     private_resolution_allowed: bool,
 }
 
-fn redact_response_body(
+fn redact_response_with_limit(
     body: String,
     redact: &impl Fn(&str) -> String,
     contains_credentials: bool,
     truncated: bool,
 ) -> String {
-    if !contains_credentials {
-        return redact(&body);
-    }
-    // A partial credential cannot be removed by an exact-value scrub.
-    if truncated {
+    if contains_credentials && truncated {
         return crate::i18n::get_required_tool_string(
             "tool-http-request-authenticated-response-truncated",
         );
+    }
+    redact_response_body(body, redact, contains_credentials)
+}
+
+fn redact_response_body(
+    body: String,
+    redact: &impl Fn(&str) -> String,
+    contains_credentials: bool,
+) -> String {
+    if !contains_credentials {
+        return redact(&body);
     }
 
     // Validate without materializing numbers, preserving integers larger than
@@ -489,71 +496,63 @@ impl HttpRequestTool {
         name: &str,
         target: &ValidatedHttpRequestTarget,
     ) -> anyhow::Result<Vec<String>> {
+        self.apply_scoped_credential_with_resolver(headers, name, target, resolve_scoped_value)
+            .await
+    }
+
+    async fn apply_scoped_credential_with_resolver<F, Fut>(
+        &self,
+        headers: &mut HeaderMap,
+        name: &str,
+        target: &ValidatedHttpRequestTarget,
+        resolve: F,
+    ) -> anyhow::Result<Vec<String>>
+    where
+        F: FnOnce(zeroclaw_config::schema::ScopedCredentialSource, String) -> Fut + Send,
+        Fut: std::future::Future<Output = anyhow::Result<String>> + Send,
+    {
         use base64::Engine as _;
-        use zeroclaw_config::{
-            schema::{ScopedApiKeyHeader, ScopedHttpAuth, ScopedHttpCredential},
-            secrets::SecretStore,
-        };
+        use zeroclaw_config::schema::{ScopedApiKeyHeader, ScopedHttpAuth, ScopedHttpCredential};
 
         if headers.contains_key(HOST) {
             return Err(anyhow::Error::msg(scoped_credential_message(
                 "tool-http-credential-host",
             )));
         }
-        Self::validate_secret_name(name).map_err(|_| {
-            anyhow::Error::msg(scoped_credential_message("tool-http-credential-alias"))
-        })?;
-        let path = self.config_path.as_ref().ok_or_else(|| {
-            anyhow::Error::msg(scoped_credential_message("tool-http-credential-store"))
-        })?;
-        let contents = tokio::fs::read_to_string(path).await.map_err(|_| {
-            anyhow::Error::msg(scoped_credential_message("tool-http-credential-store"))
-        })?;
-        let config = crate::config_file::parse_for_credentials(&contents).map_err(|_| {
-            anyhow::Error::msg(scoped_credential_message("tool-http-credential-store"))
-        })?;
-        let stored = config
-            .http_request
-            .scoped_credentials
-            .get(name)
-            .filter(|value| config.secrets.encrypt && value.starts_with("enc2:"))
-            .ok_or_else(|| {
-                anyhow::Error::msg(scoped_credential_message("tool-http-credential-missing"))
-            })?;
-        let dir = path.parent().ok_or_else(|| {
-            anyhow::Error::msg(scoped_credential_message("tool-http-credential-store"))
-        })?;
-        let plaintext = SecretStore::new(dir, true).decrypt(stored).map_err(|_| {
-            anyhow::Error::msg(scoped_credential_message("tool-http-credential-store"))
-        })?;
-        let credential: ScopedHttpCredential = serde_json::from_str(&plaintext).map_err(|_| {
-            anyhow::Error::msg(scoped_credential_message("tool-http-credential-invalid"))
-        })?;
-        if !credential.http_use_allowed {
-            return Err(anyhow::Error::msg(scoped_credential_message(
-                "tool-http-credential-not-granted",
-            )));
-        }
-        if ScopedHttpCredential::https_origin(&target.url).as_deref()
-            != Some(credential.origin.as_str())
+        let alias = name;
+        let (credential, reviewed) =
+            load_scoped_credential_snapshot(self.config_path.as_deref(), alias)?;
+        if !ScopedHttpCredential::https_origin(&target.url)
+            .is_some_and(|origin| credential.http_grants().contains(&origin))
         {
             return Err(anyhow::Error::msg(scoped_credential_message(
                 "tool-http-credential-origin",
             )));
         }
         let (name, authorization, mut sensitive) = match credential.auth {
-            ScopedHttpAuth::ApiKey { value, header } => match header {
-                ScopedApiKeyHeader::Bearer => {
-                    (AUTHORIZATION, format!("Bearer {value}"), vec![value])
+            ScopedHttpAuth::ApiKey { value, header } => {
+                let value = resolve(credential.source, value).await?;
+                match header {
+                    ScopedApiKeyHeader::Bearer => {
+                        (AUTHORIZATION, format!("Bearer {value}"), vec![value])
+                    }
+                    ScopedApiKeyHeader::Token => {
+                        (AUTHORIZATION, format!("Token {value}"), vec![value])
+                    }
+                    ScopedApiKeyHeader::XApiKey => (
+                        HeaderName::from_static("x-api-key"),
+                        value.clone(),
+                        vec![value],
+                    ),
                 }
-                ScopedApiKeyHeader::Token => (AUTHORIZATION, format!("Token {value}"), vec![value]),
-                ScopedApiKeyHeader::XApiKey => (
-                    HeaderName::from_static("x-api-key"),
-                    value.clone(),
-                    vec![value],
-                ),
-            },
+            }
             ScopedHttpAuth::UserPassword { username, password } => {
+                anyhow::ensure!(
+                    !username.contains(':'),
+                    "{}",
+                    scoped_credential_message("tool-http-credential-invalid")
+                );
+                let password = resolve(credential.source, password).await?;
                 let pair = format!("{username}:{password}");
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&pair);
                 (
@@ -562,7 +561,19 @@ impl HttpRequestTool {
                     vec![pair, encoded, password, username],
                 )
             }
+            ScopedHttpAuth::SshKey { .. } | ScopedHttpAuth::Totp { .. } => {
+                return Err(anyhow::Error::msg(scoped_credential_message(
+                    "tool-http-credential-kind",
+                )));
+            }
         };
+        // The external lookup can await while the operator changes the catalog.
+        let (_, current) = load_scoped_credential_snapshot(self.config_path.as_deref(), alias)?;
+        if current != reviewed {
+            return Err(anyhow::Error::msg(scoped_credential_message(
+                "tool-http-credential-origin",
+            )));
+        }
         let mut header = HeaderValue::from_str(&authorization).map_err(|_| {
             anyhow::Error::msg(scoped_credential_message("tool-http-credential-invalid"))
         })?;
@@ -908,16 +919,9 @@ impl Tool for HttpRequestTool {
             }
         };
         let scoped = match args.get("credential") {
-            Some(value) => match value.as_str() {
-                Some(name) => Some(name),
-                None => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(scoped_credential_message("tool-http-credential-argument")),
-                    });
-                }
-            },
+            Some(value) => Some(value.as_str().ok_or_else(|| {
+                anyhow::Error::msg(scoped_credential_message("tool-http-credential-argument"))
+            })?),
             None => None,
         };
         let audit_credential = |outcome: &str| {
@@ -1003,8 +1007,14 @@ impl Tool for HttpRequestTool {
                     };
 
                 let headers_text = redact(&headers_text);
-                let response_text =
-                    redact_response_body(response_text, &redact, !sensitive.is_empty(), truncated);
+                // An exact-value scrub cannot match the partial credential
+                // left when a decoded body is cut across the secret.
+                let response_text = redact_response_with_limit(
+                    response_text,
+                    &redact,
+                    !sensitive.is_empty(),
+                    truncated,
+                );
                 let body_error = body_error.as_deref().map(redact);
                 let output = format!(
                     "Status: {} {}\nResponse Headers: {}\n\nResponse Body:\n{}",
@@ -1297,7 +1307,7 @@ mod tests {
                 .read_response_text(response, reqwest::Method::GET)
                 .await
                 .unwrap();
-            let output = redact_response_body(
+            let output = redact_response_with_limit(
                 text,
                 &|value| value.replace("Bearer fixture-secret-value", "[REDACTED]"),
                 true,
@@ -1520,6 +1530,11 @@ mod tests {
         tool.scoped_credential_fixture(
             directory.path(),
             ScopedHttpCredential {
+                http_origins: None,
+                browser_origin: None,
+                browser_origins: Vec::new(),
+                remote_files_grants: Vec::new(),
+                source: zeroclaw_config::schema::ScopedCredentialSource::Local,
                 origin: "https://example.com".into(),
                 http_use_allowed: true,
                 auth: ScopedHttpAuth::ApiKey {
@@ -1569,6 +1584,11 @@ mod tests {
             tool.scoped_credential_fixture(
                 directory.path(),
                 ScopedHttpCredential {
+                    http_origins: None,
+                    browser_origin: None,
+                    browser_origins: Vec::new(),
+                    remote_files_grants: Vec::new(),
+                    source: zeroclaw_config::schema::ScopedCredentialSource::Local,
                     origin: "https://example.com".into(),
                     http_use_allowed: allowed,
                     auth: ScopedHttpAuth::UserPassword {
@@ -1601,7 +1621,7 @@ mod tests {
             } else {
                 assert_eq!(
                     result.unwrap_err().to_string(),
-                    scoped_credential_message("tool-http-credential-not-granted")
+                    scoped_credential_message("tool-http-credential-origin")
                 );
                 assert!(headers.is_empty());
             }
@@ -1609,7 +1629,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scoped_credential_cannot_cross_https_origins() {
+    async fn scoped_credential_cannot_cross_https_origins_from_local_store() {
         use zeroclaw_config::schema::{ScopedApiKeyHeader, ScopedHttpAuth, ScopedHttpCredential};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1626,6 +1646,11 @@ mod tests {
         tool.scoped_credential_fixture(
             dir.path(),
             ScopedHttpCredential {
+                http_origins: None,
+                browser_origin: None,
+                browser_origins: Vec::new(),
+                remote_files_grants: Vec::new(),
+                source: zeroclaw_config::schema::ScopedCredentialSource::Local,
                 http_use_allowed: true,
                 origin: "https://example.com".into(),
                 auth: ScopedHttpAuth::ApiKey {
@@ -1666,6 +1691,240 @@ mod tests {
         );
         assert_eq!(headers["x-api-key"], "fixture-key");
         assert!(headers["x-api-key"].is_sensitive());
+        let mut forged = HeaderMap::new();
+        forged.insert(HOST, HeaderValue::from_static("another.example.com"));
+        assert!(
+            tool.apply_scoped_credential(&mut forged, "TEST", &target)
+                .await
+                .is_err()
+        );
+        assert!(!forged.contains_key("x-api-key"));
+    }
+
+    #[test]
+    fn scoped_external_cli_outputs_match_documented_formats() {
+        use zeroclaw_config::schema::ScopedCredentialSource as Source;
+
+        for (source, output, expected) in [
+            (Source::OnePassword, &b"fixture-op\n"[..], "fixture-op"),
+            (Source::Azure, &b"fixture-azure\r\n"[..], "fixture-azure"),
+            (Source::Aws, &b"\"fixture-aws\"\n"[..], "fixture-aws"),
+            (Source::Google, &b"fixture-google"[..], "fixture-google"),
+            (Source::OpenBao, &b"fixture-bao"[..], "fixture-bao"),
+        ] {
+            assert_eq!(
+                crate::scoped_credentials::decode_scoped_value(source, output.to_vec()).unwrap(),
+                expected
+            );
+        }
+        for (source, output) in [
+            (Source::Aws, &b"null"[..]),
+            (Source::Aws, &b"{}"[..]),
+            (Source::Google, &b"multiple\nlines"[..]),
+            (Source::Azure, &b"\r\n"[..]),
+            (Source::OnePassword, &b"\xff"[..]),
+        ] {
+            assert!(
+                crate::scoped_credentials::decode_scoped_value(source, output.to_vec()).is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_basic_username_with_colon_is_refused_before_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tool = test_tool(vec!["example.com"]);
+        let credential: zeroclaw_config::schema::ScopedHttpCredential =
+            serde_json::from_value(json!({
+                "origin":"ldaps://directory.example.test", "http_origins":["https://example.com"],
+                "auth":{"kind":"user_password","username":"team:alice","password":"synthetic"}
+            }))
+            .unwrap();
+        tool.scoped_credential_fixture(dir.path(), credential);
+        let target = ValidatedHttpRequestTarget {
+            url: "https://example.com/protected".into(),
+            host: String::new(),
+            resolved_addrs: Vec::new(),
+        };
+        let mut headers = HeaderMap::new();
+        let result = tool
+            .apply_scoped_credential_with_resolver(&mut headers, "TEST", &target, |_, _| async {
+                panic!("invalid Basic username must not trigger a lookup")
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(headers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn revocation_during_scoped_lookup_never_inserts_authorization() {
+        use zeroclaw_config::{
+            schema::{Config, ScopedCredentialSource, ScopedHttpCredential},
+            secrets::SecretStore,
+        };
+        for delete in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut tool = HttpRequestTool::new(
+                Arc::new(SecurityPolicy::default()),
+                vec!["*".into()],
+                1024,
+                10,
+                false,
+                vec![],
+                vec![],
+            )
+            .unwrap();
+            let mut credential: ScopedHttpCredential = serde_json::from_value(serde_json::json!({
+                "origin": "https://example.com", "http_use_allowed": true,
+                "auth": {"kind": "api_key", "value": "kv/fixture/token", "header": "bearer"}
+            }))
+            .unwrap();
+            credential.source = ScopedCredentialSource::OpenBao;
+            tool.scoped_credential_fixture(dir.path(), credential);
+            let path = tool.config_path.clone().unwrap();
+            let target = ValidatedHttpRequestTarget {
+                url: "https://example.com/protected".into(),
+                host: String::new(),
+                resolved_addrs: Vec::new(),
+            };
+            let mut headers = HeaderMap::new();
+            let (started, lookup_started) = tokio::sync::oneshot::channel();
+            let (resume, resumed) = tokio::sync::oneshot::channel();
+            let apply = tool.apply_scoped_credential_with_resolver(
+                &mut headers,
+                "TEST",
+                &target,
+                |source, _| async move {
+                    assert!(matches!(source, ScopedCredentialSource::OpenBao));
+                    started.send(()).unwrap();
+                    resumed.await.unwrap();
+                    Ok("resolved-synthetic-token".into())
+                },
+            );
+            let revoke = async {
+                lookup_started.await.unwrap();
+                let mut config: Config =
+                    toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                if delete {
+                    config.http_request.scoped_credentials.remove("TEST");
+                } else {
+                    let store = SecretStore::new(dir.path(), true);
+                    let stored = &config.http_request.scoped_credentials["TEST"];
+                    let mut record: ScopedHttpCredential =
+                        serde_json::from_str(&store.decrypt(stored).unwrap()).unwrap();
+                    record.http_use_allowed = false;
+                    record.http_origins = Some(Vec::new());
+                    let replacement = store
+                        .encrypt(&serde_json::to_string(&record).unwrap())
+                        .unwrap();
+                    config
+                        .http_request
+                        .scoped_credentials
+                        .insert("TEST".into(), replacement);
+                }
+                std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+                resume.send(()).unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(apply, revoke)
+            })
+            .await
+            .expect("lookup/revocation coordination must finish");
+            assert!(result.is_err());
+            assert!(
+                headers.is_empty(),
+                "revoked credentials must not reach request headers"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_credential_cannot_cross_https_origins() {
+        use zeroclaw_config::schema::{ScopedApiKeyHeader, ScopedHttpAuth, ScopedHttpCredential};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut tool = HttpRequestTool::new(
+            Arc::new(SecurityPolicy::default()),
+            vec!["*".into()],
+            1024,
+            10,
+            false,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        tool.scoped_credential_fixture(
+            dir.path(),
+            ScopedHttpCredential {
+                remote_files_grants: Vec::new(),
+                origin: "https://example.com".into(),
+                http_use_allowed: true,
+                http_origins: None,
+                browser_origin: None,
+                browser_origins: Vec::new(),
+                source: Default::default(),
+                auth: ScopedHttpAuth::ApiKey {
+                    value: "fixture-key".into(),
+                    header: ScopedApiKeyHeader::XApiKey,
+                },
+            },
+        );
+        let mut headers = HeaderMap::new();
+        for url in [
+            "http://example.com",
+            "https://other.example.com",
+            "https://example.com:8443",
+            "https://evil-example.com",
+            "https://example.com.evil.test",
+        ] {
+            let target = ValidatedHttpRequestTarget {
+                url: url.into(),
+                host: String::new(),
+                resolved_addrs: Vec::new(),
+            };
+            assert!(
+                tool.apply_scoped_credential(&mut headers, "TEST", &target)
+                    .await
+                    .is_err()
+            );
+            assert!(headers.is_empty());
+        }
+        let target = ValidatedHttpRequestTarget {
+            url: "https://example.com/api".into(),
+            host: String::new(),
+            resolved_addrs: Vec::new(),
+        };
+        assert!(
+            tool.apply_scoped_credential(&mut headers, "TEST", &target)
+                .await
+                .is_ok()
+        );
+        assert_eq!(headers["x-api-key"], "fixture-key");
+        assert!(headers["x-api-key"].is_sensitive());
+        tool.scoped_credential_fixture(
+            dir.path(),
+            ScopedHttpCredential {
+                remote_files_grants: Vec::new(),
+                origin: "https://example.com".into(),
+                http_use_allowed: false,
+                http_origins: None,
+                browser_origin: None,
+                browser_origins: Vec::new(),
+                source: Default::default(),
+                auth: ScopedHttpAuth::ApiKey {
+                    value: "fixture-key".into(),
+                    header: ScopedApiKeyHeader::XApiKey,
+                },
+            },
+        );
+        headers.clear();
+        assert!(
+            tool.apply_scoped_credential(&mut headers, "TEST", &target)
+                .await
+                .is_err()
+        );
+        assert!(headers.is_empty());
+
         let mut forged = HeaderMap::new();
         forged.insert(HOST, HeaderValue::from_static("another.example.com"));
         assert!(
@@ -2945,7 +3204,7 @@ api_token = "Bearer from-secret"
     fn authenticated_escaped_quote_runs_are_processed_without_suffix_rescans() {
         let escaped = r#"\""#.repeat(200_000);
         for body in [format!("\"{escaped}"), format!("callback(\"{escaped}\")")] {
-            let output = redact_response_body(body.clone(), &str::to_owned, true, false);
+            let output = redact_response_body(body.clone(), &str::to_owned, true);
             if body.starts_with("callback") {
                 assert_eq!(output, body);
             } else {
@@ -2961,12 +3220,8 @@ api_token = "Bearer from-secret"
             r#""\q\"\u0073ecret123 ""#,
             r#"log: "\u0073ecret123"#,
         ] {
-            let output = redact_response_body(
-                body.into(),
-                &|s| s.replace("secret123", "[REDACTED]"),
-                true,
-                false,
-            );
+            let output =
+                redact_response_body(body.into(), &|s| s.replace("secret123", "[REDACTED]"), true);
             assert!(!output.contains("secret123"));
             assert!(!output.contains(r"\u0073ecret123"));
             assert!(output.contains("[REDACTED]"));
@@ -2985,7 +3240,6 @@ api_token = "Bearer from-secret"
                 body.into(),
                 &|text| text.replace(secret, "[REDACTED]"),
                 true,
-                false,
             );
             assert!(!output.contains(secret));
             assert!(!output.contains(r"\u0073ecret123"));
@@ -3001,7 +3255,6 @@ api_token = "Bearer from-secret"
             body.into(),
             &|text| text.replace(secret, "[REDACTED]"),
             true,
-            false,
         );
         let rows: Vec<serde_json::Value> = output
             .lines()
@@ -3019,7 +3272,7 @@ api_token = "Bearer from-secret"
             "\"á",
             "🦀callback(\"fixture-secret\")",
         ] {
-            let redacted = redact_response_body(
+            let redacted = redact_response_with_limit(
                 body.to_owned(),
                 &|text| text.replace("fixture-secret", "[REDACTED]"),
                 true,
@@ -3035,7 +3288,6 @@ api_token = "Bearer from-secret"
             r#"{"city":"\u6771\u4eac"}"#.into(),
             &|text| text.replace("u", "[REDACTED]"),
             true,
-            false,
         );
         let structured: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(structured["city"], "東京");
@@ -3045,12 +3297,8 @@ api_token = "Bearer from-secret"
     fn authenticated_scalar_credentials_preserve_valid_json() {
         for scalar in ["true", "false", "null", "-123.45e+2"] {
             let body = format!("{{\"value\":{scalar}}}");
-            let output = redact_response_body(
-                body,
-                &|text| text.replace(scalar, "[REDACTED]"),
-                true,
-                false,
-            );
+            let output =
+                redact_response_body(body, &|text| text.replace(scalar, "[REDACTED]"), true);
             let structured: serde_json::Value = serde_json::from_str(&output).unwrap();
             assert_eq!(structured["value"], "[REDACTED]");
         }
@@ -3060,12 +3308,8 @@ api_token = "Bearer from-secret"
     fn authenticated_text_redacts_secret_containing_quotes() {
         let secret = "abc\"def";
         for body in [format!("credential: {secret}"), format!("<p>{secret}</p>")] {
-            let output = redact_response_body(
-                body,
-                &|text| text.replace(secret, "[REDACTED]"),
-                true,
-                false,
-            );
+            let output =
+                redact_response_body(body, &|text| text.replace(secret, "[REDACTED]"), true);
             assert!(!output.contains(secret));
             assert!(output.contains("[REDACTED]"));
         }
@@ -3077,7 +3321,6 @@ api_token = "Bearer from-secret"
             r#"{"count":123456,"ok":true,"large":18446744073709551617}"#.into(),
             &|text| text.replace("123456", "[REDACTED]"),
             true,
-            false,
         );
         let structured: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(structured["count"], "[REDACTED]");
@@ -3092,7 +3335,6 @@ api_token = "Bearer from-secret"
             body.into(),
             &|text| text.replace("fixture-key", "[REDACTED]"),
             true,
-            false,
         );
         assert!(output.contains("18446744073709551617"));
         assert!(output.contains("-9223372036854775809"));
@@ -3105,12 +3347,7 @@ api_token = "Bearer from-secret"
     fn authenticated_json_body_redacts_decoded_values_and_keys() {
         let secret = r#"token\"with\escapes"#;
         let body = json!({"nested": [{"credential": secret}], (secret): "key"}).to_string();
-        let output = redact_response_body(
-            body,
-            &|text| text.replace(secret, "[REDACTED]"),
-            true,
-            false,
-        );
+        let output = redact_response_body(body, &|text| text.replace(secret, "[REDACTED]"), true);
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&output).unwrap(),
             json!({"nested": [{"credential": "[REDACTED]"}], "[REDACTED]": "key"})

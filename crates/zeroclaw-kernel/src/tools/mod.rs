@@ -2554,6 +2554,7 @@ fn all_tools_with_runtime_on_thread(
             browser_config.allowed_private_hosts.clone(),
         ) {
             Ok(tool) => {
+                let tool = tool.with_credential_config(root_config.config_path.clone());
                 tool_arcs.push(Arc::new(RateLimitedTool::new(tool, security.clone())));
             }
             Err(e) => {
@@ -2587,6 +2588,13 @@ fn all_tools_with_runtime_on_thread(
                 "browser_delegate: skipped registration because the current runtime does not allow shell access"
             );
         }
+    }
+
+    if !root_config.remote_files.is_empty() && select_tool!("remote_files") {
+        let tool = zeroclaw_tools::remote_file_dispatch::RemoteFilesTool::new(
+            root_config.config_path.clone(),
+        );
+        tool_arcs.push(Arc::new(RateLimitedTool::new(tool, security.clone())));
     }
 
     if http_config.enabled && select_tool!("http_request") {
@@ -7041,7 +7049,14 @@ permissions = ["http_client"]
         };
         let mem: Arc<dyn Memory> =
             Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
-        let cfg = test_config(tmp);
+        let mut cfg = test_config(tmp);
+        cfg.remote_files
+            .webdav
+            .push(zeroclaw_config::remote_files::WebDavResourceConfig {
+                alias: "inventory".into(),
+                root: "https://files.example.invalid/".into(),
+                credential_alias: "inventory-placeholder".into(),
+            });
 
         all_tools(
             Arc::new(cfg.clone()),

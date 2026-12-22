@@ -2,6 +2,8 @@
 
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
+mod scoped_credentials;
+
 pub mod attribution;
 mod config_file;
 pub mod helpers;
@@ -9,6 +11,11 @@ pub(crate) mod i18n;
 pub mod inventory;
 #[cfg(feature = "tool-microsoft365")]
 pub mod microsoft365;
+pub mod remote_file_dispatch;
+#[cfg(target_os = "linux")]
+pub mod remote_file_mount;
+pub mod remote_file_transfer;
+pub mod remote_file_webdav;
 pub mod util_helpers;
 
 pub mod a2a_client;
@@ -71,6 +78,7 @@ pub mod linkedin;
 #[cfg(feature = "tool-linkedin")]
 pub mod linkedin_client;
 pub mod llm_task;
+pub mod managed_browser;
 pub mod mcp_client;
 pub mod mcp_context;
 pub mod mcp_deferred;

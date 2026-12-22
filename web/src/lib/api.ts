@@ -1351,17 +1351,18 @@ export interface MapKeyResponse {
   created: boolean;
 }
 
-export type HttpCredentialKind = "user_password" | "api_key";
-export type HttpCredentialRow = {
-  name: string;
-  origin: string;
-  kind: HttpCredentialKind;
-  header?: "bearer" | "x_api_key" | "token" | null;
-  http_use_allowed: boolean;
-  revision: string;
+export type HttpCredentialKind = "user_password" | "api_key" | "ssh_key" | "totp";
+export type HttpCredentialSource = "local" | "open_bao" | "one_password" | "azure" | "aws" | "google";
+export type SshDestination = { host: string; port: number; username: string };
+export type RemoteFilesResource = { resource: string; root: string };
+export type RemoteFilesGrant = RemoteFilesResource & {
+  rights: { operations: string[]; require_human_approval: boolean };
 };
+export type HttpCredentialRow = { name: string; revision: string; origin: string; kind: HttpCredentialKind; source: HttpCredentialSource; destinations?: SshDestination[] | null; http_use_allowed?: boolean | null; http_origins?: string[]; remote_files_grants?: RemoteFilesGrant[]; remote_files_resources?: RemoteFilesResource[]; browser_origin?: string | null; browser_origins?: string[]; header?: "bearer" | "x_api_key" | "token" | null };
 type HttpCredentialAuth =
+  | { kind: "totp"; seed: string }
   | { kind: "user_password"; username: string; password: string }
+  | { kind: "ssh_key"; private_key: string; destinations: SshDestination[] }
   | { kind: "api_key"; value: string; header: "bearer" | "x_api_key" | "token" };
 
 const httpCredentialsPath = "/api/config/http-credentials";
@@ -1373,8 +1374,8 @@ export function listHttpCredentials() {
 }
 
 export function changeHttpCredential(mutation:
-  | { name: string; operation: "create" | "replace"; credential: { origin: string; auth: HttpCredentialAuth } }
-  | { name: string; operation: "replace"; permissions: { expected_revision: string; http_use_allowed: boolean } }
+  | { name: string; operation: "create" | "replace"; credential: { origin: string; source: HttpCredentialSource; auth: HttpCredentialAuth } }
+  | { name: string; operation: "replace"; permissions: { expected_revision: string } & ({ http_use_allowed: boolean } | { http_origins: string[] } | { destinations: SshDestination[] } | { browser: { origins: string[] } } | { remote_files_grants: RemoteFilesGrant[] }) }
   | { name: string; operation: "delete" }
 ) {
   return apiFetch<void>(httpCredentialsPath, { method: "POST", body: JSON.stringify(mutation) });

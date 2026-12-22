@@ -666,6 +666,13 @@ fn maximal_config(tmp: &TempDir) -> Config {
 
     let mut cfg = test_config(tmp);
     cfg.tools.optional = vec!["*".into()];
+    cfg.remote_files
+        .webdav
+        .push(zeroclaw_config::remote_files::WebDavResourceConfig {
+            alias: "inventory".into(),
+            root: "https://files.example.invalid/".into(),
+            credential_alias: "inventory-placeholder".into(),
+        });
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
     // Include the opt-in Chat attachment tools in inventory parity. This
     // fixture does not execute them or admit a session-prompt capability.
