@@ -22,6 +22,9 @@ use uuid::Uuid;
 /// Maximum allowed connect timeout (seconds) to avoid unreasonable waits.
 const MARIADB_CONNECT_TIMEOUT_CAP_SECS: u64 = 300;
 
+/// Shared identity table holding agent aliases and their generated UUIDs.
+const AGENTS_TABLE: &str = "agents";
+
 /// Columns a fresh MariaDB memory table must have. An existing table missing
 /// any of them predates the agent/namespace schema and is rejected instead of
 /// altered in place.
@@ -323,6 +326,12 @@ impl MariadbMemory {
         tls: bool,
     ) -> Result<Self> {
         validate_identifier(table, "storage table")?;
+        if table.eq_ignore_ascii_case(AGENTS_TABLE) {
+            anyhow::bail!(
+                "storage table name `{table}` is reserved for MariaDB agent identities; \
+                 choose another table name"
+            );
+        }
         let schema = normalize_schema(schema);
         if let Some(schema_name) = schema.as_deref() {
             validate_identifier(schema_name, "storage schema")?;
@@ -335,8 +344,8 @@ impl MariadbMemory {
             None => table_ident,
         };
         let qualified_agents = match schema_ident.as_deref() {
-            Some(schema_name) => format!("{schema_name}.{}", quote_identifier("agents")),
-            None => quote_identifier("agents"),
+            Some(schema_name) => format!("{schema_name}.{}", quote_identifier(AGENTS_TABLE)),
+            None => quote_identifier(AGENTS_TABLE),
         };
 
         let pool = Self::initialize_pool(
@@ -444,7 +453,7 @@ impl MariadbMemory {
         if table_existed {
             Self::validate_existing_memory_schema(conn, schema, table, qualified_table)?;
         }
-        if Self::table_exists(conn, schema, "agents")? {
+        if Self::table_exists(conn, schema, AGENTS_TABLE)? {
             Self::validate_existing_agents_schema(conn, schema, qualified_agents)?;
         }
 
@@ -589,7 +598,7 @@ impl MariadbMemory {
         let columns: Vec<(String, Option<String>, String)> = conn.exec(
             "SELECT column_name, collation_name, data_type FROM information_schema.columns \
              WHERE table_schema = COALESCE(?, DATABASE()) AND table_name = ?",
-            (schema, "agents"),
+            (schema, AGENTS_TABLE),
         )?;
         let existing: HashSet<String> = columns
             .iter()
@@ -613,7 +622,7 @@ impl MariadbMemory {
             .collect();
         check_binary_column_collations(&collations, &["id", "alias"], qualified_agents)?;
         check_datetime_columns(&data_types, &["created_at"], qualified_agents)?;
-        let unique = Self::unique_indexes(conn, schema, "agents")?;
+        let unique = Self::unique_indexes(conn, schema, AGENTS_TABLE)?;
         check_agents_schema(&unique, qualified_agents)
     }
 
@@ -1294,6 +1303,30 @@ mod tests {
         assert!(validate_identifier("1bad", "schema").is_err());
         assert!(validate_identifier("bad-name", "table").is_err());
         assert!(validate_identifier("bad`name", "table").is_err());
+    }
+
+    #[test]
+    fn reserved_agents_table_name_is_rejected() {
+        for table in ["agents", "AGENTS", "Agents"] {
+            let error = MariadbMemory::new(
+                "test",
+                "mysql://user:password@127.0.0.1:3306/zeroclaw",
+                "",
+                table,
+                Some(1),
+                false,
+            )
+            .err()
+            .expect("the agents identity table name must be rejected");
+            assert!(
+                error.to_string().contains("reserved"),
+                "error should explain the reserved name: {error}"
+            );
+            assert!(
+                error.to_string().contains(table),
+                "error should name the rejected table: {error}"
+            );
+        }
     }
 
     #[test]

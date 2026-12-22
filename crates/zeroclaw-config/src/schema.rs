@@ -53516,6 +53516,30 @@ channel = "notion"
             "{written}"
         );
 
+        // The same aliases for a MariaDB store's `db_url`, under a keyed alias.
+        for alias in ["dbURL", "database_url", "databaseUrl"] {
+            let (written, reloaded) = edit_incrementally(
+                &format!("{current}\n[storage.mariadb.main]\n{alias} = \"mysql://keep\"\n"),
+                |config| {
+                    config.storage.mariadb.get_mut("main").unwrap().db_url =
+                        Some("mysql://edited".to_string());
+                    vec!["storage.mariadb.main.db_url"]
+                },
+            )
+            .await;
+            assert_eq!(
+                reloaded.storage.mariadb["main"].db_url.as_deref(),
+                Some("mysql://edited"),
+                "alias `{alias}`:\n{written}"
+            );
+            let parsed: toml::Value = toml::from_str(&written).unwrap();
+            let main = parsed["storage"]["mariadb"]["main"].as_table().unwrap();
+            assert!(
+                main.contains_key("db_url") && !main.contains_key(alias),
+                "edit must replace alias `{alias}` with `db_url`:\n{written}"
+            );
+        }
+
         // `allowed_paths` for a risk profile's `allowed_roots`.
         let (written, reloaded) = edit_incrementally(
             &format!("{current}\n[risk_profiles.default]\nallowed_paths = [\"/srv/keep\"]\n"),
@@ -54096,21 +54120,26 @@ channel = "notion"
                 &format!("{section}.enabled"),
             ));
         }
-        for spellings in [
-            ["db_url", "dbURL"],
-            ["db_url", "database_url"],
-            ["db_url", "databaseUrl"],
-            ["dbURL", "database_url"],
-            ["dbURL", "databaseUrl"],
-            ["database_url", "databaseUrl"],
+        for (backend, values) in [
+            ("postgres", ["\"postgres://keep\"", "\"postgres://other\""]),
+            ("mariadb", ["\"mysql://keep\"", "\"mysql://other\""]),
         ] {
-            cases.push(spelling_case(
-                &["storage", "postgres", ANY_KEY],
-                "storage.postgres.work",
-                spellings,
-                ["\"postgres://keep\"", "\"postgres://other\""],
-                "storage.postgres.work.db_url",
-            ));
+            for spellings in [
+                ["db_url", "dbURL"],
+                ["db_url", "database_url"],
+                ["db_url", "databaseUrl"],
+                ["dbURL", "database_url"],
+                ["dbURL", "databaseUrl"],
+                ["database_url", "databaseUrl"],
+            ] {
+                cases.push(spelling_case(
+                    &["storage", backend, ANY_KEY],
+                    &format!("storage.{backend}.work"),
+                    spellings,
+                    values,
+                    &format!("storage.{backend}.work.db_url"),
+                ));
+            }
         }
         for (spellings, values) in [
             (

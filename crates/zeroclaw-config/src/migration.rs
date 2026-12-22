@@ -960,6 +960,9 @@ pub(crate) const ALIASED_KEYS: &[(&[&str], &str, &str)] = &[
     (&["storage", "postgres", ANY_KEY], "dbURL", "db_url"),
     (&["storage", "postgres", ANY_KEY], "database_url", "db_url"),
     (&["storage", "postgres", ANY_KEY], "databaseUrl", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "dbURL", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "database_url", "db_url"),
+    (&["storage", "mariadb", ANY_KEY], "databaseUrl", "db_url"),
     (&["observability"], "runtime_trace_mode", "log_persistence"),
     (
         &["observability"],
