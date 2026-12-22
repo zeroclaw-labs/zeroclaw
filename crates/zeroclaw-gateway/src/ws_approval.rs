@@ -354,6 +354,7 @@ impl zeroclaw_api::tool::CredentialApprover for WsApprovalChannel {
             ),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         self.request_origin_credential_approval("", &channel_request)
