@@ -2820,11 +2820,13 @@ impl SessionBackend for SqliteSessionBackend {
     ) -> std::io::Result<Option<zeroclaw_api::session_message::SessionMessage>> {
         let conn = self.conn.lock();
         // Accepted mail belongs to the recipient. Skip legacy unbound rows and
-        // mail for an old recipient incarnation; live policy belongs to admission.
+        // stale recipient bindings so they cannot block later mail. Live policy
+        // still belongs to admission.
         let mut pending = conn
             .prepare(
                 "SELECT mail.delivery_id, mail.source_session_key, mail.body, mail.accepted_at, \
-                 mail.source_agent_alias, mail.target_agent_alias, mail.binding, recipient.created_at \
+                 mail.source_agent_alias, mail.target_agent_alias, mail.binding, recipient.created_at, \
+                 recipient.agent_alias, recipient.principal_id \
                  FROM session_messages AS mail \
                  JOIN session_metadata AS recipient ON recipient.session_key = mail.target_session_key \
                  WHERE mail.target_session_key = ?1 AND mail.admitted_at IS NULL \
@@ -2841,7 +2843,14 @@ impl SessionBackend for SqliteSessionBackend {
             let recipient_created_at: String = row.get(7).map_err(std::io::Error::other)?;
             let recipient_created_at = DateTime::parse_from_rfc3339(&recipient_created_at)
                 .map_err(std::io::Error::other)?;
-            if recipient_created_at != binding.target_created_at {
+            let target_alias: Option<String> = row.get(5).map_err(std::io::Error::other)?;
+            let recipient_alias: Option<String> = row.get(8).map_err(std::io::Error::other)?;
+            let recipient_owner: Option<String> = row.get(9).map_err(std::io::Error::other)?;
+            if recipient_created_at != binding.target_created_at
+                || target_alias.is_none()
+                || target_alias != recipient_alias
+                || binding.target_owner != recipient_owner
+            {
                 continue;
             }
             let accepted_at: String = row.get(3).map_err(std::io::Error::other)?;
@@ -2855,7 +2864,7 @@ impl SessionBackend for SqliteSessionBackend {
                 body: row.get(2).map_err(std::io::Error::other)?,
                 accepted_at,
                 source_agent_alias: row.get(4).map_err(std::io::Error::other)?,
-                target_agent_alias: row.get(5).map_err(std::io::Error::other)?,
+                target_agent_alias: target_alias,
                 binding: Some(binding),
                 admitted: false,
                 admitted_at: None,
@@ -3886,6 +3895,76 @@ mod tests {
 
     #[test]
     #[cfg(feature = "session-messages")]
+    fn stale_recipient_mail_does_not_block_messages_after_agent_rename() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("target", &ChatMessage::user("hi")).unwrap();
+        backend
+            .set_session_principal("source_session", "user:alice")
+            .unwrap();
+        backend
+            .set_session_principal("target", "user:alice")
+            .unwrap();
+        let stale = peer_message(&backend, "old", "target", "before rename");
+        backend.store_session_message(&stale).unwrap();
+
+        assert_eq!(
+            backend
+                .rename_agent_attribution("agent", "renamed")
+                .unwrap(),
+            2
+        );
+        assert!(
+            backend
+                .next_pending_session_message("target")
+                .unwrap()
+                .is_none()
+        );
+
+        let fresh = zeroclaw_api::session_message::SessionMessage::new(
+            "new",
+            "source_session",
+            "target",
+            "after rename",
+            Some("renamed".into()),
+            Some("renamed".into()),
+        )
+        .with_binding(stale.binding.clone().unwrap());
+        backend.store_session_message(&fresh).unwrap();
+        let pending = backend
+            .next_pending_session_message("target")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending, fresh);
+        assert!(
+            backend
+                .mark_session_message_admitted_authorized(&pending, &|owner| {
+                    assert_eq!(owner, Some("user:alice"));
+                    Ok(Box::new(()))
+                })
+                .unwrap()
+        );
+        assert!(
+            backend
+                .next_pending_session_message("target")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT admitted_at IS NULL FROM session_messages WHERE delivery_id = 'old'",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "session-messages")]
     fn session_messages_survive_reopen_and_duplicate_delivery_ids_are_rejected() {
         let tmp = TempDir::new().unwrap();
         {
@@ -4438,10 +4517,10 @@ mod tests {
                 "{key}: {change}"
             );
             let pending = backend.next_pending_session_message("target").unwrap();
-            if change == "created_at" {
+            if key == "target" {
                 assert!(
                     pending.is_none(),
-                    "mail for a previous recipient is skipped"
+                    "mail with a stale recipient binding is skipped"
                 );
             } else {
                 assert_eq!(pending, Some(message));

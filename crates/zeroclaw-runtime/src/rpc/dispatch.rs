@@ -61332,12 +61332,25 @@ mod tests {
         if change == "write" {
             assert!(result.is_err(), "receipt failure must surface");
         }
+        let conn =
+            rusqlite::Connection::open(ctx.config.read().data_dir.join("sessions/sessions.db"))
+                .unwrap();
         assert!(
+            conn.query_row(
+                "SELECT admitted_at IS NULL FROM session_messages WHERE delivery_id = 'd-boundary'",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap(),
+            "{change}: undelivered mail remains pending"
+        );
+        assert_eq!(
             backend
                 .next_pending_session_message(&format!("rpc_{sid}"))
                 .unwrap()
                 .is_some(),
-            "{change}: undelivered mail remains pending"
+            change != "target-owner",
+            "{change}: stale recipient bindings are not selectable"
         );
         if matches!(change, "cancel" | "write") {
             if change == "write" {

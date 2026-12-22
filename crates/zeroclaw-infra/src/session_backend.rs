@@ -1212,8 +1212,9 @@ pub trait SessionBackend: Send + Sync {
         ))
     }
 
-    /// The oldest message addressed to `target_session_key` that the
-    /// receiver has not admitted yet. Reading it does not admit it.
+    /// The oldest unadmitted message addressed to `target_session_key`
+    /// whose stored recipient binding still matches the session. Reading it
+    /// does not admit it or replace the live authorization check.
     fn next_pending_session_message(
         &self,
         _target_session_key: &str,
