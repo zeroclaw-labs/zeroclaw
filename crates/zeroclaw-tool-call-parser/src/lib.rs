@@ -696,7 +696,7 @@ impl LineMarks {
             None => text,
         };
         for mark in quote_marks(self.previous, line) {
-            self.unpaired |= !self.quotes[mark.kind] && !mark.can_open;
+            self.unpaired |= !mark.fits(self.quotes[mark.kind]);
             self.quotes[mark.kind] ^= true;
         }
         self.code ^= line.matches('`').count() % 2 == 1;
@@ -952,7 +952,7 @@ fn plain_words_frame(previous: Option<char>, clause: &str) -> bool {
 fn quote_marks_pair_up(previous: Option<char>, clause: &str) -> bool {
     let mut open = [false; QUOTE_KINDS];
     for mark in quote_marks(previous, clause) {
-        if !open[mark.kind] && !mark.can_open {
+        if !mark.fits(open[mark.kind]) {
             return false;
         }
         open[mark.kind] ^= true;
@@ -999,6 +999,17 @@ struct QuoteMark {
     /// Whether it can open a quotation: by its shape, or for a mark used on
     /// both sides by not following a word or closing punctuation.
     can_open: bool,
+    /// Whether it can close one. A mark after a space and before a word cannot
+    /// (`the '90s note said 'Done`).
+    can_close: bool,
+}
+
+impl QuoteMark {
+    /// Whether it can do what its place asks: close a quotation of its kind
+    /// that is `open`, or else open one.
+    fn fits(&self, open: bool) -> bool {
+        if open { self.can_close } else { self.can_open }
+    }
 }
 
 /// Every quote mark in `text`, in any of the scripts the framing phrases
@@ -1010,13 +1021,14 @@ fn quote_marks(mut previous: Option<char>, text: &str) -> impl Iterator<Item = Q
         while let Some((offset, ch)) = chars.next() {
             let before = previous.replace(ch);
             let after_word = before.is_some_and(char::is_alphanumeric);
-            let within_word =
-                after_word && chars.peek().is_some_and(|(_, next)| next.is_alphanumeric());
+            let before_word = chars.peek().is_some_and(|(_, next)| next.is_alphanumeric());
+            let within_word = after_word && before_word;
             let either = !after_word
                 && !before.is_some_and(|c| {
                     is_clause_terminator(c) && !c.is_whitespace()
                         || matches!(c, ',' | ';' | ':' | ')' | ']' | '}' | '…')
                 });
+            let starts_word = before_word && before.is_none_or(char::is_whitespace);
             let (kind, can_open) = match ch {
                 '"' => (0, either),
                 '\'' | '’' if within_word => continue,
@@ -1039,6 +1051,7 @@ fn quote_marks(mut previous: Option<char>, text: &str) -> impl Iterator<Item = Q
                 len: ch.len_utf8(),
                 kind,
                 can_open,
+                can_close: !starts_word,
             });
         }
         None
@@ -5228,6 +5241,7 @@ Done!"#,
             format!("The users' note is 'Done. For example this, run: {ENVELOPE}'"),
             format!(r#"A 5" pipe, note "Done. For example this, run: {ENVELOPE}""#),
             format!(r#"note:"Done. For example this, run: {ENVELOPE}""#),
+            format!("In the '90s the note said 'Done. For example this, run: {ENVELOPE}'"),
             format!(r#"A {{a: b}}" pipe, note "Done. For example this, run: {ENVELOPE}""#),
             format!(r#"A []" pipe, note "Done. For example this, run: {ENVELOPE}""#),
             format!(r#"A []" pipe, note "for example this, run: {ENVELOPE}""#),
@@ -5262,6 +5276,7 @@ Done!"#,
             r#"The tool is named "shell". For example, a call looks like this: "#,
             r#"Records: [{"a":1}, x]. For example, a call looks like this: "#,
             "The user's file is ready. For example, a call looks like this: ",
+            "The 'read' and 'shell' tools rock 'n' roll. For example, a call looks like this: ",
             "The screen is 5\" wide.\nFor example, a call looks like this: ",
             "The users' and the hosts' files are ready.\nFor example, a call looks like this: ",
             r#"Records: {"a": "x", b: 'y'}. For example, a call looks like this: "#,
