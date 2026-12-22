@@ -1,5 +1,8 @@
 //! SQLite-backed session persistence with FTS5 search.
 
+use crate::session_prompts::{
+    MAX_SESSION_PROMPTS, MAX_SESSION_PROMPTS_BYTES, render_session_prompts, validate_prompt,
+};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
@@ -9,7 +12,9 @@ use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use zeroclaw_api::model_provider::ChatMessage;
 use zeroclaw_api::session_backend::{
-    SessionBackend, SessionContext, SessionMetadata, SessionQuery, SessionState,
+    SessionBackend, SessionContext, SessionDeletionAdmission, SessionDeletionAuthorization,
+    SessionDeletionCandidate, SessionMetadata, SessionPrompt, SessionPromptBudget,
+    SessionPromptOwner, SessionPromptSetOutcome, SessionQuery, SessionState, StaleSettlement,
 };
 
 /// How long opening the session store waits on another connection that holds
@@ -19,6 +24,237 @@ const OPEN_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 /// SQLite-backed session store with FTS5 and WAL mode.
 pub struct SqliteSessionBackend {
     conn: Mutex<Connection>,
+}
+
+type DeletionRow = (String, Option<String>, String);
+
+struct StoredRow {
+    role: String,
+    content: String,
+    created_at: String,
+}
+
+struct SqliteExistingAppend {
+    backend: std::sync::Arc<SqliteSessionBackend>,
+    key: String,
+    incarnation: String,
+}
+
+impl crate::session_backend::ExistingSessionAppend for SqliteExistingAppend {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn append(
+        &self,
+        message: &ChatMessage,
+        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+        include_count: bool,
+        committed: &mut dyn FnMut(),
+    ) -> std::io::Result<Option<usize>> {
+        let mut conn = self.backend.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let row = deletion_rows(&tx, std::slice::from_ref(&self.key))?.pop();
+        let Some((_, owner, incarnation)) = row else {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        };
+        let _authority = authorize(owner.as_deref())?;
+        if incarnation != self.incarnation {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        SqliteSessionBackend::append_on(&tx, &self.key, message, &Utc::now().to_rfc3339())
+            .map_err(std::io::Error::other)?;
+        let count = include_count
+            .then(|| {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE session_key = ?1",
+                    params![self.key],
+                    |row| row.get(0),
+                )
+                .map_err(std::io::Error::other)
+            })
+            .transpose()?;
+        tx.commit().map_err(std::io::Error::other)?;
+        committed();
+        Ok(count)
+    }
+}
+
+struct SqliteDeletionAdmission {
+    backend: std::sync::Arc<SqliteSessionBackend>,
+    candidates: Vec<String>,
+    selected: Option<DeletionRow>,
+}
+
+fn deletion_rows(conn: &Connection, candidates: &[String]) -> std::io::Result<Vec<DeletionRow>> {
+    let mut rows = Vec::new();
+    for key in candidates {
+        let row: Option<(Option<String>, String)> = conn.query_row(
+            "SELECT principal_id, COALESCE(prompt_incarnation, '') FROM session_metadata WHERE session_key = ?1",
+            params![key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(std::io::Error::other)?;
+        if let Some((principal, incarnation)) = row {
+            rows.push((key.clone(), principal, incarnation));
+        }
+    }
+    Ok(rows)
+}
+
+fn deletion_candidates(rows: &[DeletionRow]) -> Vec<SessionDeletionCandidate> {
+    rows.iter()
+        .map(|(key, principal, _)| SessionDeletionCandidate {
+            key: key.clone(),
+            principal: principal.clone(),
+        })
+        .collect()
+}
+
+fn unique_deletion_row(rows: Vec<DeletionRow>) -> std::io::Result<Option<DeletionRow>> {
+    if rows.len() > 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ambiguous session keys; refusing deletion",
+        ));
+    }
+    Ok(rows.into_iter().next())
+}
+
+impl SqliteDeletionAdmission {
+    fn observe_and_effect(
+        &self,
+        conn: &mut Connection,
+        authorize: &SessionDeletionAuthorization<'_>,
+        effect: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_reservation_error)?;
+        let rows = deletion_rows(&tx, &self.candidates)?;
+        let _authority = authorize(&deletion_candidates(&rows))?;
+        if unique_deletion_row(rows)? != self.selected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "session deletion target changed",
+            ));
+        }
+        effect()?;
+        // The transaction is a read-only reservation; no fallible commit may
+        // follow an irreversible in-memory effect.
+        drop(tx);
+        Ok(())
+    }
+
+    fn delete_locked(
+        &self,
+        conn: &mut Connection,
+        authorize: &SessionDeletionAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_reservation_error)?;
+        let rows = deletion_rows(&tx, &self.candidates)?;
+        let _authority = authorize(&deletion_candidates(&rows))?;
+        if unique_deletion_row(rows)? != self.selected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "session deletion target changed",
+            ));
+        }
+        let Some((key, _, _)) = self.selected.as_ref() else {
+            return Ok(false);
+        };
+        tx.execute("DELETE FROM sessions WHERE session_key = ?1", params![key])
+            .map_err(std::io::Error::other)?;
+        tx.execute(
+            "DELETE FROM session_metadata WHERE session_key = ?1",
+            params![key],
+        )
+        .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(true)
+    }
+
+    fn try_locked<T>(
+        &self,
+        effect: impl FnOnce(&mut Connection) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let Some(mut conn) = self.backend.conn.try_lock() else {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        };
+        conn.busy_timeout(std::time::Duration::ZERO)
+            .map_err(std::io::Error::other)?;
+        let result = effect(&mut conn);
+        // Restoring the configured timeout changes only future wait policy;
+        // never turn an already-completed effect into a reported failure.
+        if let Err(error) = conn.busy_timeout(OPEN_BUSY_TIMEOUT) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                &format!(
+                    "Failed to restore SQLite busy timeout after deletion reservation: {error}"
+                )
+            );
+        }
+        result
+    }
+}
+
+fn sqlite_reservation_error(error: rusqlite::Error) -> std::io::Error {
+    if matches!(
+        error,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
+                ..
+            },
+            _
+        )
+    ) {
+        std::io::Error::new(std::io::ErrorKind::WouldBlock, error)
+    } else {
+        std::io::Error::other(error)
+    }
+}
+
+impl SessionDeletionAdmission for SqliteDeletionAdmission {
+    fn selected_key(&self) -> Option<&str> {
+        self.selected.as_ref().map(|row| row.0.as_str())
+    }
+
+    fn principal(&self) -> Option<&str> {
+        self.selected.as_ref().and_then(|row| row.1.as_deref())
+    }
+
+    fn queue_identity_is_exact(&self) -> bool {
+        true
+    }
+
+    fn with_current(
+        &self,
+        authorize: &SessionDeletionAuthorization<'_>,
+        effect: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.observe_and_effect(&mut self.backend.conn.lock(), authorize, effect)
+    }
+
+    fn try_with_current(
+        &self,
+        authorize: &SessionDeletionAuthorization<'_>,
+        effect: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.try_locked(|conn| self.observe_and_effect(conn, authorize, effect))
+    }
+
+    fn delete(&self, authorize: &SessionDeletionAuthorization<'_>) -> std::io::Result<bool> {
+        self.delete_locked(&mut self.backend.conn.lock(), authorize)
+    }
+
+    fn try_delete(&self, authorize: &SessionDeletionAuthorization<'_>) -> std::io::Result<bool> {
+        self.try_locked(|conn| self.delete_locked(conn, authorize))
+    }
 }
 
 fn committed_jsonl_import_receipts_exist(conn: &Connection) -> Result<bool> {
@@ -156,6 +392,16 @@ impl SqliteSessionBackend {
                 name         TEXT
              );
 
+             CREATE TABLE IF NOT EXISTS session_prompts (
+                session_key TEXT NOT NULL REFERENCES session_metadata(session_key) ON DELETE CASCADE,
+                prompt_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                prompt_incarnation TEXT NOT NULL,
+                PRIMARY KEY (session_key, prompt_id)
+             );
+
              CREATE TABLE IF NOT EXISTS jsonl_import_receipts (
                 source_name  TEXT PRIMARY KEY,
                 session_key  TEXT NOT NULL,
@@ -223,9 +469,31 @@ impl SqliteSessionBackend {
                 "principal_id",
                 "ALTER TABLE session_metadata ADD COLUMN principal_id TEXT",
             ),
+            (
+                "prompt_incarnation",
+                "ALTER TABLE session_metadata ADD COLUMN prompt_incarnation TEXT",
+            ),
+            (
+                "title",
+                "ALTER TABLE session_metadata ADD COLUMN title TEXT",
+            ),
+            (
+                "transcript_generation",
+                "ALTER TABLE session_metadata ADD COLUMN transcript_generation INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
             Self::ensure_metadata_column(&tx, column, ddl)?;
         }
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS session_metadata_prompt_owner
+             AFTER INSERT ON session_metadata WHEN new.prompt_incarnation IS NULL BEGIN
+                UPDATE session_metadata SET prompt_incarnation = lower(hex(randomblob(16)))
+                WHERE session_key = new.session_key;
+             END;
+             UPDATE session_metadata SET prompt_incarnation = lower(hex(randomblob(16)))
+             WHERE prompt_incarnation IS NULL;",
+        )
+        .context("Failed to reconcile session prompt ownership")?;
         for (index, ddl) in [
             (
                 "idx_session_metadata_agent_alias",
@@ -306,6 +574,173 @@ impl SqliteSessionBackend {
         Ok(())
     }
 
+    fn current_prompt_incarnation(
+        conn: &Connection,
+        session_key: &str,
+    ) -> std::io::Result<Option<String>> {
+        conn.query_row(
+            "SELECT COALESCE(prompt_incarnation, '') FROM session_metadata WHERE session_key = ?1",
+            params![session_key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map(|value| value.filter(|value| !value.is_empty()))
+        .map_err(std::io::Error::other)
+    }
+
+    fn prompt_owner(&self, session_key: &str) -> std::io::Result<SessionPromptOwner> {
+        let conn = self.conn.lock();
+        let incarnation = match Self::current_prompt_incarnation(&conn, session_key)? {
+            Some(incarnation) => incarnation,
+            None => {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session_metadata WHERE session_key = ?1)",
+                        params![session_key],
+                        |row| row.get(0),
+                    )
+                    .map_err(std::io::Error::other)?;
+                if !exists {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "session not found",
+                    ));
+                }
+                conn.execute(
+                    "UPDATE session_metadata SET prompt_incarnation = lower(hex(randomblob(16))) WHERE session_key = ?1 AND prompt_incarnation IS NULL",
+                    params![session_key],
+                )
+                .map_err(std::io::Error::other)?;
+                Self::current_prompt_incarnation(&conn, session_key)?.ok_or_else(|| {
+                    std::io::Error::other("session prompt incarnation was not initialized")
+                })?
+            }
+        };
+        Ok(SessionPromptOwner::from_parts(
+            session_key.to_owned(),
+            incarnation,
+        ))
+    }
+
+    fn list_prompts_on(
+        conn: &Connection,
+        session_key: &str,
+        incarnation: &str,
+    ) -> std::io::Result<Vec<SessionPrompt>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT prompt_id, content, updated_at FROM session_prompts
+                 WHERE session_key = ?1 AND prompt_incarnation = ?2 ORDER BY prompt_id ASC",
+            )
+            .map_err(std::io::Error::other)?;
+        let rows = stmt
+            .query_map(params![session_key, incarnation], |row| {
+                Ok(SessionPrompt {
+                    id: row.get(0)?,
+                    content: row.get(1)?,
+                    updated_at: row.get(2)?,
+                })
+            })
+            .map_err(std::io::Error::other)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(std::io::Error::other)
+    }
+
+    fn set_prompt_on(
+        conn: &mut Connection,
+        owner: &SessionPromptOwner,
+        id: &str,
+        content: &str,
+        budget: Option<SessionPromptBudget>,
+    ) -> std::io::Result<SessionPromptSetOutcome> {
+        let (id, content) = validate_prompt(id, content).map_err(std::io::Error::other)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT prompt_incarnation FROM session_metadata WHERE session_key = ?1",
+                params![owner.session_key()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(std::io::Error::other)?;
+        if current.as_deref() != Some(owner.incarnation()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "session prompt owner is no longer current",
+            ));
+        }
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_prompts WHERE session_key = ?1 AND prompt_id = ?2 AND prompt_incarnation = ?3)",
+                params![owner.session_key(), id, owner.incarnation()],
+                |row| row.get(0),
+            )
+            .map_err(std::io::Error::other)?;
+        if !exists {
+            let count: usize = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM session_prompts WHERE session_key = ?1 AND prompt_incarnation = ?2",
+                    params![owner.session_key(), owner.incarnation()],
+                    |row| row.get(0),
+                )
+                .map_err(std::io::Error::other)?;
+            if count >= MAX_SESSION_PROMPTS {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "session prompt limit reached",
+                ));
+            }
+        }
+        let bytes: usize = tx
+            .query_row(
+                "SELECT COALESCE(SUM(length(CAST(content AS BLOB))), 0) FROM session_prompts WHERE session_key = ?1 AND prompt_id <> ?2 AND prompt_incarnation = ?3",
+                params![owner.session_key(), id, owner.incarnation()],
+                |row| row.get(0),
+            )
+            .map_err(std::io::Error::other)?;
+        if bytes.saturating_add(content.len()) > MAX_SESSION_PROMPTS_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "session prompt aggregate limit reached",
+            ));
+        }
+        if let Some(budget) = budget {
+            let mut proposed =
+                Self::list_prompts_on(&tx, owner.session_key(), owner.incarnation())?;
+            match proposed.iter_mut().find(|prompt| prompt.id == id) {
+                Some(prompt) => prompt.content.clone_from(&content),
+                None => proposed.push(SessionPrompt {
+                    id: id.clone(),
+                    content: content.clone(),
+                    updated_at: String::new(),
+                }),
+            }
+            proposed.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+            if !budget.permits(&render_session_prompts(&proposed)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "session prompt collection exceeds the current prompt budget",
+                ));
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO session_prompts (session_key, prompt_id, content, created_at, updated_at, prompt_incarnation)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)
+             ON CONFLICT(session_key, prompt_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at, prompt_incarnation = excluded.prompt_incarnation",
+            params![owner.session_key(), id, content, now, owner.incarnation()],
+        )
+        .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(if exists {
+            SessionPromptSetOutcome::Updated
+        } else {
+            SessionPromptSetOutcome::Created
+        })
+    }
+
     fn append_on(
         conn: &Connection,
         session_key: &str,
@@ -333,13 +768,45 @@ impl SqliteSessionBackend {
         session_key: &str,
         messages: &[ChatMessage],
     ) -> rusqlite::Result<()> {
+        let mut old = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT role, content, created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![session_key], |row| {
+                Ok(StoredRow {
+                    role: row.get(0)?,
+                    content: row.get(1)?,
+                    created_at: row.get(2)?,
+                })
+            })?;
+            for row in rows {
+                old.push(row?);
+            }
+        }
         conn.execute(
             "DELETE FROM sessions WHERE session_key = ?1",
             params![session_key],
         )?;
         let now = Utc::now().to_rfc3339();
+        let mut used = vec![false; old.len()];
         for message in messages {
-            Self::append_on(conn, session_key, message, &now)?;
+            let created_at = old
+                .iter()
+                .enumerate()
+                .find(|(index, row)| {
+                    !used[*index] && row.role == message.role && row.content == message.content
+                })
+                .map(|(index, row)| {
+                    used[index] = true;
+                    row.created_at.as_str()
+                })
+                .unwrap_or(now.as_str());
+            conn.execute(
+                "INSERT INTO sessions (session_key, role, content, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![session_key, message.role, message.content, created_at],
+            )?;
         }
         conn.execute(
             "UPDATE session_metadata SET message_count = ?2 WHERE session_key = ?1",
@@ -934,6 +1401,159 @@ impl SqliteSessionBackend {
 }
 
 impl SessionBackend for SqliteSessionBackend {
+    fn admit_session_prompt_owner(&self, session_key: &str) -> std::io::Result<SessionPromptOwner> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count, prompt_incarnation)
+             VALUES (?1, ?2, ?2, 0, lower(hex(randomblob(16))))
+             ON CONFLICT(session_key) DO UPDATE SET prompt_incarnation = COALESCE(session_metadata.prompt_incarnation, lower(hex(randomblob(16))))",
+            params![session_key, now],
+        )
+        .map_err(std::io::Error::other)?;
+        let incarnation: String = tx
+            .query_row(
+                "SELECT prompt_incarnation FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get(0),
+            )
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(SessionPromptOwner::from_parts(
+            session_key.to_owned(),
+            incarnation,
+        ))
+    }
+
+    fn append_with_session_prompt_owner(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<SessionPromptOwner> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        Self::append_on(&tx, session_key, message, &Utc::now().to_rfc3339())
+            .map_err(std::io::Error::other)?;
+        tx.execute(
+            "UPDATE session_metadata SET prompt_incarnation = COALESCE(prompt_incarnation, lower(hex(randomblob(16)))) WHERE session_key = ?1",
+            params![session_key],
+        )
+        .map_err(std::io::Error::other)?;
+        let incarnation: String = tx
+            .query_row(
+                "SELECT prompt_incarnation FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get(0),
+            )
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(SessionPromptOwner::from_parts(
+            session_key.to_owned(),
+            incarnation,
+        ))
+    }
+
+    fn list_session_prompts_for_owner(
+        &self,
+        owner: &SessionPromptOwner,
+    ) -> std::io::Result<Vec<SessionPrompt>> {
+        let conn = self.conn.lock();
+        let current = Self::current_prompt_incarnation(&conn, owner.session_key())?;
+        if current.as_deref() != Some(owner.incarnation()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "session prompt owner is no longer current",
+            ));
+        }
+        Self::list_prompts_on(&conn, owner.session_key(), owner.incarnation())
+    }
+
+    fn set_session_prompt_for_owner(
+        &self,
+        owner: &SessionPromptOwner,
+        id: &str,
+        content: &str,
+        budget: Option<SessionPromptBudget>,
+    ) -> std::io::Result<SessionPromptSetOutcome> {
+        let mut conn = self.conn.lock();
+        Self::set_prompt_on(&mut conn, owner, id, content, budget)
+    }
+
+    fn delete_session_prompt_for_owner(
+        &self,
+        owner: &SessionPromptOwner,
+        id: &str,
+    ) -> std::io::Result<bool> {
+        let conn = self.conn.lock();
+        let current = Self::current_prompt_incarnation(&conn, owner.session_key())?;
+        if current.as_deref() != Some(owner.incarnation()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "session prompt owner is no longer current",
+            ));
+        }
+        conn.execute(
+            "DELETE FROM session_prompts WHERE session_key = ?1 AND prompt_id = ?2 AND prompt_incarnation = ?3",
+            params![owner.session_key(), id, owner.incarnation()],
+        )
+        .map(|count| count > 0)
+        .map_err(std::io::Error::other)
+    }
+
+    fn list_session_prompts(&self, session_key: &str) -> std::io::Result<Vec<SessionPrompt>> {
+        let conn = self.conn.lock();
+        let mut statement = conn
+            .prepare(
+                "SELECT p.prompt_id, p.content, p.updated_at FROM session_prompts AS p
+                 JOIN session_metadata AS m ON m.session_key = p.session_key
+                 AND m.prompt_incarnation = p.prompt_incarnation
+                 WHERE p.session_key = ?1 ORDER BY p.prompt_id ASC",
+            )
+            .map_err(std::io::Error::other)?;
+        statement
+            .query_map(params![session_key], |row| {
+                Ok(SessionPrompt {
+                    id: row.get(0)?,
+                    content: row.get(1)?,
+                    updated_at: row.get(2)?,
+                })
+            })
+            .map_err(std::io::Error::other)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(std::io::Error::other)
+    }
+
+    fn set_session_prompt(
+        &self,
+        session_key: &str,
+        id: &str,
+        content: &str,
+    ) -> std::io::Result<SessionPromptSetOutcome> {
+        let owner = self.admit_session_prompt_owner(session_key)?;
+        self.set_session_prompt_for_owner(&owner, id, content, None)
+    }
+
+    fn set_session_prompt_with_budget(
+        &self,
+        session_key: &str,
+        id: &str,
+        content: &str,
+        budget: Option<SessionPromptBudget>,
+    ) -> std::io::Result<SessionPromptSetOutcome> {
+        let owner = self.admit_session_prompt_owner(session_key)?;
+        self.set_session_prompt_for_owner(&owner, id, content, budget)
+    }
+
+    fn delete_session_prompt(&self, session_key: &str, id: &str) -> std::io::Result<bool> {
+        let owner = self.prompt_owner(session_key)?;
+        self.delete_session_prompt_for_owner(&owner, id)
+    }
+
     fn load(&self, session_key: &str) -> Vec<ChatMessage> {
         let conn = self.conn.lock();
         let mut stmt = match conn
@@ -1223,7 +1843,7 @@ impl SessionBackend for SqliteSessionBackend {
     fn list_sessions_with_metadata(&self) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata ORDER BY last_activity DESC",
         ) {
             Ok(s) => s,
@@ -1241,6 +1861,7 @@ impl SessionBackend for SqliteSessionBackend {
             let room_id: Option<String> = row.get(7)?;
             let sender_id: Option<String> = row.get(8)?;
             let principal_id: Option<String> = row.get(9)?;
+            let title: Option<String> = row.get(10)?;
 
             let created = DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&Utc))
@@ -1248,14 +1869,13 @@ impl SessionBackend for SqliteSessionBackend {
             let activity = DateTime::parse_from_rfc3339(&activity_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(SessionMetadata {
                 key,
                 name,
+                title,
                 created_at: created,
                 last_activity: activity,
-                message_count: count as usize,
+                message_count: usize::try_from(count).unwrap_or_default(),
                 agent_alias,
                 channel_id,
                 room_id,
@@ -1313,7 +1933,7 @@ impl SessionBackend for SqliteSessionBackend {
         // and a stale recorded `true` on an already-empty session must not
         // survive to misclassify the next first message.
         conn.execute(
-            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL WHERE session_key = ?2",
+            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL, title = NULL, transcript_generation = transcript_generation + 1 WHERE session_key = ?2",
             params![Utc::now().to_rfc3339(), session_key],
         )
         .map_err(std::io::Error::other)?;
@@ -1537,7 +2157,7 @@ impl SessionBackend for SqliteSessionBackend {
     fn get_session_metadata(&self, session_key: &str) -> Option<SessionMetadata> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata WHERE session_key = ?1",
             params![session_key],
             |row| {
@@ -1551,6 +2171,7 @@ impl SessionBackend for SqliteSessionBackend {
                 let room_id: Option<String> = row.get(7)?;
                 let sender_id: Option<String> = row.get(8)?;
                 let principal_id: Option<String> = row.get(9)?;
+                let title: Option<String> = row.get(10)?;
 
                 let created = DateTime::parse_from_rfc3339(&created_str)
                     .map(|dt| dt.with_timezone(&Utc))
@@ -1559,13 +2180,13 @@ impl SessionBackend for SqliteSessionBackend {
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now());
 
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
                 Ok(SessionMetadata {
                     key,
                     name,
+                    title,
                     created_at: created,
                     last_activity: activity,
-                    message_count: count as usize,
+                    message_count: usize::try_from(count).unwrap_or_default(),
                     agent_alias,
                     channel_id,
                     room_id,
@@ -1630,7 +2251,7 @@ impl SessionBackend for SqliteSessionBackend {
     fn list_running_sessions(&self) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata WHERE state = 'running' ORDER BY turn_started_at DESC",
         ) {
             Ok(s) => s,
@@ -1648,19 +2269,20 @@ impl SessionBackend for SqliteSessionBackend {
             let room_id: Option<String> = row.get(7)?;
             let sender_id: Option<String> = row.get(8)?;
             let principal_id: Option<String> = row.get(9)?;
+            let title: Option<String> = row.get(10)?;
             let created = DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
             let activity = DateTime::parse_from_rfc3339(&activity_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(SessionMetadata {
                 key,
                 name,
+                title,
                 created_at: created,
                 last_activity: activity,
-                message_count: count as usize,
+                message_count: usize::try_from(count).unwrap_or_default(),
                 agent_alias,
                 channel_id,
                 room_id,
@@ -1677,10 +2299,11 @@ impl SessionBackend for SqliteSessionBackend {
 
     fn list_stuck_sessions(&self, threshold_secs: u64) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
-        #[allow(clippy::cast_possible_wrap)]
-        let cutoff = (Utc::now() - chrono::Duration::seconds(threshold_secs as i64)).to_rfc3339();
+        let cutoff = (Utc::now()
+            - chrono::Duration::seconds(i64::try_from(threshold_secs).unwrap_or(i64::MAX)))
+        .to_rfc3339();
         let mut stmt = match conn.prepare(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata
              WHERE state = 'running' AND turn_started_at < ?1
              ORDER BY turn_started_at ASC",
@@ -1700,19 +2323,20 @@ impl SessionBackend for SqliteSessionBackend {
             let room_id: Option<String> = row.get(7)?;
             let sender_id: Option<String> = row.get(8)?;
             let principal_id: Option<String> = row.get(9)?;
+            let title: Option<String> = row.get(10)?;
             let created = DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
             let activity = DateTime::parse_from_rfc3339(&activity_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(SessionMetadata {
                 key,
                 name,
+                title,
                 created_at: created,
                 last_activity: activity,
-                message_count: count as usize,
+                message_count: usize::try_from(count).unwrap_or_default(),
                 agent_alias,
                 channel_id,
                 room_id,
@@ -1733,8 +2357,7 @@ impl SessionBackend for SqliteSessionBackend {
         };
 
         let conn = self.conn.lock();
-        #[allow(clippy::cast_possible_wrap)]
-        let limit = query.limit.unwrap_or(50) as i64;
+        let limit = i64::try_from(query.limit.unwrap_or(50)).unwrap_or(i64::MAX);
 
         // FTS5 search
         let mut stmt = match conn.prepare(
@@ -1778,14 +2401,14 @@ impl SessionBackend for SqliteSessionBackend {
                         Ok(SessionMetadata {
                             key: key.clone(),
                             name,
+                            title: None,
                             created_at: DateTime::parse_from_rfc3339(&created_str)
                                 .map(|dt| dt.with_timezone(&Utc))
                                 .unwrap_or_else(|_| Utc::now()),
                             last_activity: DateTime::parse_from_rfc3339(&activity_str)
                                 .map(|dt| dt.with_timezone(&Utc))
                                 .unwrap_or_else(|_| Utc::now()),
-                            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-                            message_count: count as usize,
+                            message_count: usize::try_from(count).unwrap_or_default(),
                             agent_alias,
                             channel_id,
                             room_id,
@@ -1866,6 +2489,670 @@ impl SessionBackend for SqliteSessionBackend {
             other => Err(std::io::Error::other(other)),
         })
         .map(|v| v.map(|n| n != 0))
+    }
+
+    fn claim_session_agent_alias(
+        &self,
+        session_key: &str,
+        agent_alias: &str,
+    ) -> std::io::Result<zeroclaw_api::session_backend::ClaimOutcome> {
+        use zeroclaw_api::session_backend::ClaimOutcome;
+        // Hold the single connection lock across read + conditional write so
+        // the compare-and-set is atomic against concurrent claims.
+        let conn = self.conn.lock();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT agent_alias FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get(0),
+            )
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(std::io::Error::other(other)),
+            })?;
+        match existing {
+            Some(ref owner) if owner != agent_alias => Ok(ClaimOutcome::Conflict(owner.clone())),
+            Some(_) => Ok(ClaimOutcome::Claimed),
+            None => {
+                // The session has no recorded owner, so claiming it needs a
+                // write. Take the database write lock so the history probe and
+                // the conditional owner write share one atomic unit with any
+                // concurrent append / delete on an independent connection.
+                // Without it, an append that lands between the probe and the
+                // fresh `INSERT` leaves the transcript in place while the
+                // `INSERT` still succeeds, so the claimant would read another
+                // party's history as its own. (`busy_timeout` set at open makes
+                // this wait through a competing writer.)
+                conn.execute_batch("BEGIN IMMEDIATE")
+                    .map_err(std::io::Error::other)?;
+                // Decide everything inside one closure so any error rolls back
+                // the transaction instead of leaving it dangling on the
+                // connection (a later BEGIN would then fail as nested).
+                let outcome: std::io::Result<ClaimOutcome> = (|| {
+                    // Re-probe the owner under the write lock; a concurrent
+                    // claimant may have won between the outer read and the
+                    // lock. COALESCE normalizes the NULL ownerless cell so
+                    // reading it never surfaces an InvalidColumnType error.
+                    let owner_now: Option<String> = conn
+                        .query_row(
+                            "SELECT COALESCE(agent_alias, '')
+                             FROM session_metadata WHERE session_key = ?1",
+                            params![session_key],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(std::io::Error::other)?;
+                    match owner_now {
+                        Some(owner) if !owner.is_empty() && owner != agent_alias => {
+                            Ok(ClaimOutcome::Conflict(owner))
+                        }
+                        Some(owner) if owner == agent_alias => Ok(ClaimOutcome::Claimed),
+                        _ => {
+                            // Still unowned. If the session already carries
+                            // transcript history, ordinary claim MUST NOT adopt
+                            // it — the first claimant would silently read
+                            // another agent's history. Return `NeedsMigration`
+                            // so the handler refuses to load and the trusted
+                            // migration CLI can adopt via
+                            // `adopt_session_agent_alias` after operator
+                            // preflight.
+                            let has_history: bool = conn
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_key = ?1)",
+                                    params![session_key],
+                                    |row| row.get::<_, i64>(0).map(|n| n != 0),
+                                )
+                                .map_err(std::io::Error::other)?;
+                            if has_history {
+                                return Ok(ClaimOutcome::NeedsMigration);
+                            }
+                            // Test-only: hold the claim here, after the probe
+                            // and before the owner write, so a regression test
+                            // can prove a concurrent writer is fenced out by
+                            // the open `BEGIN IMMEDIATE` transaction.
+                            // Empty new session. Insert the row if missing, and
+                            // set the owner only when the row is still
+                            // ownerless. The `WHERE` clause applies to the
+                            // `ON CONFLICT DO UPDATE` branch alone, so it
+                            // re-checks the ownerless-and-no-transcript
+                            // preconditions for an existing metadata row in the
+                            // same statement the owner is written.
+                            let now = Utc::now().to_rfc3339();
+                            let affected = conn
+                                .execute(
+                                    "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count, agent_alias)
+                                     VALUES (?1, ?2, ?3, 0, ?4)
+                                     ON CONFLICT(session_key) DO UPDATE SET agent_alias = excluded.agent_alias
+                                     WHERE session_metadata.agent_alias IS NULL
+                                       AND NOT EXISTS (SELECT 1 FROM sessions WHERE session_key = excluded.session_key)",
+                                    params![session_key, now, now, agent_alias],
+                                )
+                                .map_err(std::io::Error::other)?;
+                            if affected == 0 {
+                                // Defensive: the guarded write was skipped even
+                                // under the write lock. Re-read to report the
+                                // precondition that broke rather than claiming a
+                                // session whose state we did not write.
+                                let state: Option<(String, bool)> = conn
+                                    .query_row(
+                                        "SELECT COALESCE(agent_alias, ''),
+                                                EXISTS(SELECT 1 FROM sessions WHERE session_key = ?1)
+                                         FROM session_metadata WHERE session_key = ?1",
+                                        params![session_key],
+                                        |row| Ok((row.get(0)?, row.get(1)?)),
+                                    )
+                                    .optional()
+                                    .map_err(std::io::Error::other)?;
+                                match state {
+                                    Some((owner, _)) if !owner.is_empty() => {
+                                        Ok(ClaimOutcome::Conflict(owner))
+                                    }
+                                    Some((_, true)) => Ok(ClaimOutcome::NeedsMigration),
+                                    // Ownerless and empty (or the metadata row
+                                    // was deleted): nothing to attach, treat as
+                                    // claimed.
+                                    Some((_, false)) | None => Ok(ClaimOutcome::Claimed),
+                                }
+                            } else {
+                                Ok(ClaimOutcome::Claimed)
+                            }
+                        }
+                    }
+                })();
+                // Close the transaction on every path without `?`: returning
+                // early here would leave it open on this shared connection, and
+                // the next writer would fail with "cannot start a transaction
+                // within a transaction".
+                let closing = match &outcome {
+                    Ok(ClaimOutcome::Claimed) => conn.execute_batch("COMMIT"),
+                    Ok(ClaimOutcome::Conflict(_)) | Ok(ClaimOutcome::NeedsMigration) | Err(_) => {
+                        conn.execute_batch("ROLLBACK")
+                    }
+                };
+                if let Err(e) = closing {
+                    // A failed COMMIT leaves the claim unapplied. Unwind so the
+                    // connection is not left inside a transaction, then report
+                    // the failure rather than a half-applied claim.
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(std::io::Error::other(e));
+                }
+                outcome
+            }
+        }
+    }
+
+    fn adopt_session_agent_alias(
+        &self,
+        session_key: &str,
+        agent_alias: &str,
+    ) -> std::io::Result<zeroclaw_api::session_backend::AdoptOutcome> {
+        use zeroclaw_api::session_backend::AdoptOutcome;
+        // Single connection-lock acquisition across read + conditional write.
+        // This is a std (non-reentrant) Mutex, so every read below uses raw
+        // SQL — never `session_exists` / `load` / `get_session_agent_alias`
+        // / `claim_session_agent_alias`, any of which would re-lock and
+        // deadlock.
+        let conn = self.conn.lock();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT agent_alias FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get(0),
+            )
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(std::io::Error::other(other)),
+            })?;
+        match existing {
+            Some(ref owner) if owner != agent_alias => Ok(AdoptOutcome::Conflict(owner.clone())),
+            Some(_) => Ok(AdoptOutcome::Adopted),
+            None => {
+                // The session has no recorded owner, so attaching one needs a
+                // write. Take the database write lock so the presence check and
+                // the conditional write share one atomic unit with any
+                // concurrent append / delete on an independent connection —
+                // closing the adoption-vs-delete TOCTOU. (`busy_timeout` set at
+                // open makes this wait through a competing writer.)
+                conn.execute_batch("BEGIN IMMEDIATE")
+                    .map_err(std::io::Error::other)?;
+                // Decide everything inside one closure so any error rolls back
+                // the transaction instead of leaving it dangling on the
+                // connection (a later BEGIN would then fail as nested).
+                let outcome: std::io::Result<AdoptOutcome> = (|| {
+                    // Re-probe the owner under the write lock; a concurrent
+                    // adopter may have won between the outer read and the lock.
+                    // COALESCE normalizes the NULL ownerless cell so reading it
+                    // never surfaces an InvalidColumnType error.
+                    let owner_now: Option<String> = conn
+                        .query_row(
+                            "SELECT COALESCE(agent_alias, '')
+                             FROM session_metadata WHERE session_key = ?1",
+                            params![session_key],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(std::io::Error::other)?;
+                    match owner_now {
+                        Some(owner) if !owner.is_empty() && owner != agent_alias => {
+                            Ok(AdoptOutcome::Conflict(owner))
+                        }
+                        Some(owner) if owner == agent_alias => Ok(AdoptOutcome::Adopted),
+                        _ => {
+                            // Still unowned: decide from what actually exists.
+                            let has_meta: i64 = conn
+                                .query_row(
+                                    "SELECT COUNT(1) FROM session_metadata WHERE session_key = ?1",
+                                    params![session_key],
+                                    |row| row.get(0),
+                                )
+                                .map_err(std::io::Error::other)?;
+                            let has_sess: i64 = conn
+                                .query_row(
+                                    "SELECT COUNT(1) FROM sessions WHERE session_key = ?1",
+                                    params![session_key],
+                                    |row| row.get(0),
+                                )
+                                .map_err(std::io::Error::other)?;
+                            if has_meta == 0 && has_sess == 0 {
+                                // Deleted concurrently: never ghost a metadata row.
+                                Ok(AdoptOutcome::Missing)
+                            } else if has_meta > 0 {
+                                // Ownerless metadata row: attach the owner in place.
+                                let now = Utc::now().to_rfc3339();
+                                conn.execute(
+                                    "UPDATE session_metadata
+                                        SET agent_alias = ?2, last_activity = ?3
+                                      WHERE session_key = ?1 AND agent_alias IS NULL",
+                                    params![session_key, agent_alias, now],
+                                )
+                                .map_err(std::io::Error::other)?;
+                                Ok(AdoptOutcome::Adopted)
+                            } else {
+                                // Transcript present but metadata row missing:
+                                // backfill it, then attach the owner.
+                                let now = Utc::now().to_rfc3339();
+                                conn.execute(
+                                    "INSERT INTO session_metadata
+                                         (session_key, created_at, last_activity, message_count, agent_alias)
+                                     VALUES (?1, ?2, ?3,
+                                             (SELECT COUNT(*) FROM sessions WHERE session_key = ?1),
+                                             ?4)",
+                                    params![session_key, now, now, agent_alias],
+                                )
+                                .map_err(std::io::Error::other)?;
+                                Ok(AdoptOutcome::Adopted)
+                            }
+                        }
+                    }
+                })();
+                // Close the transaction on every path without `?`: returning
+                // early here would leave it open on this shared connection, and
+                // the next writer — including a later adoption — would fail with
+                // "cannot start a transaction within a transaction".
+                let closing = match &outcome {
+                    Ok(AdoptOutcome::Adopted) => conn.execute_batch("COMMIT"),
+                    Ok(AdoptOutcome::Conflict(_)) | Ok(AdoptOutcome::Missing) | Err(_) => {
+                        conn.execute_batch("ROLLBACK")
+                    }
+                };
+                if let Err(e) = closing {
+                    // A failed COMMIT leaves the adoption unapplied. Unwind so
+                    // the connection is not left inside a transaction, then
+                    // report the failure rather than a half-applied adoption.
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(std::io::Error::other(e));
+                }
+                outcome
+            }
+        }
+    }
+
+    fn unclaim_if_ownerless_and_empty(
+        &self,
+        session_key: &str,
+        agent_alias: &str,
+    ) -> std::io::Result<bool> {
+        // Rolls back a claim left as an owner-only ghost row when the caller
+        // failed to install the live session. Deletes only a row still owned
+        // by `agent_alias`, still empty, and backed by no transcript — it can
+        // never remove another owner or a session with real content.
+        let conn = self.conn.lock();
+        let affected = conn
+            .execute(
+                "DELETE FROM session_metadata
+                  WHERE session_key = ?1 AND agent_alias = ?2
+                    AND message_count = 0
+                    AND NOT EXISTS (SELECT 1 FROM sessions WHERE session_key = ?1)",
+                params![session_key, agent_alias],
+            )
+            .map_err(std::io::Error::other)?;
+        Ok(affected > 0)
+    }
+
+    fn supports_atomic_claim(&self) -> bool {
+        // The claim_session_agent_alias override above holds the
+        // single connection lock across read + conditional write
+        // so a concurrent caller cannot observe a stale "no owner"
+        // state and overwrite the winner. This is the only backend
+        // in tree that does so; JSONL returns the default
+        // `Err(Unsupported)` and stays at `false` to keep
+        // callers from picking the unsafe `get + set` path.
+        true
+    }
+
+    fn admit_existing_append(
+        self: std::sync::Arc<Self>,
+        keys: &[&str],
+        _lookup: crate::session_backend::AppendKeyLookup,
+    ) -> std::io::Result<Option<Box<dyn crate::session_backend::ExistingSessionAppend>>> {
+        let selected = {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(std::io::Error::other)?;
+            let keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+            deletion_rows(&tx, &keys)?.into_iter().next()
+        };
+        Ok(selected.map(|(key, _, incarnation)| {
+            Box::new(SqliteExistingAppend {
+                backend: self,
+                key,
+                incarnation,
+            }) as Box<dyn crate::session_backend::ExistingSessionAppend>
+        }))
+    }
+
+    fn admit_session_deletion(
+        self: std::sync::Arc<Self>,
+        candidate_keys: &[&str],
+        authorize: &SessionDeletionAuthorization<'_>,
+    ) -> std::io::Result<Box<dyn SessionDeletionAdmission>> {
+        let mut candidates = Vec::new();
+        for key in candidate_keys {
+            if !candidates
+                .iter()
+                .any(|existing: &String| existing.as_str() == *key)
+            {
+                candidates.push((*key).to_string());
+            }
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let rows = deletion_rows(&tx, &candidates)?;
+        let _authority = if rows.is_empty() {
+            None
+        } else {
+            Some(authorize(&deletion_candidates(&rows))?)
+        };
+        let selected = unique_deletion_row(rows)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        drop(conn);
+        Ok(Box::new(SqliteDeletionAdmission {
+            backend: self,
+            candidates,
+            selected,
+        }))
+    }
+
+    fn admit_session_prompt_owner_authorized(
+        &self,
+        session_key: &str,
+        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<SessionPromptOwner> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let principal: Option<String> = tx
+            .query_row(
+                "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(std::io::Error::other)?
+            .flatten();
+        let _authority = authorize(principal.as_deref())?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count)
+             VALUES (?1, ?2, ?2, 0) ON CONFLICT(session_key) DO NOTHING",
+            params![session_key, now],
+        )
+        .map_err(std::io::Error::other)?;
+        let incarnation = Self::current_prompt_incarnation(&tx, session_key)?.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "session not found")
+        })?;
+        let owner = SessionPromptOwner::from_parts(session_key.to_owned(), incarnation);
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(owner)
+    }
+
+    fn reset_session(&self, session_key: &str) -> std::io::Result<usize> {
+        let mut conn = self.conn.lock();
+        let transaction = conn.transaction().map_err(std::io::Error::other)?;
+        let count = transaction
+            .execute(
+                "DELETE FROM sessions WHERE session_key = ?1",
+                params![session_key],
+            )
+            .map_err(std::io::Error::other)?;
+        transaction
+            .execute(
+                "DELETE FROM session_prompts WHERE session_key = ?1",
+                params![session_key],
+            )
+            .map_err(std::io::Error::other)?;
+        transaction
+            .execute(
+                "UPDATE session_metadata SET message_count = 0, last_activity = ?1,
+             trim_breadcrumb = NULL, title = NULL, prompt_incarnation = lower(hex(randomblob(16))),
+             transcript_generation = transcript_generation + 1 WHERE session_key = ?2",
+                params![Utc::now().to_rfc3339(), session_key],
+            )
+            .map_err(std::io::Error::other)?;
+        transaction.commit().map_err(std::io::Error::other)?;
+        Ok(count)
+    }
+
+    fn append_exchange(&self, session_key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
+        let mut conn = self.conn.lock();
+        let now = Utc::now().to_rfc3339();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        for message in messages {
+            Self::append_on(&tx, session_key, message, &now).map_err(std::io::Error::other)?;
+        }
+        tx.commit().map_err(std::io::Error::other)
+    }
+
+    fn append_exchange_is_atomic(&self) -> bool {
+        true
+    }
+
+    fn delete_session_key_set(&self, session_keys: &[&str]) -> std::io::Result<bool> {
+        let mut conn = self.conn.lock();
+        // Reserve the writer before reading metadata. A concurrent adoption
+        // can otherwise invalidate the read snapshot before the first DELETE.
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let mut deleted = false;
+        for session_key in session_keys {
+            let exists: bool = transaction
+                .query_row(
+                    "SELECT COUNT(*) > 0 FROM session_metadata WHERE session_key = ?1",
+                    params![session_key],
+                    |row| row.get(0),
+                )
+                .map_err(std::io::Error::other)?;
+            if !exists {
+                continue;
+            }
+
+            // Delete messages (FTS5 trigger handles sessions_fts cleanup).
+            transaction
+                .execute(
+                    "DELETE FROM sessions WHERE session_key = ?1",
+                    params![session_key],
+                )
+                .map_err(std::io::Error::other)?;
+
+            // This connection cascades attachment deletion atomically. Row
+            // binding and open-time reconciliation also protect same-key
+            // successors from leftovers created by foreign-key-disabled writers.
+            transaction
+                .execute(
+                    "DELETE FROM session_metadata WHERE session_key = ?1",
+                    params![session_key],
+                )
+                .map_err(std::io::Error::other)?;
+            deleted = true;
+        }
+
+        transaction.commit().map_err(std::io::Error::other)?;
+        Ok(deleted)
+    }
+
+    fn delete_session_key_set_authorized(
+        &self,
+        session_keys: &[&str],
+        expected_owner: Option<&str>,
+        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let mut keys = Vec::new();
+        for key in session_keys {
+            if keys.contains(key) {
+                continue;
+            }
+            let owner: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(std::io::Error::other)?;
+            let Some(owner) = owner else {
+                continue;
+            };
+            if owner.as_deref() != expected_owner {
+                return Ok(false);
+            }
+            keys.push(*key);
+        }
+        if keys.is_empty() {
+            return Ok(false);
+        }
+        // Every row has the same checked owner. Resolve once under both storage
+        // boundaries and retain that hold through commit; reacquiring a fair
+        // authority lock per alias could deadlock behind a queued publisher.
+        let _authority = authorize(expected_owner)?;
+        for key in &keys {
+            tx.execute("DELETE FROM sessions WHERE session_key = ?1", params![key])
+                .map_err(std::io::Error::other)?;
+            let deleted = tx
+                .execute(
+                    "DELETE FROM session_metadata WHERE session_key = ?1 AND principal_id IS ?2",
+                    params![key, expected_owner],
+                )
+                .map_err(std::io::Error::other)?;
+            if deleted != 1 {
+                return Err(std::io::Error::other(
+                    "authorized session key changed during deletion",
+                ));
+            }
+        }
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(!keys.is_empty())
+    }
+
+    fn stores_generated_titles(&self) -> bool {
+        true
+    }
+
+    fn transcript_token(&self, session_key: &str) -> Option<i64> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT transcript_generation FROM session_metadata WHERE session_key = ?1",
+            params![session_key],
+            |row| row.get(0),
+        )
+        .ok()
+    }
+
+    fn set_generated_session_title(
+        &self,
+        session_key: &str,
+        title: &str,
+        transcript: Option<i64>,
+    ) -> std::io::Result<bool> {
+        if title.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock();
+        // One conditional UPDATE: a rename, an earlier title, a delete or a
+        // transcript reset that reached the row first leaves it untouched,
+        // and a missing row is never created.
+        let changed = conn
+            .execute(
+                "UPDATE session_metadata SET title = ?1
+                 WHERE session_key = ?2
+                   AND (name IS NULL OR name = '')
+                   AND (title IS NULL OR title = '')
+                   AND transcript_generation IS ?3",
+                params![title, session_key, transcript],
+            )
+            .map_err(std::io::Error::other)?;
+        Ok(changed > 0)
+    }
+
+    fn settle_stale_session_state(
+        &self,
+        session_key: &str,
+        observed_turn_id: Option<&str>,
+    ) -> std::io::Result<StaleSettlement> {
+        let conn = self.conn.lock();
+        // The predicate IS the ownership check: a row that now belongs to a
+        // newer turn keeps its state and `running` turn id, so settling one
+        // turn can never close another that was admitted after the caller's
+        // stale check.
+        let settled = conn
+            .execute(
+                "UPDATE session_metadata SET state = 'idle', turn_id = NULL, turn_started_at = NULL
+                 WHERE session_key = ?1 AND state = 'running' AND turn_id IS ?2",
+                params![session_key, observed_turn_id],
+            )
+            .map_err(std::io::Error::other)?;
+        if settled > 0 {
+            return Ok(StaleSettlement::Settled);
+        }
+        // The row either moved to another turn after the caller read it, or it
+        // is no longer `running` at all. Either way this request settled
+        // nothing, and answering "aborted" would claim a turn nobody stopped.
+        Ok(StaleSettlement::Superseded)
+    }
+
+    fn delete_session_key_set_owned(
+        &self,
+        session_keys: &[&str],
+        owner_principal_id: &str,
+    ) -> std::io::Result<bool> {
+        let mut conn = self.conn.lock();
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let mut owned_keys = Vec::new();
+        for session_key in session_keys {
+            if owned_keys.contains(session_key) {
+                continue;
+            }
+            let owner: Option<Option<String>> = transaction
+                .query_row(
+                    "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
+                    params![session_key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(std::io::Error::other)?;
+            match owner {
+                Some(Some(owner)) if owner == owner_principal_id => {
+                    owned_keys.push(*session_key);
+                }
+                Some(_) => return Ok(false),
+                None => {}
+            }
+        }
+
+        for session_key in &owned_keys {
+            // Keep the predicate on the deleting statement as well as the
+            // transaction-wide preflight. No alias can be deleted if another
+            // existing alias belongs to a different principal.
+            let deleted = transaction
+                .execute(
+                    "DELETE FROM session_metadata WHERE session_key = ?1 AND principal_id = ?2",
+                    params![session_key, owner_principal_id],
+                )
+                .map_err(std::io::Error::other)?;
+            if deleted != 1 {
+                return Err(std::io::Error::other(
+                    "owned session key changed during deletion",
+                ));
+            }
+            transaction
+                .execute(
+                    "DELETE FROM sessions WHERE session_key = ?1",
+                    params![session_key],
+                )
+                .map_err(std::io::Error::other)?;
+        }
+        transaction.commit().map_err(std::io::Error::other)?;
+        Ok(!owned_keys.is_empty())
     }
 
     fn set_session_context(
