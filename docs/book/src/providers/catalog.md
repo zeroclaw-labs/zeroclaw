@@ -42,7 +42,19 @@ remain unsupported.
 
 ### Gemini: slot `gemini`
 
-Google's Gemini API. Supports vision and pre-executed grounded search (see [Streaming](./streaming.md) for `PreExecutedToolCall` events).
+Google's Gemini API (`generateContent` and the modern **Interactions API**). Supports native function calling (with Gemini 3/4 `thoughtSignature` round-tripping), native SSE streaming (`:streamGenerateContent?alt=sse` and Interactions `stream: true`), extended thinking (`thinkingConfig` / `thinking_level` and `thinking_summaries`), vision, implicit prompt caching (`cachedContentTokenCount` / `total_cached_tokens`), and OAuth:
+
+- **API key** (`auth_mode = "api_key"`, default): sends `x-goog-api-key` against `https://generativelanguage.googleapis.com/v1beta` (or custom `uri`). Set `api_mode = "interactions"` to target `/v1beta/interactions` instead of `:generateContent`.
+- **Personal OAuth (Google AI Ultra 30-day pilot)** (`auth_mode = "o_auth"`, `oauth_mode = "per_user_quota"`): requests the `https://www.googleapis.com/auth/generative-language.peruserquota` scope using PKCE and RFC 9449 DPoP (ES256 device-bound tokens, private key stored encrypted in `auth-profiles.json`), and routes inference through `POST /v1beta/interactions:createPerUserQuota`. Requires a Google-allowlisted Desktop OAuth `oauth_client_id` (`oauth_client_secret` is optional).
+- **Enterprise Code Assist OAuth** (`auth_mode = "o_auth"`, `oauth_mode = "code_assist"`): uses `cloud-platform` scope against `cloudcode-pa.googleapis.com/v1internal` for accounts licensed for Gemini Code Assist Standard or Enterprise.
+
+```toml
+[providers.models.gemini.ultra]
+auth_mode = "o_auth"
+oauth_mode = "per_user_quota"
+oauth_client_id = "your-allowlisted-desktop-client.apps.googleusercontent.com"
+model = "gemini-4-neon"
+```
 
 ### Gemini CLI: slot `gemini_cli` (retired)
 
