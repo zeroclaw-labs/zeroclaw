@@ -278,13 +278,13 @@ Examples:
         /// Channel name to remove
         name: String,
     },
-    /// Pair a new SimpleX channel with an existing agent
+    /// Pair a SimpleX channel or configure file relays for an existing one
     #[cfg(feature = "channel-simplex")]
     Setup {
         /// Channel to set up
         #[arg(value_parser = ["simplex"])]
         channel: String,
-        /// New SimpleX alias
+        /// SimpleX alias
         #[arg(long, default_value = "personal")]
         alias: String,
     },

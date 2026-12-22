@@ -1057,6 +1057,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires SIMPLEX_CLI_PATH and access to SimpleX relays"]
     async fn official_cli_round_trips_native_voice_note() {
+        round_trip(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires SIMPLEX_CLI_PATH and access to SimpleX and Flux relays"]
+    async fn official_cli_receives_voice_from_flux() {
+        round_trip(true).await;
+    }
+
+    async fn round_trip(flux: bool) {
         async fn start(
             root: &Path,
             binary: &Path,
@@ -1119,6 +1129,14 @@ mod tests {
                 start(root.path(), Path::new(&binary), "RustVoiceA").await;
             let (_b, mut b_events, mut b) =
                 start(root.path(), Path::new(&binary), "RustVoiceB").await;
+            if flux {
+                use crate::simplex::flux;
+                flux::configure(&mut b, 1).await.unwrap();
+                flux::configure(&mut b, 1).await.unwrap();
+                a.command(&format!("/xftp {}", flux::PRESETS[4]))
+                    .await
+                    .unwrap();
+            }
             let invitation = a.command("/_connect 1").await.unwrap();
             let link = invitation["connLinkInvitation"]["connFullLink"]
                 .as_str()

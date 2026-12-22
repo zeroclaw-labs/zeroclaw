@@ -27,6 +27,7 @@ use zeroclaw_config::live::{ConfigRevision, LiveConfigHandle};
 #[cfg(feature = "simplex-native-call")]
 mod call_crypto;
 mod cli;
+mod flux;
 mod format;
 mod ingress;
 mod live_text;
@@ -3828,6 +3829,7 @@ mod tests {
             "fixture".into(),
             OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
+                    model: Some("fixture-tts".into()),
                     api_key: Some("fixture".into()),
                     uri: Some(format!("{}/speech", server.uri())),
                     response_format: Some("wav".into()),
@@ -4216,6 +4218,7 @@ mod tests {
             "fixture".into(),
             OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
+                    model: Some("fixture-tts".into()),
                     api_key: Some("fixture".into()),
                     uri: Some(format!("{}/speech", server.uri())),
                     ..Default::default()

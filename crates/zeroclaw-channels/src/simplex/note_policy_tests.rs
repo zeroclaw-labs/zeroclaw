@@ -22,6 +22,7 @@ enum LivePolicyChange {
 fn openai_tts(endpoint: &str) -> OpenAITtsProviderConfig {
     OpenAITtsProviderConfig {
         base: TtsProviderConfig {
+            model: Some("fixture-tts".into()),
             api_key: Some("fixture".into()),
             uri: Some(format!("{endpoint}/speech")),
             response_format: Some("wav".into()),
