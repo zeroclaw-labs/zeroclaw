@@ -5942,13 +5942,9 @@ mod tests {
                             tool_call_id: "call-1".into(),
                             tool_name: "probe".into(),
                             content: output,
-<<<<<<< ours
                             session_prompt_tool_result: false,
-=======
-
                             success: None,
                             attachments: Vec::new(),
->>>>>>> theirs
                         }]),
                     ],
                 )
