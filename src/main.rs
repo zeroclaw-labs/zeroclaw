@@ -13200,15 +13200,20 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // Standalone channel mode owns the live-pricing refresher.
                 zeroclaw_runtime::daemon::spawn_pricing_refresher(&config);
 
-                let result = Box::pin(channels::start_channels_with_authority(
+                let channels = Box::pin(channels::start_channels_with_authority(
                     authority,
                     None,
                     cancel,
                     sop_engine,
                     sop_audit,
                     sop_driver_sink,
-                ))
-                .await;
+                ));
+                // Only standalone channel start owns this loop. The daemon
+                // already maintains history across channel generations.
+                let result = tokio::select! {
+                    result = channels => result,
+                    never = identity_history::maintain(config.data_dir.clone()) => never,
+                };
 
                 // `channel start` runs one configuration generation and exits,
                 // but drivers still hold the engine; drain them before the

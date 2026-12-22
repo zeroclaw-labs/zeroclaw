@@ -79,9 +79,10 @@ share one history.
 
 The private journal under `<data_dir>/.zeroclaw-identity-history-v1/` holds
 at most 1 MiB per workspace across both files, including encrypted data and
-metadata. The oldest entries go first. Entries expire after 30 days. The daemon
-and standalone agent check on startup and hourly, even after disable. Access
-also checks expiry. Offline time counts toward age. Memory retention is separate.
+metadata. The oldest entries go first. Entries expire after 30 days. The daemon,
+standalone agent and `zeroclaw channel start` check on startup and hourly,
+even while idle or after capture is disabled. Access also checks expiry.
+Offline time counts toward age. Memory retention is separate.
 An overwrite that qualifies for capture requires both versions to be UTF-8
 and at most 750 KiB each so that recovery can also save the displaced version.
 If validation or preservation fails, the overwrite stops.

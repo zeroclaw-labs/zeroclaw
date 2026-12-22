@@ -124,7 +124,7 @@ async fn run_inner(config: &Config, agent: &str, action: Action) -> Result<()> {
 
 // Independent of memory hygiene and capture state. Scan workspace hashes
 // rather than live aliases so retired workspaces also age out.
-pub(super) async fn maintain(data: PathBuf) {
+pub(super) async fn maintain(data: PathBuf) -> ! {
     loop {
         let root = data.clone();
         if !matches!(
