@@ -2816,7 +2816,7 @@ impl GeminiModelProvider {
             let mut parser = SseParser::new();
             let mut state = InteractionsStreamState::default();
 
-            loop {
+            'stream: loop {
                 let next_chunk = tokio::time::timeout(idle_timeout, byte_stream.next()).await;
                 let chunk_opt = match next_chunk {
                     Ok(opt) => opt,
@@ -2852,6 +2852,9 @@ impl GeminiModelProvider {
                                     return;
                                 }
                             }
+                            if state.saw_terminal_signal() {
+                                break 'stream;
+                            }
                         }
                         Err(err) => {
                             let _ = tx.send(Err(err)).await;
@@ -2861,19 +2864,27 @@ impl GeminiModelProvider {
                 }
             }
 
-            for frame in parser.finish() {
-                match state.handle_event(frame.event.as_deref(), &frame.data, options.count_tokens)
-                {
-                    Ok(events) => {
-                        for ev in events {
-                            if tx.send(Ok(ev)).await.is_err() {
-                                return;
+            if !state.saw_terminal_signal() {
+                for frame in parser.finish() {
+                    match state.handle_event(
+                        frame.event.as_deref(),
+                        &frame.data,
+                        options.count_tokens,
+                    ) {
+                        Ok(events) => {
+                            for ev in events {
+                                if tx.send(Ok(ev)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            if state.saw_terminal_signal() {
+                                break;
                             }
                         }
-                    }
-                    Err(err) => {
-                        let _ = tx.send(Err(err)).await;
-                        return;
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
+                            return;
+                        }
                     }
                 }
             }
@@ -6287,6 +6298,75 @@ pub(crate) mod tests {
             !saw_final,
             "failed terminal interaction must never emit Final"
         );
+    }
+
+    #[tokio::test]
+    async fn interactions_sse_finishes_promptly_after_terminal_event_when_socket_stays_open() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = ::zeroclaw_spawn::spawn!(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+
+            let sse = concat!(
+                "event: step.delta\ndata: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":\"Complete\"}}\n\n",
+                "event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i1\",\"steps\":[],\"usage\":{\"total_input_tokens\":5,\"total_output_tokens\":2}}}\n\n",
+            );
+            let chunk = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                sse.len(),
+                sse
+            );
+            socket.write_all(chunk.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+
+            // Deliberately keep the chunked HTTP response open (no 0\r\n\r\n)
+            // until the test completes so any wait-for-EOF bug would hang.
+            let _ = hold_rx.await;
+        });
+
+        let base_url = format!("http://{addr}/v1beta");
+        let provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&base_url))
+            .api_key(Some("api-key-int"))
+            .api_mode(Some(GeminiApiMode::Interactions))
+            .build();
+
+        let messages = vec![ChatMessage::user("Go")];
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest::new(&messages),
+            "gemini-4-hydrogen",
+            None,
+            StreamOptions::new(true),
+        );
+
+        let events = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut collected = Vec::new();
+            while let Some(item) = stream.next().await {
+                collected.push(item.expect("open-socket completed stream must not error"));
+            }
+            collected
+        })
+        .await
+        .expect(
+            "stream must finish immediately after interaction.completed without waiting for EOF",
+        );
+
+        let _ = hold_tx.send(());
+        let _ = server_task.await;
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::TextDelta(c) if c.delta == "Complete"))
+        );
+        assert!(events.iter().any(|e| matches!(e, StreamEvent::Usage(_))));
+        assert!(matches!(events.last(), Some(StreamEvent::Final)));
     }
 }
 
