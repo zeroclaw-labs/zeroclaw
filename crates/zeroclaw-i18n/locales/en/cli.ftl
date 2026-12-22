@@ -676,6 +676,7 @@ cli-memory-none-to-clear = No entries to clear.
 cli-memory-found-in-scope = Found {$count} entries in '{$scope}'.
 cli-memory-aborted = Aborted.
 cli-memory-confirm-delete-key = Delete '{$key}'?
+cli-memory-escaped-key-label = escaped
 cli-memory-deleted-key = Deleted key: {$key}
 
 # ── cron (zeroclaw cron) ──

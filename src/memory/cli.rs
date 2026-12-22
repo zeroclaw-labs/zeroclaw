@@ -180,7 +180,7 @@ async fn handle_get(config: &Config, key: &str) -> Result<()> {
             "{}",
             mt_args(
                 "cli-memory-key-not-found",
-                &[("key", &exact_line(key))],
+                &[("key", &shown_key(key))],
                 "No memory entry found for key: {$key}"
             )
         ),
@@ -190,7 +190,7 @@ async fn handle_get(config: &Config, key: &str) -> Result<()> {
                 "{}\n",
                 mt_args(
                     "cli-memory-prefix-matched",
-                    &[("key", &exact_line(key)), ("n", &n.to_string())],
+                    &[("key", &shown_key(key)), ("n", &n.to_string())],
                     "Prefix '{$key}' matched {$n} entries:"
                 )
             );
@@ -218,7 +218,7 @@ fn print_entry(entry: &super::traits::MemoryEntry) {
 fn format_list_row(entry: &super::traits::MemoryEntry) -> String {
     format!(
         "- {} [{}]",
-        style(exact_line(&entry.key)).white().bold(),
+        style(shown_key(&entry.key)).white().bold(),
         single_line(&entry.category.to_string()),
     )
 }
@@ -228,7 +228,7 @@ fn format_list_row(entry: &super::traits::MemoryEntry) -> String {
 /// name), so each one is cleaned before it reaches the terminal.
 fn format_entry(entry: &super::traits::MemoryEntry) -> String {
     let mut out = String::new();
-    let key = style(exact_line(&entry.key)).white().bold().to_string();
+    let key = style(shown_key(&entry.key)).white().bold().to_string();
     out.push_str(&mt_args(
         "cli-memory-key",
         &[("value", &key)],
@@ -412,7 +412,7 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
                     "{}",
                     mt_args(
                         "cli-memory-key-not-found",
-                        &[("key", &exact_line(key))],
+                        &[("key", &shown_key(key))],
                         "No memory entry found for key: {$key}"
                     )
                 );
@@ -424,7 +424,7 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
                     "{}\n",
                     mt_args(
                         "cli-memory-prefix-matched",
-                        &[("key", &exact_line(key)), ("n", &n.to_string())],
+                        &[("key", &shown_key(key)), ("n", &n.to_string())],
                         "Prefix '{$key}' matched {$n} entries:"
                     )
                 );
@@ -455,7 +455,7 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
     }
 
     if mem.forget(&target).await? {
-        let safe_target = exact_line(&target);
+        let safe_target = shown_key(&target);
         println!(
             "{} {}",
             style("✓").green().bold(),
@@ -470,14 +470,20 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
     Ok(())
 }
 
-/// The question asked before deleting `target`: the key as [`exact_line`] shows it,
+/// A memory key as the CLI prints it: see [`exact_line`]. Keys that had to be
+/// escaped end with the localized "(escaped)" label.
+fn shown_key(key: &str) -> String {
+    exact_line(key, &mt("cli-memory-escaped-key-label", "escaped"))
+}
+
+/// The question asked before deleting `target`: the key as [`shown_key`] shows it,
 /// so the operator can tell which entry is about to go.
 fn confirm_delete_prompt(target: &str) -> String {
     format!(
         "  {}",
         mt_args(
             "cli-memory-confirm-delete-key",
-            &[("key", &exact_line(target))],
+            &[("key", &shown_key(target))],
             "Delete '{$key}'?"
         )
     )
@@ -774,20 +780,17 @@ mod tests {
 
         console::set_colors_enabled(false);
         let (line_break, literal) = ("a\nb", "a\\nb");
+        let escaped = format!("a\\nb ({})", mt("cli-memory-escaped-key-label", "escaped"));
         let rows = [line_break, literal].map(|k| format_list_row(&entry_with_key(k)));
         assert!(
-            rows[0].starts_with("- a\\nb (escaped) ["),
+            rows[0].starts_with(&format!("- {escaped} [")),
             "got: {}",
             rows[0]
         );
         assert!(rows[1].starts_with("- a\\nb ["), "got: {}", rows[1]);
         let prompts = [line_break, literal].map(confirm_delete_prompt);
-        assert!(
-            prompts[0].contains("a\\nb (escaped)"),
-            "got: {}",
-            prompts[0]
-        );
-        assert!(!prompts[1].contains("(escaped)"), "got: {}", prompts[1]);
+        assert!(prompts[0].contains(&escaped), "got: {}", prompts[0]);
+        assert!(!prompts[1].contains(&escaped), "got: {}", prompts[1]);
         assert_ne!(prompts[0], prompts[1]);
 
         let tmp = TempDir::new().unwrap();
@@ -799,9 +802,7 @@ mod tests {
         }
 
         // The escaped row's text is display only: copied back it matches nothing.
-        handle_clear_key(&mem, "a\\nb (escaped)", true)
-            .await
-            .unwrap();
+        handle_clear_key(&mem, &escaped, true).await.unwrap();
         assert!(mem.get(line_break).await.unwrap().is_some());
         assert!(mem.get(literal).await.unwrap().is_some());
 

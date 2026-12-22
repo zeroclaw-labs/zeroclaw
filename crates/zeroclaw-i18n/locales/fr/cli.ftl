@@ -533,6 +533,7 @@ cli-memory-none-to-clear = Aucune entrée à effacer.
 cli-memory-found-in-scope = {$count} entrées trouvées dans « {$scope} ».
 cli-memory-aborted = Abandonné.
 cli-memory-confirm-delete-key = Supprimer « {$key} » ?
+cli-memory-escaped-key-label = échappée
 cli-memory-deleted-key = Clé supprimée : {$key}
 cli-cron-none = Aucune tâche planifiée pour l'instant.
 cli-cron-usage = Utilisation :

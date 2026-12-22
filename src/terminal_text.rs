@@ -53,10 +53,6 @@ pub fn multi_line(text: &str) -> String {
     cleaned
 }
 
-/// Appended to an identifier [`exact_line`] had to escape, so the operator
-/// can tell the printed text from what a command accepts.
-pub const ESCAPED_MARKER: &str = " (escaped)";
-
 /// Show an identifier the operator may copy back into a command, such as a
 /// memory key, so that two different identifiers never print the same.
 ///
@@ -64,18 +60,20 @@ pub const ESCAPED_MARKER: &str = " (escaped)";
 /// is, every space kept, so it can be copied back. Otherwise every control
 /// character, other whitespace and invisible formatting character is shown
 /// escaped (`\n`, `\t`, `\u{1b}`, `\u{200b}`), backslashes are doubled so a
-/// literal `\n` stays distinct from a line break, and [`ESCAPED_MARKER`] is
-/// appended. A printable identifier that already ends with the marker is
+/// literal `\n` stays distinct from a line break, and ` (label)` is appended
+/// to mark the result as display text. `label` is the caller's localized word
+/// for "escaped". A printable identifier that already ends with ` (label)` is
 /// escaped the same way, so it cannot pass for an escaped one. Nothing an
 /// escape sequence needs reaches the terminal raw.
 #[must_use]
-pub fn exact_line(text: &str) -> String {
+pub fn exact_line(text: &str, label: &str) -> String {
+    let marker = format!(" ({label})");
     let hidden =
         |c: char| c != ' ' && (c.is_whitespace() || c.is_control() || is_invisible_format(c));
-    if !text.ends_with(ESCAPED_MARKER) && !text.chars().any(hidden) {
+    if !text.ends_with(&marker) && !text.chars().any(hidden) {
         return text.to_owned();
     }
-    let mut shown = String::with_capacity(text.len() + ESCAPED_MARKER.len() + 8);
+    let mut shown = String::with_capacity(text.len() + marker.len() + 8);
     for ch in text.chars() {
         if ch == '\\' {
             shown.push_str("\\\\");
@@ -85,7 +83,7 @@ pub fn exact_line(text: &str) -> String {
             shown.push(ch);
         }
     }
-    shown.push_str(ESCAPED_MARKER);
+    shown.push_str(&marker);
     shown
 }
 
@@ -206,13 +204,19 @@ mod tests {
 
     #[test]
     fn exact_line_keeps_spacing_and_shows_controls_escaped() {
-        assert_eq!(exact_line("team  plan"), "team  plan");
-        assert_ne!(exact_line("team  plan"), exact_line("team plan"));
-        assert_eq!(exact_line(" lead "), " lead ");
-        assert_eq!(exact_line("C:\\notes"), "C:\\notes");
-        assert_eq!(exact_line("a\nb\tc\u{7}d"), "a\\nb\\tc\\u{7}d (escaped)");
+        assert_eq!(exact_line("team  plan", "escaped"), "team  plan");
+        assert_ne!(
+            exact_line("team  plan", "escaped"),
+            exact_line("team plan", "escaped")
+        );
+        assert_eq!(exact_line(" lead ", "escaped"), " lead ");
+        assert_eq!(exact_line("C:\\notes", "escaped"), "C:\\notes");
         assert_eq!(
-            exact_line("key\u{1b}[31m\u{202e}red"),
+            exact_line("a\nb\tc\u{7}d", "escaped"),
+            "a\\nb\\tc\\u{7}d (escaped)"
+        );
+        assert_eq!(
+            exact_line("key\u{1b}[31m\u{202e}red", "escaped"),
             "key\\u{1b}[31m\\u{202e}red (escaped)"
         );
     }
@@ -237,17 +241,20 @@ mod tests {
             "a b",
             "a  b",
         ];
-        let mut seen = std::collections::HashMap::new();
-        for key in keys {
-            let shown = exact_line(key);
-            assert!(
-                !shown
-                    .chars()
-                    .any(|c| c.is_control() || is_invisible_format(c)),
-                "{key:?} printed raw controls: {shown:?}"
-            );
-            if let Some(other) = seen.insert(shown.clone(), key) {
-                panic!("{other:?} and {key:?} both print as {shown:?}");
+        // Also with a label that is not English and not ASCII.
+        for label in ["escaped", "已转义"] {
+            let mut seen = std::collections::HashMap::new();
+            for key in keys.iter().copied().chain(["ab (已转义)", "a\nb (已转义)"]) {
+                let shown = exact_line(key, label);
+                assert!(
+                    !shown
+                        .chars()
+                        .any(|c| c.is_control() || is_invisible_format(c)),
+                    "{key:?} printed raw controls: {shown:?}"
+                );
+                if let Some(other) = seen.insert(shown.clone(), key) {
+                    panic!("{other:?} and {key:?} both print as {shown:?}");
+                }
             }
         }
     }
