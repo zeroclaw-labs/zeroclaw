@@ -91,7 +91,6 @@ fn current_session_prompt_owner(
         })
 }
 
-
 static SESSIONS_SEND_DESCRIPTION: OnceLock<String> = OnceLock::new();
 
 /// Agent-scoped access to the durable ACP session store.

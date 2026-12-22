@@ -11589,54 +11589,7 @@ impl RpcDispatcher {
                             format!("Failed to delete ACP session: {join}"),
                         )
                     })?
-                    .map_err(|e| session_effect_error(e, "Failed to delete ACP session"))?
-                }
-                Some(DurableSession::Chat { key }) => {
-                    let backend = self.ctx.session_backend.as_ref().ok_or_else(|| {
-                        rpc_err(INTERNAL_ERROR, "Session persistence is disabled")
-                    })?;
-                    backend
-                        .delete_session_authorized(&key, expected_owner.as_deref(), &|actual| {
-                            self.durable_effect_lease(
-                                Method::SessionDelete,
-                                expected_owner.as_deref(),
-                                actual,
-                            )
-                            .map(|lease| {
-                                Box::new(lease)
-                                    as Box<dyn zeroclaw_api::session_backend::SessionEffectGuard>
-                            })
-                            .map_err(session_effect_io_error)
-                        })
-                        .map_err(|e| {
-                            session_effect_error(anyhow::Error::new(e), "Failed to delete session")
-                        })?
-                }
-                None => false,
-            };
-        let live_removed = match record.as_ref().and_then(|r| r.live_generation) {
-            Some(generation) => {
-                if let Some(agent) = self.ctx.sessions.get_agent(&req.session_id).await {
-                    {
-                        let guard = agent.lock().await;
-                        self.ctx
-                            .sessions
-                            .with_session_effect(&req.session_id, |session| {
-                                let session = session
-                                    .filter(|s| Arc::ptr_eq(&s.agent, &agent))
-                                    .ok_or_else(|| {
-                                        rpc_err(SESSION_NOT_FOUND, "Session was replaced")
-                                    })?;
-                                let _authority = self.session_effect_lease(
-                                    Method::SessionDelete,
-                                    session.owner_principal_id.as_deref(),
-                                )?;
-                                guard.channel_handles().unregister_channel("rpc");
-                                Ok::<_, JsonRpcError>(())
-                            })
-                            .await?;
-                    }
-
+                    .map_err(|error| session_effect_error(error, "Failed to delete ACP session"))?
                 }
             }
         };

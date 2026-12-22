@@ -4563,8 +4563,6 @@ data: {\"type\":\"message_stop\"}\n\n",
         check_timestamps: bool,
     ) {
         use zeroclaw_api::session_backend::SessionBackend;
-
-
         let tmp = tempfile::tempdir().expect("temporary gateway workspace");
         let workspace = tmp.path().join("workspace");
         std::fs::create_dir_all(&workspace).expect("gateway workspace");
@@ -7786,7 +7784,6 @@ data: {\"type\":\"message_stop\"}\n\n",
     ) {
         use zeroclaw_infra::session_backend::SessionBackend;
         use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
-
         let tmp = tempfile::TempDir::new().expect("temporary gateway workspace");
         let mut config = zeroclaw_config::schema::Config {
             data_dir: tmp.path().join("workspace"),
@@ -8145,7 +8142,6 @@ data: {\"type\":\"message_stop\"}\n\n",
         use axum::extract::Path;
         use zeroclaw_infra::session_backend::SessionBackend;
         use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
-
         let tmp = tempfile::TempDir::new().expect("temporary gateway workspace");
         let mut config = zeroclaw_config::schema::Config {
             data_dir: tmp.path().join("workspace"),
@@ -8279,7 +8275,6 @@ data: {\"type\":\"message_stop\"}\n\n",
         use axum::extract::Path;
         use zeroclaw_infra::session_backend::SessionBackend;
         use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
-
         let tmp = tempfile::TempDir::new().expect("temporary gateway workspace");
         let config = zeroclaw_config::schema::Config {
             data_dir: tmp.path().join("workspace"),
