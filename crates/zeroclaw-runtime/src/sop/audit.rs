@@ -484,12 +484,13 @@ mod tests {
         loop {
             match rx.try_recv() {
                 Ok(value)
-                    if value
-                        .get("message")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|message| {
-                            message.starts_with("SOP audit: step 2 completed")
-                        }) =>
+                    if value["attributes"]["run_id"] == "run-log-proof"
+                        && value
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|message| {
+                                message.starts_with("SOP audit: step 2 completed")
+                            }) =>
                 {
                     selected = Some(value);
                     break;

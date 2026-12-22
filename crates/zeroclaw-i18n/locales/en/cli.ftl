@@ -1875,6 +1875,12 @@ tool-shell-exit-status = exit status { $code }
 tool-shell-killed-by-signal = killed by signal { $signal }
 tool-shell-exited-unsuccessfully = exited unsuccessfully
 tool-shell-failure-with-detail = { $status }: { $detail }
+tool-shell-cleanup-prepare-failed = Failed to prepare runtime cleanup: { $error }
+tool-shell-worker-failed = Shell execution task failed: { $error }
+tool-shell-cancelled = Command was cancelled
+tool-shell-cleanup-timed-out = Runtime cleanup did not finish within { $seconds } seconds
+tool-shell-cleanup-failed = Shell command ended without confirmed runtime cleanup; its resource may still be running: { $error }
+tool-shell-cleanup-sandbox-unsupported = This host sandbox cannot preserve runtime cleanup authority; shell execution was refused.
 tool-shell-verification-missing-tests = No passing or failing tests were reported. Check the test runner's discovery configuration and test paths, then rerun a command that executes tests before claiming completion.
 tool-shell-verification-conflicting-result = The process exited successfully but its test summary reports failures. Investigate the discrepancy before claiming completion.
 tool-shell-verification-missing-proof = The Throng report did not establish independent proof. Inspect the local report and configure appropriate acceptance tests if needed.
@@ -2052,7 +2058,10 @@ turn-repeated-failure-retry-skipped = Skipped an additional identical call in th
 
 rpc-scoped-credentials-managed = Use the operator credential-management API to change credential records; no RPC configuration change was saved.
 
+# Task-owned SSH sandbox compatibility
 tool-shell-ssh-broker-sandbox-unsupported = OS-sandboxed commands are unavailable in a runtime configured for host task SSH. Use a separate isolated runtime without host-broker access.
+
+# Codex subscription usage
 cli-auth-usage-heading = Codex subscription usage (times in UTC)
 cli-auth-usage-window-five-hour = 5-hour
 cli-auth-usage-window-weekly = Weekly

@@ -274,9 +274,11 @@ For a worked example that turns a built-in tool into a reusable operator workflo
 
 ## Prompt-triggered capability suggestions
 
-ZeroClaw can optionally suggest an installable skill capability when a submitted prompt clearly names something that exists in cached registry metadata but is not installed. The server-side path runs after submission and before the normal LLM turn. It only returns a suggestion; it does not install the skill, enable it, write memory, or treat the skill body as global instructions.
+`skills.install_suggestions.enabled` defaults to `false`. When enabled, an interactive or channel request (including a one-shot CLI message) can receive an install suggestion instead of a model response. Cron, daemon, nested and direct agent turns bypass this shortcut. Mentioning a channel in delivery instructions cannot trigger a suggestion in a scheduled job.
 
-Enable it via the `skills` config (gateway, zerocode, or `zeroclaw config set`). The suggestion matcher uses installed skill names and cached registry metadata such as names, aliases, and frontmatter. It intentionally avoids matching unapproved skill bodies. Plugin/package-level discovery remains follow-up scope until the plugin registry search/install surface is available. Exact composer-time suggestions while the user is still typing require ACP, gateway, or client UI support and are outside this server-only path.
+The matcher uses cached skill metadata first, then cached plugin metadata on builds with `plugins-wasm`. It checks installed skills and the turn's effective tool names. A channel-only plugin is skipped when its name matches a channel type available to this agent. For example, a `discord.work` channel covers `discord`, not `work`. This check does not grant permission to send messages or verify connectivity.
+
+Suggestions do not install or enable anything, write memory, or read unapproved skill bodies as instructions. Matching happens after submission, not while you type.
 
 ## Script safety
 
