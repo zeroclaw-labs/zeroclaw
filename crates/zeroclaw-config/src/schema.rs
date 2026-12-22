@@ -3569,6 +3569,22 @@ impl ModelEndpoint for GeminiEndpoint {
         }
     }
 }
+/// Wire API surface for a `[providers.models.gemini.<alias>]` entry.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiApiMode {
+    /// Classic Gemini `generateContent` / `streamGenerateContent` REST surface.
+    #[default]
+    GenerateContent,
+    /// Modern Gemini Interactions API (`/v1beta/interactions` and
+    /// `/v1beta/interactions:createPerUserQuota`), supporting structured step
+    /// streaming and per-user quota OAuth.
+    Interactions,
+}
+
 /// OAuth mode for `[providers.models.gemini.<alias>]` when `auth_mode = "o_auth"`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
@@ -3597,6 +3613,11 @@ pub struct GeminiModelProviderConfig {
     /// OAuth integration instead of the `api_key` field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_mode: Option<AuthMode>,
+    /// Wire API surface: `generate_content` (default) or `interactions`.
+    /// When `oauth_mode = "per_user_quota"`, the provider routes through the
+    /// Interactions API `interactions:createPerUserQuota` endpoint automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_mode: Option<GeminiApiMode>,
     /// OAuth flow mode when `auth_mode = "o_auth"`:
     /// - `code_assist` (default when `oauth_client_secret` is set): Cloud Code
     ///   Assist Enterprise (`cloud-platform`).
@@ -24112,6 +24133,13 @@ pub struct NostrConfig {
     #[tab(Advanced)]
     #[serde(default = "default_nostr_relays")]
     pub relays: Vec<String>,
+    /// Relay URLs to advertise publicly as the bot's DM inbox (NIP-17 kind
+    /// 10050), signed by the bot key and sent to every relay in `relays`.
+    /// NIP-17 clients send DMs only to advertised relays, so list relays the
+    /// bot also reads through `relays`. Default: empty, advertises nothing.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub inbox_relays: Vec<String>,
 
     /// React to each NIP-17 DM on receipt with one gift-wrapped NIP-25
     /// reaction picked at random, like Telegram's ack. NIP-04 DMs get none.
@@ -40108,18 +40136,21 @@ auto_save = true
     async fn gemini_alias_parses_oauth_mode() {
         let minimal: GeminiModelProviderConfig =
             toml::from_str(r#"model = "gemini-2.5-flash""#).expect("minimal Gemini alias");
+        assert_eq!(minimal.api_mode, None);
         assert_eq!(minimal.oauth_mode, None);
 
         let full: GeminiModelProviderConfig = toml::from_str(
             r#"
                 model = "gemini-4-hydrogen"
                 auth_mode = "o_auth"
+                api_mode = "interactions"
                 oauth_mode = "per_user_quota"
                 oauth_client_id = "desktop-client.apps.googleusercontent.com"
             "#,
         )
-        .expect("Gemini alias with oauth_mode");
+        .expect("Gemini alias with api_mode and oauth_mode");
         assert_eq!(full.auth_mode, Some(AuthMode::OAuth));
+        assert_eq!(full.api_mode, Some(GeminiApiMode::Interactions));
         assert_eq!(full.oauth_mode, Some(GeminiOAuthMode::PerUserQuota));
     }
 
@@ -55279,6 +55310,18 @@ channel = "notion"
         let cfg: NostrConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(cfg.ack_reactions, None);
         assert!(!cfg.effective_ack_reactions());
+    }
+
+    #[test]
+    async fn nostr_config_inbox_relays_are_opt_in() {
+        let cfg: NostrConfig = toml::from_str(
+            r#"
+            private_key = "nsec1test"
+            relays = ["wss://private.example"]
+        "#,
+        )
+        .unwrap();
+        assert!(cfg.inbox_relays.is_empty());
     }
 
     #[test]

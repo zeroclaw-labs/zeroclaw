@@ -2207,6 +2207,7 @@ impl WhatsAppWebChannel {
                 explicitly_addressed: false,
                 conversation_scope,
                 references: Vec::new(),
+                merged_message_ids: Vec::new(),
                 voice_origin: false,
             })
             .await
@@ -5402,6 +5403,7 @@ fn vote_message(
             WhatsAppWebChannel::group_context_scope(passive_group_context, is_group)
         },
         references: Vec::new(),
+        merged_message_ids: Vec::new(),
         // A vote is not spoken input.
         voice_origin: false,
     }
