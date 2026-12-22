@@ -20,7 +20,9 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use zeroclaw_api::media::{MarkerKind, RenderedMarker};
-use zeroclaw_api::tool_carrier::{classify, is_tool_result_carrier, rebuild_carrier};
+use zeroclaw_api::tool_carrier::{
+    CarrierParts, classify, is_tool_result_carrier, rebuild_carrier, render_prompt_tool_carrier,
+};
 use zeroclaw_config::schema::{CacheTtl, ToolResultImagePolicy};
 
 const TOOL_RESULT_IMAGE_OMITTED_NOTICE: &str = "[tool-result image omitted by provider policy]";
@@ -72,7 +74,7 @@ pub struct OpenAiCompatibleModelProvider {
     /// When false, tools are injected into the system prompt as text.
     native_tool_calling: bool,
     /// HTTP request timeout in seconds for LLM API calls. Default: 120.
-    timeout_secs: u64,
+    pub(crate) timeout_secs: u64,
     /// Extra HTTP headers to include in all API requests.
     extra_headers: std::collections::HashMap<String, String>,
     /// Optional reasoning effort for GPT-5/Codex-compatible backends.
@@ -1053,6 +1055,47 @@ impl OpenAiCompatibleModelProvider {
         (result, true)
     }
 
+    fn http_headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(ua) = self.user_agent.as_deref()
+            && let Ok(value) = HeaderValue::from_str(ua)
+        {
+            headers.insert(USER_AGENT, value);
+        }
+        for (key, value) in &self.extra_headers {
+            match (
+                reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                (Ok(name), Ok(val)) => {
+                    headers.insert(name, val);
+                }
+                _ => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"header": key})),
+                        "Skipping invalid extra header name or value"
+                    );
+                }
+            }
+        }
+
+        headers
+    }
+
+    fn bounded_http_client(&self) -> anyhow::Result<Client> {
+        let builder = Client::builder()
+            .timeout(std::time::Duration::from_secs(self.timeout_secs))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .default_headers(self.http_headers());
+        crate::bounded::client(
+            self.add_tls_cert_to_builder(builder),
+            Some("model_provider.compatible"),
+        )
+    }
+
     fn http_client(&self) -> Client {
         let timeout = self.timeout_secs;
         let has_user_agent = self.user_agent.is_some();
@@ -1064,34 +1107,7 @@ impl OpenAiCompatibleModelProvider {
         let targets_opencode = crate::opencode_session::is_opencode_target(&endpoint);
 
         if has_user_agent || has_extra_headers || has_tls_cert || targets_opencode {
-            let mut headers = HeaderMap::new();
-            if let Some(ua) = self.user_agent.as_deref()
-                && let Ok(value) = HeaderValue::from_str(ua)
-            {
-                headers.insert(USER_AGENT, value);
-            }
-            for (key, value) in &self.extra_headers {
-                match (
-                    reqwest::header::HeaderName::from_bytes(key.as_bytes()),
-                    HeaderValue::from_str(value),
-                ) {
-                    (Ok(name), Ok(val)) => {
-                        headers.insert(name, val);
-                    }
-                    _ => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"header": key})),
-                            "Skipping invalid extra header name or value"
-                        );
-                    }
-                }
-            }
+            let headers = self.http_headers();
 
             let builder = Client::builder()
                 .timeout(std::time::Duration::from_secs(timeout))
@@ -1357,8 +1373,16 @@ impl OpenAiCompatibleModelProvider {
         self.merge_system_into_user || Self::model_requires_system_merge(model)
     }
 
-    fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
-        let effort = self.reasoning_effort.as_ref()?;
+    /// The `reasoning_effort` to send for `model`: this turn's effort fitted
+    /// to the model, else the configured one.
+    fn reasoning_effort_for_model(
+        &self,
+        model: &str,
+        turn_effort: Option<&'static str>,
+    ) -> Option<String> {
+        let effort = turn_effort
+            .map(|effort| super::turn_reasoning_effort_for_model(model, effort))
+            .or(self.reasoning_effort.as_deref())?;
         // The name filter below exists because some OpenAI-compatible
         // backends reject unknown request params (HTTP 400 for
         // `reasoning_effort` on models they do not treat as reasoners).
@@ -1366,9 +1390,10 @@ impl OpenAiCompatibleModelProvider {
         // GLM/Kimi/DeepSeek/Qwen-style reasoners behind OpenAI-compatible
         // gateways commonly do — can bypass the filter per provider.
         if self.reasoning_effort_passthrough {
-            return Some(effort.clone());
+            return Some(effort.to_string());
         }
         if self.name == "MiniMax" && model.eq_ignore_ascii_case("MiniMax-M4") {
+            let effort = self.reasoning_effort.as_ref()?;
             return matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
                 .then(|| effort.clone());
         }
@@ -1377,21 +1402,10 @@ impl OpenAiCompatibleModelProvider {
             .next()
             .unwrap_or(model)
             .to_ascii_lowercase();
-        // gpt-5*-chat-latest (gpt-5-chat-latest, gpt-5.1-chat-latest, ...) are
-        // OpenAI's non-reasoning chat-router models; the Chat Completions API
-        // rejects reasoning_effort for them. Treat them as a distinct family, the
-        // same way the native openai.rs provider already special-cases them.
-        let is_gpt5_chat_latest = id.starts_with("gpt-5") && id.ends_with("-chat-latest");
-        let is_openai_reasoning_model = id == "o1"
-            || id.starts_with("o1-")
-            || id == "o3"
-            || id.starts_with("o3-")
-            || id == "o4"
-            || id.starts_with("o4-")
-            || (id.starts_with("gpt-5") && !is_gpt5_chat_latest);
         let is_likely_codex_supported = id.contains("codex") && id.starts_with("gpt-");
 
-        (is_openai_reasoning_model || is_likely_codex_supported).then(|| effort.clone())
+        (super::is_openai_reasoning_model(model) || is_likely_codex_supported)
+            .then(|| effort.to_string())
     }
 
     async fn resolve_credential(&self) -> anyhow::Result<Option<String>> {
@@ -1600,7 +1614,8 @@ impl OpenAiCompatibleModelProvider {
             min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             stream_options: None,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             tool_stream: None,
             tools: None,
             tool_choice: None,
@@ -2038,8 +2053,20 @@ struct UsageInfo {
     prompt_tokens: Option<u64>,
     #[serde(default)]
     completion_tokens: Option<u64>,
+    /// Provider-reported total. Some models (e.g. Gemini via an OpenAI-
+    /// compatible gateway) put hidden reasoning tokens only in this field.
+    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
+    total_tokens: Option<u64>,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Wrong-shaped details (string / array / scalar) degrade to absent
+    /// metadata instead of failing the whole usage object — matching the
+    /// pre-carrier behavior where this field was ignored.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_completion_tokens_details"
+    )]
+    completion_tokens_details: Option<CompletionTokensDetails>,
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
     prompt_cache_hit_tokens: Option<u64>,
     /// Anthropic-shaped cache counters, forwarded by translating gateways
@@ -2064,6 +2091,12 @@ struct PromptTokensDetails {
     /// Anthropic usage (`prompt_tokens_details.cache_creation_input_tokens`).
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
     cache_creation_input_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct CompletionTokensDetails {
+    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
+    reasoning_tokens: Option<u64>,
 }
 
 impl UsageInfo {
@@ -2102,11 +2135,18 @@ impl UsageInfo {
         }
         let cached_input_tokens = self.cached_input_tokens();
         let cache_creation_input_tokens = self.cache_creation_input_tokens();
+        let reasoning_tokens = self
+            .completion_tokens_details
+            .as_ref()
+            .and_then(|details| details.reasoning_tokens);
         zeroclaw_api::model_provider::TokenUsage {
             input_tokens: self.prompt_tokens,
             output_tokens: self.completion_tokens,
             cached_input_tokens,
             cache_creation_input_tokens,
+            reasoning_tokens,
+            provider_total_tokens: self.total_tokens,
+            provider_cost_usd: None,
         }
     }
 }
@@ -2117,6 +2157,18 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(normalize_token_count_value))
+}
+
+fn deserialize_optional_completion_tokens_details<'de, D>(
+    deserializer: D,
+) -> Result<Option<CompletionTokensDetails>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .filter(serde_json::Value::is_object)
+        .and_then(|value| serde_json::from_value(value).ok()))
 }
 
 fn normalize_token_count_value(value: serde_json::Value) -> Option<u64> {
@@ -3361,7 +3413,8 @@ impl OpenAiCompatibleModelProvider {
             // Non-streaming path; `usage` is on the final response body, not
             // gated on `stream_options.include_usage`.
             stream_options: None,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             tool_stream: self.tool_stream_for_tools(has_tool_entries),
             tools,
             tool_choice,
@@ -3399,7 +3452,8 @@ impl OpenAiCompatibleModelProvider {
             min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             stream_options: None,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             tool_stream: self.tool_stream_for_tools(has_tool_entries),
             tools,
             tool_choice: has_tool_entries.then(|| "auto".to_string()),
@@ -3429,6 +3483,10 @@ impl OpenAiCompatibleModelProvider {
 
     /// Streaming counterpart of [`Self::build_native_tool_chat_request`],
     /// used by `stream_chat` when native tools are present.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the non-streaming builder plus per-turn effort"
+    )]
     fn build_streaming_native_tool_request(
         &self,
         model: &str,
@@ -3440,6 +3498,7 @@ impl OpenAiCompatibleModelProvider {
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
         contents: Option<Vec<MessageContent>>,
+        turn_effort: Option<&'static str>,
     ) -> NativeChatRequest {
         // Guard on the converted tools being non-empty (not just the raw
         // input being non-empty): convert_tool_specs_for_model can sanitize
@@ -3478,7 +3537,7 @@ impl OpenAiCompatibleModelProvider {
             top_p: self.effective_sampling_param(self.top_p, "top_p"),
             top_k: self.effective_sampling_param(self.top_k, "top_k"),
             min_p: self.effective_sampling_param(self.min_p, "min_p"),
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self.reasoning_effort_for_model(model, turn_effort),
             tool_stream: if options_enabled {
                 self.tool_stream_for_tools(true)
             } else {
@@ -3639,39 +3698,35 @@ impl OpenAiCompatibleModelProvider {
         MessageContent::Parts(parts)
     }
 
-    /// Resolve one tool-result carrier's model-facing content from its
-    /// declared attachments: `image_url` parts from the image entries when
-    /// the provider takes them, or the fixed omission notice under the
-    /// `omit` policy. The body is never scanned for markers.
+    /// Lift declared visual attachments only. Never scan the body for markers.
     fn tool_carrier_content(
         &self,
         body: &str,
         attachments: &[RenderedMarker],
         allow_image_parts: bool,
     ) -> MessageContent {
-        if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
-            if attachments.is_empty() {
-                return MessageContent::Text(body.to_string());
-            }
-            let mut text = body.to_string();
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
-            return MessageContent::Text(text);
-        }
         if !allow_image_parts {
             return MessageContent::Text(body.to_string());
         }
-        let image_refs: Vec<&str> = attachments
+        let media_parts: Vec<MessagePart> = attachments
             .iter()
-            .filter(|marker| marker.kind == MarkerKind::Image)
-            .map(|marker| marker.target.as_str())
+            .filter_map(|marker| {
+                let url = ImageUrlPart {
+                    url: marker.target.clone(),
+                };
+                match marker.kind {
+                    MarkerKind::Image => Some(MessagePart::ImageUrl { image_url: url }),
+                    MarkerKind::Video if matches!(self.name.as_str(), "Qwen" | "Qwen Code") => {
+                        Some(MessagePart::VideoUrl { video_url: url })
+                    }
+                    _ => None,
+                }
+            })
             .collect();
-        if image_refs.is_empty() {
+        if media_parts.is_empty() {
             return MessageContent::Text(body.to_string());
         }
-        let mut parts = Vec::with_capacity(image_refs.len() + 1);
+        let mut parts = Vec::with_capacity(media_parts.len() + 1);
         let trimmed_body = body.trim();
         if !trimmed_body.is_empty() {
             parts.push(MessagePart::Text {
@@ -3679,32 +3734,35 @@ impl OpenAiCompatibleModelProvider {
                 cache_control: None,
             });
         }
-        for image_ref in image_refs {
-            parts.push(MessagePart::ImageUrl {
-                image_url: ImageUrlPart {
-                    url: image_ref.to_string(),
-                },
-            });
-        }
+        parts.extend(media_parts);
         MessageContent::Parts(parts)
     }
 
-    /// Drop a declared carrier's attachments under the `omit` policy, keeping
-    /// the body verbatim and appending the fixed notice. Legacy carriers
-    /// (no attachments key) pass through untouched: their bodies are text,
-    /// nothing promotes from them, and there is nothing to omit.
-    fn sanitize_tool_result_message(content: &str) -> String {
-        let Some(mut parts) = classify("tool", content).filter(|parts| parts.declared) else {
-            return content.to_string();
-        };
-        if parts.attachments.is_empty() {
-            return content.to_string();
+    /// Apply image omission before native normalization and at serialization
+    /// for prompt carriers and callers that serialize native messages directly.
+    fn omit_tool_images(parts: &mut CarrierParts) -> bool {
+        let before = parts.attachments.len();
+        parts
+            .attachments
+            .retain(|marker| marker.kind != MarkerKind::Image);
+        if parts.attachments.len() == before {
+            return false;
         }
         if !parts.text.is_empty() {
             parts.text.push_str("\n\n");
         }
         parts.text.push_str(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
-        rebuild_carrier("tool", content, &parts, &[])
+        true
+    }
+
+    fn sanitize_tool_result_message(content: &str) -> String {
+        let Some(mut parts) = classify("tool", content).filter(|parts| parts.declared) else {
+            return content.to_string();
+        };
+        if !Self::omit_tool_images(&mut parts) {
+            return content.to_string();
+        }
+        rebuild_carrier("tool", content, &parts, &parts.attachments)
     }
 
     fn message_content_for_role(
@@ -3714,7 +3772,7 @@ impl OpenAiCompatibleModelProvider {
         allow_user_image_parts: bool,
     ) -> MessageContent {
         if role == "tool"
-            && let Some(parts) = classify(role, content)
+            && let Some(mut parts) = classify(role, content)
         {
             // `classify` never returns `None` for a tool message: raw text
             // and a non-string payload are legacy carriers whose text is
@@ -3724,6 +3782,9 @@ impl OpenAiCompatibleModelProvider {
             // its declared attachments (this is the path `chat_with_history`
             // takes, where the whole envelope string arrives here) and its
             // body is never scanned.
+            if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
+                Self::omit_tool_images(&mut parts);
+            }
             let attachments = if parts.declared {
                 parts.attachments
             } else {
@@ -3731,6 +3792,25 @@ impl OpenAiCompatibleModelProvider {
             };
             return self.tool_carrier_content(&parts.text, &attachments, allow_user_image_parts);
         }
+        if matches!(self.name.as_str(), "Qwen" | "Qwen Code")
+            && role == "user"
+            && let Some(mut carrier) = classify(role, content).filter(|carrier| carrier.declared)
+        {
+            if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
+                Self::omit_tool_images(&mut carrier);
+            }
+            // Keep the external-tool envelope after lifting visual parts.
+            // Non-visual references still belong to the rendered carrier text.
+            let retained: Vec<_> = carrier
+                .attachments
+                .iter()
+                .filter(|marker| !matches!(marker.kind, MarkerKind::Image | MarkerKind::Video))
+                .cloned()
+                .collect();
+            let text = render_prompt_tool_carrier(&carrier.text, &retained);
+            return self.tool_carrier_content(&text, &carrier.attachments, allow_user_image_parts);
+        }
+
         Self::to_message_content(role, content, allow_user_image_parts)
     }
 
@@ -3915,147 +3995,110 @@ impl OpenAiCompatibleModelProvider {
             })
             .collect();
 
-        // With the `relocate` policy, move `image_url` parts out of each
-        // `role:"tool"` message into a following `role:"user"` message.
-        // OpenAI-compatible endpoints accept image parts only in user messages,
-        // so relocation delivers the image to the model without the tool-result
-        // 400 and without discarding it the way `omit` does.
-        if self.tool_result_image_policy == ToolResultImagePolicy::Relocate {
-            Self::relocate_tool_result_images(native)
-        } else {
-            native
-        }
+        self.relocate_tool_result_media(native)
     }
 
-    /// Move `image_url` parts out of `role:"tool"` messages into a following
-    /// synthetic `role:"user"` message. OpenAI-compatible endpoints only accept
-    /// image parts in user messages and reject them (HTTP 400 "Upstream request
-    /// failed" on opencode zen / mimo-v2.5) inside a tool result. Upstream
-    /// normalization already strips images from stale tool results, so any
-    /// image-bearing tool message sits at the tail (the current turn); the
-    /// relocated user message therefore lands last, right before the model
-    /// replies — exactly the shape a bare user-message image request uses.
-    ///
-    /// Images accumulated from a parallel tool-call batch are flushed only once
-    /// the run of tool messages ends, so a relocated user message never splits a
-    /// tool result from its siblings.
-    fn relocate_tool_result_images(messages: Vec<NativeMessage>) -> Vec<NativeMessage> {
-        // Fast path: only tool messages carrying structured parts can hold an
-        // image to relocate; leave the common all-text history untouched.
-        let needs_relocation = messages
-            .iter()
-            .any(|m| m.role == "tool" && matches!(m.content, Some(MessageContent::Parts(_))));
-        if !needs_relocation {
+    /// Native Qwen video always belongs in a user message. The image policy
+    /// only decides whether images travel with it. Omitted images have already
+    /// been removed from the carrier.
+    fn relocate_tool_result_media(&self, messages: Vec<NativeMessage>) -> Vec<NativeMessage> {
+        let should_move = |part: &MessagePart| match part {
+            MessagePart::VideoUrl { .. } => true,
+            MessagePart::ImageUrl { .. } => {
+                self.tool_result_image_policy == ToolResultImagePolicy::Relocate
+            }
+            MessagePart::Text { .. } => false,
+        };
+        if !messages.iter().any(|message| {
+            message.role == "tool"
+                && matches!(&message.content, Some(MessageContent::Parts(parts)) if parts.iter().any(should_move))
+        }) {
             return messages;
         }
 
         let mut out = Vec::with_capacity(messages.len() + 1);
-        // Each entry is one producing tool call's images kept as a separate
-        // group, paired with the ordinal stamped into that call's tool text, so
-        // a parallel tool batch (calls A and B both returning images) stays
-        // attributable — image bytes alone, or a bare number with no match in
-        // the tool text, would let the model attribute an observation to the
-        // wrong tool target. The counter runs across the whole request so the
-        // ordinal is unique; the producing `tool_call_id` is deliberately not
-        // carried into user-visible text (see `image_group_parts`).
-        let mut pending_groups: Vec<(usize, Vec<MessagePart>)> = Vec::new();
-        let mut image_ordinal = 0usize;
+        // Each group carries the same ordinal as its producing tool result.
+        // Two parallel calls can return identical text, so the body alone
+        // cannot identify the source of the media.
+        let mut pending_groups = Vec::new();
+        let mut ordinal = 0;
         for mut message in messages {
-            let is_image_tool =
-                message.role == "tool" && matches!(message.content, Some(MessageContent::Parts(_)));
-            if is_image_tool {
-                if let Some(MessageContent::Parts(parts)) = message.content.take() {
-                    let mut texts: Vec<String> = Vec::new();
-                    let mut images: Vec<MessagePart> = Vec::new();
-                    for part in parts {
-                        match part {
-                            MessagePart::ImageUrl { .. } | MessagePart::VideoUrl { .. } => {
-                                images.push(part)
-                            }
-                            MessagePart::Text { text, .. } => texts.push(text),
-                        }
-                    }
-                    let mut text = texts.join("\n");
-                    if images.is_empty() {
-                        // Tool messages must keep non-empty content on strict
-                        // backends; fall back to a marker for an empty result.
-                        if text.is_empty() {
-                            text = "[image]".to_string();
-                        }
-                    } else {
-                        // Stamp this result with the ordinal its relocated image
-                        // group will carry, so the model can tie the image back
-                        // to this exact call even when a sibling result has
-                        // identical text. Framed as external tool output because
-                        // relocation lands the image in a `role:"user"` message.
-                        image_ordinal += 1;
+            if message.role == "tool" {
+                if let Some(MessageContent::Parts(parts)) = &mut message.content {
+                    let moved: Vec<_> = parts.extract_if(.., |part| should_move(part)).collect();
+                    if !moved.is_empty() {
+                        ordinal += 1;
+                        let kind = Self::visual_group_label(&moved);
                         let marker = format!(
-                            "[external tool output - image from tool result {image_ordinal} relocated to a following user message]"
+                            "[external tool output - {kind} from tool result {ordinal} relocated to a following user message]"
                         );
-                        text = if text.is_empty() {
-                            marker
-                        } else {
-                            format!("{text}\n{marker}")
-                        };
-                        pending_groups.push((image_ordinal, images));
+                        // The carrier has at most one body text part. Keep an
+                        // array only when an inline image still needs it.
+                        match parts.as_mut_slice() {
+                            [] => message.content = Some(MessageContent::Text(marker)),
+                            [MessagePart::Text { text, .. }] => {
+                                text.push('\n');
+                                text.push_str(&marker);
+                                message.content = Some(MessageContent::Text(std::mem::take(text)));
+                            }
+                            _ => parts.push(MessagePart::Text {
+                                text: marker,
+                                cache_control: None,
+                            }),
+                        }
+                        pending_groups.push((ordinal, moved));
                     }
-                    message.content = Some(MessageContent::Text(text));
                 }
-                out.push(message);
-                continue;
-            }
-
-            // Flush images from the preceding tool run before any non-tool
-            // message. A text-only tool message keeps accumulation going so a
-            // parallel batch groups after the whole run. Merge into a following
-            // user turn rather than adding a second user message — strict chat
-            // templates reject two consecutive `role:"user"` messages.
-            if message.role != "tool" && !pending_groups.is_empty() {
+            } else if !pending_groups.is_empty() {
+                // Keep parallel tool results together. Merge into an adjacent
+                // user message for templates that disallow consecutive users.
                 let groups = std::mem::take(&mut pending_groups);
                 if message.role == "user" {
-                    Self::merge_image_groups_into_user(&mut message, groups);
+                    Self::merge_media_groups_into_user(&mut message, groups);
                 } else {
-                    out.push(Self::user_image_message(groups));
+                    out.push(Self::user_media_message(groups));
                 }
             }
             out.push(message);
         }
         if !pending_groups.is_empty() {
-            out.push(Self::user_image_message(pending_groups));
+            out.push(Self::user_media_message(pending_groups));
         }
         out
     }
 
-    /// Flatten relocated image groups into content parts, prefixing each group
-    /// with a text label carrying the same ordinal stamped into the producing
-    /// tool message's text, so the model can tie each image back to its exact
-    /// result even when a sibling result has identical text. The image is framed
-    /// as external tool output, not a user instruction, because relocation lands
-    /// it in a `role:"user"` message. The provider-returned (or reconstructed)
-    /// `tool_call_id` is intentionally not echoed here — it is untrusted,
-    /// unconstrained text and an instruction-shaped id would become model-visible
-    /// free text; the real id stays on the `role:"tool"` message for tool-call
-    /// pairing.
-    fn image_group_parts(groups: Vec<(usize, Vec<MessagePart>)>) -> Vec<MessagePart> {
+    fn visual_group_label(parts: &[MessagePart]) -> &'static str {
+        if parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::VideoUrl { .. }))
+        {
+            "visual media"
+        } else {
+            "image"
+        }
+    }
+
+    /// Frame each group as external tool output. Use an ordinal because a
+    /// provider-returned tool_call_id can contain arbitrary text and must
+    /// stay on the tool message for pairing.
+    fn media_group_parts(groups: Vec<(usize, Vec<MessagePart>)>) -> Vec<MessagePart> {
         let mut parts: Vec<MessagePart> = Vec::new();
-        for (ordinal, images) in groups {
-            if images.is_empty() {
+        for (ordinal, media) in groups {
+            if media.is_empty() {
                 continue;
             }
+            let kind = Self::visual_group_label(&media);
             parts.push(MessagePart::Text {
-                text: format!("[external tool output - image from tool result {ordinal}]"),
+                text: format!("[external tool output - {kind} from tool result {ordinal}]"),
                 cache_control: None,
             });
-            parts.extend(images);
+            parts.extend(media);
         }
         parts
     }
 
-    /// Append relocated image groups to an existing user message, upgrading its
-    /// content to a parts array. Keeps the user's own text first, the labeled
-    /// image groups after — the ordering a bare user-message image request
-    /// already uses.
-    fn merge_image_groups_into_user(
+    /// Keep the user's own content before the labeled tool output.
+    fn merge_media_groups_into_user(
         message: &mut NativeMessage,
         groups: Vec<(usize, Vec<MessagePart>)>,
     ) {
@@ -4069,14 +4112,14 @@ impl OpenAiCompatibleModelProvider {
             }
             _ => Vec::new(),
         };
-        parts.extend(Self::image_group_parts(groups));
+        parts.extend(Self::media_group_parts(groups));
         message.content = Some(MessageContent::Parts(parts));
     }
 
-    fn user_image_message(groups: Vec<(usize, Vec<MessagePart>)>) -> NativeMessage {
+    fn user_media_message(groups: Vec<(usize, Vec<MessagePart>)>) -> NativeMessage {
         NativeMessage {
             role: "user".to_string(),
-            content: Some(MessageContent::Parts(Self::image_group_parts(groups))),
+            content: Some(MessageContent::Parts(Self::media_group_parts(groups))),
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
@@ -4341,6 +4384,170 @@ impl OpenAiCompatibleModelProvider {
         ]
         .iter()
         .any(|hint| lower.contains(hint))
+    }
+}
+
+impl OpenAiCompatibleModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        let exact_request_replay = exact_request_replay_active();
+        let credential = self.resolve_credential().await?;
+
+        let normalized = self
+            .normalize_messages_for_upstream(request.messages)
+            .await?;
+        let merge = self.effective_merge_system(model);
+        let (effective_messages, system_merged) = Self::flatten_system_messages(&normalized, merge);
+        let effective_messages = if self.native_tool_calling {
+            effective_messages
+        } else {
+            self.strip_native_tool_messages(&effective_messages)
+        };
+
+        let tools = self.convert_tool_specs_for_model(request.tools, model);
+        let prepared_contents = self
+            .prepare_message_contents(&effective_messages, model, !merge)
+            .await;
+        let native_request = self.build_native_tool_chat_request(
+            &effective_messages,
+            tools,
+            model,
+            temperature,
+            !merge,
+            system_merged,
+            request.thinking,
+            Some(prepared_contents),
+        );
+        let mut payload = serde_json::to_value(native_request)?;
+        let tools_count = payload
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        let reasoning_effort_omitted = (self.reasoning_effort.is_some()
+            || zeroclaw_api::reasoning_effort_override().is_some())
+            && payload.get("reasoning_effort").is_none();
+        let reasoning_effort_omission_reason =
+            reasoning_effort_omitted.then_some("model_ineligible");
+        if ::zeroclaw_log::debug_enabled() {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
+                    .with_attrs(::serde_json::json!({
+                        "provider": &self.name,
+                        "alias": &self.alias,
+                        "request_api": "chat_completions",
+                        "model": model,
+                        "stream": false,
+                        "native_tool_calling": self.native_tool_calling,
+                        "tools_count": tools_count,
+                        "tool_choice": payload.get("tool_choice"),
+                        "reasoning_effort_omitted": reasoning_effort_omitted,
+                        "reasoning_effort_omission_reason": reasoning_effort_omission_reason,
+                    })),
+                "compatible provider request prepared"
+            );
+        }
+
+        let url = self.chat_completions_url();
+        let mut previous_error = None;
+        let response = loop {
+            let client = match budget {
+                Some(_) => self.bounded_http_client()?,
+                None => self.http_client(),
+            };
+            let http_request = self.apply_opencode_session_header(
+                self.apply_auth_header(client.post(&url).json(&payload), credential.as_deref())?,
+            );
+            let response =
+                crate::bounded::send(http_request, budget, previous_error.take()).await?;
+            if response.status().is_success() {
+                break response;
+            }
+
+            let status = response.status();
+            let error = response.text().await?;
+            let sanitized = super::sanitize_api_error(&error);
+
+            if !exact_request_replay
+                && tools_count > 0
+                && super::rejects_tools_with_reasoning_effort(status, &error)
+                && ensure_reasoning_effort_none(&mut payload)
+            {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "provider": &self.name,
+                            "alias": &self.alias,
+                            "request_api": "chat_completions",
+                            "model": model,
+                            "stream": false,
+                            "tools_count": tools_count,
+                            "reasoning_effort_overridden": true,
+                            "reasoning_effort_fallback": "none",
+                            "reasoning_effort_override_reason": "endpoint_rejected_tools_with_reasoning",
+                            "status": status.as_u16(),
+                        })),
+                    "compatible provider retrying with reasoning effort disabled after endpoint capability rejection"
+                );
+                previous_error = Some(provider_http_error(&self.name, status, &error));
+                continue;
+            }
+
+            if budget.is_none()
+                && !exact_request_replay
+                && tools_count > 0
+                && Self::is_native_tool_schema_unsupported(status, &sanitized)
+            {
+                let fallback_messages =
+                    Self::with_prompt_guided_tool_instructions(request.messages, request.tools);
+                let (message, usage) = self
+                    .chat_with_history_inner(
+                        &fallback_messages,
+                        model,
+                        temperature,
+                        request.thinking,
+                    )
+                    .await?;
+                let mut response = self.parse_native_response(message);
+                response.usage = usage;
+                return Ok(response);
+            }
+
+            return Err(provider_http_error(&self.name, status, &error));
+        };
+
+        let body = response.text().await?;
+        let native_response = parse_chat_response_body(&self.name, &body)?;
+        let usage = native_response.usage.map(UsageInfo::into_provider_usage);
+        let message = native_response
+            .choices
+            .into_iter()
+            .next()
+            .map(|choice| choice.message)
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"model_provider": &self.name})),
+                    "compatible: empty choices in response"
+                );
+                anyhow::Error::msg(format!("No response from {}", self.name))
+            })?;
+
+        let mut result = self.parse_native_response(message);
+        result.usage = usage;
+        Ok(result)
     }
 }
 
@@ -4654,7 +4861,8 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             min_p: self.effective_sampling_param(self.min_p, "min_p"),
             stream: Some(false),
             stream_options: None,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             tool_stream: None,
             tools: None,
             tool_choice: None,
@@ -4865,154 +5073,19 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let exact_request_replay = exact_request_replay_active();
-        let credential = self.resolve_credential().await?;
+        self.chat_inner(request, model, temperature, None).await
+    }
 
-        let normalized = self
-            .normalize_messages_for_upstream(request.messages)
-            .await?;
-        let merge = self.effective_merge_system(model);
-        let (effective_messages, system_merged) = Self::flatten_system_messages(&normalized, merge);
-        let effective_messages = if self.native_tool_calling {
-            effective_messages
-        } else {
-            self.strip_native_tool_messages(&effective_messages)
-        };
-
-        let tools = self.convert_tool_specs_for_model(request.tools, model);
-        let prepared_contents = self
-            .prepare_message_contents(&effective_messages, model, !merge)
-            .await;
-        let native_request = self.build_native_tool_chat_request(
-            &effective_messages,
-            tools,
-            model,
-            temperature,
-            !merge,
-            system_merged,
-            request.thinking,
-            Some(prepared_contents),
-        );
-        let mut payload = serde_json::to_value(native_request)?;
-        let tools_count = payload
-            .get("tools")
-            .and_then(serde_json::Value::as_array)
-            .map_or(0, Vec::len);
-        let reasoning_effort_omitted =
-            self.reasoning_effort.is_some() && payload.get("reasoning_effort").is_none();
-        let reasoning_effort_omission_reason =
-            reasoning_effort_omitted.then_some("model_ineligible");
-        if ::zeroclaw_log::debug_enabled() {
-            ::zeroclaw_log::record!(
-                DEBUG,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
-                    .with_attrs(::serde_json::json!({
-                        "provider": &self.name,
-                        "alias": &self.alias,
-                        "request_api": "chat_completions",
-                        "model": model,
-                        "stream": false,
-                        "native_tool_calling": self.native_tool_calling,
-                        "tools_count": tools_count,
-                        "tool_choice": payload.get("tool_choice"),
-                        "reasoning_effort_omitted": reasoning_effort_omitted,
-                        "reasoning_effort_omission_reason": reasoning_effort_omission_reason,
-                    })),
-                "compatible provider request prepared"
-            );
-        }
-
-        let url = self.chat_completions_url();
-        let response = loop {
-            let response = match self
-                .apply_opencode_session_header(self.apply_auth_header(
-                    self.http_client().post(&url).json(&payload),
-                    credential.as_deref(),
-                )?)
-                .send()
-                .await
-            {
-                Ok(response) => response,
-                Err(chat_error) => return Err(chat_error.into()),
-            };
-            if response.status().is_success() {
-                break response;
-            }
-
-            let status = response.status();
-            let error = response.text().await?;
-            let sanitized = super::sanitize_api_error(&error);
-
-            if !exact_request_replay
-                && tools_count > 0
-                && super::rejects_tools_with_reasoning_effort(status, &error)
-                && ensure_reasoning_effort_none(&mut payload)
-            {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({
-                            "provider": &self.name,
-                            "alias": &self.alias,
-                            "request_api": "chat_completions",
-                            "model": model,
-                            "stream": false,
-                            "tools_count": tools_count,
-                            "reasoning_effort_overridden": true,
-                            "reasoning_effort_fallback": "none",
-                            "reasoning_effort_override_reason": "endpoint_rejected_tools_with_reasoning",
-                            "status": status.as_u16(),
-                        })),
-                    "compatible provider retrying with reasoning effort disabled after endpoint capability rejection"
-                );
-                continue;
-            }
-
-            if !exact_request_replay
-                && tools_count > 0
-                && Self::is_native_tool_schema_unsupported(status, &sanitized)
-            {
-                let fallback_messages =
-                    Self::with_prompt_guided_tool_instructions(request.messages, request.tools);
-                let (message, usage) = self
-                    .chat_with_history_inner(
-                        &fallback_messages,
-                        model,
-                        temperature,
-                        request.thinking,
-                    )
-                    .await?;
-                let mut response = self.parse_native_response(message);
-                response.usage = usage;
-                return Ok(response);
-            }
-
-            return Err(provider_http_error(&self.name, status, &error));
-        };
-
-        let body = response.text().await?;
-        let native_response = parse_chat_response_body(&self.name, &body)?;
-        let usage = native_response.usage.map(UsageInfo::into_provider_usage);
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|choice| choice.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"model_provider": &self.name})),
-                    "compatible: empty choices in response"
-                );
-                anyhow::Error::msg(format!("No response from {}", self.name))
-            })?;
-
-        let mut result = self.parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, Some(budget))
+            .await
     }
 
     fn supports_native_tools(&self) -> bool {
@@ -5048,9 +5121,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let provider = self.clone();
         // Resolved here, not in the spawned task: `spawn!` propagates the
-        // tracing span but not task-locals, so the conversation scope is
-        // unreadable past this point.
+        // tracing span but not task-locals, so the conversation and
+        // reasoning-effort scopes are unreadable past this point.
         let opencode_session = self.opencode_session_value();
+        let turn_effort = zeroclaw_api::reasoning_effort_override();
         let messages_owned: Vec<ChatMessage> = request.messages.to_vec();
         let tools_owned: Option<Vec<zeroclaw_api::tool::ToolSpec>> =
             request.tools.map(<[zeroclaw_api::tool::ToolSpec]>::to_vec);
@@ -5093,9 +5167,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             let tools = provider.convert_tool_specs_for_model(tools_owned.as_deref(), &model);
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = tools_count > 0;
-            let reasoning_effort = provider.reasoning_effort_for_model(&model);
-            let reasoning_effort_omitted =
-                provider.reasoning_effort.is_some() && reasoning_effort.is_none();
+            let reasoning_effort = provider.reasoning_effort_for_model(&model, turn_effort);
+            let reasoning_effort_omitted = (provider.reasoning_effort.is_some()
+                || turn_effort.is_some())
+                && reasoning_effort.is_none();
             let reasoning_effort_omission_reason =
                 reasoning_effort_omitted.then_some("model_ineligible");
 
@@ -5110,6 +5185,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     system_merged,
                     thinking_owned,
                     Some(prepared_contents),
+                    turn_effort,
                 ))
             } else {
                 let mut messages: Vec<Message> = effective_messages
@@ -5305,9 +5381,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
     ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
         let provider = self.clone();
         // Resolved here, not in the spawned task: `spawn!` propagates the
-        // tracing span but not task-locals, so the conversation scope is
-        // unreadable past this point.
+        // tracing span but not task-locals, so the conversation and
+        // reasoning-effort scopes are unreadable past this point.
         let opencode_session = self.opencode_session_value();
+        let turn_effort = zeroclaw_api::reasoning_effort_override();
         let system_prompt_owned: Option<String> = system_prompt.map(str::to_string);
         let message_owned = message.to_string();
         let model = model.to_string();
@@ -5389,7 +5466,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 stream_options: options_enabled.then_some(StreamOptionsBody {
                     include_usage: true,
                 }),
-                reasoning_effort: provider.reasoning_effort_for_model(&model),
+                reasoning_effort: provider.reasoning_effort_for_model(&model, turn_effort),
                 tool_stream: None,
                 tools: None,
                 tool_choice: None,
@@ -5498,9 +5575,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
     ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
         let provider = self.clone();
         // Resolved here, not in the spawned task: `spawn!` propagates the
-        // tracing span but not task-locals, so the conversation scope is
-        // unreadable past this point.
+        // tracing span but not task-locals, so the conversation and
+        // reasoning-effort scopes are unreadable past this point.
         let opencode_session = self.opencode_session_value();
+        let turn_effort = zeroclaw_api::reasoning_effort_override();
         let messages_owned: Vec<ChatMessage> = messages.to_vec();
         let model = model.to_string();
         let count_tokens = options.count_tokens;
@@ -5555,7 +5633,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 stream_options: options_enabled.then_some(StreamOptionsBody {
                     include_usage: true,
                 }),
-                reasoning_effort: provider.reasoning_effort_for_model(&model),
+                reasoning_effort: provider.reasoning_effort_for_model(&model, turn_effort),
                 tool_stream: None,
                 tools: None,
                 tool_choice: None,
@@ -7185,6 +7263,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         ))
         .unwrap();
 
@@ -7217,6 +7296,7 @@ mod tests {
             true,
             false,
             false,
+            None,
             None,
             None,
         ))
@@ -7381,6 +7461,7 @@ mod tests {
             false,
             Some(params),
             None,
+            None,
         ))
         .unwrap();
         assert!(
@@ -7416,6 +7497,7 @@ mod tests {
             false,
             Some(params),
             None,
+            None,
         ))
         .unwrap();
         assert!(with_tools.get("thinking").is_none());
@@ -7430,6 +7512,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
             None,
         ))
         .unwrap();
@@ -8415,6 +8498,7 @@ mod tests {
             false,
             Some(params),
             None,
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8437,6 +8521,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
             None,
         ))
         .unwrap();
@@ -8841,6 +8926,7 @@ mod tests {
             false,
             Some(params),
             None,
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8869,6 +8955,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
             None,
         ))
         .unwrap();
@@ -9134,15 +9221,39 @@ mod tests {
             assert_eq!(body["model"], "MiniMax-M4");
             assert_eq!(body["reasoning_effort"], effort);
         }
-        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M3"), None);
-        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M40"), None);
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M3", None),
+            None
+        );
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M40", None),
+            None
+        );
+        provider.reasoning_effort = Some("xhigh".into());
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M4", Some("low")),
+            Some("xhigh".into())
+        );
         provider.reasoning_effort = Some("minimal".into());
-        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M4"), None);
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M4", None),
+            None
+        );
         provider.reasoning_effort = None;
-        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M4"), None);
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M4", None),
+            None
+        );
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M4", Some("high")),
+            None
+        );
         provider.name = "custom gateway".into();
         provider.reasoning_effort = Some("high".into());
-        assert_eq!(provider.reasoning_effort_for_model("MiniMax-M4"), None);
+        assert_eq!(
+            provider.reasoning_effort_for_model("MiniMax-M4", None),
+            None
+        );
         server.abort();
     }
 
@@ -13734,52 +13845,151 @@ mod tests {
             .build();
 
         assert_eq!(
-            model_provider.reasoning_effort_for_model("o1-preview"),
+            model_provider.reasoning_effort_for_model("o1-preview", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("openai/o3-mini"),
+            model_provider.reasoning_effort_for_model("openai/o3-mini", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("o4-mini"),
+            model_provider.reasoning_effort_for_model("o4-mini", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-5"),
+            model_provider.reasoning_effort_for_model("gpt-5", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-5.3-codex"),
+            model_provider.reasoning_effort_for_model("gpt-5.3-codex", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("openai/gpt-5"),
+            model_provider.reasoning_effort_for_model("openai/gpt-5", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-5-chat-latest"),
+            model_provider.reasoning_effort_for_model("gpt-5-chat-latest", None),
             None,
             "gpt-5*-chat-latest are non-reasoning chat-router models and must not receive reasoning_effort",
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-5.1-chat-latest"),
+            model_provider.reasoning_effort_for_model("gpt-5.1-chat-latest", None),
             None,
             "gpt-5*-chat-latest are non-reasoning chat-router models and must not receive reasoning_effort",
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-4-codex"),
+            model_provider.reasoning_effort_for_model("gpt-4-codex", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("llama-3-codex"),
+            model_provider.reasoning_effort_for_model("llama-3-codex", None),
             None,
             "generic codex-like model names must not receive OpenAI-only reasoning_effort",
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("llama-3.3-70b"),
+            model_provider.reasoning_effort_for_model("llama-3.3-70b", None),
             None
         );
+    }
+
+    #[test]
+    fn turn_reasoning_effort_wins_over_configured_and_fits_the_model() {
+        let configured = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("https://example.com")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+        let unconfigured = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("https://example.com")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .build();
+        let passthrough = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("https://example.com")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .with_reasoning_effort_passthrough()
+            .build();
+
+        assert_eq!(
+            configured.reasoning_effort_for_model("gpt-5", Some("high")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            unconfigured.reasoning_effort_for_model("o4-mini", Some("medium")),
+            Some("medium".to_string())
+        );
+        assert_eq!(
+            unconfigured.reasoning_effort_for_model("o4-mini", Some("xhigh")),
+            Some("high".to_string()),
+            "xhigh is clamped for models that reject it"
+        );
+        assert_eq!(
+            unconfigured.reasoning_effort_for_model("gpt-5.2", Some("xhigh")),
+            Some("xhigh".to_string())
+        );
+        assert_eq!(
+            unconfigured.reasoning_effort_for_model("llama-3.3-70b", Some("high")),
+            None,
+            "the model filter applies to the turn effort too"
+        );
+        assert_eq!(
+            passthrough.reasoning_effort_for_model("glm-4.6", Some("high")),
+            Some("high".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_request_carries_turn_reasoning_effort() {
+        use futures_util::StreamExt as _;
+
+        let (addr, bodies, server) = spawn_reasoning_rejecting_endpoint(true).await;
+        let provider = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url(&format!("http://{addr}"))
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+        let messages = vec![ChatMessage::user("hello")];
+
+        let events = zeroclaw_api::REASONING_EFFORT_OVERRIDE
+            .scope(Some("high"), async {
+                provider
+                    .stream_chat(
+                        crate::traits::ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                            thinking_level: None,
+                        },
+                        "gpt-5",
+                        None,
+                        StreamOptions {
+                            enabled: true,
+                            count_tokens: false,
+                        },
+                    )
+                    .collect::<Vec<_>>()
+                    .await
+            })
+            .await;
+        assert!(events.iter().all(Result::is_ok));
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            bodies[0]
+                .get("reasoning_effort")
+                .and_then(serde_json::Value::as_str),
+            Some("high")
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -15464,6 +15674,50 @@ mod tests {
         assert_eq!(usage.input_tokens, Some(13313));
         assert_eq!(usage.output_tokens, Some(175));
         assert_eq!(usage.cached_input_tokens, Some(384));
+        assert_eq!(usage.provider_total_tokens, Some(13488));
+        assert_eq!(usage.reasoning_tokens, Some(100));
+    }
+
+    #[test]
+    fn usage_info_keeps_provider_total_when_reasoning_is_only_in_total() {
+        // Gemini-via-compat shape: thinking tokens appear only in total_tokens.
+        let json = r#"{
+            "choices": [{"message": {"content": "OK"}}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "total_tokens": 27
+            }
+        }"#;
+        let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
+        let usage = resp.usage.unwrap().into_provider_usage();
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(2));
+        assert_eq!(usage.provider_total_tokens, Some(27));
+        assert_eq!(usage.reasoning_tokens, None);
+    }
+
+    #[test]
+    fn usage_info_ignores_malformed_completion_tokens_details() {
+        for details in [r#""n/a""#, "[]", "[123]", "7"] {
+            let json = format!(
+                r#"{{
+                    "choices": [{{"message": {{"content": "OK"}}}}],
+                    "usage": {{
+                        "prompt_tokens": 10,
+                        "completion_tokens": 2,
+                        "total_tokens": 27,
+                        "completion_tokens_details": {details}
+                    }}
+                }}"#
+            );
+            let resp: ApiChatResponse = serde_json::from_str(&json).unwrap();
+            let usage = resp.usage.unwrap().into_provider_usage();
+            assert_eq!(usage.input_tokens, Some(10));
+            assert_eq!(usage.output_tokens, Some(2));
+            assert_eq!(usage.provider_total_tokens, Some(27));
+            assert_eq!(usage.reasoning_tokens, None);
+        }
     }
 
     #[test]
@@ -19118,5 +19372,90 @@ mod tests {
 }
 
 #[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    #[tokio::test]
+    async fn compatible_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::CHAT_OK),
+            fixture::Reply::json(200, fixture::CHAT_OK),
+        ])
+        .await;
+        let provider = OpenAiCompatibleModelProvider::builder("fixture")
+            .display_name("fixture")
+            .auth_style(AuthStyle::Bearer)
+            .base_url(&server.url)
+            .credential(Some("fixture-key"))
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
+    }
+
+    #[tokio::test]
+    async fn denied_internal_retry_preserves_the_provider_cause() {
+        let server = fixture::server(vec![fixture::Reply::json(
+            400,
+            r#"{"error":{"message":"Function tools with reasoning effort are not supported"}}"#,
+        )])
+        .await;
+        let provider = OpenAiCompatibleModelProvider::builder("fixture")
+            .display_name("fixture")
+            .auth_style(AuthStyle::Bearer)
+            .base_url(&server.url)
+            .credential(Some("fixture-key"))
+            .build();
+        let budget = crate::traits::GenerationAttemptBudget::new(1);
+        let tools = [zeroclaw_api::tool::ToolSpec::new(
+            "fixture",
+            "fixture",
+            serde_json::json!({"type":"object"}),
+        )];
+        let error =
+            fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, Some(&tools)))
+                .await
+                .unwrap_err();
+        assert!(
+            error.is::<crate::traits::GenerationAttemptBudgetExhausted>(),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("reasoning effort"));
+        assert_eq!(server.requests.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_calls_do_not_switch_to_prompt_history() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(400, "function calling is not supported"),
+            fixture::Reply::json(200, fixture::CHAT_OK),
+        ])
+        .await;
+        let provider = OpenAiCompatibleModelProvider::builder("fixture")
+            .display_name("fixture")
+            .auth_style(AuthStyle::Bearer)
+            .base_url(&server.url)
+            .credential(Some("fixture-key"))
+            .build();
+        let budget = crate::traits::GenerationAttemptBudget::new(2);
+        let tools = [zeroclaw_api::tool::ToolSpec::new(
+            "fixture",
+            "fixture",
+            serde_json::json!({"type":"object"}),
+        )];
+        let error =
+            fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, Some(&tools)))
+                .await
+                .unwrap_err();
+        assert!(!error.is::<crate::traits::GenerationAttemptBudgetExhausted>());
+        assert_eq!(server.requests.lock().len(), 1);
+        assert_eq!(budget.remaining(), 1);
+    }
+}
+
+#[cfg(test)]
 #[path = "compatible_qwen_video_tests.rs"]
 mod qwen_video_tests;
+
+#[cfg(test)]
+#[path = "compatible_mcp_video_tests.rs"]
+mod mcp_video_tests;

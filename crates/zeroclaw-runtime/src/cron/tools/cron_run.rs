@@ -1,3 +1,4 @@
+use super::cron_common::has_configured_delivery;
 use crate::cron::{self, JobType};
 use crate::live_config_authority::AgentExecutionCapability;
 use crate::security::SecurityPolicy;
@@ -130,7 +131,7 @@ impl Tool for CronRunTool {
     }
 
     fn description(&self) -> &str {
-        "Force-run a cron job immediately and record run history"
+        crate::i18n::get_tool_description("cron_run").unwrap_or_default()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -208,6 +209,7 @@ impl Tool for CronRunTool {
                 &self.security,
                 &job.command,
                 approved,
+                &config.data_dir,
             )
         {
             return Ok(ToolResult {
@@ -292,7 +294,10 @@ impl Tool for CronRunTool {
                 "job_id": result.job_id,
                 "status": result.status,
                 "duration_ms": result.duration_ms,
-                "output": result.output
+                "output": result.output,
+                "delivery": result.delivery.map(cron::scheduler::DeliveryDisposition::as_str),
+                "output_delivered": result.delivery == Some(cron::scheduler::DeliveryDisposition::Delivered),
+                "delivery_configured": has_configured_delivery(&job.delivery)
             }))?
             .into(),
             error: if result.success {
@@ -432,6 +437,10 @@ mod tests {
                 .get("approved")
                 .is_none()
         );
+        assert!(
+            tool.description().contains("not proof of delivery"),
+            "cron_run must not let execution output imply delivery"
+        );
     }
 
     #[tokio::test]
@@ -460,6 +469,17 @@ mod tests {
 
         let result = tool.execute(json!({ "job_id": job.id })).await.unwrap();
         assert!(result.success, "{:?}", result.error);
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert!(
+            output["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("run-now"),
+            "execution output should be present: {output}"
+        );
+        assert_eq!(output["delivery"], "not_required");
+        assert_eq!(output["output_delivered"], false);
+        assert_eq!(output["delivery_configured"], false);
 
         let runs = cron::list_runs(&cfg, &job.id, 10).unwrap();
         assert_eq!(runs.len(), 1);
@@ -921,6 +941,9 @@ mod tests {
         assert!(result.success, "{:?}", result.error);
         let response: serde_json::Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(response["status"], "degraded");
+        assert_eq!(response["delivery"], "failed");
+        assert_eq!(response["output_delivered"], false);
+        assert_eq!(response["delivery_configured"], true);
         assert!(
             response["output"]
                 .as_str()

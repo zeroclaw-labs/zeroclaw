@@ -142,6 +142,46 @@ thinking_passthrough = true
 - Native extended thinking on the Anthropic provider: #10542.
 - Request-body escape hatch: `provider_extra` above; [reference](../reference/config.md#providers).
 
+## Consolidation tool forcing
+
+[Memory consolidation](../architecture/memory-payload-lifecycle.md#consolidation-extraction)
+uses one internal `extract_consolidation` tool as an output envelope. It never
+dispatches that tool as an action. Forced extraction currently uses the native
+Anthropic path on factory-verified endpoints for models that accept forced tool
+choice, using the adapter's default thinking settings with server-side model
+fallbacks disabled.
+Other models, providers, and unverified custom endpoints use prompt-guided
+extraction, even when they support ordinary native tools. An unwired tool-choice
+override does not establish forcing support.
+
+The model-aware `supports_forced_tool_choice` query defaults to false. Model
+pins and routers resolve it for the actual selected model. Reliable requires
+every reachable eligible route to support it. Vision overrides preserve it.
+Native extraction scopes `TOOL_CHOICE_OVERRIDE` to `any`, supplies just the
+extraction tool, and requests a single tool round. An unexpected or duplicate
+tool call fails validation instead of executing.
+
+The native tool schema is mechanically projected from the canonical memory
+schema. The projection omits the dialect annotation, cross-field conditional,
+and nullable type constraints that the provider cleaner would otherwise
+narrow. Applicable string bounds and enums remain. Every returned candidate
+must still pass the complete canonical schema, including nullability and the
+kind/update dependency, before Rust decoding.
+
+Initial extraction, one schema repair in the same mode, adapter recovery,
+transport retries, and availability failover share a total allowance of two
+client generation submissions. Recovery retains its configured order within
+that allowance. A retry or failover can use the final submission, leaving none
+for schema repair. Invalid output then uses the safe history fallback. A provider
+error saves fallback history before returning to the caller with a fixed error
+summary and the original cause retained. The allowance does not count work
+performed internally by remote providers or gateways.
+
+Providers that cannot enforce the allowance decline extraction without submitting
+generation requests. CLI adapters and the directly constructed native Ollama
+adapter use history fallback and return a fixed-context error. Configured
+Ollama and GLM routes use Compatible and support bounded extraction.
+
 ## Field resolution order
 
 For most families, the URL is resolved in this order:
@@ -498,6 +538,56 @@ The setting requires an Anthropic account enrolled in the
 request. Set `display = "off"` (or remove the field) to return to the
 previous wire behavior.
 
+## Per-turn reasoning effort (OpenAI-style providers)
+
+`runtime.reasoning_effort` fixes one effort for every request. With
+`native_thinking = true`, a turn whose thinking level differs from
+`default_level` also sends a matching effort to the `openai` Responses,
+Azure OpenAI, OpenAI-compatible, and Codex subscription providers. A turn
+gets a different level from an inline `/think:<level>` directive, a
+`/thinking <level>` session override, or a delegate agent's own thinking
+config.
+
+| Thinking level   | Reasoning effort |
+|------------------|------------------|
+| `off`, `minimal` | `minimal`        |
+| `low`            | `low`            |
+| `medium`         | `medium`         |
+| `high`           | `high`           |
+| `max`            | `xhigh`          |
+
+```toml
+[runtime]
+reasoning_effort = "medium"
+
+[runtime_profiles.default.thinking]
+default_level = "medium"
+native_thinking = true
+```
+
+With this profile, `/think:max` sends `xhigh` for that turn on the Azure
+OpenAI, OpenAI-compatible, and Codex subscription providers, and turns at
+`medium` send the configured `runtime.reasoning_effort` unchanged. Requests
+from configs without `native_thinking` are unchanged on those providers.
+
+The native `openai` Responses provider is different: it already maps the
+turn's thinking level, including `default_level`, through its model
+profile. A default-level turn can therefore replace `runtime.reasoning_effort`
+with the profile's effort for that level; for example, `default_level = "medium"`
+sends `medium` even when `runtime.reasoning_effort = "high"`.
+
+The per-turn effort is fitted to the model: only GPT-5 base models keep
+`minimal` (others get `low`), and only GPT-5.2 and later or `*-codex-max`
+models keep `xhigh` (others get `high`). `gpt-5.1-codex-mini` accepts only
+`medium` and `high`, so lower efforts become `medium`; `gpt-5-pro` accepts
+only `high`, and the GPT-5.2 and later Pro models start at `medium`, so
+lower efforts become `medium`. The Codex provider applies the same model
+bounds for its subscription models. A per-turn
+effort is only sent to OpenAI reasoning models (o-series and GPT-5, except
+`gpt-5*-chat-latest`); other models keep the configured effort, and
+OpenAI-compatible providers with `reasoning_effort_passthrough` forward it
+to any model.
+
 ## Prompt cache passthrough (chat-completions gateways)
 
 `cache_passthrough = true` on a chat-completions provider alias opts its
@@ -808,7 +898,31 @@ deployment = "gpt-4o-prod"
 api_version = "2024-10-21"
 ```
 
-The `resource`, `deployment`, and `api_version` values live in this typed config, they are not read from Azure-specific environment variables. Use `uri` only when you need to override the computed endpoint completely.
+Set `auth_method` per alias. Existing aliases default to `api_key`. To use
+Microsoft Entra ID, grant the selected identity the **Cognitive Services OpenAI
+User** role on the Azure OpenAI resource and omit `api_key`.
+
+```toml
+[providers.models.azure.workload]
+auth_method = "workload_identity"
+model = "gpt-4o"
+resource = "example-resource"
+deployment = "gpt-4o-prod"
+api_version = "2024-10-21"
+```
+
+| Method | Setup |
+| --- | --- |
+| `managed_identity` | Enable managed identity on App Service, Azure Functions, or an Azure VM. App Service and Functions use the platform-provided `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`. VMs use IMDS. Set `managed_identity_client_id` for a user-assigned identity. Metadata requests connect directly even when a proxy is configured. |
+| `workload_identity` | Configure federation and provide `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_FEDERATED_TOKEN_FILE`. Optionally set `AZURE_AUTHORITY_HOST` to an HTTPS origin. ZeroClaw rereads the projected assertion on each token exchange and uses the configured Azure provider proxy for the exchange. |
+| `azure_cli` | Install Azure CLI 2.54.0 or later and run `az login` as the user running ZeroClaw. This mode is intended for local development. |
+
+Quickstart accepts the same auth methods and Azure deployment settings.
+Identity aliases can also appear in a provider's `fallback` list. ZeroClaw
+requests Cognitive Services tokens, keeps them in memory per alias, and starts
+refreshing them about five minutes before expiry. To switch back to API-key
+authentication, set `auth_method = "api_key"`, configure `api_key`, and remove
+`managed_identity_client_id` if present.
 
 ### Amazon Bedrock
 
