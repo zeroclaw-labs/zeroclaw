@@ -3097,6 +3097,29 @@ mod inbound {
         Ok(direct)
     }
 
+    /// Resolve the persisted owner DM when its delivery is still appropriate.
+    async fn reusable_owner_dm(client: &Client, owner: &UserId) -> Option<Room> {
+        use matrix_sdk::{RoomMemberships, ruma::events::room::member::MembershipState};
+
+        let room = client.get_dm_room(owner)?;
+        let member = room.get_member(owner).await.ok()??;
+        match member.membership() {
+            MembershipState::Join => Some(room),
+            MembershipState::Invite => {
+                // The owner cannot read the room yet. Only reuse a pending
+                // DM containing the bot and the owner as its active participants.
+                let bot = client.user_id()?;
+                let members = room.members(RoomMemberships::ACTIVE).await.ok()?;
+                let private = members.len() == 2
+                    && members
+                        .iter()
+                        .all(|member| member.user_id() == bot || member.user_id() == owner);
+                private.then_some(room)
+            }
+            _ => None,
+        }
+    }
+
     /// Deliver the owner heads-up DM off the serial inbound loop. Reuses the
     /// cached DM room while it still belongs to the configured owner, falls
     /// back to an existing DM with that user, and creates one (`is_direct`,
@@ -3131,68 +3154,52 @@ mod inbound {
                         // the owner already left (typical after a bot
                         // restart): a notice sent there would land in a room
                         // the owner no longer reads, with no error. Reuse a
-                        // resolved room only while the owner is still joined.
-                        let existing = match client.get_dm_room(&user_id) {
-                            Some(room) => {
-                                let owner_joined = matches!(
-                                    room.get_member(&user_id).await,
-                                    Ok(Some(member))
-                                        if *member.membership()
-                                            == matrix_sdk::ruma::events::room::member::MembershipState::Join
-                                );
-                                if owner_joined {
-                                    Some(room)
-                                } else {
-                                    None
+                        // DM with a joined owner or a safe pending invitation.
+                        let existing = reusable_owner_dm(&client, &user_id).await;
+                        let room =
+                            match existing {
+                                Some(room) => room,
+                                None => {
+                                    let room = client.create_dm(&user_id).await.map_err(|e| {
+                                        anyhow::Error::msg(format!(
+                                            "matrix: failed to create owner DM: {e}"
+                                        ))
+                                    })?;
+                                    // Classify the fresh room as a DM in the
+                                    // bot's account data: the homeserver does
+                                    // not manage `m.direct`, so without this
+                                    // clients (Element) render the owner notice
+                                    // room as an ordinary room instead of under
+                                    // People. Best-effort — a failure here only
+                                    // degrades presentation, never the notice.
+                                    let account = client.account();
+                                    let result: anyhow::Result<()> = async {
+                                        let direct = owner_notice_direct_mapping(
+                                            account.account_data::<DirectEventContent>().await,
+                                            &user_id,
+                                            room.room_id(),
+                                        )?;
+                                        account.set_account_data(direct).await?;
+                                        Ok(())
+                                    }
+                                    .await;
+                                    if let Err(e) = result {
+                                        ::zeroclaw_log::record!(
+                                            WARN,
+                                            ::zeroclaw_log::Event::new(
+                                                module_path!(),
+                                                ::zeroclaw_log::Action::Note
+                                            )
+                                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                            .with_attrs(::serde_json::json!({
+                                                "error": e.to_string(),
+                                            })),
+                                            "matrix: failed to mark owner DM as direct"
+                                        );
+                                    }
+                                    room
                                 }
-                            }
-                            None => None,
-                        };
-                        let room = match existing {
-                            Some(room) => room,
-                            None => {
-                                let room = client.create_dm(&user_id).await.map_err(|e| {
-                                    anyhow::Error::msg(format!(
-                                        "matrix: failed to create owner DM: {e}"
-                                    ))
-                                })?;
-                                // Classify the fresh room as a DM in the
-                                // bot's account data: the homeserver does
-                                // not manage `m.direct`, so without this
-                                // clients (Element) render the owner notice
-                                // room as an ordinary room instead of under
-                                // People. Best-effort — a failure here only
-                                // degrades presentation, never the notice.
-                                let account = client.account();
-                                let result: anyhow::Result<()> = async {
-                                    let direct = owner_notice_direct_mapping(
-                                        account.account_data::<DirectEventContent>().await,
-                                        &user_id,
-                                        room.room_id(),
-                                    )?;
-                                    account.set_account_data(direct).await?;
-                                    Ok(())
-                                }
-                                .await;
-                                if let Err(e) = result {
-                                    ::zeroclaw_log::record!(
-                                        WARN,
-                                        ::zeroclaw_log::Event::new(
-                                            module_path!(),
-                                            ::zeroclaw_log::Action::Note
-                                        )
-                                        .with_outcome(
-                                            ::zeroclaw_log::EventOutcome::Unknown
-                                        )
-                                        .with_attrs(::serde_json::json!({
-                                            "error": e.to_string(),
-                                        })),
-                                        "matrix: failed to mark owner DM as direct"
-                                    );
-                                }
-                                room
-                            }
-                        };
+                            };
                         *cache = Some((owner.clone(), room.room_id().to_owned()));
                         room
                     }
@@ -3220,6 +3227,89 @@ mod inbound {
                     })),
                 "matrix: owner notice delivery failed; owner was not notified"
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod owner_notice_delivery_tests {
+        use super::*;
+        use matrix_sdk::ruma::{event_id, events::room::member::MembershipState};
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, User, event_factory::EventFactory};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        #[tokio::test]
+        async fn cold_cache_reuses_joined_or_private_pending_owner_dm() {
+            let owner = User::Carol;
+            let user_id: &UserId = owner.into();
+            let room_id: &RoomId = TestRoom::Default.into();
+            for (membership, other_member, reuse) in [
+                (MembershipState::Join, None, true),
+                (MembershipState::Invite, None, true),
+                (MembershipState::Leave, None, false),
+                (MembershipState::Invite, Some(MembershipState::Join), false),
+                (
+                    MembershipState::Invite,
+                    Some(MembershipState::Invite),
+                    false,
+                ),
+            ] {
+                let matrix = MatrixMockServer::new().await;
+                let client = matrix.client_builder().build().await;
+                let event = EventFactory::new().room(room_id).sender(User::Default);
+                let mut room = JoinedRoomBuilder::new(room_id)
+                    .add_state_event(event.member(User::Default))
+                    .add_state_event(event.member(owner).membership(membership.clone()));
+                let mut members = vec![
+                    event.member(User::Default).into_raw(),
+                    event.member(owner).membership(membership).into_raw(),
+                ];
+                if let Some(state) = other_member {
+                    room = room.add_state_event(event.member(User::Bob).membership(state.clone()));
+                    members.push(event.member(User::Bob).membership(state).into_raw());
+                }
+                matrix
+                    .mock_sync()
+                    .ok_and_run(&client, |builder| {
+                        builder.add_joined_room(room).add_global_account_data(
+                            event.direct().add_user(owner, TestRoom::Default),
+                        );
+                    })
+                    .await;
+                assert_eq!(client.get_dm_room(user_id).unwrap().room_id(), room_id);
+                matrix.mock_get_members().ok(members).mount().await;
+                matrix.mock_room_state_encryption().plain().mount().await;
+                matrix
+                    .mock_room_send()
+                    .for_room(room_id)
+                    .ok(event_id!("$owner-notice"))
+                    .expect(if reuse { 1 } else { 0 })
+                    .mount()
+                    .await;
+                Mock::given(method("POST"))
+                    .and(path("/_matrix/client/v3/createRoom"))
+                    .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                        "errcode": "M_FORBIDDEN", "error": "test prevents actual room creation"
+                    })))
+                    .expect(if reuse { 0 } else { 1 })
+                    .mount(matrix.server())
+                    .await;
+
+                let cache = Arc::new(TokioMutex::new(None));
+                deliver_owner_notice(
+                    client,
+                    Arc::clone(&cache),
+                    user_id.to_string(),
+                    "owner notice".to_owned(),
+                    "matrix.test".to_owned(),
+                )
+                .await;
+                assert_eq!(
+                    cache.lock().await.as_ref().map(|(_, id)| id.as_str()),
+                    reuse.then(|| room_id.as_str())
+                );
+            }
         }
     }
 
