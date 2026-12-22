@@ -68,9 +68,16 @@ fn authorize(
     peer: &SocketAddr,
     headers: &HeaderMap,
 ) -> Result<ApprovalPrincipal, JsonErr> {
-    let allow_remote = state.config.read().gateway.allow_remote_admin;
+    let (allow_remote, trust_forwarded) = {
+        let cfg = state.config.read();
+        (
+            cfg.gateway.allow_remote_admin,
+            cfg.gateway.trust_forwarded_headers,
+        )
+    };
     let require_pairing = state.pairing.require_pairing();
-    match admin_reload_gate(peer.ip().is_loopback(), allow_remote, require_pairing) {
+    let is_local = crate::request_is_local(Some(*peer), headers, trust_forwarded);
+    match admin_reload_gate(is_local, allow_remote, require_pairing) {
         AdminReloadGate::Allow => {
             // A loopback caller is always allowed, but if pairing is actually
             // REQUIRED and it ALSO presents a valid paired bearer token, capture

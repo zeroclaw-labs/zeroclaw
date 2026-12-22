@@ -26,18 +26,47 @@ The agent operates within a configured workspace directory. `file_read`, `file_w
 
 **Important:** the `cwd` parameter changes which directory on the **ZeroClaw host** the agent is sandboxed to, it does not affect which machine tools run on. Tool use (shell commands, file reads/writes) always executes on the machine running ZeroClaw. If you connect to a remote ZeroClaw instance over the gateway WebSocket, tool calls operate on the remote machine's filesystem, not on your local machine. For localhost-only deployments this distinction does not matter, but remote setups should account for it.
 
-Beyond the workspace, `forbidden_paths` defaults include `/etc`, `/sys`,
-`/boot`, `~/.ssh`, and other sensitive roots. Absolute allow and forbidden
-entries use component-prefix specificity: the most specific matching entry
-wins, with forbidden winning an equal-depth tie. This lets a nested forbidden
-subtree block part of the workspace or an allowed root without making broad
-defaults such as `/home` override a narrower operator-configured allow.
+Beyond the workspace, `forbidden_paths` has platform-specific defaults:
+
+- Unix system roots: `/etc`, `/root`, `/home`, `/usr`, `/bin`, `/sbin`,
+  `/lib`, `/opt`, `/boot`, `/dev`, `/proc`, `/sys`, `/var`, and `/tmp`.
+- Unix user credential paths: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`,
+  `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.docker`, `~/.kube`,
+  `~/.cargo/credentials.toml`, `~/.cargo/credentials`, `~/.pypirc`, `~/.gem`,
+  `~/.terraform.d`, `~/.azure`, `~/.zsh_history`, and `~/.bash_history`.
+- Unix macOS user-state roots: `~/Library/Keychains`, `~/Library/Cookies`,
+  `~/Library/Application Support`, `~/Library/Group Containers`,
+  `~/Library/Containers`, `~/Library/Messages`, `~/Library/Safari`,
+  `~/Library/Mail`, and `~/Library/LaunchAgents`.
+- Windows: the defaults resolve `SYSTEMROOT` / `ProgramFiles` / `ProgramData`
+  from the environment (with English `C:\…` fallbacks) and forbid both profile
+  data roots as a whole: `%APPDATA%` and `%LOCALAPPDATA%`. Inside them the named
+  secret trees are also listed on their own (`%APPDATA%\gnupg`,
+  `%APPDATA%\GitHub CLI`, the DPAPI and Credential Manager trees, and
+  Chromium/Edge `User Data` under `%LOCALAPPDATA%`), while the Unix spellings
+  `~/.ssh`, `~/.aws`, `~/.gnupg` and `~/.config` stay forbidden because they can
+  still hold credentials under the Windows user profile (WSL or Git Bash
+  layouts, relocated tools). Because the roots themselves are denied, a
+  `workspace_dir` of `~` cannot read AppData, and a workspace pointed at the
+  AppData root is denied by the equal-depth tie. Forbidding `%LOCALAPPDATA%` as
+  a whole also covers the default `%TEMP%` (`%LOCALAPPDATA%\Temp`) and per-user
+  installs under `%LOCALAPPDATA%\Programs` while `workspace_only = false`;
+  point the workspace and tools at another directory, or narrow those entries in
+  `security.forbidden_paths`, if an agent has to use either tree.
+
+Absolute allow and forbidden entries use component-prefix specificity: the
+most specific matching entry wins, with forbidden winning an equal-depth tie.
+This lets a nested forbidden subtree block part of the workspace or an allowed
+root without making broad defaults such as `/home` override a narrower
+operator-configured allow. A narrower `allowed_roots` entry remains the
+operator opt-in for a permitted subtree, while an equal-or-more-specific
+forbidden entry still denies it.
 
 ## Shell command policy
 
 For shell invocations:
 
-- `allowed_commands`: if non-empty, shell only runs commands whose basename is in this list
+- `allowed_commands`: if non-empty, shell only runs commands whose basename is in this list. Under the Windows shells a bare name never matches an executable written as a path, and `cmd.exe` refuses a bare name that a file in its working directory would run instead; see [Sandboxing](./sandboxing.md#shell-binary)
 - `forbidden_commands`: explicit denylist (`rm -rf /`, `shutdown`, kernel operations)
 - `validate_command_execution`: a pattern-matching pass that looks for dangerous flags, pipelines, and argument shapes
 
