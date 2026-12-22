@@ -730,9 +730,11 @@ impl MariadbMemory {
         tokio::task::spawn_blocking(move || -> Result<Vec<MemoryEntry>> {
             let mut conn = pool.get_conn()?;
             let like_escape = "ESCAPE '!'";
+            // Recent/time-only recall rows stay unscored so rerank and the
+            // min_relevance_score filter keep them instead of dropping 0.0.
             let score_expr = format!(
                 "CAST(
-                  CASE WHEN :query = '' THEN 0.0 ELSE
+                  CASE WHEN :query = '' THEN NULL ELSE
                     CASE
                       WHEN LOWER(m.`key`) LIKE :pattern {like_escape}
                        AND LOWER(m.content) LIKE :pattern {like_escape} THEN 1.0
@@ -1706,6 +1708,11 @@ mod tests {
                 assert!(
                     recent.iter().any(|entry| entry.key == "ci_key"),
                     "query {query:?} should return recent rows"
+                );
+                assert!(
+                    recent.iter().all(|entry| entry.score.is_none()),
+                    "query {query:?} must leave recent rows unscored: {:?}",
+                    recent.iter().map(|entry| entry.score).collect::<Vec<_>>()
                 );
             }
             let in_range = memory
