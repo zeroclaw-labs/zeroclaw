@@ -57,13 +57,14 @@ tool-composio = Execute actions on 1000+ apps via Composio (Gmail, Notion, GitHu
 
 tool-content-search = Search file contents by regex pattern within the workspace. Supports ripgrep (rg) with grep or internal fallback. Output modes: 'content' (matching lines with context), 'files_with_matches' (file paths only), 'count' (match counts per file). Example: pattern='fn main', include='*.rs', output_mode='content'.
 
-tool-cron-add = Create a scheduled cron job (shell or agent) with cron/at/every schedules. Use job_type='agent' with a prompt to run the AI agent on schedule. To deliver output to a channel (Discord, Telegram, Slack, Mattermost, Matrix), set delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}. This is the preferred tool for sending scheduled/delayed messages to users via channels.
+tool-cron-add = Create a scheduled cron job (shell or agent) with cron/at/after/every schedules. Use job_type='agent' with a prompt to run the AI agent on schedule. For relative one-shot reminders such as 'in 10 minutes' or 'after 2 hours', use schedule={"{"}"kind":"after","after_seconds":...{"}"}; the runtime resolves it with the live clock when the tool executes. To deliver output to a configured channel, set delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}. For webhook deliveries that must thread through the originating conversation, also set delivery.thread_id="<reply_target>". Omitted delivery defaults to the current conversation only in supported channel turns with a reply target; otherwise it keeps mode 'none'. When delivery.mode is 'none', output is recorded in run history and no channel delivery is attempted. Do not say a reminder has a delivery destination unless the created job output has delivery_configured=true. This is the preferred tool for sending scheduled/delayed messages to users via channels.
+tool-cron-add-param-delivery = Optional delivery config to send job output to a channel after each run. When created from a supported channel turn with a reply target, omitted fields default to announcing back to that conversation. Otherwise omitted delivery keeps mode 'none': output is recorded in run history but no channel delivery is attempted.
 
-tool-cron-list = List all scheduled cron jobs
+tool-cron-list = List the scheduled cron jobs owned by this agent, including delivery configuration. delivery_configured=false means job output is recorded but no delivery channel destination is configured.
 
 tool-cron-remove = Remove a cron job by id
 
-tool-cron-run = Force-run a cron job immediately and record run history
+tool-cron-run = Force-run a cron job immediately and record run history. The output field is execution output, not proof of delivery; do not treat reminder text there as evidence that the user received or will receive a message. Use delivery, output_delivered, and delivery_configured to describe delivery accurately.
 
 tool-cron-runs = List recent run history for a cron job
 
@@ -72,6 +73,14 @@ tool-cron-update = Patch an existing cron job (schedule, command, prompt, enable
 tool-data-management = Shared data directory retention preview and storage statistics
 
 tool-delegate = Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt by default; a target whose runtime profile is agentic can iterate with a filtered tool-call loop.
+
+tool-escalate-to-human = Escalate a situation to a human operator. Send a structured message to the active channel. High and critical urgency also notify the channels in `[escalation] alert_channels`, which can serve as a fallback if the active channel cannot deliver. The active channel never receives a duplicate alert. When alerts are requested without waiting, `alerted_to` lists the channels that accepted the alert. An empty list means only the active channel received it. Set `wait_for_response` to wait for a human reply. A successful wait returns only the reply. If only alternate channels accepted the escalation, the result lists them and no reply can be collected this turn. Do not resend the escalation in that case.
+tool-escalate-to-human-error-send-failed = Failed to send escalation to channel '{ $channel }': { $error }.
+tool-escalate-to-human-error-send-failed-alerts-failed = Failed to send escalation to channel '{ $channel }': { $error }. The configured `[escalation] alert_channels` could not deliver it either.
+tool-escalate-to-human-error-no-reply-origin-failed = Channel '{ $channel }' could not take the escalation ({ $error }), so it was sent to `[escalation] alert_channels` instead, and { $alerted } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
+tool-escalate-to-human-error-no-reply-undeliverable-origin = Channel '{ $channel }' cannot deliver an escalation message, so it was sent to `[escalation] alert_channels` instead, and { $delivered } accepted it. Those channels cannot return a reply to this turn, so `wait_for_response` cannot be honored. The escalation has been delivered; do not send it again.
+tool-escalate-to-human-note-delivered-via-alerts = Channel '{ $channel }' could not take the escalation; it was delivered to the configured alert channels instead.
+tool-escalate-to-human-note-no-alert-accepted = No configured `[escalation] alert_channels` accepted this alert; only the origin channel received it.
 
 tool-file-edit = Edit a file by replacing an exact string match with new content
 
@@ -203,6 +212,7 @@ tool-model-routing-config-error-shared-runtime-profile = runtime profile `{$prof
 tool-model-routing-config-error-runtime-profile-collision = runtime profile `{$profile}` already exists; refusing to overwrite it while isolating agent `{$agent}`
 
 tool-notion = Interact with Notion: query databases, read/create/update pages, and search the workspace.
+tool-notion-error-response-too-large = Notion { $operation } response exceeded the { $limit } byte limit
 
 
 tool-project-intel = Project delivery intelligence: generate status reports, detect risks, draft client updates, summarize sprints, and estimate effort. Read-only analysis tool.
@@ -280,7 +290,35 @@ tool-web-fetch = Fetch a web page and return its content as clean plain text. HT
 tool-web-fetch-error-provenance = web_fetch refused: {$host} was not named by the user, this exact link did not appear earlier in the conversation (a message, a search result or a fetched page), and the host is not on the known-sites list. Search for the page and open a result link.
 tool-web-fetch-error-provenance-url = web_fetch refused: the URL could not be parsed
 
-tool-web-search-tool = Search the web for information. Returns relevant search results with titles, URLs, and descriptions. Use this to find current information, news, or research topics.
+tool-web-search-tool = Search the web for information. Returns search results, or a cited answer and source URLs with the Codex backend. Use this to find current information, news, or research topics.
+tool-web-search-tool-error-http-summary = { $provider } search failed
+tool-web-search-tool-error-codex-http = Codex search returned HTTP { $status }
+tool-web-search-tool-error-codex-not-found = The configured Codex search profile was not found.
+tool-web-search-tool-error-codex-unreadable = Codex search could not read the local account store.
+tool-web-search-tool-error-codex-mismatch = The Codex search token and the stored account ID belong to different accounts.
+tool-web-search-tool-error-codex-credentials = Codex search needs an OAuth profile with an access token and an account ID.
+tool-web-search-tool-error-codex-query = Codex search requires a query of 1–8192 bytes.
+tool-web-search-tool-error-codex-endpoint = Codex search requires the native Codex endpoint.
+tool-web-search-tool-error-codex-client = Codex search could not initialize the HTTP client.
+tool-web-search-tool-error-codex-request = Codex search could not prepare the request.
+tool-web-search-tool-error-codex-transport = The Codex search request failed or timed out.
+tool-web-search-tool-error-codex-interrupted = The Codex search response stream was interrupted.
+tool-web-search-tool-error-codex-too-large = The Codex search response exceeded the size limit.
+tool-web-search-tool-error-codex-invalid-response = Codex search returned an invalid response.
+tool-web-search-tool-error-codex-incomplete = Codex search did not complete.
+tool-web-search-tool-error-codex-uncited = Codex did not return a completed search with a cited answer.
+tool-web-search-tool-error-codex-failed = Codex search failed.
+tool-web-search-tool-error-codex-reload = The Codex billing profile changed. Reload before searching; no request was sent.
+tool-web-search-tool-error-codex-external = Codex search cannot use a 1Password access-token reference. Select a profile with a locally stored OAuth access token.
+tool-web-search-tool-error-codex-expired = The research token expired. Run `zeroclaw auth refresh --model-provider openai-codex --profile PROFILE` with the configured profile. If refresh does not renew it, sign in again with `zeroclaw auth login --model-provider openai-codex --profile NAME`. For login use the short name without the `openai-codex:` prefix. Login activates that profile; restore your chat profile with `zeroclaw auth use` if needed.
+tool-web-search-tool-error-codex-reauth = The research access token expired before its stored expiry. Sign in again with `zeroclaw auth login --model-provider openai-codex --profile NAME`. Use the short name without the `openai-codex:` prefix. Login activates that profile; restore your chat profile with `zeroclaw auth use` if needed.
+tool-web-search-tool-error-codex-changed = Codex search settings changed before dispatch; no request was sent.
+tool-web-search-tool-error-codex-revoked = Codex search is no longer enabled
+tool-web-search-tool-error-codex-model = Codex search requires [web_search] codex_model
+tool-web-search-tool-error-codex-profile = Codex search requires [web_search] codex_auth_profile
+tool-web-search-tool-error-codex-store = Codex search requires the configured auth store
+tool-web-search-tool-error-codex-budget = Codex search requires an action budget
+tool-web-search-tool-error-codex-rate-limited = Rate limit exceeded: too many actions in the last hour
 tool-web-search-tool-error-duckduckgo-blocked = DuckDuckGo is rate-limiting this machine. Do not retry or rephrase the search; wait a few minutes, fetch known URLs directly with web_fetch, or configure SearXNG, Brave, or Tavily as the web_search provider.
 tool-web-search-tool-error-rate-limited = The search provider is rate-limiting these searches. Do not retry or rephrase the search in this turn; answer from the results you already have, or fetch known URLs directly with web_fetch.
 tool-web-search-tool-error-searxng-not-configured = SearXNG instance URL not configured. Set [web_search] searxng_instance_url in config.toml, or override it with the ZEROCLAW_web_search__searxng_instance_url environment variable.
@@ -331,6 +369,14 @@ tool-web-search-tool-error-sofya-config-parse = Failed to parse config file { $p
 tool-web-search-tool-error-sofya-config-parse-line = , line={ $line }
 tool-web-search-tool-error-sofya-invalid-response = Invalid Sofya API response
 tool-web-search-tool-sofya-no-title = No title
+tool-web-search-tool-error-searchapi-api-key-not-configured = SearchApi API key not configured. Set [web_search] searchapi_api_key in config.toml (or ZEROCLAW_web_search__searchapi_api_key). Obtain one at https://www.searchapi.io
+tool-web-search-tool-error-searchapi-api-key-decrypted-empty = SearchApi API key not configured (decrypted value is empty)
+tool-web-search-tool-error-searchapi-config-read = Failed to read config file { $path } for SearchApi API key: { $error }
+tool-web-search-tool-error-searchapi-config-parse = Failed to parse config file { $path } for SearchApi API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-searchapi-config-parse-line = , line={ $line }
+tool-web-search-tool-error-searchapi-invalid-response = Invalid SearchApi API response
+tool-web-search-tool-error-searchapi-api = SearchApi returned an error: { $message }
+tool-web-search-tool-searchapi-no-title = No title
 tool-web-search-tool-error-perplexity-api-key-not-configured = Perplexity API key not configured. Set [web_search] perplexity_api_key in config.toml (or ZEROCLAW_web_search__perplexity_api_key). Obtain one at https://console.perplexity.ai
 tool-web-search-tool-error-perplexity-api-key-decrypted-empty = Perplexity API key not configured (decrypted value is empty)
 tool-web-search-tool-error-perplexity-config-read = Failed to read config file { $path } for Perplexity API key: { $error }
@@ -419,7 +465,8 @@ tool-http-request-authenticated-response-truncated = [Truncated authenticated re
 
 
 tool-http-credential-not-granted = HTTP Request is not authorized to use this credential
-
+tool-native-ssh-capacity = Task SSH is at capacity (64 active or pending commands). Wait for a command to finish before retrying; this command was not started.
+tool-native-ssh-cleanup = Task SSH cleanup failed. Verify that the task's SSH processes have stopped before continuing.
 tool-send-via-error-no-active-reply = No active channel reply to redirect. To start or resume a conversation, call send_via with both `target` and a non-empty `body`.
 
 tool-send-via-description-background =
@@ -459,4 +506,4 @@ tool-send-via-param-background-target =
 tool-send-via-param-background-body =
     Required non-empty message content to send immediately.
 
-tool-http-credential-param-description = Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, and HTTP Basic. Pass only the alias.
+tool-http-credential-param-description = Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, Authorization: Token, and HTTP Basic. Pass only the alias.

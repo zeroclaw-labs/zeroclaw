@@ -120,6 +120,11 @@ pub struct ChannelApprovalRequest {
     /// count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<ApprovalPosition>,
+    /// Thread of the originating conversation, for channels that post the
+    /// prompt inside it. Only meaningful for the origin recipient: routed
+    /// approvals clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_ts: Option<String>,
     /// Whether this request is the dedicated strict confirmation for a
     /// session-prompt mutation. This is explicit so downstream adapters do
     /// not infer policy from the presence or absence of `raw_arguments`.
@@ -488,6 +493,22 @@ pub struct SendMessage {
     /// a voice note even if the peer's default modality is text.
     /// Ignored when `suppress_voice` is also `true`.
     pub force_voice: bool,
+    /// Link-preview choice for this message. Only Slack's `send` reads it;
+    /// other channels, and Slack's streaming drafts, ignore it.
+    pub unfurl: LinkUnfurl,
+}
+
+/// Whether the platform should generate link and media previews for one
+/// outbound message, mirroring Slack's `unfurl_links` and `unfurl_media`.
+///
+/// `None` leaves the platform's own default in place, so a channel sends
+/// nothing for an unset field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkUnfurl {
+    /// Previews of linked web pages.
+    pub links: Option<bool>,
+    /// Previews of linked media, such as images and video.
+    pub media: Option<bool>,
 }
 
 /// What happens when someone votes on a poll this channel posted.
@@ -673,6 +694,7 @@ impl SendMessage {
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            unfurl: LinkUnfurl::default(),
         }
     }
 
@@ -705,6 +727,7 @@ impl SendMessage {
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            unfurl: LinkUnfurl::default(),
         }
     }
 
@@ -735,6 +758,12 @@ impl SendMessage {
     /// Attach files to this message.
     pub fn with_attachments(mut self, attachments: Vec<MediaAttachment>) -> Self {
         self.attachments = attachments;
+        self
+    }
+
+    /// Set the link-preview choice for this message.
+    pub fn with_unfurl(mut self, unfurl: LinkUnfurl) -> Self {
+        self.unfurl = unfurl;
         self
     }
 }
@@ -908,6 +937,27 @@ impl fmt::Display for FinalizePartialDelivery {
 }
 
 impl std::error::Error for FinalizePartialDelivery {}
+
+/// An in-progress acknowledgement a channel already posted for an inbound
+/// message, reported to the orchestrator so it withdraws exactly the emoji the
+/// channel added and waits for the channel's own add to land first.
+///
+/// The channel is the canonical source of the emoji it actually added, so the
+/// orchestrator resolves it here instead of recomputing it: a configured value
+/// that changed between receipt and cleanup would otherwise withdraw a
+/// different emoji and strand the reaction the channel left on the message.
+///
+/// The wait for [`completion`](Self::completion) is deliberately deferred: it
+/// is awaited only during cleanup, never before the reply, so a stalled
+/// reaction endpoint can never delay the agent's answer.
+pub struct InboundAck {
+    /// The in-progress acknowledgement emoji the channel posted for the
+    /// message.
+    pub emoji: String,
+    /// Resolves once the channel's own add has finished. `None` when the
+    /// channel has no separate add task to wait for.
+    pub completion: Option<tokio::task::JoinHandle<()>>,
+}
 
 /// Error a [`Channel::finalize_draft`] implementation returns when it could not
 /// deliver any part of the final answer and the platform has asked it not to
@@ -1443,6 +1493,37 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Whether this channel posts its own acknowledgement reaction on inbound
+    /// messages instead of going through [`Channel::add_reaction`].
+    ///
+    /// Such a channel owns a reaction on the message that the orchestrator
+    /// never added, so cleanup must still call [`Channel::remove_reaction`]
+    /// when the configured in-progress emoji is empty: an empty value means
+    /// the orchestrator adds nothing, not that the channel has nothing to
+    /// clear. Channels that react only through `add_reaction` keep the
+    /// default `false`, so an empty in-progress emoji skips both calls.
+    fn posts_native_ack(&self) -> bool {
+        false
+    }
+
+    /// The in-progress acknowledgement this channel already posted to
+    /// `message_id` when the message arrived, if the channel fast-acks inbound
+    /// messages.
+    ///
+    /// The channel is the canonical source of the emoji it actually added, so
+    /// the orchestrator resolves it here instead of recomputing it: a
+    /// configured value that changed between receipt and cleanup would
+    /// otherwise withdraw a different emoji and strand the reaction the
+    /// channel left on the message. The default returns `None`, and the
+    /// orchestrator then resolves and withdraws the in-progress emoji itself.
+    ///
+    /// The returned [`InboundAck::completion`] is awaited only during cleanup,
+    /// never before the reply, so a stalled reaction endpoint cannot delay the
+    /// answer.
+    async fn inbound_ack(&self, _message_id: &str) -> Option<InboundAck> {
+        None
+    }
+
     /// Pin a message in the channel.
     async fn pin_message(&self, _channel_id: &str, _message_id: &str) -> anyhow::Result<()> {
         Ok(())
@@ -1806,6 +1887,7 @@ mod tests {
             arguments_summary: "[FILE:report.txt]".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: true,
         };
         assert!(
