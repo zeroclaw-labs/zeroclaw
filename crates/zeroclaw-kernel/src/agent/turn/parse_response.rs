@@ -737,7 +737,6 @@ mod argument_preservation_tests {
     }
 
     #[tokio::test]
-<<<<<<< HEAD:crates/zeroclaw-kernel/src/agent/turn/parse_response.rs
     async fn arguments_first_export_omits_attachment_from_emitted_parse_issue() {
         let pacing = zeroclaw_config::schema::PacingConfig::default();
         let ctx = TurnCtx {
@@ -910,7 +909,9 @@ mod argument_preservation_tests {
             assert!(!response_logged.to_string().contains(marker));
         }
         zeroclaw_log::clear_broadcast_hook();
-=======
+    }
+
+    #[tokio::test]
     async fn idless_text_call_reuses_admitted_identity_for_events_and_native_history() {
         let spec = || ToolSpec::new("test_tool", "test", json!({"type":"object"}));
         let interpreted = interpret(spec(), json!({}), false, true).await;
@@ -948,7 +949,6 @@ mod argument_preservation_tests {
                 other => panic!("unexpected event: {other:?}"),
             }
         }
->>>>>>> 2f187741e (fix(runtime): assign tool call identity once before dispatch):crates/zeroclaw-runtime/src/agent/turn/parse_response.rs
     }
 
     #[tokio::test]
