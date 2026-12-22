@@ -19927,16 +19927,23 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 // `.await` so we don't hold any lock across the async
                 // constructor (parking_lot guards are not Send). Mirrors
                 // the same pattern in `doctor_channels`.
-                let nostr_jobs: Vec<(String, String, Vec<String>)> = config
+                let nostr_jobs: Vec<(String, String, Vec<String>, u64)> = config
                     .channels
                     .nostr
                     .iter()
                     .filter(|(alias, _)| active.contains(&format!("nostr.{alias}")))
                     .filter(|(_, ns)| ns.enabled)
-                    .map(|(alias, ns)| (alias.clone(), ns.private_key.clone(), ns.relays.clone()))
+                    .map(|(alias, ns)| {
+                        (
+                            alias.clone(),
+                            ns.private_key.clone(),
+                            ns.relays.clone(),
+                            ns.approval_timeout_secs,
+                        )
+                    })
                     .collect();
                 let nostr_data_dir = config.data_dir.clone();
-                for (alias, private_key, relays) in nostr_jobs {
+                for (alias, private_key, relays, approval_timeout_secs) in nostr_jobs {
                     let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
                         let cfg_arc = config_arc.clone();
                         let alias = alias.clone();
@@ -19975,7 +19982,8 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                                 .await?
                                 .with_ack_reactions(ack_reactions)
                                 .with_inbox_relays(inbox_relays)
-                                .with_data_dir(nostr_data_dir.clone()),
+                                .with_data_dir(nostr_data_dir.clone())
+                                .with_approval_timeout_secs(approval_timeout_secs),
                         ),
                     });
                 }

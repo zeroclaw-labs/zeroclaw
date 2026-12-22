@@ -1957,6 +1957,13 @@ channel-zulip-gate-choice-deny = deny
 channel-zulip-gate-details = Details
 channel-zulip-gate-reply-hint = Or reply `{ $approve_command }` / `{ $deny_command }`.
 channel-zulip-unknown-user = user { $id }
+channel-nostr-approval-approved = Approved (#{ $number })
+channel-nostr-approval-always-approved = Always approved (#{ $number })
+channel-nostr-approval-denied = Denied (#{ $number })
+channel-nostr-approval-timed-out = Timed out: denied (#{ $number })
+channel-nostr-approval-expired = Expired: nothing approved (#{ $number })
+channel-nostr-approval-number-required = Nothing approved: send "{ $word }" followed by the number from the request.
+channel-nostr-approval-number-hint = Nothing approved yet: send "{ $word } { $number }" for request #{ $number }.
 channel-telegram-model-picker-provider-title = Current: { $provider } / { $model }
     Choose a provider:
 channel-telegram-model-picker-model-title = Choose a model from { $provider }:
