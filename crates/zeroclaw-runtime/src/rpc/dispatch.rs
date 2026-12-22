@@ -861,6 +861,17 @@ async fn save_and_publish_config_detached(
     revision: zeroclaw_config::live::ConfigRevision,
     mut snapshot: zeroclaw_config::schema::Config,
 ) -> Result<Option<crate::rpc::auth::DeviceRefreshFence>, JsonRpcError> {
+    // Generic RPC config writes must not bypass the operator credential
+    // API, its explicit grants or mutation audit. Compare canonical maps
+    // under the admitted writer guard, covering batches and map mutations.
+    if snapshot.http_request.scoped_credentials
+        != commit.current_config().http_request.scoped_credentials
+    {
+        return Err(rpc_err(
+            FORBIDDEN,
+            crate::i18n::get_required_cli_string("rpc-scoped-credentials-managed"),
+        ));
+    }
     let fence = auth.prepare_device_refresh_fence(&snapshot).map_err(|error| {
         rpc_err(
             INVALID_PARAMS,
@@ -3557,6 +3568,17 @@ impl RpcDispatcher {
         snapshot: zeroclaw_config::schema::Config,
         effects: RpcConfigCommitEffects,
     ) -> Result<zeroclaw_config::live::ConfigRevision, JsonRpcError> {
+        // Generic RPC config writes must not bypass the operator credential
+        // API, its explicit grants or mutation audit. Compare canonical maps
+        // under the admitted writer guard, covering batches and map mutations.
+        if snapshot.http_request.scoped_credentials
+            != commit.current_config().http_request.scoped_credentials
+        {
+            return Err(rpc_err(
+                FORBIDDEN,
+                crate::i18n::get_required_cli_string("rpc-scoped-credentials-managed"),
+            ));
+        }
         snapshot.validate_auth().map_err(|e| {
             rpc_err(
                 INVALID_PARAMS,
@@ -7892,6 +7914,19 @@ impl RpcDispatcher {
             .get_agent_alias(sid)
             .await
             .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session not found"))?;
+        // The session lease keeps the alias published, but an idle session is
+        // deliberately not activity. Retain the ordinary turn lease until the
+        // provider/tool future and terminal writes finish so deferred config
+        // work cannot reload the daemon under an active RPC caller.
+        let _lifecycle_turn = match self.ctx.agent_lifecycle.reserve_turn(agent_alias.clone()) {
+            Ok(lease) => lease,
+            Err(error) => {
+                let denied = rpc_err(SESSION_BUSY, error.to_string());
+                return Err(self
+                    .refuse_admitted_prompt(sid, req.client_turn_generation, denied)
+                    .await);
+            }
+        };
         let workspace = self.ctx.sessions.get_workspace_dir(sid).await;
         self.ensure_transport_can_use_session_agent(&agent).await?;
         let has_environment = self
@@ -9355,6 +9390,7 @@ impl RpcDispatcher {
             trust: TrustClass::Untrusted,
             origin: TurnOrigin::Interactive,
             internal_principal: None,
+            thread_ts: None,
         });
         // Fence the current transport owner through queue insertion. Consumption
         // checks the revocable binding too, without contending on the global map.
@@ -21551,6 +21587,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn session_prompt_generation_closing_after_admission_ends_the_turn() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = session_cwd_config(&tmp, 4242, None);
+        let agent_workspace = config.agent_workspace_dir("test-agent");
+        let (ctx, chat_backend, _acp_store) = persistence_enforcement_ctx(config);
+        let (provider, mut started_rx, _release_tx) = gated_provider();
+        let sid = "s-prompt-closing";
+        install_state_test_session_owned_at(
+            &ctx.sessions,
+            &chat_backend,
+            sid,
+            provider,
+            None,
+            Some("user:alice"),
+            &agent_workspace,
+        )
+        .await;
+        let (mut alice, mut rx) = roster_peer(&ctx, 4242).await;
+        let (admitted, release_admitted) = ctx.sessions.set_test_prompt_registration_pause();
+
+        send_prompt(&mut alice, 7, sid, 3).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), admitted.notified())
+            .await
+            .expect("the prompt must pass the gate and be admitted");
+        ctx.agent_lifecycle.close_generation();
+        release_admitted.notify_one();
+
+        let (response, notifications) = response_and_notifications(&mut rx, 7).await;
+        assert_eq!(response["error"]["code"], json!(SESSION_BUSY), "{response}");
+        assert_eq!(
+            response["error"]["message"],
+            "agent lifecycle generation is closing"
+        );
+        assert_eq!(ctx.agent_lifecycle.active_turn_count("test-agent"), 0);
+        assert_turn_refused(&notifications, sid, 3);
+        assert!(
+            started_rx.try_recv().is_err(),
+            "a refused prompt must never reach the provider"
+        );
+    }
+
     /// End-to-end persisted narrowing over RPC: an operator drives a real
     /// `config/set permission_profiles.session-scoped.allowed_agents = []`
     /// (persisted to disk AND published as an accepted revision through the
@@ -28104,6 +28182,7 @@ mod tests {
                             arguments_summary: "private-approval".into(),
                             raw_arguments: None,
                             position: None,
+                            thread_ts: None,
                             strict_session_prompt_approval: false,
                         },
                     )
@@ -52715,6 +52794,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rpc_config_cannot_bypass_managed_credentials_with_single_or_batch_writes() {
+        run_on_a_large_stack(|| async move {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            let ctx = enforcement_ctx(config_write_roster_config(&tmp, 4242, &["http_request.*"]));
+            let (writer, _rx) = roster_peer(&ctx, 4242).await;
+            let before = std::fs::read(&config_path).unwrap_or_default();
+            let record = json!({"origin":"https://api.example.test","http_use_allowed":true,
+                "auth":{"kind":"api_key","value":"synthetic-api-secret","header":"bearer"}})
+            .to_string();
+            let entry = json!({"prop":"http_request.scoped_credentials.TEST","value":record});
+            let single = writer.handle_config_set(&entry).await.unwrap_err();
+            assert_eq!(single.code, FORBIDDEN);
+            let batch = writer
+                .handle_config_set_many(&json!({"sets":[
+                    {"prop":"http_request.timeout_secs","value":45}, entry
+                ]}))
+                .await
+                .unwrap_err();
+            assert_eq!(batch.code, FORBIDDEN);
+            assert!(ctx.config.read().http_request.scoped_credentials.is_empty());
+            assert_eq!(std::fs::read(&config_path).unwrap_or_default(), before);
+        });
+    }
+
     // ── Config authority is rechecked after write-lock admission ─────
     //
     // The path selector runs before the handler queues for the config write
@@ -52816,6 +52921,48 @@ mod tests {
         if let Err(panic) = handle.join() {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[test]
+    fn codex_search_billing_change_needs_an_explicit_config_grant() {
+        run_on_a_large_stack(|| async move {
+            const BINDING: &str = "web_search.codex_auth_profile";
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = config_write_roster_config(&tmp, 4242, &["web_search.*"]);
+            config.set_prop_persistent(BINDING, "research").unwrap();
+            config.save_dirty().await.unwrap();
+            let ctx = enforcement_ctx(config);
+            let (writer, _rx) = roster_peer(&ctx, 4242).await;
+            let before = std::fs::read(tmp.path().join("config.toml")).unwrap();
+            let change = json!({"prop": BINDING, "value": "other"});
+            assert_eq!(
+                writer.handle_config_set(&change).await.unwrap_err().code,
+                FORBIDDEN
+            );
+            assert_eq!(
+                writer
+                    .handle_config_set_many(&json!({"sets": [
+                        {"prop": "web_search.max_results", "value": 3}, change
+                    ]}))
+                    .await
+                    .unwrap_err()
+                    .code,
+                FORBIDDEN
+            );
+            assert_eq!(
+                ctx.config.read().web_search.codex_auth_profile.as_deref(),
+                Some("research")
+            );
+            assert_eq!(
+                std::fs::read(tmp.path().join("config.toml")).unwrap(),
+                before
+            );
+            writer
+                .handle_config_set(&json!({"prop": "web_search.max_results", "value": 3}))
+                .await
+                .unwrap();
+            assert_eq!(ctx.config.read().web_search.max_results, 3);
+        });
     }
 
     #[test]

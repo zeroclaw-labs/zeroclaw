@@ -109,10 +109,12 @@ mod tests {
                 cancellation_token: None,
                 attachments: vec![],
                 in_reply_to: None,
+                merged_in_reply_to: Vec::new(),
                 references: Vec::new(),
                 suppress_voice: false,
                 force_voice: false,
                 inline_attachments: true,
+                error_notice: false,
                 unfurl: Default::default(),
             })
             .await;
@@ -131,10 +133,12 @@ mod tests {
                 cancellation_token: None,
                 attachments: vec![],
                 in_reply_to: None,
+                merged_in_reply_to: Vec::new(),
                 references: Vec::new(),
                 suppress_voice: false,
                 force_voice: false,
                 inline_attachments: true,
+                error_notice: false,
                 unfurl: Default::default(),
             })
             .await;

@@ -462,6 +462,35 @@ impl ModelProvider for RouterModelProvider {
         .await
     }
 
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        mark_current_dispatch_composite();
+        let (provider_idx, resolved_model) = self.resolve(model);
+        let (provider_name, model_provider) = &self.model_providers[provider_idx];
+        let recovery = cap_forward(&self.cap_route_owner, model, &resolved_model, provider_idx)?;
+        with_cap_recovery(
+            recovery,
+            with_exact_dispatch_route(
+                provider_name.clone(),
+                resolved_model.clone(),
+                ProviderDispatch::from_ref(&**model_provider).chat_with_attempt_budget(
+                    request,
+                    &resolved_model,
+                    temperature,
+                    policy,
+                    budget,
+                ),
+            ),
+        )
+        .await
+    }
+
     async fn chat_with_tools(
         &self,
         messages: &[ChatMessage],
@@ -666,6 +695,13 @@ impl ModelProvider for RouterModelProvider {
             .supports_single_tool_rounds(&resolved_model)
     }
 
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        let (index, resolved_model) = self.resolve(model);
+        self.model_providers[index]
+            .1
+            .supports_forced_tool_choice(&resolved_model)
+    }
+
     fn capabilities(&self) -> crate::traits::ProviderCapabilities {
         // Mirror `supports_vision()`'s delegation to the default provider so the
         // wrapped surface's `capabilities().vision` stays consistent with
@@ -789,6 +825,9 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for MockModelProvider {
+        fn supports_forced_tool_choice(&self, model: &str) -> bool {
+            self.vision && model == "replay-model"
+        }
         fn supports_exact_request_replay(&self, request: ChatRequest<'_>, model: &str) -> bool {
             self.vision && model == "replay-model" && request.tools.is_none()
         }
@@ -1236,8 +1275,10 @@ mod tests {
             thinking: None,
         };
         assert!(router.supports_exact_request_replay(request, "hint:safe"));
+        assert!(router.supports_forced_tool_choice("hint:safe"));
         for model in ["hint:unsafe", "hint:unknown", "replay-model"] {
             assert!(!router.supports_exact_request_replay(request, model));
+            assert!(!router.supports_forced_tool_choice(model));
         }
         assert!(!router.supports_exact_request_replay(
             ChatRequest {
@@ -1804,6 +1845,7 @@ mod tests {
                     output_tokens: Some(7),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: Some(r#"{"thinking":"t","signature":"sig"}"#.to_string()),
             })

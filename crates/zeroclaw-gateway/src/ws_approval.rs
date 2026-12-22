@@ -699,6 +699,7 @@ mod tests {
                 "nested": [{"password": "p"}],
             })),
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -726,6 +727,7 @@ mod tests {
                 "content": "y".repeat(DISPLAY_ARGUMENTS_MAX_BYTES),
             })),
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -766,6 +768,7 @@ mod tests {
             arguments_summary: "path=a.txt".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         }
     }

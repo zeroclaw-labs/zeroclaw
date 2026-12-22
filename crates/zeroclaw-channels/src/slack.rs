@@ -438,6 +438,7 @@ fn extract_slack_ts(message_id: &str) -> &str {
 fn unicode_emoji_to_slack_name(emoji: &str) -> &str {
     match emoji {
         "\u{1F440}" => "eyes",                        // 👀
+        "\u{23F3}" => "hourglass_flowing_sand",       // ⏳
         "\u{2705}" => "white_check_mark",             // ✅
         "\u{26A0}\u{FE0F}" | "\u{26A0}" => "warning", // ⚠️
         "\u{274C}" => "x",                            // ❌
@@ -6737,6 +6738,7 @@ mod tests {
                 arguments_summary: summary.into(),
                 raw_arguments: None,
                 position: None,
+                thread_ts: None,
                 strict_session_prompt_approval: true,
             };
             let response = channel
@@ -6834,6 +6836,7 @@ mod tests {
                     arguments_summary: "PRIVATE-PREVIEW".into(),
                     raw_arguments: None,
                     position: None,
+                    thread_ts: None,
                     strict_session_prompt_approval: true,
                 };
                 let error = channel
@@ -8701,6 +8704,7 @@ mod tests {
             arguments_summary: format!("body: {marker}"),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 

@@ -12054,6 +12054,13 @@ Ensure only one `zeroclaw` process is using this bot token."
         Ok(())
     }
 
+    /// Telegram posts its own acknowledgement on receipt; the orchestrator's
+    /// `add_reaction` is the trait no-op. So an empty `ack_reaction_in_progress`
+    /// still leaves a real reaction for `remove_reaction` to clear.
+    fn posts_native_ack(&self) -> bool {
+        true
+    }
+
     /// Withdraw the bot's acknowledgement reaction once the reply is done.
     ///
     /// Telegram gives a bot a single reaction slot per message, so the clear is
@@ -12523,6 +12530,7 @@ mod tests {
                         .into(),
                     raw_arguments: None,
                     position: None,
+                    thread_ts: None,
                     strict_session_prompt_approval: strict,
                 };
                 let response = channel
@@ -12654,6 +12662,7 @@ mod tests {
             arguments_summary: "PRIVATE-PREVIEW".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: true,
         };
         let error = channel
@@ -14025,6 +14034,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         let mut leaks = Vec::new();
@@ -14295,6 +14305,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         let mut leaks = Vec::new();
@@ -17004,6 +17015,7 @@ mod tests {
             arguments_summary: "expr=1+1".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -17070,6 +17082,7 @@ mod tests {
             arguments_summary: "expr=1+1".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -17126,6 +17139,7 @@ mod tests {
             OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
                     api_key: Some("k".to_string()),
+                    model: Some("tts-1".to_string()),
                     uri: Some(format!("{}/v1/audio/speech", mock_server.uri())),
                     voice: Some("alloy".to_string()),
                     ..TtsProviderConfig::default()
@@ -17244,6 +17258,7 @@ mod tests {
             OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
                     api_key: Some("k".to_string()),
+                    model: Some("tts-1".to_string()),
                     uri: Some(format!("{}/v1/audio/speech", mock_server.uri())),
                     voice: Some("alloy".to_string()),
                     ..TtsProviderConfig::default()
@@ -17371,6 +17386,7 @@ mod tests {
             OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
                     api_key: Some("k".to_string()),
+                    model: Some("tts-1".to_string()),
                     uri: Some(format!("{}/v1/audio/speech", mock_server.uri())),
                     voice: Some("alloy".to_string()),
                     ..TtsProviderConfig::default()
@@ -17946,6 +17962,7 @@ mod tests {
             OpenAITtsProviderConfig {
                 base: TtsProviderConfig {
                     api_key: Some("k".to_string()),
+                    model: Some("tts-1".to_string()),
                     uri: Some(format!("{}/v1/audio/speech", mock_server.uri())),
                     voice: Some("alloy".to_string()),
                     ..TtsProviderConfig::default()
@@ -21124,7 +21141,9 @@ mod tests {
     /// The bounded acknowledgement wait must elapse, the picker cohort must
     /// be restored, and the callback must answer `unavailable` — never
     /// `queued` for a selection that was silently discarded.
-    #[tokio::test(start_paused = true)]
+    // Use real time for the ack deadline and the mock HTTP request deadline:
+    // wiremock serves requests on a separate, unpaused runtime.
+    #[tokio::test]
     #[expect(
         clippy::await_holding_lock,
         reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
@@ -21181,25 +21200,22 @@ mod tests {
             )])
             .await;
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let tx_probe = tx.clone();
 
         let started = tokio::time::Instant::now();
         let callback = model_picker_callback(&token, "test_user", -10042, 9, 77);
         tokio::join!(
             channel.handle_model_picker_callback(&callback, &tx),
             async {
-                // Wait until the selection is actually buffered (the queue
-                // slot is taken), then drop the receiver before
-                // consumption: the shutdown boundary after a successful
-                // enqueue.
-                while tx_probe.capacity() == 1 {
+                // Wait until the selection is buffered, rather than merely
+                // reserved, then drop the receiver before consumption.
+                while rx.is_empty() {
                     tokio::task::yield_now().await;
                 }
                 drop(rx);
             }
         );
 
-        // Paused time proves the callback waited the full bounded
+        // The elapsed time proves the callback waited the full bounded
         // acknowledgement timeout instead of answering `queued` at the
         // `try_send` boundary.
         let waited = started.elapsed();
@@ -21237,7 +21253,9 @@ mod tests {
     /// picker cohort, and the still-enqueued selection must be revoked so
     /// the late dispatch observes `take_revoked` and leaves it inert
     /// instead of applying the route change after the UI reported failure.
-    #[tokio::test(start_paused = true)]
+    // Use real time for the ack deadline and the mock HTTP request deadline:
+    // wiremock serves requests on a separate, unpaused runtime.
+    #[tokio::test]
     #[expect(
         clippy::await_holding_lock,
         reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
@@ -21301,7 +21319,7 @@ mod tests {
         let callback = model_picker_callback(&token, "test_user", -10042, 9, 77);
         channel.handle_model_picker_callback(&callback, &tx).await;
 
-        // Paused time proves the callback waited the full bounded
+        // The elapsed time proves the callback waited the full bounded
         // acknowledgement timeout before giving up on the delivery.
         let waited = started.elapsed();
         assert!(
@@ -35393,6 +35411,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         let attributed = ch
@@ -35470,6 +35489,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         let attributed = ch
@@ -35521,6 +35541,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         let waiter = {
@@ -35672,6 +35693,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         let mut waiter = Box::pin(ch.request_approval_attributed("12345", &request));
@@ -35735,6 +35757,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -35811,6 +35834,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -35898,6 +35922,7 @@ mod tests {
             arguments_summary: summary.clone(),
             raw_arguments: None,
             position: Some(zeroclaw_api::channel::ApprovalPosition { index: 2, total: 3 }),
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -35990,6 +36015,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: Some(zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 }),
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 

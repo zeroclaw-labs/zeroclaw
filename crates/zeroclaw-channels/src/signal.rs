@@ -1649,6 +1649,7 @@ mod tests {
             arguments_summary: summary.into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: true,
         };
         for recipient in ["+1234567891", "group:strict-test"] {
@@ -1707,6 +1708,7 @@ mod tests {
             arguments_summary: "[FILE:report.txt]".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: true,
         };
         // Failed literal delivery must retire its reply token before returning.
@@ -3260,6 +3262,7 @@ mod tests {
             arguments_summary: summary.into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
