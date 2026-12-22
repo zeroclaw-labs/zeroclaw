@@ -2083,6 +2083,7 @@ impl GeminiModelProvider {
             output_tokens,
             cached_input_tokens: usage.cached_content_token_count,
             cache_creation_input_tokens: None,
+            ..Default::default()
         })
     }
 

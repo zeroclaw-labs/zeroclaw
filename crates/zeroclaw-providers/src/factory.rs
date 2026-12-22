@@ -601,10 +601,10 @@ pub(crate) fn fallback_auth_ready_for_alias(
 use zeroclaw_config::schema::{
     Ai21ModelProviderConfig, AihubmixModelProviderConfig, AnthropicModelProviderConfig,
     AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
-    AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtomicChatModelProviderConfig,
-    AuthMode, AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
-    BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
-    CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
+    AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig,
+    AtomicChatModelProviderConfig, AuthMode, AvianModelProviderConfig, AzureModelProviderConfig,
+    BaichuanModelProviderConfig, BasetenModelProviderConfig, BedrockModelProviderConfig,
+    Bf16ModelProviderConfig, CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
     CloudflareModelProviderConfig, CohereModelProviderConfig, CopilotModelProviderConfig,
     CrusoeModelProviderConfig, CustomModelProviderConfig, DeepinfraModelProviderConfig,
     DeepmystModelProviderConfig, DeepseekModelProviderConfig, DoubaoModelProviderConfig,
@@ -760,6 +760,13 @@ impl CompatFamilySpec for InferenceNetModelProviderConfig {
 impl CompatFamilySpec for MartllmModelProviderConfig {
     const DISPLAY: &'static str = "MartLLM";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::MartllmEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for AtmorouterModelProviderConfig {
+    const DISPLAY: &'static str = "AtmoRouter";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::AtmorouterEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
@@ -3107,6 +3114,20 @@ mod tests {
     }
 
     #[test]
+    fn atmorouter_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{AtmorouterEndpoint, ModelEndpoint};
+        assert_eq!(
+            <AtmorouterModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            AtmorouterEndpoint::default().uri(),
+            "schema AtmorouterEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            AtmorouterEndpoint::default().uri(),
+            "https://atmorouter.dev/v1"
+        );
+    }
+
+    #[test]
     fn martllm_default_url_matches_schema_endpoint() {
         use zeroclaw_config::schema::{MartllmEndpoint, ModelEndpoint};
         assert_eq!(
@@ -3803,6 +3824,47 @@ mod tests {
                 .build()
                 .supports_single_tool_rounds("gpt-4o")
         );
+    }
+
+    #[test]
+    fn forced_tool_choice_is_limited_to_verified_anthropic_routes() {
+        let opts = ModelProviderRuntimeOptions::default();
+        let config = AnthropicModelProviderConfig::default();
+        let official = config
+            .create_provider("test", Some("test-key"), None, &opts)
+            .unwrap();
+        for model in [
+            "claude-sonnet-4-6",
+            "claude-opus-5",
+            "claude-fable-5",
+            "claude-haiku-5-5",
+        ] {
+            assert!(official.supports_forced_tool_choice(model), "{model}");
+        }
+        for model in [
+            "claude-sonnet-5-5",
+            "claude-opus-5-5-fast",
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-mythos-5-1",
+            "claude-mythos-5-2",
+        ] {
+            assert!(!official.supports_forced_tool_choice(model), "{model}");
+        }
+        let custom = config
+            .create_provider(
+                "test",
+                Some("test-key"),
+                Some("https://custom.example"),
+                &opts,
+            )
+            .unwrap();
+        assert!(!custom.supports_forced_tool_choice("claude-sonnet-4-6"));
+        let openai = OpenAIModelProviderConfig::default()
+            .create_provider("test", Some("test-key"), None, &opts)
+            .unwrap();
+        assert!(openai.supports_native_tools());
+        assert!(!openai.supports_forced_tool_choice("gpt-4o"));
     }
 
     #[test]

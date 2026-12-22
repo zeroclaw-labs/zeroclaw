@@ -6696,6 +6696,7 @@ mod tests {
                 arguments_summary: summary.into(),
                 raw_arguments: None,
                 position: None,
+                thread_ts: None,
                 strict_session_prompt_approval: true,
             };
             let response = channel
@@ -6793,6 +6794,7 @@ mod tests {
                     arguments_summary: "PRIVATE-PREVIEW".into(),
                     raw_arguments: None,
                     position: None,
+                    thread_ts: None,
                     strict_session_prompt_approval: true,
                 };
                 let error = channel

@@ -621,8 +621,13 @@ pub(crate) fn parse_interactions_usage(usage: &Value) -> Option<TokenUsage> {
         .get("total_cached_tokens")
         .or_else(|| usage.get("cached_tokens"))
         .and_then(Value::as_u64);
+    let provider_total_tokens = usage.get("total_tokens").and_then(Value::as_u64);
 
-    if input_tokens.is_none() && output_tokens.is_none() && cached_input_tokens.is_none() {
+    if input_tokens.is_none()
+        && output_tokens.is_none()
+        && cached_input_tokens.is_none()
+        && provider_total_tokens.is_none()
+    {
         return None;
     }
 
@@ -631,6 +636,8 @@ pub(crate) fn parse_interactions_usage(usage: &Value) -> Option<TokenUsage> {
         output_tokens,
         cached_input_tokens,
         cache_creation_input_tokens: None,
+        provider_total_tokens,
+        ..Default::default()
     })
 }
 
