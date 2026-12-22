@@ -15,9 +15,22 @@ use zeroclaw_config::schema::ProxiedWsStream;
 const DINGTALK_BOT_CALLBACK_TOPIC: &str = "/v1.0/im/bot/messages/get";
 
 /// Emotion feedback names, mirroring the Ekko/Hermes convention: mark the
-/// inbound message 🤔Thinking on receipt, swap to 🥳Done after the reply.
+/// inbound message 🤔Thinking on receipt, swap to 🥳Done after the reply,
+/// or ❌Error when the turn ends in a terminal error notice.
 const EMOTION_THINKING: &str = "🤔Thinking";
 const EMOTION_DONE: &str = "🥳Done";
+const EMOTION_ERROR: &str = "❌Error";
+
+/// Completion emotion for one outbound message: an explicitly tagged
+/// terminal error notice resolves to ❌Error, anything else that reaches
+/// the completion swap is the successful final reply (🥳Done).
+fn completion_emotion(error_notice: bool) -> &'static str {
+    if error_notice {
+        EMOTION_ERROR
+    } else {
+        EMOTION_DONE
+    }
+}
 
 type TokenCache = Arc<Mutex<Option<(String, std::time::Instant)>>>;
 
@@ -428,11 +441,11 @@ impl DingTalkChannel {
         taken
     }
 
-    /// After a successful final reply, spawn the swap for every bound
-    /// target: cancel pending Thinking retries, wait for any in-flight
-    /// attempt to settle, recall Thinking, then reply Done. Off the
-    /// reply path.
-    async fn spawn_mark_done_for_reply(&self, message: &SendMessage) {
+    /// Spawn the completion swap for every bound target: cancel pending
+    /// Thinking retries, wait for any in-flight attempt to settle, recall
+    /// Thinking, then reply the completion emotion (🥳Done for the final
+    /// reply, ❌Error for a terminal error notice). Off the reply path.
+    async fn spawn_completion_reaction(&self, message: &SendMessage, emotion: &'static str) {
         let targets = self
             .take_reaction_targets(message.in_reply_to.as_deref(), &message.merged_in_reply_to)
             .await;
@@ -465,7 +478,7 @@ impl DingTalkChannel {
                     client_secret.clone(),
                     cache.clone(),
                     "reply",
-                    EMOTION_DONE,
+                    emotion,
                     &target.msg_id,
                     &target.conversation_id,
                 )
@@ -551,58 +564,71 @@ impl Channel for DingTalkChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
-        let webhooks = self.session_webhooks.read().await;
-        let webhook_url = webhooks.get(&message.recipient).cloned().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "recipient": message.recipient,
-                        "reason": "no_session_webhook",
-                    })),
-                "dingtalk: no session webhook for recipient"
-            );
-            anyhow::Error::msg(format!(
-                "No session webhook found for chat {}. \
-                 The user must send a message first to establish a session.",
-                message.recipient
-            ))
-        })?;
-        drop(webhooks);
+        let result = async {
+            let webhooks = self.session_webhooks.read().await;
+            let webhook_url = webhooks.get(&message.recipient).cloned().ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "recipient": message.recipient,
+                            "reason": "no_session_webhook",
+                        })),
+                    "dingtalk: no session webhook for recipient"
+                );
+                anyhow::Error::msg(format!(
+                    "No session webhook found for chat {}. \
+                     The user must send a message first to establish a session.",
+                    message.recipient
+                ))
+            })?;
+            drop(webhooks);
 
-        let title = message.subject.as_deref().unwrap_or("ZeroClaw");
-        let body = serde_json::json!({
-            "msgtype": "markdown",
-            "markdown": {
-                "title": title,
-                "text": message.content,
-            }
-        });
+            let title = message.subject.as_deref().unwrap_or("ZeroClaw");
+            let body = serde_json::json!({
+                "msgtype": "markdown",
+                "markdown": {
+                    "title": title,
+                    "text": message.content,
+                }
+            });
 
-        // The session webhook URL carries the session's access token in its
-        // query, and a reqwest transport error repeats the URL. A failed send
-        // is logged and handed to the model, so the URL is stripped first.
-        let resp = self
-            .http_client()
-            .post(webhook_url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
+            // The session webhook URL carries the session's access token in its
+            // query, and a reqwest transport error repeats the URL. A failed send
+            // is logged and handed to the model, so the URL is stripped first.
+            let resp = self
+                .http_client()
+                .post(webhook_url)
+                .json(&body)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
 
-        crate::util::ensure_success(resp, "webhook reply").await?;
+            crate::util::ensure_success(resp, "webhook reply").await?;
 
-        Ok(())
+            Ok(())
+        }
+        .await;
+        if message.error_notice {
+            // Terminal error notice: resolve 🤔Thinking to ❌Error on
+            // the exact inbound (plus merged) messages even if the notice
+            // itself failed to deliver, so Thinking is never stranded.
+            // Plain sends without the tag (runtime commands, notices)
+            // never touch reactions.
+            self.spawn_completion_reaction(message, completion_emotion(true))
+                .await;
+        }
+        result
     }
 
     /// Final reply delivery: only a successful final reply swaps
     /// 🤔Thinking for 🥳Done, on the exact inbound message named by
-    /// `in_reply_to`. Plain `send` (error notices, runtime commands)
-    /// never marks Done.
+    /// `in_reply_to`. Plain `send` never marks Done; a plain send tagged
+    /// `error_notice` swaps to ❌Error instead.
     async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
         self.send(message).await?;
-        self.spawn_mark_done_for_reply(message).await;
+        self.spawn_completion_reaction(message, EMOTION_DONE).await;
         Ok(())
     }
 
@@ -1051,6 +1077,33 @@ mod tests {
         let remaining = ch.reaction_targets.read().await;
         assert_eq!(remaining.len(), 1);
         assert!(remaining.contains_key("other"));
+    }
+
+    #[tokio::test]
+    async fn error_notice_resolves_to_error_and_consumes_merged_targets() {
+        // A failed turn ends with a plain send tagged error_notice, not
+        // send_final: it must still consume the primary + merged targets
+        // and resolve to ❌Error, never strand 🤔Thinking or mark Done.
+        assert_eq!(completion_emotion(true), EMOTION_ERROR);
+        assert_eq!(completion_emotion(false), EMOTION_DONE);
+        let ch = DingTalkChannel::new("id".into(), "secret".into(), "test", Arc::new(Vec::new));
+        {
+            let mut targets = ch.reaction_targets.write().await;
+            targets.insert("inbound-1".into(), fake_reaction_target("msg-1"));
+            targets.insert("inbound-2".into(), fake_reaction_target("msg-2"));
+            targets.insert("other".into(), fake_reaction_target("msg-other"));
+        }
+        let notice = SendMessage::new("error", "chat")
+            .in_reply_to(Some("inbound-1".into()))
+            .merged_in_reply_to(vec!["inbound-2".into()])
+            .error_notice();
+        assert!(notice.error_notice);
+        let taken = ch
+            .take_reaction_targets(notice.in_reply_to.as_deref(), &notice.merged_in_reply_to)
+            .await;
+        let msg_ids: Vec<&str> = taken.iter().map(|t| t.msg_id.as_str()).collect();
+        assert_eq!(msg_ids, ["msg-1", "msg-2"]);
+        assert_eq!(ch.reaction_targets.read().await.len(), 1);
     }
 
     #[tokio::test]

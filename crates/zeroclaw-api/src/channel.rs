@@ -499,6 +499,14 @@ pub struct SendMessage {
     /// a voice note even if the peer's default modality is text.
     /// Ignored when `suppress_voice` is also `true`.
     pub force_voice: bool,
+    /// When `true`, this message is the terminal error notice for the turn
+    /// answering `in_reply_to` (provider failure, timeout, context
+    /// overflow), not a successful reply. Channels with per-message ack
+    /// reactions swap the receipt reaction for an error reaction on
+    /// `in_reply_to` and every `merged_in_reply_to` ID instead of leaving
+    /// the receipt reaction stranded. Set explicitly by the orchestrator;
+    /// never derived from message content.
+    pub error_notice: bool,
     /// Link-preview choice for this message. Only Slack's `send` reads it;
     /// other channels, and Slack's streaming drafts, ignore it.
     pub unfurl: LinkUnfurl,
@@ -701,6 +709,7 @@ impl SendMessage {
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            error_notice: false,
             unfurl: LinkUnfurl::default(),
         }
     }
@@ -714,6 +723,13 @@ impl SendMessage {
     /// Force TTS channels to deliver this message as a voice note.
     pub fn force_voice(mut self) -> Self {
         self.force_voice = true;
+        self
+    }
+
+    /// Mark this message as the terminal error notice for its turn, so
+    /// ack reactions resolve to an error state (see `error_notice`).
+    pub fn error_notice(mut self) -> Self {
+        self.error_notice = true;
         self
     }
 
@@ -735,6 +751,7 @@ impl SendMessage {
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            error_notice: false,
             unfurl: LinkUnfurl::default(),
         }
     }

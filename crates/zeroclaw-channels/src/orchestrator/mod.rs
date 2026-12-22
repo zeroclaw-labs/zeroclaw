@@ -13097,7 +13097,11 @@ async fn process_channel_message_body(
                         let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                     }
                     let _ = channel
-                        .send(&SendMessage::reply_to(&msg, error_text).suppress_voice())
+                        .send(
+                            &SendMessage::reply_to(&msg, error_text)
+                                .suppress_voice()
+                                .error_notice(),
+                        )
                         .await;
                 }
             } else {
@@ -13209,7 +13213,11 @@ async fn process_channel_message_body(
                         let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                     }
                     let _ = channel
-                        .send(&SendMessage::reply_to(&msg, user_msg).suppress_voice())
+                        .send(
+                            &SendMessage::reply_to(&msg, user_msg)
+                                .suppress_voice()
+                                .error_notice(),
+                        )
                         .await;
                 }
             }
@@ -13266,7 +13274,11 @@ async fn process_channel_message_body(
                     let _ = channel.cancel_draft(&msg.reply_target, draft_id).await;
                 }
                 let _ = channel
-                    .send(&SendMessage::reply_to(&msg, error_text).suppress_voice())
+                    .send(
+                        &SendMessage::reply_to(&msg, error_text)
+                            .suppress_voice()
+                            .error_notice(),
+                    )
                     .await;
             }
         }
