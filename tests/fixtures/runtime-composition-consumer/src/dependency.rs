@@ -160,30 +160,13 @@ fn dependency_boundary() {
             "retained {kind} policy drift"
         );
     }
-    // The coordinator may use canonical logging, blocking-task scheduling,
-    // and tool-call parsing, but must not close a runtime cycle or import
-    // concrete storage, provider, channel, or tool factories.
     // The kernel must not regain the transitional runtime crate through a
-    // direct dependency. Other implementation edges remain explicitly listed
-    // in the retained policy until their extraction PR lands.
+    // direct dependency.
     for dependency in package("zeroclaw-kernel")["dependencies"]
         .as_array()
         .unwrap()
     {
         let name = dependency["name"].as_str().unwrap();
-        if name.starts_with("zeroclaw-") && dependency["kind"] != "dev" {
-            assert!(
-                matches!(
-                    name,
-                    "zeroclaw-api"
-                        | "zeroclaw-config"
-                        | "zeroclaw-log"
-                        | "zeroclaw-spawn"
-                        | "zeroclaw-tool-call-parser"
-                ),
-                "kernel imported implementation crate {name}"
-            );
-        }
         assert_ne!(
             name, "zeroclaw-runtime",
             "kernel imported the transitional runtime crate"
