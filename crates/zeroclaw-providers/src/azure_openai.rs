@@ -325,27 +325,21 @@ impl AzureOpenAiModelProvider {
         })
     }
 
-    /// Return the configured `reasoning_effort` when the model accepts it
-    /// (GPT-5.x / o-series), otherwise `None`.  Mirrors the compatible
-    /// provider's `reasoning_effort_for_model` so Azure parity is maintained.
-    fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
-        let effort = self.reasoning_effort.as_ref()?;
-        let id = model
-            .rsplit('/')
-            .next()
-            .unwrap_or(model)
-            .to_ascii_lowercase();
-        // gpt-5*-chat-latest are non-reasoning router models; they reject
-        // reasoning_effort, so exclude them the same way compatible.rs does.
-        let is_gpt5_chat_latest = id.starts_with("gpt-5") && id.ends_with("-chat-latest");
-        let is_reasoning_model = id == "o1"
-            || id.starts_with("o1-")
-            || id == "o3"
-            || id.starts_with("o3-")
-            || id == "o4"
-            || id.starts_with("o4-")
-            || (id.starts_with("gpt-5") && !is_gpt5_chat_latest);
-        is_reasoning_model.then(|| effort.clone())
+    /// The `reasoning_effort` to send for `model`: this turn's effort fitted
+    /// to the model, else the configured one, and only when the model
+    /// accepts it (GPT-5.x / o-series). Mirrors the compatible provider's
+    /// `reasoning_effort_for_model` so Azure parity is maintained.
+    fn reasoning_effort_for_model(
+        &self,
+        model: &str,
+        turn_effort: Option<&'static str>,
+    ) -> Option<String> {
+        if !super::is_openai_reasoning_model(model) {
+            return None;
+        }
+        turn_effort
+            .map(|effort| super::turn_reasoning_effort_for_model(model, effort).to_string())
+            .or_else(|| self.reasoning_effort.clone())
     }
 
     async fn send_native_chat_request(
@@ -606,7 +600,8 @@ impl ModelProvider for AzureOpenAiModelProvider {
         let request = ChatRequest {
             messages,
             temperature,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             completion_limit: self.completion_limit(),
         };
 
@@ -671,7 +666,8 @@ impl ModelProvider for AzureOpenAiModelProvider {
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
             tools,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             completion_limit: self.completion_limit(),
         };
 
@@ -722,7 +718,8 @@ impl ModelProvider for AzureOpenAiModelProvider {
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
             tools: native_tools,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             completion_limit: self.completion_limit(),
         };
 
@@ -830,6 +827,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-4o",
@@ -941,14 +939,37 @@ mod tests {
             .build();
 
         assert_eq!(
-            p.reasoning_effort_for_model("gpt-5"),
+            p.reasoning_effort_for_model("gpt-5", None),
             Some("high".to_string()),
             "eligible models keep the operator-selected effort"
         );
         assert_eq!(
-            p.reasoning_effort_for_model("gpt-5-chat-latest"),
+            p.reasoning_effort_for_model("gpt-5-chat-latest", None),
             None,
             "ineligible router models still omit reasoning_effort"
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_for_model_prefers_turn_effort() {
+        let p = AzureOpenAiModelProvider::builder("test")
+            .resource_name("resource")
+            .deployment_name("deployment")
+            .credential(Some("key"))
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+
+        assert_eq!(
+            p.reasoning_effort_for_model("gpt-5", Some("high")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            p.reasoning_effort_for_model("o4-mini", Some("xhigh")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            p.reasoning_effort_for_model("gpt-5-chat-latest", Some("high")),
+            None
         );
     }
 
@@ -1014,35 +1035,41 @@ mod tests {
             serde_json::json!({"type": "object", "properties": {}}),
         )];
 
-        let response = provider
-            .chat(
-                ProviderChatRequest {
-                    messages: &messages,
-                    tools: Some(&tools),
-                    thinking: None,
-                },
-                "gpt-5",
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.text.as_deref(), Some("ok"));
+        for thinking_level in [None, Some(zeroclaw_api::model_provider::ThinkingLevel::Low)] {
+            let response = provider
+                .chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: Some(&tools),
+                        thinking_level,
+                        thinking: None,
+                    },
+                    "gpt-5",
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.text.as_deref(), Some("ok"));
+        }
 
         let bodies = bodies.lock().unwrap();
-        assert_eq!(bodies.len(), 2, "fallback must retry exactly once");
+        assert_eq!(bodies.len(), 4, "each call must retry exactly once");
         assert_eq!(
-            bodies[0]
-                .get("reasoning_effort")
-                .and_then(serde_json::Value::as_str),
-            Some("high")
+            bodies[0], bodies[2],
+            "profile level must not change the initial Azure request"
         );
         assert_eq!(
-            bodies[1]
-                .get("reasoning_effort")
-                .and_then(serde_json::Value::as_str),
-            Some("none")
+            bodies[1], bodies[3],
+            "profile level must not change the Azure retry"
         );
-        assert!(bodies.iter().all(|body| body.get("tools").is_some()));
+        assert_eq!(bodies[0]["reasoning_effort"], "high");
+        assert!(bodies[0].get("tools").is_some());
+        let mut expected_retry = bodies[0].clone();
+        expected_retry["reasoning_effort"] = serde_json::json!("none");
+        assert_eq!(
+            bodies[1], expected_retry,
+            "retry changes only reasoning effort"
+        );
         server.abort();
     }
 
@@ -1118,6 +1145,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -1204,6 +1232,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -1291,6 +1320,7 @@ mod tests {
                 ProviderChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "gpt-5",
@@ -1619,6 +1649,7 @@ mod tests {
                         ProviderChatRequest {
                             messages: &messages,
                             tools: None,
+                            thinking_level: None,
                             thinking: None,
                         },
                         "gpt-4o",
