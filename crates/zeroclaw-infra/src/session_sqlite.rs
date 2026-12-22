@@ -1546,19 +1546,13 @@ impl SessionBackend for SqliteSessionBackend {
             let activity = DateTime::parse_from_rfc3339(&activity_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-
-            #[allow(
-                clippy::cast_sign_loss,
-                clippy::cast_possible_truncation,
-                reason = "SQLite integer counts are bounded by usize on this platform"
-            )]
             Ok(SessionMetadata {
                 key,
                 name,
                 title: None,
                 created_at: created,
                 last_activity: activity,
-                message_count: count as usize,
+                message_count: usize::try_from(count).unwrap_or_default(),
                 agent_alias,
                 channel_id,
                 room_id,
@@ -1862,14 +1856,13 @@ impl SessionBackend for SqliteSessionBackend {
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now());
 
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "SQLite integer counts are bounded by usize on this platform")]
                 Ok(SessionMetadata {
                     key,
                     name,
                     title: None,
                     created_at: created,
                     last_activity: activity,
-                    message_count: count as usize,
+                    message_count: usize::try_from(count).unwrap_or_default(),
                     agent_alias,
                     channel_id,
                     room_id,
@@ -1958,18 +1951,13 @@ impl SessionBackend for SqliteSessionBackend {
             let activity = DateTime::parse_from_rfc3339(&activity_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            #[allow(
-                clippy::cast_sign_loss,
-                clippy::cast_possible_truncation,
-                reason = "SQLite integer counts are bounded by usize on this platform"
-            )]
             Ok(SessionMetadata {
                 key,
                 name,
                 title: None,
                 created_at: created,
                 last_activity: activity,
-                message_count: count as usize,
+                message_count: usize::try_from(count).unwrap_or_default(),
                 agent_alias,
                 channel_id,
                 room_id,
@@ -1986,11 +1974,9 @@ impl SessionBackend for SqliteSessionBackend {
 
     fn list_stuck_sessions(&self, threshold_secs: u64) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
-        #[allow(
-            clippy::cast_possible_wrap,
-            reason = "threshold is bounded by the caller before converting to chrono seconds"
-        )]
-        let cutoff = (Utc::now() - chrono::Duration::seconds(threshold_secs as i64)).to_rfc3339();
+        let cutoff = (Utc::now()
+            - chrono::Duration::seconds(i64::try_from(threshold_secs).unwrap_or(i64::MAX)))
+        .to_rfc3339();
         let mut stmt = match conn.prepare(
             "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
              FROM session_metadata
@@ -2018,18 +2004,13 @@ impl SessionBackend for SqliteSessionBackend {
             let activity = DateTime::parse_from_rfc3339(&activity_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            #[allow(
-                clippy::cast_sign_loss,
-                clippy::cast_possible_truncation,
-                reason = "SQLite integer counts are bounded by usize on this platform"
-            )]
             Ok(SessionMetadata {
                 key,
                 name,
                 title: None,
                 created_at: created,
                 last_activity: activity,
-                message_count: count as usize,
+                message_count: usize::try_from(count).unwrap_or_default(),
                 agent_alias,
                 channel_id,
                 room_id,
@@ -2050,11 +2031,7 @@ impl SessionBackend for SqliteSessionBackend {
         };
 
         let conn = self.conn.lock();
-        #[allow(
-            clippy::cast_possible_wrap,
-            reason = "threshold is bounded by the caller before converting to chrono seconds"
-        )]
-        let limit = query.limit.unwrap_or(50) as i64;
+        let limit = i64::try_from(query.limit.unwrap_or(50)).unwrap_or(i64::MAX);
 
         // FTS5 search
         let mut stmt = match conn.prepare(
@@ -2105,8 +2082,7 @@ impl SessionBackend for SqliteSessionBackend {
                             last_activity: DateTime::parse_from_rfc3339(&activity_str)
                                 .map(|dt| dt.with_timezone(&Utc))
                                 .unwrap_or_else(|_| Utc::now()),
-                            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "SQLite integer counts are bounded by usize on this platform")]
-                            message_count: count as usize,
+                            message_count: usize::try_from(count).unwrap_or_default(),
                             agent_alias,
                             channel_id,
                             room_id,
@@ -2187,6 +2163,315 @@ impl SessionBackend for SqliteSessionBackend {
             other => Err(std::io::Error::other(other)),
         })
         .map(|v| v.map(|n| n != 0))
+    }
+
+    fn claim_session_agent_alias(
+        &self,
+        session_key: &str,
+        agent_alias: &str,
+    ) -> std::io::Result<zeroclaw_api::session_backend::ClaimOutcome> {
+        use zeroclaw_api::session_backend::ClaimOutcome;
+        // Hold the single connection lock across read + conditional write so
+        // the compare-and-set is atomic against concurrent claims.
+        let conn = self.conn.lock();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT agent_alias FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get(0),
+            )
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(std::io::Error::other(other)),
+            })?;
+        match existing {
+            Some(ref owner) if owner != agent_alias => Ok(ClaimOutcome::Conflict(owner.clone())),
+            Some(_) => Ok(ClaimOutcome::Claimed),
+            None => {
+                // The session has no recorded owner, so claiming it needs a
+                // write. Take the database write lock so the history probe and
+                // the conditional owner write share one atomic unit with any
+                // concurrent append / delete on an independent connection.
+                // Without it, an append that lands between the probe and the
+                // fresh `INSERT` leaves the transcript in place while the
+                // `INSERT` still succeeds, so the claimant would read another
+                // party's history as its own. (`busy_timeout` set at open makes
+                // this wait through a competing writer.)
+                conn.execute_batch("BEGIN IMMEDIATE")
+                    .map_err(std::io::Error::other)?;
+                // Decide everything inside one closure so any error rolls back
+                // the transaction instead of leaving it dangling on the
+                // connection (a later BEGIN would then fail as nested).
+                let outcome: std::io::Result<ClaimOutcome> = (|| {
+                    // Re-probe the owner under the write lock; a concurrent
+                    // claimant may have won between the outer read and the
+                    // lock. COALESCE normalizes the NULL ownerless cell so
+                    // reading it never surfaces an InvalidColumnType error.
+                    let owner_now: Option<String> = conn
+                        .query_row(
+                            "SELECT COALESCE(agent_alias, '')
+                             FROM session_metadata WHERE session_key = ?1",
+                            params![session_key],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(std::io::Error::other)?;
+                    match owner_now {
+                        Some(owner) if !owner.is_empty() && owner != agent_alias => {
+                            Ok(ClaimOutcome::Conflict(owner))
+                        }
+                        Some(owner) if owner == agent_alias => Ok(ClaimOutcome::Claimed),
+                        _ => {
+                            // Still unowned. If the session already carries
+                            // transcript history, ordinary claim MUST NOT adopt
+                            // it — the first claimant would silently read
+                            // another agent's history. Return `NeedsMigration`
+                            // so the handler refuses to load and the trusted
+                            // migration CLI can adopt via
+                            // `adopt_session_agent_alias` after operator
+                            // preflight.
+                            let has_history: bool = conn
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_key = ?1)",
+                                    params![session_key],
+                                    |row| row.get::<_, i64>(0).map(|n| n != 0),
+                                )
+                                .map_err(std::io::Error::other)?;
+                            if has_history {
+                                return Ok(ClaimOutcome::NeedsMigration);
+                            }
+                            // Test-only: hold the claim here, after the probe
+                            // and before the owner write, so a regression test
+                            // can prove a concurrent writer is fenced out by
+                            // the open `BEGIN IMMEDIATE` transaction.
+                            // Empty new session. Insert the row if missing, and
+                            // set the owner only when the row is still
+                            // ownerless. The `WHERE` clause applies to the
+                            // `ON CONFLICT DO UPDATE` branch alone, so it
+                            // re-checks the ownerless-and-no-transcript
+                            // preconditions for an existing metadata row in the
+                            // same statement the owner is written.
+                            let now = Utc::now().to_rfc3339();
+                            let affected = conn
+                                .execute(
+                                    "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count, agent_alias)
+                                     VALUES (?1, ?2, ?3, 0, ?4)
+                                     ON CONFLICT(session_key) DO UPDATE SET agent_alias = excluded.agent_alias
+                                     WHERE session_metadata.agent_alias IS NULL
+                                       AND NOT EXISTS (SELECT 1 FROM sessions WHERE session_key = excluded.session_key)",
+                                    params![session_key, now, now, agent_alias],
+                                )
+                                .map_err(std::io::Error::other)?;
+                            if affected == 0 {
+                                // Defensive: the guarded write was skipped even
+                                // under the write lock. Re-read to report the
+                                // precondition that broke rather than claiming a
+                                // session whose state we did not write.
+                                let state: Option<(String, bool)> = conn
+                                    .query_row(
+                                        "SELECT COALESCE(agent_alias, ''),
+                                                EXISTS(SELECT 1 FROM sessions WHERE session_key = ?1)
+                                         FROM session_metadata WHERE session_key = ?1",
+                                        params![session_key],
+                                        |row| Ok((row.get(0)?, row.get(1)?)),
+                                    )
+                                    .optional()
+                                    .map_err(std::io::Error::other)?;
+                                match state {
+                                    Some((owner, _)) if !owner.is_empty() => {
+                                        Ok(ClaimOutcome::Conflict(owner))
+                                    }
+                                    Some((_, true)) => Ok(ClaimOutcome::NeedsMigration),
+                                    // Ownerless and empty (or the metadata row
+                                    // was deleted): nothing to attach, treat as
+                                    // claimed.
+                                    Some((_, false)) | None => Ok(ClaimOutcome::Claimed),
+                                }
+                            } else {
+                                Ok(ClaimOutcome::Claimed)
+                            }
+                        }
+                    }
+                })();
+                // Close the transaction on every path without `?`: returning
+                // early here would leave it open on this shared connection, and
+                // the next writer would fail with "cannot start a transaction
+                // within a transaction".
+                let closing = match &outcome {
+                    Ok(ClaimOutcome::Claimed) => conn.execute_batch("COMMIT"),
+                    Ok(ClaimOutcome::Conflict(_)) | Ok(ClaimOutcome::NeedsMigration) | Err(_) => {
+                        conn.execute_batch("ROLLBACK")
+                    }
+                };
+                if let Err(e) = closing {
+                    // A failed COMMIT leaves the claim unapplied. Unwind so the
+                    // connection is not left inside a transaction, then report
+                    // the failure rather than a half-applied claim.
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(std::io::Error::other(e));
+                }
+                outcome
+            }
+        }
+    }
+
+    fn adopt_session_agent_alias(
+        &self,
+        session_key: &str,
+        agent_alias: &str,
+    ) -> std::io::Result<zeroclaw_api::session_backend::AdoptOutcome> {
+        use zeroclaw_api::session_backend::AdoptOutcome;
+        // Single connection-lock acquisition across read + conditional write.
+        // This is a std (non-reentrant) Mutex, so every read below uses raw
+        // SQL — never `session_exists` / `load` / `get_session_agent_alias`
+        // / `claim_session_agent_alias`, any of which would re-lock and
+        // deadlock.
+        let conn = self.conn.lock();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT agent_alias FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get(0),
+            )
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(std::io::Error::other(other)),
+            })?;
+        match existing {
+            Some(ref owner) if owner != agent_alias => Ok(AdoptOutcome::Conflict(owner.clone())),
+            Some(_) => Ok(AdoptOutcome::Adopted),
+            None => {
+                // The session has no recorded owner, so attaching one needs a
+                // write. Take the database write lock so the presence check and
+                // the conditional write share one atomic unit with any
+                // concurrent append / delete on an independent connection —
+                // closing the adoption-vs-delete TOCTOU. (`busy_timeout` set at
+                // open makes this wait through a competing writer.)
+                conn.execute_batch("BEGIN IMMEDIATE")
+                    .map_err(std::io::Error::other)?;
+                // Decide everything inside one closure so any error rolls back
+                // the transaction instead of leaving it dangling on the
+                // connection (a later BEGIN would then fail as nested).
+                let outcome: std::io::Result<AdoptOutcome> = (|| {
+                    // Re-probe the owner under the write lock; a concurrent
+                    // adopter may have won between the outer read and the lock.
+                    // COALESCE normalizes the NULL ownerless cell so reading it
+                    // never surfaces an InvalidColumnType error.
+                    let owner_now: Option<String> = conn
+                        .query_row(
+                            "SELECT COALESCE(agent_alias, '')
+                             FROM session_metadata WHERE session_key = ?1",
+                            params![session_key],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(std::io::Error::other)?;
+                    match owner_now {
+                        Some(owner) if !owner.is_empty() && owner != agent_alias => {
+                            Ok(AdoptOutcome::Conflict(owner))
+                        }
+                        Some(owner) if owner == agent_alias => Ok(AdoptOutcome::Adopted),
+                        _ => {
+                            // Still unowned: decide from what actually exists.
+                            let has_meta: i64 = conn
+                                .query_row(
+                                    "SELECT COUNT(1) FROM session_metadata WHERE session_key = ?1",
+                                    params![session_key],
+                                    |row| row.get(0),
+                                )
+                                .map_err(std::io::Error::other)?;
+                            let has_sess: i64 = conn
+                                .query_row(
+                                    "SELECT COUNT(1) FROM sessions WHERE session_key = ?1",
+                                    params![session_key],
+                                    |row| row.get(0),
+                                )
+                                .map_err(std::io::Error::other)?;
+                            if has_meta == 0 && has_sess == 0 {
+                                // Deleted concurrently: never ghost a metadata row.
+                                Ok(AdoptOutcome::Missing)
+                            } else if has_meta > 0 {
+                                // Ownerless metadata row: attach the owner in place.
+                                let now = Utc::now().to_rfc3339();
+                                conn.execute(
+                                    "UPDATE session_metadata
+                                        SET agent_alias = ?2, last_activity = ?3
+                                      WHERE session_key = ?1 AND agent_alias IS NULL",
+                                    params![session_key, agent_alias, now],
+                                )
+                                .map_err(std::io::Error::other)?;
+                                Ok(AdoptOutcome::Adopted)
+                            } else {
+                                // Transcript present but metadata row missing:
+                                // backfill it, then attach the owner.
+                                let now = Utc::now().to_rfc3339();
+                                conn.execute(
+                                    "INSERT INTO session_metadata
+                                         (session_key, created_at, last_activity, message_count, agent_alias)
+                                     VALUES (?1, ?2, ?3,
+                                             (SELECT COUNT(*) FROM sessions WHERE session_key = ?1),
+                                             ?4)",
+                                    params![session_key, now, now, agent_alias],
+                                )
+                                .map_err(std::io::Error::other)?;
+                                Ok(AdoptOutcome::Adopted)
+                            }
+                        }
+                    }
+                })();
+                // Close the transaction on every path without `?`: returning
+                // early here would leave it open on this shared connection, and
+                // the next writer — including a later adoption — would fail with
+                // "cannot start a transaction within a transaction".
+                let closing = match &outcome {
+                    Ok(AdoptOutcome::Adopted) => conn.execute_batch("COMMIT"),
+                    Ok(AdoptOutcome::Conflict(_)) | Ok(AdoptOutcome::Missing) | Err(_) => {
+                        conn.execute_batch("ROLLBACK")
+                    }
+                };
+                if let Err(e) = closing {
+                    // A failed COMMIT leaves the adoption unapplied. Unwind so
+                    // the connection is not left inside a transaction, then
+                    // report the failure rather than a half-applied adoption.
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(std::io::Error::other(e));
+                }
+                outcome
+            }
+        }
+    }
+
+    fn unclaim_if_ownerless_and_empty(
+        &self,
+        session_key: &str,
+        agent_alias: &str,
+    ) -> std::io::Result<bool> {
+        // Rolls back a claim left as an owner-only ghost row when the caller
+        // failed to install the live session. Deletes only a row still owned
+        // by `agent_alias`, still empty, and backed by no transcript — it can
+        // never remove another owner or a session with real content.
+        let conn = self.conn.lock();
+        let affected = conn
+            .execute(
+                "DELETE FROM session_metadata
+                  WHERE session_key = ?1 AND agent_alias = ?2
+                    AND message_count = 0
+                    AND NOT EXISTS (SELECT 1 FROM sessions WHERE session_key = ?1)",
+                params![session_key, agent_alias],
+            )
+            .map_err(std::io::Error::other)?;
+        Ok(affected > 0)
+    }
+
+    fn supports_atomic_claim(&self) -> bool {
+        // The claim_session_agent_alias override above holds the
+        // single connection lock across read + conditional write
+        // so a concurrent caller cannot observe a stale "no owner"
+        // state and overwrite the winner. This is the only backend
+        // in tree that does so; JSONL returns the default
+        // `Err(Unsupported)` and stays at `false` to keep
+        // callers from picking the unsafe `get + set` path.
+        true
     }
 
     fn set_session_context(
