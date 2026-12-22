@@ -18,6 +18,7 @@ set -euo pipefail
 #       # builds both mac arches and fuses them with lipo
 #   scripts/desktop/prepare-kernel.sh --target universal-apple-darwin \
 #       --features embedded-web
+#   scripts/desktop/prepare-kernel.sh --distribution dist-compat
 #
 # Environment:
 #   ZEROCLAW_KERNEL_PATH   Reuse an existing kernel binary instead of building
@@ -34,14 +35,23 @@ PROFILE="${CARGO_PROFILE:-release}"
 
 TARGET=""
 FEATURES=""
+DISTRIBUTION="dist"
+TRIAL_TIMINGS=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target) TARGET="$2"; shift 2 ;;
     --features) FEATURES="$2"; shift 2 ;;
+    --distribution) DISTRIBUTION="$2"; shift 2 ;;
+    --trial-timings) TRIAL_TIMINGS=true; shift ;;
     -h|--help) sed -n '3,29p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+case "$DISTRIBUTION" in
+  dist|dist-compat) ;;
+  *) echo "unsupported distribution: $DISTRIBUTION" >&2; exit 2 ;;
+esac
 
 host_triple() {
   rustc -vV | sed -n 's/^host: //p'
@@ -66,8 +76,21 @@ check_arch() {
   fi
 }
 
+# The manual timing trial measures these two commands separately. Keep the
+# resolver's stdout reserved for the feature list and the build's for Cargo.
+run_kernel_command() {
+  if [[ "$TRIAL_TIMINGS" == true ]]; then
+    python3 -I "$REPO_ROOT/scripts/github/macos_sidecar.py" measure "$@"
+  else
+    "$@"
+  fi
+}
+
 # Build the kernel for one triple and echo the path to the built binary.
 build_kernel() {
+  # Bash can clear errexit in command substitutions. A failed timing phase
+  # must not be mistaken for a usable cached kernel.
+  if [[ "$TRIAL_TIMINGS" == true ]]; then set -e; fi
   local triple="$1"
   local exe=""
   [[ "$triple" == *windows* ]] && exe=".exe"
@@ -77,13 +100,13 @@ build_kernel() {
     echo "$ZEROCLAW_KERNEL_PATH"
     return
   fi
+  local resolved_features
+  resolved_features="$(cd "$REPO_ROOT" && run_kernel_command cargo run --quiet --locked -p xtask --bin generate -- features --selection "$DISTRIBUTION" --target "$triple")"
   if [[ -n "$FEATURES" ]]; then
-    echo "prepare-kernel: cargo build --profile $PROFILE --bin zeroclaw --target $triple --features $FEATURES" >&2
-    (cd "$REPO_ROOT" && cargo build --profile "$PROFILE" --bin zeroclaw --target "$triple" --features "$FEATURES")
-  else
-    echo "prepare-kernel: cargo build --profile $PROFILE --bin zeroclaw --target $triple" >&2
-    (cd "$REPO_ROOT" && cargo build --profile "$PROFILE" --bin zeroclaw --target "$triple")
+    resolved_features="$resolved_features,$FEATURES"
   fi
+  echo "prepare-kernel: $DISTRIBUTION for $triple; features: $resolved_features" >&2
+  (cd "$REPO_ROOT" && run_kernel_command cargo build --locked --profile "$PROFILE" --bin zeroclaw --target "$triple" --no-default-features --features "$resolved_features")
   local dir="release"
   [[ "$PROFILE" != "release" ]] && dir="$PROFILE"
   echo "$REPO_ROOT/target/$triple/$dir/zeroclaw$exe"

@@ -150,6 +150,33 @@ pub fn materialize_resource_blob(
     materialize_bytes(workspace_dir, &bytes, &filename, &mime)
 }
 
+/// MCP video resources declare their media type explicitly. Keep the URI as
+/// provenance only; never fetch it or derive the persisted extension from it.
+fn materialize_mcp_resource_blob(
+    workspace_dir: &Path,
+    uri: Option<&str>,
+    mime_type: Option<&str>,
+    blob_b64: &str,
+) -> Result<MaterializedResource, EmbeddedResourceError> {
+    let is_mp4 = mime_type.is_some_and(|mime| {
+        mime.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("video/mp4")
+    });
+    if !is_mp4 {
+        return materialize_resource_blob(workspace_dir, uri, mime_type, blob_b64);
+    }
+    let bytes = decode_embedded_blob(blob_b64)?;
+    if !zeroclaw_api::media::is_mp4_container(&bytes) {
+        return Err(EmbeddedResourceError(
+            "video resource is not an MP4 container".into(),
+        ));
+    }
+    materialize_bytes(workspace_dir, &bytes, "upload.mp4", "video/mp4")
+}
+
 /// Materialize an MCP `type: "image"` payload, which carries a base64 `data`
 /// field and no source URI. The on-disk extension must match the bytes: the
 /// multimodal loader prefers a path's extension over the decoded bytes' magic,
@@ -385,7 +412,8 @@ fn write_blob_content_addressed(
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = format!(".tmp-{}-{seq}-{}", std::process::id(), &hex[..16]);
+    let hex_prefix: String = hex.chars().take(16).collect();
+    let tmp = format!(".tmp-{}-{seq}-{hex_prefix}", std::process::id());
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -464,8 +492,9 @@ fn materializable_base64(item: &serde_json::Value) -> Option<&str> {
 ///
 /// Returns `None` unless every content item is exactly a plain text block and
 /// every top-level field is part of the known envelope. If `structuredContent`
-/// is present, the joined text must parse as semantically equal JSON. Anything
-/// else takes the preserving full-result path.
+/// is present, it must be a copy of the joined text (see
+/// [`structured_copy_of_text`]). Anything else takes the preserving full-result
+/// path.
 fn all_text_content(result: &serde_json::Value) -> Option<String> {
     let envelope = result.as_object()?;
     if envelope
@@ -494,14 +523,39 @@ fn all_text_content(result: &serde_json::Value) -> Option<String> {
         text.push_str(block);
     }
 
-    if let Some(structured) = envelope.get("structuredContent") {
-        let parsed: serde_json::Value = serde_json::from_str(&text).ok()?;
-        if &parsed != structured {
-            return None;
-        }
+    if let Some(structured) = envelope.get("structuredContent")
+        && !structured_copy_of_text(&text, structured)
+    {
+        return None;
     }
 
     (!text.is_empty()).then_some(text)
+}
+
+/// Whether `structured` carries nothing beyond the joined text, so sending the
+/// text alone loses nothing.
+///
+/// Two shapes qualify: the text parsed as JSON equals `structured`, or
+/// `structured` is the single-field `{"result": …}` wrapper that the MCP Python
+/// SDK's FastMCP adds when a tool's return type is not an object. A string
+/// return wraps the text itself; any other return wraps the value the text
+/// serializes.
+fn structured_copy_of_text(text: &str, structured: &serde_json::Value) -> bool {
+    let parsed = serde_json::from_str::<serde_json::Value>(text).ok();
+    if parsed.as_ref() == Some(structured) {
+        return true;
+    }
+    let Some(wrapper) = structured.as_object() else {
+        return false;
+    };
+    if wrapper.len() != 1 {
+        return false;
+    }
+    match wrapper.get("result") {
+        Some(serde_json::Value::String(value)) => value == text,
+        Some(value) => parsed.as_ref() == Some(value),
+        None => false,
+    }
 }
 
 /// Format an MCP `tools/call` result for the model, returning the model-facing
@@ -525,10 +579,10 @@ fn all_text_content(result: &serde_json::Value) -> Option<String> {
 /// as that text alone — see [`all_text_content`]. Results without binary content
 /// that cannot be compacted keep the existing pretty-printed JSON shape.
 ///
-/// Materialized images are declared in the returned attachment list (one
-/// `RenderedMarker` per written image file) instead of being written into the
+/// Materialized images and validated MP4 videos are declared in the returned
+/// attachment list (one `RenderedMarker` per written visual file) instead of being written into the
 /// text as marker syntax: the caller attaches them to the `ToolResult`, so they
-/// ride the tool carrier grammar. A non-image resource blob keeps its Document
+/// ride the tool carrier grammar. Other resource blobs keep their Document
 /// marker in the text — that syntax is the channel delivery contract, and it
 /// was never image-promotable.
 ///
@@ -647,7 +701,7 @@ pub(crate) fn format_mcp_tool_result_for_model(
                 let marker = if let Some(m) = over_budget_marker {
                     m.to_string()
                 } else {
-                    match materialize_resource_blob(
+                    match materialize_mcp_resource_blob(
                         workspace_dir,
                         uri.as_deref(),
                         mime.as_deref(),
@@ -658,12 +712,19 @@ pub(crate) fn format_mcp_tool_result_for_model(
                                 &materialized.abs_path.to_string_lossy(),
                             )
                             .into_owned();
-                            if materialized.mime_type.starts_with("image/") {
+                            let visual_kind = if materialized.mime_type == "video/mp4" {
+                                Some(MarkerKind::Video)
+                            } else if materialized.mime_type.starts_with("image/") {
+                                Some(MarkerKind::Image)
+                            } else {
+                                None
+                            };
+                            if let Some(kind) = visual_kind {
                                 attachments.push(RenderedMarker {
                                     target: abs_display.clone(),
-                                    kind: MarkerKind::Image,
+                                    kind,
                                 });
-                                // The image rides the attachment list; the
+                                // Visual media rides the attachment list; the
                                 // text references the plain path.
                                 abs_display
                             } else {
@@ -1362,6 +1423,60 @@ mod tests {
     }
 
     #[test]
+    fn mcp_intake_wrapped_string_result_sends_the_text_alone() {
+        // FastMCP (MCP Python SDK) wraps a `-> str` return as {"result": text}
+        // beside the same text block.
+        let dir = tempdir().unwrap();
+        let payload = "Found 2 emails:\n1. Invoice\n2. Reminder";
+        let result = json!({
+            "content": [{ "type": "text", "text": payload }],
+            "structuredContent": { "result": payload },
+            "isError": false,
+        });
+
+        let (out, _) = format_mcp_tool_result_for_model(result, dir.path()).unwrap();
+
+        assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn mcp_intake_wrapped_value_result_sends_the_text_alone() {
+        // A non-object, non-string return (list, number) is wrapped as the value
+        // the text serializes.
+        let dir = tempdir().unwrap();
+        let result = json!({
+            "content": [{ "type": "text", "text": "[1, 2, 3]" }],
+            "structuredContent": { "result": [1, 2, 3] },
+        });
+
+        let (out, _) = format_mcp_tool_result_for_model(result, dir.path()).unwrap();
+
+        assert_eq!(out, "[1, 2, 3]");
+    }
+
+    #[test]
+    fn mcp_intake_wrapper_that_differs_from_the_text_keeps_the_envelope() {
+        let dir = tempdir().unwrap();
+        for structured in [
+            json!({ "result": "Found 3 emails" }),
+            json!({ "result": "Found 2 emails", "total": 2 }),
+            json!({ "value": "Found 2 emails" }),
+        ] {
+            let result = json!({
+                "content": [{ "type": "text", "text": "Found 2 emails" }],
+                "structuredContent": structured,
+            });
+
+            let (out, _) = format_mcp_tool_result_for_model(result, dir.path()).unwrap();
+
+            assert!(
+                out.contains("structuredContent"),
+                "structured output dropped: {out}"
+            );
+        }
+    }
+
+    #[test]
     fn mcp_intake_annotated_text_keeps_the_envelope() {
         let dir = tempdir().unwrap();
         let result = json!({
@@ -2053,3 +2168,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "embedded_video_tests.rs"]
+mod video_tests;

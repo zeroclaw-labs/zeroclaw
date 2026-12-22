@@ -11,6 +11,7 @@ Use this page when a change touches `model_routes`, session or in-turn model sel
 | Provider profiles and fallback graph | `zeroclaw-config` provider schema and validation | A dotted `<family>.<alias>` identifies the endpoint, credentials, optional primary model, capabilities, and ordered fallback declarations for one profile. |
 | Provider construction | `zeroclaw-providers` factory functions | Materialize each profile with its own settings, flatten configured fallback entries in order, and compose routing around reliability. |
 | Hint-based selection | `RouterModelProvider` | Resolve `hint:<name>` to a configured provider target and route model. The primary target is pinned to the active/default model. A non-primary target is pinned when its profile configures a model; otherwise its reliable entry remains unpinned and receives the route model. |
+| Effort-based selection | Resolved runtime profile plus agent/channel turn entrypoints | Deterministically classify an opted-in turn, select one of two existing route hints, preserve explicit model choices, and constrain eligible provider attempts for the turn. |
 | Retry and failover | `ReliableModelProvider` | Classify failures, retry with bounded backoff, honor rate-limit cooldowns, and advance through the materialized entries. |
 | Provider stream termination | Concrete providers and `zeroclaw-providers/src/stream_guard.rs` | Translate each provider protocol's completion semantics into `StreamEvent::Final` or a truncation error. |
 | Stream replay and partial-output commitment | `zeroclaw-runtime/src/agent/turn/provider_call.rs` and `stream_consume.rs` | Retry a failed stream as non-streaming only before immutable event output is committed. Never replay a cancelled or visibly partial response. |
@@ -33,6 +34,10 @@ There are two current construction constraints:
 
 This ordering matters: routing chooses a reliability domain; it does not bypass reliability. An external routing service such as OpenRouter can still perform server-side selection behind one ZeroClaw profile, but it is optional and does not replace ZeroClaw's first-party route and fallback contracts.
 
+When a resolved runtime profile has `effort_routing`, the turn entrypoint runs the deterministic complexity estimator before provider execution. Simple and standard turns select the configured local hint. A complex turn selects the cloud hint only under the explicit `auto` escalation policy. No model call is made for classification, and decision telemetry excludes prompt text. Explicit operator CLI, session, and channel selections disable this automatic step at their applicable scope; channel `/model auto` restores it. A model-issued `model_switch` changes the active provider/model without changing whether the route is automatic or operator-owned, so automatic effort routing remains active after a model-issued switch unless an operator override already disabled it.
+
+The provider boundary enforces the decision as well as selecting a model. Structured agent and channel paths install a task-local allowlist that every Reliable candidate loop checks, including non-streaming, streaming, and stream-recovery paths. Direct CLI and daemon entrypoints construct their turn router from only the allowed route targets. A local decision therefore cannot cross into the configured cloud provider through availability fallback. A cloud decision can use the configured local and cloud provider references.
+
 The operator-facing schema and examples live in [Provider configuration](../providers/configuration.md) and [Routing](../providers/routing.md). Keep field syntax there instead of duplicating it in architecture documents.
 
 ## Non-streaming attempt order
@@ -51,6 +56,29 @@ The global `reliability.api_keys` pool is not a working failover mechanism today
 
 Empty completions receive the same bounded retry treatment instead of immediately becoming a blank assistant turn.
 
+Callers that need a cumulative generation limit can pass one
+`GenerationAttemptBudget` through `ProviderDispatch::chat_with_attempt_budget`.
+The caller owns the allowance. Adapters spend it immediately before generation
+I/O, and repairs, internal retries and configured failover share the same
+handle. A budget of two can therefore be consumed by an initial request and its
+transport retry, leaving no slot for a repair or another provider. Request
+construction and authentication do not spend slots. Failed or cancelled sends
+retain their debit because the server may have received the request.
+
+This bounded non-streaming entry point disables hidden HTTP retries and
+automatic redirects and preserves the selected native or prompt tool protocol.
+Unsupported adapters decline before generation, allowing
+Reliable to try another eligible configured candidate. Exhaustion is terminal
+for the operation. The CLI adapters and the directly constructed native Ollama
+adapter currently decline this entry point. Configured Ollama and GLM use the
+supported Compatible adapter. Ordinary chat and streaming keep their existing
+recovery policies. No runtime consumer is switched to bounded execution by the
+provider API addition itself.
+
+The allowance counts client submissions. Anthropic server-side fallback and
+gateway-internal routing can perform additional remote work behind one
+submission, so this API does not promise an inference-execution or billing cap.
+
 Invalid fallback declarations have two different boundaries. Dangling references, cycles, over-depth edges, blank model IDs, and duplicate primary models are reported and pruned as described in [Provider configuration](../providers/configuration.md#misconfiguration). A fallback profile that resolves but cannot supply its required credential or cannot be constructed fails provider initialization rather than silently changing the route.
 
 ## Streaming and replay boundary
@@ -59,8 +87,8 @@ Streaming deliberately has a narrower retry contract than non-streaming calls:
 
 1. `ReliableModelProvider` chooses the first ordered entry that supports the requested stream capabilities and is not cooling down.
 2. It opens that stream once. It does not switch entries after the stream has started.
-3. The concrete provider parser translates its protocol's completion semantics into `Final` or an error. Most guarded SSE parsers require their configured completion signal. Anthropic currently also treats EOF after a non-empty `message_delta.stop_reason` as complete even if `message_stop` was not observed; [PR #9447](https://github.com/zeroclaw-labs/zeroclaw/pull/9447) proposes requiring `message_stop`, but that change is not landed.
-4. The runtime consumes and sanitizes stream events. If the stream fails before immutable event output is visible, the runtime retries the whole call through the non-streaming path, which re-enters the full reliability walk.
+3. The concrete provider parser translates its protocol's completion semantics into `Final` or an error. Guarded SSE parsers require their configured completion signal. For Anthropic, `message_stop` ends the stream but does not make a `max_tokens` response complete. A cap cannot authorize a tool call or replay after output or tool activity. Eligible pre-output recovery uses the selected Reliable entry; observing billable usage does not grant recovery permission or make a rejected result successful.
+4. The runtime consumes and sanitizes stream events. A recoverable failure before delivery may switch to non-streaming dispatch under the existing reliability policy. For an eligible Anthropic output limit, the retry continues from the verified nested route: it tries eligible inner alternatives before moving to outer alternatives. It can retry the same physical route only when every selected reliability layer has no other allowed candidate.
 5. If text, reasoning, or pre-executed tool events have already reached an immutable event sink, interruption becomes `StreamInterruptedAfterOutput`. The runtime does not replay the request. Only text already forwarded to the consumer becomes persisted partial assistant text.
 6. Cancellation never becomes an automatic provider retry. Cancellation before forwarded text aborts the turn. Cancellation after forwarded text preserves that partial assistant text; reasoning-only or pre-executed-tool output does not by itself become persisted partial assistant text on cancellation.
 
@@ -74,7 +102,7 @@ This division keeps transport recovery in the runtime, provider-specific framing
 
 `ProviderDispatch` opens attribution around each provider call. `ReliableModelProvider` records a requested-versus-served fallback only after a non-streaming call succeeds or a fallback stream completes without error. Runtime and channel code can consume that task-local record to tell a user that recovery occurred.
 
-The record is only a family/model recovery hint. Production entries use the provider family as `display_name`, so the record can lose the dotted profile alias. A same-family, same-model fallback between aliases may therefore be indistinguishable from the requested route. Runtime responses append a model/provider fallback notice when the record differs. Channel delivery preserves the cross-family footer and uses `channels.model_fallback_notice` for ordinary same-family fallback to a different model. The global modes are `off` by default, `redacted` without routing identifiers, and `detailed` with requested and served provider/model identifiers. See [Model fallback notices](../channels/overview.md#model-fallback-notices) for configuration and audience privacy tradeoffs.
+The record is only a family/model recovery hint. Production entries use the provider family as `display_name`, so the record can lose the dotted profile alias. A same-family, same-model fallback between aliases may therefore be indistinguishable from the requested route. Runtime responses append a model/provider fallback notice when the record differs. Channel delivery preserves the cross-family footer and uses `channels.model_fallback_notice` for ordinary same-family fallback to a different model. `channels.provider_fallback_footer` (`inline` by default, or `separate`) decides whether the cross-family notice rides on the reply or follows it as its own message; see [Provider fallback footer](../channels/overview.md#provider-fallback-footer). The global modes are `off` by default, `redacted` without routing identifiers, and `detailed` with requested and served provider/model identifiers. See [Model fallback notices](../channels/overview.md#model-fallback-notices) for configuration and audience privacy tradeoffs.
 
 The channel orchestrator resolves this policy from the current live `Config` at outbound delivery rather than snapshotting it into a long-lived channel handle. Existing config publication and reload paths apply changes to a running daemon. The notice decorates outbound content after the assistant response enters history, so it does not become prompt history or change the serving-attempt record. Safeguard notices retain their separate behavior.
 

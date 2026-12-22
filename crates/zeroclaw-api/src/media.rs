@@ -24,6 +24,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod content;
+pub use content::{ContentPart, FileId, FileIdGenerationError, InvalidFileId};
+
 /// Classifies an attachment by MIME type or file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -85,6 +88,13 @@ pub struct RenderedMarker {
     pub target: String,
     /// The disposition the channel chose when it rendered the marker.
     pub kind: MarkerKind,
+}
+
+/// Identify an MP4 container header. This does not validate codecs or playback.
+/// Shared by resource intake and provider dispatch so both grant video input
+/// only after the same minimum container check.
+pub fn is_mp4_container(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
 }
 
 /// A single media attachment on an inbound message.

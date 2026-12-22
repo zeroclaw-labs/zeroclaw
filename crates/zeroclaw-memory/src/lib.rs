@@ -1,5 +1,6 @@
-#![allow(clippy::to_string_in_format_args)]
 //! Memory subsystem: backends, embeddings, consolidation, retrieval.
+
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 
 /// Opening delimiter for recalled memory injected into provider context.
 pub const MEMORY_CONTEXT_OPEN: &str = "[Memory context]";
@@ -17,13 +18,13 @@ pub mod conflict;
 pub mod consolidation;
 pub mod decay;
 pub mod dedup;
-pub mod embeddings;
+use zeroclaw_providers::embedding as embeddings;
+pub mod failed;
 pub mod hygiene;
 pub mod importance;
 pub mod knowledge_graph;
 #[cfg(feature = "memory-postgres")]
 pub mod knowledge_graph_pg;
-pub mod lucid;
 pub mod markdown;
 pub mod merge;
 pub mod none;
@@ -34,6 +35,7 @@ pub mod policy_gate;
 pub mod postgres;
 pub mod principal_plane;
 pub mod qdrant;
+pub mod rag;
 pub mod redact;
 pub mod rerank;
 pub mod response_cache;
@@ -48,40 +50,33 @@ pub mod vector;
 
 pub use agent_scoped::{AgentMemoryGrant, AgentScopedMemory};
 pub use agent_scoped_markdown::{AgentScopedMarkdownMemory, MarkdownPeer};
+use anyhow::Context;
 pub use audit::AuditedMemory;
-#[allow(unused_imports)]
 pub use backend::{
     MemoryBackendKind, MemoryBackendProfile, classify_memory_backend, default_memory_backend_key,
     memory_backend_profile, selectable_memory_backends,
 };
-#[allow(unused_imports)]
-pub use embeddings::EmbeddingIdentity;
-pub use lucid::LucidMemory;
+pub use failed::FailedMemory;
 pub use markdown::MarkdownMemory;
 pub use none::NoneMemory;
-#[allow(unused_imports)]
 pub use policy::PolicyEnforcer;
 #[cfg(feature = "memory-postgres")]
-#[allow(unused_imports)]
 pub use postgres::PostgresMemory;
 pub use principal_plane::PrincipalPlaneMemory;
 pub use qdrant::QdrantMemory;
 pub use rerank::{RerankConfig, RerankStrategy};
 pub use response_cache::ResponseCache;
-#[allow(unused_imports)]
 pub use retrieval::{RetrievalConfig, RetrievalPipeline};
 pub use scanned::ScannedMemory;
 pub use sqlite::SqliteMemory;
+use std::path::Path;
+use std::sync::Arc;
 pub use traits::Memory;
-#[allow(unused_imports)]
 pub use traits::{
     ExportFilter, MemoryCategory, MemoryEntry, ProceduralMessage, is_recent_recall_query,
     normalize_recent_recall_query,
 };
-
-use anyhow::Context;
-use std::path::Path;
-use std::sync::Arc;
+pub use zeroclaw_api::embedding::EmbeddingIdentity;
 use zeroclaw_config::providers::ModelProviders;
 use zeroclaw_config::schema::{
     ActiveStorage, Config, EmbeddingRouteConfig, MemoryConfig, MemoryPolicyConfig,
@@ -148,6 +143,21 @@ fn wrap_scanned_and_audit<M: Memory + 'static>(
     )
 }
 
+/// Refuse a removed backend before classification so the operator receives
+/// its specific migration guidance. Load replaces such a value in
+/// the file, so one seen here arrived afterwards (an environment override, a
+/// config edit applied without validation).
+fn refuse_retired_backend(backend: &str) -> anyhow::Result<()> {
+    if zeroclaw_config::migration::is_retired_memory_backend(backend) {
+        anyhow::bail!(
+            "memory backend {backend:?} selects the Lucid memory backend, which was removed; set \
+             memory.backend = \"sqlite\": the SQLite store Lucid wrote to already holds its \
+             memories"
+        );
+    }
+    Ok(())
+}
+
 fn create_memory_with_builders<F>(
     backend_name: &str,
     workspace_dir: &Path,
@@ -159,18 +169,10 @@ fn create_memory_with_builders<F>(
 where
     F: FnMut() -> anyhow::Result<SqliteMemory>,
 {
+    refuse_retired_backend(backend_name)?;
     match classify_memory_backend(backend_name) {
         MemoryBackendKind::Sqlite => {
             wrap_scanned_and_audit(sqlite_builder()?, policy, workspace_dir, audit_enabled)
-        }
-        MemoryBackendKind::Lucid => {
-            let local = sqlite_builder()?;
-            wrap_scanned_and_audit(
-                LucidMemory::new("lucid", workspace_dir, local),
-                policy,
-                workspace_dir,
-                audit_enabled,
-            )
         }
         MemoryBackendKind::Postgres => {
             anyhow::bail!(
@@ -180,8 +182,8 @@ where
         }
         MemoryBackendKind::Qdrant => {
             anyhow::bail!(
-                "memory backend 'qdrant' is not supported by this operation; choose sqlite, lucid, \
-                 or markdown"
+                "memory backend 'qdrant' is not supported by this operation; choose sqlite or \
+                 markdown"
             )
         }
         MemoryBackendKind::Markdown => wrap_scanned_and_audit(
@@ -197,15 +199,40 @@ where
             audit_enabled,
         ),
         MemoryBackendKind::Unknown => {
-            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"backend_name": backend_name, "unknown_context": unknown_context})), "Unknown memory backend '', falling back to markdown");
-            wrap_scanned_and_audit(
-                MarkdownMemory::new("markdown", workspace_dir),
-                policy,
-                workspace_dir,
-                audit_enabled,
-            )
+            let valid = selectable_memory_backends()
+                .iter()
+                .map(|profile| profile.key)
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "unknown memory backend {backend_name:?}{unknown_context}; set memory.backend to \
+                 one of: {valid}"
+            );
         }
     }
+}
+
+/// Whether `timestamp` lies within the inclusive `since`/`until` recall bounds.
+/// RFC3339 values are compared as instants, since stored timestamps keep the
+/// offset of the host that wrote them; anything else keeps the text comparison.
+pub(crate) fn timestamp_in_range(
+    timestamp: &str,
+    since: Option<&str>,
+    until: Option<&str>,
+) -> bool {
+    let instant = chrono::DateTime::parse_from_rfc3339(timestamp).ok();
+    let compare = |bound: &str| {
+        match (
+            instant.as_ref(),
+            chrono::DateTime::parse_from_rfc3339(bound),
+        ) {
+            (Some(instant), Ok(bound)) => instant.cmp(&bound),
+            // Keep the legacy comparison for non-RFC3339 values.
+            _ => timestamp.cmp(bound),
+        }
+    };
+    since.is_none_or(|bound| !compare(bound).is_lt())
+        && until.is_none_or(|bound| !compare(bound).is_gt())
 }
 
 /// Extract the backend kind from a V3 dotted reference (`<kind>.<alias>`).
@@ -216,6 +243,35 @@ pub fn backend_kind_from_dotted(memory_backend: &str) -> String {
         .split_once('.')
         .map_or(memory_backend.trim(), |(kind, _)| kind)
         .to_ascii_lowercase()
+}
+
+/// Reject a `memory.backend` reference that names no backend: a blank value
+/// (only the explicit `none` disables memory), or a dotted reference whose
+/// kind is empty (`.default`, `.`, `..sqlite`), which would otherwise
+/// classify as disabled and silently drop persistence.
+pub fn validate_memory_backend_reference(backend: &str) -> anyhow::Result<()> {
+    let valid = || {
+        selectable_memory_backends()
+            .iter()
+            .map(|profile| profile.key)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if backend.trim().is_empty() {
+        anyhow::bail!(
+            "memory backend is blank ({backend:?}); set memory.backend to one of: {}, \
+             or \"none\" to disable memory explicitly",
+            valid()
+        );
+    }
+    if backend_kind_from_dotted(backend).is_empty() {
+        anyhow::bail!(
+            "malformed memory backend reference {backend:?}: no backend name before '.'; \
+             set memory.backend to one of: {}",
+            valid()
+        );
+    }
+    Ok(())
 }
 
 /// Legacy auto-save key used for model-authored assistant summaries.
@@ -255,6 +311,17 @@ pub fn should_autosave_origin(origin: zeroclaw_api::ingress::TurnOrigin) -> bool
         TurnOrigin::Interactive | TurnOrigin::Channel | TurnOrigin::AgentDirect => true,
         TurnOrigin::Cron | TurnOrigin::Daemon | TurnOrigin::SubTurn => false,
     }
+}
+
+/// Minimum user-message length, in chars, for a turn to be autosaved or
+/// consolidated into memory. Shorter messages ("ok", "thanks") are skipped
+/// so they do not add noise to recall. Every autosave and consolidation site
+/// uses this one value so the gates cannot drift apart.
+pub const AUTOSAVE_MIN_MESSAGE_CHARS: usize = 20;
+
+/// Whether a user message is long enough to autosave or consolidate.
+pub fn meets_autosave_min_length(content: &str) -> bool {
+    content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
 }
 
 /// Filter known synthetic autosave noise patterns that should not be
@@ -496,6 +563,7 @@ pub fn create_memory(
     workspace_dir: &Path,
     api_key: Option<&str>,
 ) -> anyhow::Result<Box<dyn Memory>> {
+    refuse_retired_backend(&config.backend)?;
     if config.backend.trim().contains('.') {
         anyhow::bail!(
             "memory backend {:?} references a storage alias; construct memory from the full Config so the selected alias is applied",
@@ -531,33 +599,6 @@ pub fn create_memory_from_config(
     )
 }
 
-fn build_lucid_memory(
-    workspace_dir: &Path,
-    local: SqliteMemory,
-    active_storage: ActiveStorage<'_>,
-) -> LucidMemory {
-    // Lucid predates typed storage aliases and still supports the bare
-    // `memory.backend = "lucid"` form. A resolved alias overrides the
-    // executable and deadlines; otherwise the constructor uses defaults.
-    let (binary_path, recall_timeout_ms, store_timeout_ms) = match active_storage {
-        ActiveStorage::Lucid(lucid) => (
-            lucid.binary_path.clone(),
-            lucid.recall_timeout_ms,
-            lucid.store_timeout_ms,
-        ),
-        _ => (None, None, None),
-    };
-
-    LucidMemory::with_overrides(
-        "lucid",
-        workspace_dir,
-        local,
-        binary_path,
-        recall_timeout_ms,
-        store_timeout_ms,
-    )
-}
-
 pub fn create_memory_with_storage_and_routes(
     config: &MemoryConfig,
     embedding_routes: &[EmbeddingRouteConfig],
@@ -566,8 +607,12 @@ pub fn create_memory_with_storage_and_routes(
     api_key: Option<&str>,
     providers: Option<&ModelProviders>,
 ) -> anyhow::Result<Box<dyn Memory>> {
+    // Before the hygiene and snapshot passes below, which act on the
+    // workspace for the backend they think is selected.
+    refuse_retired_backend(&config.backend)?;
     let backend_name = backend_kind_from_dotted(&config.backend);
     let backend_kind = classify_memory_backend(&backend_name);
+    validate_memory_backend_reference(&config.backend)?;
     let resolved_embedding = resolve_embedding_config(config, embedding_routes, api_key, providers);
 
     // Best-effort memory hygiene/retention pass (throttled by state file).
@@ -584,10 +629,7 @@ pub fn create_memory_with_storage_and_routes(
     // If snapshot_on_hygiene is enabled, export core memories during hygiene.
     if config.snapshot_enabled
         && config.snapshot_on_hygiene
-        && matches!(
-            backend_kind,
-            MemoryBackendKind::Sqlite | MemoryBackendKind::Lucid
-        )
+        && matches!(backend_kind, MemoryBackendKind::Sqlite)
         && let Err(e) = snapshot::export_snapshot(workspace_dir)
     {
         ::zeroclaw_log::record!(
@@ -602,10 +644,7 @@ pub fn create_memory_with_storage_and_routes(
     // Auto-hydration: if brain.db is missing but MEMORY_SNAPSHOT.md exists,
     // restore the "soul" from the snapshot before creating the backend.
     if config.auto_hydrate
-        && matches!(
-            backend_kind,
-            MemoryBackendKind::Sqlite | MemoryBackendKind::Lucid
-        )
+        && matches!(backend_kind, MemoryBackendKind::Sqlite)
         && snapshot::should_hydrate(workspace_dir)
     {
         ::zeroclaw_log::record!(
@@ -641,25 +680,28 @@ pub fn create_memory_with_storage_and_routes(
         active_storage,
         workspace_dir,
         Some(&resolved_embedding),
+        "",
     )
 }
 
 /// Build the selected backend without the runtime startup maintenance above.
 /// Operator commands use this path without runtime startup maintenance.
-/// SQLite/Lucid imports omit the configured embedder so they cannot reconcile
+/// SQLite imports omit the configured embedder so they cannot reconcile
 /// vectors or send embedding requests.
 fn build_memory_with_storage(
     config: &MemoryConfig,
     active_storage: ActiveStorage<'_>,
     workspace_dir: &Path,
     resolved_embedding: Option<&ResolvedEmbeddingConfig>,
+    unknown_context: &str,
 ) -> anyhow::Result<Box<dyn Memory>> {
+    validate_memory_backend_reference(&config.backend)?;
     let backend_name = backend_kind_from_dotted(&config.backend);
     let backend_kind = classify_memory_backend(&backend_name);
 
     fn create_embedder(
         resolved_embedding: Option<&ResolvedEmbeddingConfig>,
-    ) -> Arc<dyn embeddings::EmbeddingProvider> {
+    ) -> Arc<dyn zeroclaw_api::embedding::EmbeddingProvider> {
         match resolved_embedding {
             Some(resolved) => Arc::from(embeddings::create_embedding_provider(
                 &resolved.model_provider,
@@ -680,7 +722,6 @@ fn build_memory_with_storage(
         let embedder = create_embedder(resolved_embedding);
         let has_embedder = embedder.dimensions() > 0;
 
-        #[allow(clippy::cast_possible_truncation)]
         let mem = SqliteMemory::with_embedder(
             "sqlite",
             workspace_dir,
@@ -690,14 +731,16 @@ fn build_memory_with_storage(
             config.embedding_cache_size,
             sqlite_open_timeout_secs,
             config.search_mode.clone(),
-        )?;
+        )?
+        .with_query_prefix(config.embedding_query_prefix.clone())
+        .with_keyword_global_reach(config.keyword_recall_includes_global_rows);
 
         if let Some(resolved_embedding) = resolved_embedding
             && has_embedder
         {
             reconcile_embedding_identity(
                 &mem,
-                &embeddings::EmbeddingIdentity {
+                &zeroclaw_api::embedding::EmbeddingIdentity {
                     provider: resolved_embedding.model_provider.clone(),
                     model: resolved_embedding.model.clone(),
                     dimensions: resolved_embedding.dimensions,
@@ -740,7 +783,8 @@ fn build_memory_with_storage(
             )
         );
         return wrap_scanned_and_audit(
-            QdrantMemory::new_lazy("qdrant", &url, &collection, qdrant_api_key, embedder),
+            QdrantMemory::new_lazy("qdrant", &url, &collection, qdrant_api_key, embedder)
+                .with_query_prefix(config.embedding_query_prefix.clone()),
             &config.policy,
             workspace_dir,
             config.audit_enabled,
@@ -770,21 +814,6 @@ fn build_memory_with_storage(
         }
     }
 
-    if matches!(backend_kind, MemoryBackendKind::Lucid) {
-        let local = build_sqlite_memory(
-            config,
-            sqlite_open_timeout_secs,
-            workspace_dir,
-            resolved_embedding,
-        )?;
-        return wrap_scanned_and_audit(
-            build_lucid_memory(workspace_dir, local, active_storage),
-            &config.policy,
-            workspace_dir,
-            config.audit_enabled,
-        );
-    }
-
     create_memory_with_builders(
         &backend_name,
         workspace_dir,
@@ -796,7 +825,7 @@ fn build_memory_with_storage(
                 resolved_embedding,
             )
         },
-        "",
+        unknown_context,
         &config.policy,
         config.audit_enabled,
     )
@@ -821,7 +850,7 @@ enum EmbeddingIdentityOutcome {
 
 fn reconcile_embedding_identity(
     mem: &SqliteMemory,
-    current: &embeddings::EmbeddingIdentity,
+    current: &zeroclaw_api::embedding::EmbeddingIdentity,
     auto_reindex: bool,
 ) -> EmbeddingIdentityOutcome {
     let stored = match mem.stored_embedding_identity() {
@@ -931,10 +960,14 @@ fn spawn_auto_reindex(mem: &SqliteMemory) {
 }
 
 pub fn create_memory_for_migration(config: &Config) -> anyhow::Result<Box<dyn Memory>> {
+    refuse_retired_backend(&config.memory.backend)?;
+    // Validate before the None-classification below: a malformed reference
+    // (`.default`) must be reported as malformed, not as a 'none' disable.
+    validate_memory_backend_reference(&config.memory.backend)?;
     let backend = backend_kind_from_dotted(&config.memory.backend);
     if matches!(classify_memory_backend(&backend), MemoryBackendKind::None) {
         anyhow::bail!(
-            "memory backend 'none' disables persistence; choose sqlite, lucid, or markdown before migration"
+            "memory backend 'none' disables persistence; choose sqlite or markdown before migration"
         );
     }
 
@@ -953,7 +986,7 @@ pub fn create_memory_for_migration(config: &Config) -> anyhow::Result<Box<dyn Me
     // Share storage-aware backend construction with the runtime, but not its
     // hygiene or snapshot startup behavior. Qdrant needs the configured
     // dimensions to initialize a fresh collection for operator reads; the
-    // import caller rejects Qdrant, so only SQLite/Lucid omit the embedder.
+    // import caller rejects Qdrant, so only SQLite omits the embedder.
     let mut operator_config = config.memory.clone();
     operator_config.policy = MemoryPolicyConfig {
         threat_scan_on_hit: "block-on-read".into(),
@@ -977,6 +1010,7 @@ pub fn create_memory_for_migration(config: &Config) -> anyhow::Result<Box<dyn Me
         config.resolve_active_storage(),
         &config.data_dir,
         qdrant_embedding.as_ref(),
+        " during migration",
     )
 }
 
@@ -997,6 +1031,50 @@ fn wrap_in_retrieval_pipeline(memory: Arc<dyn Memory>, config: &MemoryConfig) ->
             ..RetrievalConfig::default()
         },
     ))
+}
+
+/// Local Markdown and disabled agents bypass the install-wide backend.
+enum AgentMemorySource {
+    WorkspaceMarkdown,
+    Disabled,
+    InstallWide,
+}
+
+impl AgentMemorySource {
+    fn for_backend(backend: zeroclaw_config::multi_agent::MemoryBackendKind) -> Self {
+        use zeroclaw_config::multi_agent::MemoryBackendKind as Backend;
+        match backend {
+            Backend::Markdown => Self::WorkspaceMarkdown,
+            Backend::None => Self::Disabled,
+            Backend::Sqlite | Backend::Postgres | Backend::Qdrant => Self::InstallWide,
+        }
+    }
+}
+
+/// Describe the backend selected for an agent without opening its store or running maintenance.
+pub fn configured_memory_backend(config: &Config, agent_alias: Option<&str>) -> String {
+    reportable_memory_backend(config, agent_alias).unwrap_or_else(|| "invalid".into())
+}
+
+/// Resolve the selected agent before checking the shared backend. A missing
+/// kind lets localized status surfaces explain an invalid selection.
+pub fn reportable_memory_backend(config: &Config, agent_alias: Option<&str>) -> Option<String> {
+    let source = agent_alias
+        .and_then(|alias| config.agents.get(alias))
+        .map_or(AgentMemorySource::InstallWide, |agent| {
+            AgentMemorySource::for_backend(agent.memory.backend)
+        });
+    match source {
+        AgentMemorySource::WorkspaceMarkdown => Some("markdown".into()),
+        AgentMemorySource::Disabled => Some("none".into()),
+        AgentMemorySource::InstallWide => {
+            let key = backend_kind_from_dotted(&config.memory.backend);
+            // Preserve the retired name so operators can identify the migration.
+            (zeroclaw_config::migration::is_retired_memory_backend(&key)
+                || classify_memory_backend(&key) != MemoryBackendKind::Unknown)
+                .then_some(key)
+        }
+    }
 }
 
 /// Build the per-agent memory wrapper for `agent_alias`.
@@ -1074,7 +1152,8 @@ pub async fn create_memory_for_agent(
     // shared backend. Skip the inner-backend factory entirely, but still
     // apply the install-wide policy decorator to own and peer Markdown
     // stores before composition.
-    if matches!(backend_kind, ConfigBackend::Markdown) {
+    let source = AgentMemorySource::for_backend(backend_kind);
+    if matches!(source, AgentMemorySource::WorkspaceMarkdown) {
         if agent_cfg
             .workspace
             .read_memory_from
@@ -1112,7 +1191,7 @@ pub async fn create_memory_for_agent(
         // write `memory/audit.db` rows and emit the `memory.audit` event;
         // default-off passes it through untouched (byte-identical). The
         // audit db is rooted at the install `data_dir` (shared across
-        // agents), mirroring how the SQL/Qdrant/Lucid arms compose it.
+        // agents), mirroring how the SQL/Qdrant arms compose it.
         let audited: Arc<dyn Memory> = Arc::from(wrap_audit(
             scoped,
             &config.data_dir,
@@ -1126,7 +1205,7 @@ pub async fn create_memory_for_agent(
     // attempted store/recall operations on the no-op backend; the
     // install-wide factory wraps `NoneMemory` the same way, and opt-in
     // audit coverage must not become backend/path-dependent.
-    if matches!(backend_kind, ConfigBackend::None) {
+    if matches!(source, AgentMemorySource::Disabled) {
         return Ok(Arc::from(wrap_audit(
             NoneMemory::new("none"),
             &config.data_dir,
@@ -1191,13 +1270,18 @@ pub fn create_response_cache(config: &MemoryConfig, workspace_dir: &Path) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
     use zeroclaw_config::schema::Config;
     use zeroclaw_config::schema::EmbeddingRouteConfig;
+
+    #[test]
+    fn autosave_length_floor_counts_chars_not_bytes() {
+        assert!(!meets_autosave_min_length("ok, thanks"));
+        assert!(!meets_autosave_min_length(&"a".repeat(19)));
+        assert!(meets_autosave_min_length(&"a".repeat(20)));
+        // 19 two-byte chars are 38 bytes but still under the floor.
+        assert!(!meets_autosave_min_length(&"é".repeat(19)));
+    }
 
     #[test]
     fn factory_sqlite() {
@@ -1232,11 +1316,13 @@ mod tests {
             .push(MemoryGrant::Agent(AgentAlias::new("beta")));
         alpha.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
+            ..Default::default()
         };
         let mut beta = AliasedAgentConfig::default();
         beta.workspace.path = Some(beta_dir.clone());
         beta.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
+            ..Default::default()
         };
         config.agents.insert("alpha".into(), alpha);
         config.agents.insert("beta".into(), beta);
@@ -1306,11 +1392,13 @@ mod tests {
         });
         alpha.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
+            ..Default::default()
         };
         let mut beta = AliasedAgentConfig::default();
         beta.workspace.path = Some(beta_dir);
         beta.memory = AgentMemoryConfig {
             backend: MemoryBackendKind::Markdown,
+            ..Default::default()
         };
         config.agents.insert("alpha".into(), alpha);
         config.agents.insert("beta".into(), beta);
@@ -1332,7 +1420,7 @@ mod tests {
     struct StaticEmbedding(usize);
 
     #[async_trait::async_trait]
-    impl embeddings::EmbeddingProvider for StaticEmbedding {
+    impl zeroclaw_api::embedding::EmbeddingProvider for StaticEmbedding {
         fn name(&self) -> &str {
             "static"
         }
@@ -1358,8 +1446,12 @@ mod tests {
         .unwrap()
     }
 
-    fn ident(provider: &str, model: &str, dimensions: usize) -> embeddings::EmbeddingIdentity {
-        embeddings::EmbeddingIdentity {
+    fn ident(
+        provider: &str,
+        model: &str,
+        dimensions: usize,
+    ) -> zeroclaw_api::embedding::EmbeddingIdentity {
+        zeroclaw_api::embedding::EmbeddingIdentity {
             provider: provider.into(),
             model: model.into(),
             dimensions,
@@ -1635,6 +1727,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1698,6 +1791,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1735,6 +1829,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::None,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1782,6 +1877,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1816,6 +1912,7 @@ mod tests {
             AliasedAgentConfig {
                 memory: AgentMemoryConfig {
                     backend: ConfigBackend::Sqlite,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -1919,205 +2016,6 @@ User: how was the deploy?
     }
 
     #[test]
-    fn factory_lucid() {
-        let tmp = TempDir::new().unwrap();
-        let cfg = MemoryConfig {
-            backend: "lucid".into(),
-            ..MemoryConfig::default()
-        };
-        let mem = create_memory(&cfg, tmp.path(), None).unwrap();
-        assert_eq!(mem.name(), "lucid");
-    }
-
-    #[cfg(unix)]
-    fn write_factory_lucid_scripts(
-        dir: &Path,
-        selected_log: &Path,
-        decoy_log: &Path,
-    ) -> (String, String) {
-        let selected_path = dir.join("selected-lucid.sh");
-        let selected = format!(
-            r#"#!/bin/sh
-set -eu
-if [ "${{1:-}}" = "store" ]; then
-  printf 'store-start:%s\n' "${{2:-}}" >> "{}"
-  case "${{2:-}}" in
-    fast_store:*)
-      printf 'fast-store-complete\n' >> "{}"
-      ;;
-    slow_store:*)
-      printf 'slow-store-complete\n' >> "{}"
-      ;;
-  esac
-  exit 0
-fi
-if [ "${{1:-}}" = "context" ]; then
-  printf 'context-start\n' >> "{}"
-  printf 'context-complete\n' >> "{}"
-  cat <<'EOF'
-<lucid-context>
-- [decision] Factory-selected remote result
-</lucid-context>
-EOF
-  exit 0
-fi
-exit 1
-"#,
-            selected_log.display(),
-            selected_log.display(),
-            selected_log.display(),
-            selected_log.display(),
-            selected_log.display(),
-        );
-        fs::write(&selected_path, selected).unwrap();
-        let mut selected_perms = fs::metadata(&selected_path).unwrap().permissions();
-        selected_perms.set_mode(0o755);
-        fs::set_permissions(&selected_path, selected_perms).unwrap();
-
-        let decoy_path = dir.join("decoy-lucid.sh");
-        let decoy = format!(
-            "#!/bin/sh\nprintf 'invoked\\n' >> \"{}\"\nexit 1\n",
-            decoy_log.display()
-        );
-        fs::write(&decoy_path, decoy).unwrap();
-        let mut decoy_perms = fs::metadata(&decoy_path).unwrap().permissions();
-        decoy_perms.set_mode(0o755);
-        fs::set_permissions(&decoy_path, decoy_perms).unwrap();
-
-        (
-            selected_path.display().to_string(),
-            decoy_path.display().to_string(),
-        )
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn parsed_lucid_alias_drives_factory_binary_and_distinct_timeouts() {
-        let tmp = TempDir::new().unwrap();
-        let selected_log = tmp.path().join("selected.log");
-        let decoy_log = tmp.path().join("decoy.log");
-        let (selected_cmd, decoy_cmd) =
-            write_factory_lucid_scripts(tmp.path(), &selected_log, &decoy_log);
-        let raw = format!(
-            r#"
-default_temperature = 0.7
-
-[memory]
-backend = "lucid.selected"
-
-[storage.lucid.selected]
-binary_path = "{selected_cmd}"
-recall_timeout_ms = 10000
-store_timeout_ms = 20000
-
-[storage.lucid.decoy]
-binary_path = "{decoy_cmd}"
-recall_timeout_ms = 30000
-store_timeout_ms = 40000
-"#
-        );
-        let mut config: Config = toml::from_str(&raw).expect("parse Lucid aliases");
-        config.data_dir = tmp.path().to_path_buf();
-        config.validate().expect("Lucid aliases must validate");
-
-        let local = SqliteMemory::new("sqlite", tmp.path()).unwrap();
-        let configured = build_lucid_memory(tmp.path(), local, config.resolve_active_storage());
-        let (lucid_cmd, recall_timeout, store_timeout) = configured.test_process_config();
-        assert_eq!(lucid_cmd, selected_cmd);
-        assert_eq!(recall_timeout, std::time::Duration::from_secs(10));
-        assert_eq!(store_timeout, std::time::Duration::from_secs(20));
-
-        let memory =
-            create_memory_from_config(&config, None).expect("build Lucid memory from parsed alias");
-
-        memory
-            .store(
-                "fast_store",
-                "Fast factory store",
-                MemoryCategory::Core,
-                None,
-            )
-            .await
-            .unwrap();
-        memory
-            .store(
-                "slow_store",
-                "Slow factory store",
-                MemoryCategory::Core,
-                None,
-            )
-            .await
-            .unwrap();
-        let entries = memory.recall("factory", 5, None, None, None).await.unwrap();
-
-        let selected_calls = fs::read_to_string(&selected_log).unwrap_or_default();
-        assert!(selected_calls.contains("store-start:fast_store:"));
-        assert!(selected_calls.contains("fast-store-complete"));
-        assert!(selected_calls.contains("store-start:slow_store:"));
-        assert!(selected_calls.contains("slow-store-complete"));
-        assert!(selected_calls.contains("context-start"));
-        assert!(selected_calls.contains("context-complete"));
-        assert!(!decoy_log.exists(), "unselected Lucid alias was invoked");
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.content.contains("factory store"))
-        );
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry.content.contains("Factory-selected remote result"))
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn migration_factory_uses_selected_lucid_alias() {
-        let tmp = TempDir::new().unwrap();
-        let selected_log = tmp.path().join("selected-migration.log");
-        let decoy_log = tmp.path().join("decoy-migration.log");
-        let (selected_cmd, decoy_cmd) =
-            write_factory_lucid_scripts(tmp.path(), &selected_log, &decoy_log);
-        let raw = format!(
-            r#"
-default_temperature = 0.7
-
-[memory]
-backend = "lucid.selected"
-
-[storage.lucid.selected]
-binary_path = "{selected_cmd}"
-recall_timeout_ms = 10000
-store_timeout_ms = 20000
-
-[storage.lucid.decoy]
-binary_path = "{decoy_cmd}"
-recall_timeout_ms = 30000
-store_timeout_ms = 40000
-"#
-        );
-        let mut config: Config = toml::from_str(&raw).expect("parse Lucid aliases");
-        config.data_dir = tmp.path().to_path_buf();
-
-        let memory = create_memory_for_migration(&config)
-            .expect("build migration memory from selected Lucid alias");
-        memory
-            .store(
-                "fast_store",
-                "Migration alias store",
-                MemoryCategory::Core,
-                None,
-            )
-            .await
-            .unwrap();
-
-        let selected_calls = fs::read_to_string(&selected_log).unwrap_or_default();
-        assert!(selected_calls.contains("store-start:fast_store:"));
-        assert!(selected_calls.contains("fast-store-complete"));
-        assert!(!decoy_log.exists(), "unselected Lucid alias was invoked");
-    }
-
-    #[test]
     fn factory_none_uses_noop_memory() {
         let tmp = TempDir::new().unwrap();
         let cfg = MemoryConfig {
@@ -2174,22 +2072,6 @@ store_timeout_ms = 40000
     }
 
     #[test]
-    fn factory_lucid_alias_without_full_config_errors() {
-        let tmp = TempDir::new().unwrap();
-        let cfg = MemoryConfig {
-            backend: "lucid.selected".into(),
-            ..MemoryConfig::default()
-        };
-        let error = create_memory(&cfg, tmp.path(), None)
-            .err()
-            .expect("dotted Lucid aliases require the full Config");
-        assert!(
-            error.to_string().contains("full Config"),
-            "error should require config-aware construction: {error}"
-        );
-    }
-
-    #[test]
     fn factory_qdrant_without_storage_alias_errors() {
         let tmp = TempDir::new().unwrap();
         let cfg = MemoryConfig {
@@ -2231,7 +2113,7 @@ store_timeout_ms = 40000
 
     /// The migration/CLI factory (used by `zeroclaw memory
     /// list`/`get`/`stats`/`clear`) must support Postgres and Qdrant, not
-    /// just sqlite/lucid/markdown — those two backends need resolved
+    /// just sqlite/markdown — those two backends need resolved
     /// `[storage.*]` config that the old sqlite-only builder path had no way
     /// to supply, so `create_memory_for_migration` used to follow the
     /// `create_memory_with_builders` postgres/qdrant bail arms. Qdrant
@@ -2309,6 +2191,84 @@ url = "http://localhost:6333"
         assert_eq!(mem.name(), "qdrant");
     }
 
+    #[tokio::test]
+    async fn configured_memory_backend_matches_the_opened_agent_store() {
+        use zeroclaw_config::multi_agent::{AgentMemoryConfig, MemoryBackendKind as AgentBackend};
+        use zeroclaw_config::schema::AliasedAgentConfig;
+
+        for (agent_backend, shared_backend, expected) in [
+            (AgentBackend::Markdown, "none", "markdown"),
+            (AgentBackend::None, "sqlite", "none"),
+            (AgentBackend::Postgres, "sqlite.default", "sqlite"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut config = Config {
+                config_path: dir.path().join("config.toml"),
+                data_dir: dir.path().join("data"),
+                ..Config::default()
+            };
+            config.memory.backend = shared_backend.into();
+            config.agents.insert(
+                "worker".into(),
+                AliasedAgentConfig {
+                    memory: AgentMemoryConfig {
+                        backend: agent_backend,
+                        ..Default::default()
+                    },
+                    ..AliasedAgentConfig::default()
+                },
+            );
+
+            let name = configured_memory_backend(&config, Some("worker"));
+            let memory = create_memory_for_agent(&config, "worker", None)
+                .await
+                .unwrap();
+            assert_eq!(name, expected);
+            assert_eq!(memory.name(), name);
+        }
+    }
+
+    /// Load rewrites a Lucid selection to SQLite, so a `lucid` value seen
+    /// here came later (an environment override). The factory refuses it, so
+    /// the report must name it instead of the Markdown fallback.
+    #[tokio::test]
+    async fn configured_memory_backend_names_a_retired_backend_the_factory_refuses() {
+        use zeroclaw_config::multi_agent::{AgentMemoryConfig, MemoryBackendKind as AgentBackend};
+        use zeroclaw_config::schema::AliasedAgentConfig;
+
+        for shared_backend in ["lucid", "Lucid.selected"] {
+            let dir = TempDir::new().unwrap();
+            let mut config = Config {
+                config_path: dir.path().join("config.toml"),
+                data_dir: dir.path().join("data"),
+                ..Config::default()
+            };
+            config.memory.backend = shared_backend.into();
+            config.agents.insert(
+                "worker".into(),
+                AliasedAgentConfig {
+                    memory: AgentMemoryConfig {
+                        backend: AgentBackend::Sqlite,
+                        ..Default::default()
+                    },
+                    ..AliasedAgentConfig::default()
+                },
+            );
+
+            assert_eq!(
+                configured_memory_backend(&config, Some("worker")),
+                "lucid",
+                "{shared_backend}"
+            );
+            assert_eq!(configured_memory_backend(&config, None), "lucid");
+            let refused = create_memory_for_agent(&config, "worker", None).await;
+            assert!(
+                refused.is_err(),
+                "{shared_backend}: the factory must refuse a removed backend"
+            );
+        }
+    }
+
     #[test]
     fn backend_kind_extraction_strips_alias_suffix() {
         assert_eq!(backend_kind_from_dotted("sqlite"), "sqlite");
@@ -2318,10 +2278,180 @@ url = "http://localhost:6333"
     }
 
     #[test]
-    fn factory_unknown_falls_back_to_markdown() {
+    fn factory_unknown_backend_fails_closed() {
         let tmp = TempDir::new().unwrap();
         let cfg = MemoryConfig {
             backend: "redis".into(),
+            ..MemoryConfig::default()
+        };
+        let msg = match create_memory(&cfg, tmp.path(), None) {
+            Ok(_) => panic!("an unrecognised backend must not silently select another store"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            msg.contains("redis"),
+            "error must name the rejected backend: {msg}"
+        );
+        assert!(
+            selectable_memory_backends()
+                .iter()
+                .all(|p| p.key != "redis"),
+            "test is only meaningful while redis is not a selectable backend"
+        );
+        for profile in selectable_memory_backends() {
+            assert!(
+                msg.contains(profile.key),
+                "error must list every selectable backend, missing {:?}: {msg}",
+                profile.key
+            );
+        }
+    }
+
+    #[test]
+    fn factory_malformed_dotted_reference_fails_closed() {
+        let tmp = TempDir::new().unwrap();
+        for raw in [".default", ".", "..", ".sqlite"] {
+            let cfg = zeroclaw_config::schema::Config {
+                memory: MemoryConfig {
+                    backend: raw.into(),
+                    ..MemoryConfig::default()
+                },
+                data_dir: tmp.path().to_path_buf(),
+                ..zeroclaw_config::schema::Config::default()
+            };
+            let msg = match create_memory_from_config(&cfg, None) {
+                Ok(_) => panic!("malformed reference {raw:?} must not silently disable memory"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                msg.contains(raw) && msg.contains("malformed"),
+                "error must name the malformed reference {raw:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_factory_malformed_reference_names_the_value_not_none() {
+        // The migration path fails closed on `.default` via the None
+        // classification, but that error claims the value was 'none' —
+        // the malformed-reference validation must fire first.
+        let tmp = TempDir::new().unwrap();
+        let cfg = zeroclaw_config::schema::Config {
+            memory: MemoryConfig {
+                backend: ".default".into(),
+                ..MemoryConfig::default()
+            },
+            data_dir: tmp.path().to_path_buf(),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        let msg = match create_memory_for_migration(&cfg) {
+            Ok(_) => panic!("malformed reference must not be reported as 'none'"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            msg.contains(".default") && msg.contains("malformed"),
+            "error must name the malformed reference, not claim 'none': {msg}"
+        );
+    }
+
+    #[test]
+    fn reportable_backend_reports_invalid_not_none() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_for = |raw: &str| zeroclaw_config::schema::Config {
+            memory: MemoryConfig {
+                backend: raw.into(),
+                ..MemoryConfig::default()
+            },
+            data_dir: tmp.path().to_path_buf(),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        // Values memory construction rejects must never read as "none".
+        for raw in ["", "   ", ".default", "sqilte"] {
+            assert_eq!(
+                reportable_memory_backend(&cfg_for(raw), None),
+                None,
+                "{raw:?}"
+            );
+        }
+        // Explicit none is a real, reportable choice.
+        assert_eq!(
+            reportable_memory_backend(&cfg_for("none"), None).as_deref(),
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn migration_factory_rejects_blank_backend() {
+        let tmp = TempDir::new().unwrap();
+        for raw in ["", "   "] {
+            let cfg = zeroclaw_config::schema::Config {
+                memory: MemoryConfig {
+                    backend: raw.into(),
+                    ..MemoryConfig::default()
+                },
+                data_dir: tmp.path().to_path_buf(),
+                ..zeroclaw_config::schema::Config::default()
+            };
+            let msg = match create_memory_for_migration(&cfg) {
+                Ok(_) => panic!("blank backend {raw:?} must not construct for migration"),
+                Err(err) => err.to_string(),
+            };
+            assert!(msg.contains("blank"), "{raw:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn factory_blank_backend_fails_closed() {
+        // Blank is not an explicit choice: it must fail construction, never
+        // silently provision NoneMemory.
+        let tmp = TempDir::new().unwrap();
+        for raw in ["", "   "] {
+            let cfg = zeroclaw_config::schema::Config {
+                memory: MemoryConfig {
+                    backend: raw.into(),
+                    ..MemoryConfig::default()
+                },
+                data_dir: tmp.path().to_path_buf(),
+                ..zeroclaw_config::schema::Config::default()
+            };
+            let Err(err) = create_memory_from_config(&cfg, None) else {
+                panic!("blank backend {raw:?} must not construct");
+            };
+            let msg = format!("{err:#}");
+            assert!(msg.contains("blank"), "{raw:?}: {msg}");
+            assert!(msg.contains("none"), "{raw:?}: {msg}");
+
+            let bare = MemoryConfig {
+                backend: raw.into(),
+                ..MemoryConfig::default()
+            };
+            assert!(
+                create_memory(&bare, tmp.path(), None).is_err(),
+                "bare factory: blank backend {raw:?} must not construct"
+            );
+        }
+    }
+
+    #[test]
+    fn factory_explicit_none_still_disables_memory() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = zeroclaw_config::schema::Config {
+            memory: MemoryConfig {
+                backend: "none".into(),
+                ..MemoryConfig::default()
+            },
+            data_dir: tmp.path().to_path_buf(),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        let mem = create_memory_from_config(&cfg, None).expect("explicit none must construct");
+        assert_eq!(mem.name(), "none");
+    }
+
+    #[test]
+    fn factory_markdown_remains_selectable() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = MemoryConfig {
+            backend: "markdown".into(),
             ..MemoryConfig::default()
         };
         let mem = create_memory(&cfg, tmp.path(), None).unwrap();
@@ -2329,13 +2459,105 @@ url = "http://localhost:6333"
     }
 
     #[test]
-    fn migration_factory_lucid() {
+    fn factory_bare_qdrant_reports_its_own_storage_defect() {
+        // Quickstart offers Qdrant although it is deliberately outside
+        // `selectable_memory_backends()`; a bare `qdrant` value must report its missing
+        // storage entry rather than the unknown-backend hint, which names no Qdrant form.
         let tmp = TempDir::new().unwrap();
-        let mut config = Config::default();
-        config.memory.backend = "lucid".into();
-        config.data_dir = tmp.path().to_path_buf();
-        let mem = create_memory_for_migration(&config).unwrap();
-        assert_eq!(mem.name(), "lucid");
+        let cfg = MemoryConfig {
+            backend: "qdrant".into(),
+            ..MemoryConfig::default()
+        };
+        let err = create_memory(&cfg, tmp.path(), None)
+            .err()
+            .expect("qdrant without storage config must not construct a store");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("requires a `[storage.qdrant."),
+            "must name the missing storage table: {msg}"
+        );
+        assert!(
+            !msg.contains("set memory.backend to one of"),
+            "the selectable-backend hint must not be attached to a deliberately \
+             non-selectable backend: {msg}"
+        );
+    }
+
+    #[test]
+    fn migration_factory_unknown_backend_names_its_context() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            ..Config::default()
+        };
+        config.memory.backend = "redis".into();
+        let msg = match create_memory_for_migration(&config) {
+            Ok(_) => panic!("migration must not import into a store the config did not name"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            msg.contains("during migration"),
+            "error must carry the call-site context: {msg}"
+        );
+    }
+
+    /// A Lucid backend that reaches the factory came after load, which
+    /// replaces it in the file: an environment override or an edit applied
+    /// without validation. Every entry point refuses it with an error naming
+    /// `sqlite`, instead of the generic unknown-backend error.
+    #[tokio::test]
+    async fn every_factory_refuses_a_lucid_backend_instead_of_falling_back() {
+        for backend in ["lucid", "Lucid", " lucid ", "lucid.selected", "LUCID.x"] {
+            let tmp = TempDir::new().unwrap();
+            let cfg = MemoryConfig {
+                backend: backend.into(),
+                ..MemoryConfig::default()
+            };
+            let raw = format!(
+                "[memory]\nbackend = {backend:?}\n\n[agents.alpha.memory]\nbackend = \"sqlite\"\n"
+            );
+            let mut config: Config = toml::from_str(&raw).expect("parse a post-load Lucid value");
+            config.data_dir = tmp.path().to_path_buf();
+
+            let refusals = [
+                ("create_memory", create_memory(&cfg, tmp.path(), None).err()),
+                (
+                    "create_memory_from_config",
+                    create_memory_from_config(&config, None).err(),
+                ),
+                (
+                    "create_memory_with_storage_and_routes",
+                    create_memory_with_storage_and_routes(
+                        &cfg,
+                        &[],
+                        ActiveStorage::None,
+                        tmp.path(),
+                        None,
+                        None,
+                    )
+                    .err(),
+                ),
+                (
+                    "create_memory_for_migration",
+                    create_memory_for_migration(&config).err(),
+                ),
+                (
+                    "create_memory_for_agent",
+                    create_memory_for_agent(&config, "alpha", None).await.err(),
+                ),
+            ];
+            for (entry, refusal) in refusals {
+                let message = refusal
+                    .unwrap_or_else(|| {
+                        panic!("{entry}({backend:?}) built a memory instead of refusing")
+                    })
+                    .to_string();
+                assert!(
+                    message.contains("Lucid") && message.contains("\"sqlite\""),
+                    "{entry}({backend:?}) must name the removal and sqlite: {message}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2871,7 +3093,6 @@ url = "http://localhost:6333"
         assert_eq!(embedder.name(), "openai");
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn resolve_embedding_config_no_endpoint_emits_loud_warning() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -2972,6 +3193,124 @@ url = "http://localhost:6333"
             .unwrap();
         let fresh = handle_a.recall("fact", 10, None, None, None).await.unwrap();
         assert_eq!(fresh.len(), 3, "the decorator must preserve direct recall");
+    }
+
+    #[tokio::test]
+    async fn named_agent_supersession_preserves_history_and_write_ownership() -> anyhow::Result<()>
+    {
+        use zeroclaw_config::multi_agent::MemoryGrant;
+        let tmp = TempDir::new().unwrap();
+        let mut config = agent_config(&tmp);
+        config.memory.audit_enabled = true;
+        config.memory.retrieval_stages = vec!["cache".into()];
+        config.agents.insert("peer".into(), Default::default());
+        config
+            .agents
+            .get_mut("ops")
+            .unwrap()
+            .workspace
+            .read_memory_from = vec![MemoryGrant::Agent("peer".into())];
+        let owner = create_memory_for_agent(&config, "ops", None).await?;
+        let peer = create_memory_for_agent(&config, "peer", None).await?;
+        for (mem, key, text) in [
+            (&owner, "previous", "Parcel pickup at the amber gate"),
+            (&owner, "current", "Parcel pickup at the cobalt gate"),
+            (&peer, "current", "Parcel pickup at the crimson gate"),
+        ] {
+            mem.store(key, text, MemoryCategory::Core, None).await?;
+        }
+        let old = owner.get("previous").await?.unwrap();
+        let new = owner.get("current").await?.unwrap();
+        let foreign = peer.get("current").await?.unwrap();
+        let hits = owner.recall("parcel", 10, None, None, None).await?;
+        assert!(
+            hits.iter().any(|e| e.id == foreign.id),
+            "read grant is live"
+        );
+        // Even a forced-low threshold must not promote ordinary search ranks
+        // to evidence. Both compatible facts remain current without an explicit link.
+        assert!(
+            conflict::check_and_resolve_conflicts(
+                &*owner,
+                "later",
+                "Parcel delivery on Tuesday",
+                &MemoryCategory::Core,
+                0.0
+            )
+            .await?
+            .is_empty()
+        );
+        let scope = zeroclaw_api::memory_traits::PrincipalScope::new("principal")
+            .with_agent(Some("ops".into()));
+        owner
+            .store_for_principal(
+                &scope,
+                "private",
+                "Private parcel locker",
+                MemoryCategory::Core,
+                None,
+            )
+            .await?;
+        let private = owner.get_for_principal(&scope, "private").await?.unwrap();
+        // A replacement that names one row by ID and another by key is ambiguous.
+        owner
+            .store(&new.id, "unrelated fact", MemoryCategory::Core, None)
+            .await?;
+        assert!(
+            owner
+                .supersede(std::slice::from_ref(&old.id), &new.id)
+                .await
+                .is_err()
+        );
+        assert!(owner.forget(&new.id).await?);
+        for (losers, successor) in [
+            (vec![old.id.clone(), foreign.id.clone()], &new.id),
+            (vec![old.id.clone()], &foreign.id),
+            (vec![new.id.clone()], &new.id),
+            (vec![private.id.clone()], &new.id),
+            (vec![old.id.clone()], &private.id),
+        ] {
+            assert!(owner.supersede(&losers, successor).await.is_err());
+        }
+        assert!(
+            owner
+                .get("previous")
+                .await?
+                .unwrap()
+                .superseded_by
+                .is_none()
+        );
+        // Warm this handle after the last rejected write; check it again before
+        // another operation can clear the cache or a reopen can replace it.
+        let before = owner.recall("parcel", 10, None, None, None).await?;
+        assert!(before.iter().any(|e| e.id == old.id));
+        owner
+            .supersede(std::slice::from_ref(&old.id), &new.key)
+            .await?;
+        let after = owner.recall("parcel", 10, None, None, None).await?;
+        assert!(
+            !after.iter().any(|e| e.id == old.id),
+            "stale recall after supersede"
+        );
+        assert!(after.iter().any(|e| e.id == new.id));
+        assert!(after.iter().any(|e| e.id == foreign.id));
+        assert!(
+            owner
+                .supersede(std::slice::from_ref(&new.id), &old.id)
+                .await
+                .is_err()
+        );
+        drop(owner);
+        drop(peer);
+        let reopened = create_memory_for_agent(&config, "ops", None).await?;
+        let history = reopened.get("previous").await?.unwrap();
+        assert_eq!(history.id, old.id);
+        assert_eq!(history.superseded_by.as_deref(), Some(new.id.as_str()));
+        let hits = reopened.recall("parcel", 10, None, None, None).await?;
+        assert!(!hits.iter().any(|e| e.id == old.id));
+        assert!(hits.iter().any(|e| e.id == new.id));
+        assert!(hits.iter().any(|e| e.id == foreign.id));
+        Ok(())
     }
 
     #[tokio::test]

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 
-# Comment hygiene gate for Rust, TOML, shell, Python, and Nix sources.
-# Rejects issue/PR refs, review-process leakage, dated notes, and mechanical
-# sweep artifacts in comments. It does not judge architectural vocabulary.
+# Comment hygiene gate for Rust, TOML, shell, Python, Nix, and TypeScript sources.
+# Rejects issue/PR refs, review-process leakage, dated notes, planning labels,
+# mechanical sweep artifacts, and repo paths that `git ls-files` no longer
+# lists in comments. It does not judge architectural vocabulary.
 # Optional args: paths to scan (defaults to the supported files in the repo).
 
 set -euo pipefail
@@ -27,10 +28,18 @@ skip_paths=(
     "scripts/ci/comment_hygiene_gate.test.sh"
     ".cargo/audit.toml"
     "deny.toml"
+    # Preserve comments copied unchanged from the released dependency. The
+    # locally patched Unix event source remains subject to this gate.
+    "vendor/crossterm-0.29.0/src/event/sys/unix/parse.rs"
+    "vendor/crossterm-0.29.0/src/terminal.rs"
+    "vendor/crossterm-0.29.0/src/clipboard.rs"
+    "vendor/crossterm-0.29.0/src/style/types/attribute.rs"
+    "vendor/crossterm-0.29.0/src/command.rs"
 )
 
-globs=(--hidden -g '*.rs' -g '*.toml' -g '*.sh' -g '*.py' -g '*.nix'
-    -g '!.git/' -g '!target/' -g '!web/' -g '!docs/book/' -g '!.claude/')
+globs=(--hidden -g '*.rs' -g '*.toml' -g '*.sh' -g '*.py' -g '*.nix' -g 'web/**/*.{ts,tsx}'
+    -g '!**/web/**/*.{rs,toml,sh,py,nix}' -g '!.git/' -g '!target/' -g '!docs/book/' -g '!.claude/'
+    -g '!web/**/node_modules/' -g '!web/dist/' -g '!web/src/lib/api-{generated,descriptions,enums}.ts')
 for path in "${skip_paths[@]}"; do
     globs+=(-g "!${path}")
 done

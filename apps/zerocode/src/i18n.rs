@@ -46,6 +46,23 @@ pub fn init(locale: &str, config_dir: &std::path::Path) {
     FTL_BUNDLES.get_or_init(|| load_ftl_bundles(locale));
 }
 
+/// Whether [`init`] has already bound this process to a config directory.
+///
+/// `t` and `t_args` can fill their caches without this, and those caches
+/// cannot be replaced. Callers that format user-facing text before `init`
+/// must keep the message as data and print it afterwards.
+pub(crate) fn is_initialized() -> bool {
+    CONFIG_DIR.get().is_some()
+}
+
+/// Initialise from a config directory before a startup error is printed.
+/// A missing or unreadable locale falls back to English. The embedded catalogue
+/// still supplies any key the selected locale has not translated.
+pub fn init_from_config_dir(config_dir: &std::path::Path) {
+    let locale = locale_from_config_dir(config_dir).unwrap_or_else(|| "en".to_string());
+    init(&locale, config_dir);
+}
+
 pub fn t(key: &str) -> String {
     let map = STRINGS.get_or_init(|| load_strings(active_locale()));
     if let Some(value) = map.get(key) {
@@ -514,7 +531,7 @@ mod tests {
             // Section tabs
             "zc-zerocode-tab-todo-tracker",
             // Todo tracker section
-            "zc-zerocode-tracker-title",
+            "zc-zerocode-tracker-panel-title",
             "zc-zerocode-tracker-enabled",
             "zc-zerocode-tracker-enabled-at-start",
             "zc-zerocode-tracker-location",
@@ -533,7 +550,7 @@ mod tests {
             "zc-zerocode-config-positive-required",
             "zc-zerocode-config-save-mismatch",
             // Help hints
-            "zc-zerocode-help-todo-tracker",
+            "zc-zerocode-hint-toggle",
         ];
         for key in KEYS {
             let value = map
@@ -614,11 +631,26 @@ mod tests {
                 "zc-chat-status-awaiting-approval",
                 "zc-chat-status-awaiting-input",
                 "zc-chat-status-cancelling",
+                "zc-dashboard-label-context",
+                "zc-dashboard-label-code-context",
+                "zc-dashboard-label-chat-context",
+                "zc-dashboard-context-idle",
+                "zc-dashboard-context-working",
+                "zc-dashboard-context-blocked",
+                "zc-dashboard-context-done",
             ] {
                 assert!(
                     format_ftl_message(&bundle, key, &[]).is_some(),
                     "{key} must format for {locale}"
                 );
+            }
+            for key in [
+                "zc-dashboard-context-client-queue",
+                "zc-dashboard-context-client-queue-paused",
+            ] {
+                let queue = format_ftl_message(&bundle, key, &[("count", "2")])
+                    .unwrap_or_else(|| panic!("{key} must format for {locale}"));
+                assert!(queue.contains('2'), "{key} must interpolate for {locale}");
             }
             let calling_tool = format_ftl_message(
                 &bundle,
@@ -639,6 +671,58 @@ mod tests {
     }
 
     #[test]
+    fn queue_paused_hints_name_the_send_key_in_all_locales() {
+        use unicode_width::UnicodeWidthStr;
+
+        // An empty send resumes the queue on every terminal; the Alt chord
+        // types a character instead under macOS Terminal's default Option
+        // key, so the hints must name the send key.
+        let available_cells = 80 - crate::config::SidebarSection::default().width as usize - 2;
+        for (locale, source) in [
+            ("en", EN_FTL),
+            ("es", include_str!("../locales/es/zerocode.ftl")),
+            ("fr", include_str!("../locales/fr/zerocode.ftl")),
+            ("ja", include_str!("../locales/ja/zerocode.ftl")),
+            ("zh-CN", include_str!("../locales/zh-CN/zerocode.ftl")),
+        ] {
+            let bundle = build_ftl_bundle(source, locale);
+            let unbound = format_ftl_message(&bundle, "zc-queue-paused-no-key-ghost", &[])
+                .unwrap_or_else(|| panic!("unbound hint must format for {locale}"));
+            assert!(!unbound.is_empty());
+            assert!(unbound.width() <= available_cells, "{locale}: {unbound}");
+            for key in ["Enter", "F5", "F6", "Alt+p", "Option+p", "⌥P"] {
+                for id in [
+                    "zc-queue-paused-single-key-ghost",
+                    "zc-queue-missing-completion-single-key-ghost",
+                ] {
+                    let hint = format_ftl_message(&bundle, id, &[("key", key)])
+                        .unwrap_or_else(|| panic!("{id} must format for {locale}"));
+                    assert!(hint.contains(key), "{locale}/{id}: {hint}");
+                    if id == "zc-queue-missing-completion-single-key-ghost" {
+                        assert!(hint.width() <= available_cells, "{locale}/{key}: {hint}");
+                    }
+                }
+            }
+            for chord in ["Alt+p", "⌥P"] {
+                let args = [("key", chord), ("send", "Enter")];
+                let paused = format_ftl_message(&bundle, "zc-queue-paused-ghost", &args)
+                    .unwrap_or_else(|| panic!("paused hint must format for {locale}"));
+                assert!(paused.contains("Enter"), "{locale}: {paused}");
+                assert!(paused.contains(chord), "{locale}: {paused}");
+                let missing =
+                    format_ftl_message(&bundle, "zc-queue-missing-completion-ghost", &args)
+                        .unwrap_or_else(|| panic!("recovery hint must format for {locale}"));
+                assert!(missing.contains("Enter"), "{locale}: {missing}");
+                assert!(
+                    missing.width() <= available_cells,
+                    "{locale}/{chord}: {} cells exceed {available_cells}: {missing}",
+                    missing.width()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn missing_completion_hint_fits_default_queue_dock_in_all_locales() {
         use unicode_width::UnicodeWidthStr;
 
@@ -655,16 +739,54 @@ mod tests {
                 let hint = format_ftl_message(
                     &bundle,
                     "zc-queue-missing-completion-ghost",
-                    &[("key", chord)],
+                    &[("key", chord), ("send", "Enter")],
                 )
                 .unwrap_or_else(|| panic!("recovery hint must format for {locale}"));
-                assert!(hint.contains(chord), "{locale}: {hint}");
+                assert!(hint.contains("Enter"), "{locale}: {hint}");
                 assert!(
                     hint.width() <= available_cells,
                     "{locale}/{chord}: {} cells exceed {available_cells}: {hint}",
                     hint.width()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn tracked_session_config_errors_format_in_all_builtin_catalogues() {
+        let catalogues = [
+            ("en", EN_FTL),
+            ("es", include_str!("../locales/es/zerocode.ftl")),
+            ("fr", include_str!("../locales/fr/zerocode.ftl")),
+            ("ja", include_str!("../locales/ja/zerocode.ftl")),
+            ("zh-CN", include_str!("../locales/zh-CN/zerocode.ftl")),
+        ];
+
+        for (locale, source) in catalogues {
+            let bundle = build_ftl_bundle(source, locale);
+            let range = format_ftl_message(
+                &bundle,
+                "zc-config-sessions-limit-range",
+                &[("min", "1"), ("max", "32")],
+            )
+            .unwrap_or_else(|| panic!("session limit range must format for {locale}"));
+            assert!(
+                range.contains('1') && range.contains("32"),
+                "{locale}: {range}"
+            );
+            let malformed = format_ftl_message(
+                &bundle,
+                "zc-config-sessions-malformed",
+                &[("path", "/tmp/zerocode-config.toml")],
+            )
+            .unwrap_or_else(|| panic!("malformed [sessions] must format for {locale}"));
+            assert!(
+                malformed.contains("/tmp/zerocode-config.toml"),
+                "{locale}: {malformed}"
+            );
+            let invalid = format_ftl_message(&bundle, "zc-config-sessions-invalid", &[])
+                .unwrap_or_else(|| panic!("invalid [sessions] must format for {locale}"));
+            assert!(invalid.contains("[sessions]"), "{locale}: {invalid}");
         }
     }
 
@@ -764,6 +886,69 @@ mod tests {
     }
 
     #[test]
+    fn client_settings_hints_resolve_in_every_catalogue_without_english_fallback() {
+        let catalogues = [
+            ("en", EN_FTL),
+            ("es", include_str!("../locales/es/zerocode.ftl")),
+            ("fr", include_str!("../locales/fr/zerocode.ftl")),
+            ("ja", include_str!("../locales/ja/zerocode.ftl")),
+            ("zh-CN", include_str!("../locales/zh-CN/zerocode.ftl")),
+        ];
+        for (locale, source) in catalogues {
+            let bundle = build_ftl_bundle(source, locale);
+            for key in [
+                "zc-zerocode-bindings-title",
+                "zc-zerocode-locale-title",
+                "zc-zerocode-binding-no-results",
+                "zc-zerocode-binding-unbound",
+                "zc-zerocode-hint-browse-matches",
+                "zc-zerocode-hint-back",
+                "zc-zerocode-hint-apply-theme",
+                "zc-zerocode-hint-assign-theme",
+                "zc-zerocode-hint-pick-theme",
+                "zc-zerocode-hint-clear-theme",
+                "zc-zerocode-hint-apply-preset",
+                "zc-zerocode-hint-rebind",
+                "zc-zerocode-hint-search",
+                "zc-zerocode-hint-locale",
+                "zc-zerocode-hint-connection",
+                "zc-zerocode-hint-toggle",
+                "zc-zerocode-hint-section",
+                "zc-zerocode-connection-panel-title",
+                "zc-zerocode-tracker-panel-title",
+                "zc-zerocode-context-sections",
+                "zc-zerocode-context-detail",
+            ] {
+                let rendered = format_ftl_message(&bundle, key, &[])
+                    .unwrap_or_else(|| panic!("{locale} must define {key}"));
+                assert!(!rendered.is_empty(), "{locale}: {key}");
+            }
+            let query = format_ftl_message(
+                &bundle,
+                "zc-zerocode-binding-query",
+                &[("query", "ctrl"), ("matched", "33"), ("total", "187")],
+            )
+            .unwrap_or_else(|| panic!("{locale} must format the search query"));
+            assert!(
+                query.contains("ctrl") && query.contains("33/187"),
+                "{locale}: {query}"
+            );
+            let level = format_ftl_message(&bundle, "zc-zerocode-context-detail", &[]).unwrap();
+            let page = format_ftl_message(&bundle, "zc-zerocode-tab-bindings", &[]).unwrap();
+            let context = format_ftl_message(
+                &bundle,
+                "zc-zerocode-footer-context",
+                &[("level", &level), ("page", &page)],
+            )
+            .unwrap_or_else(|| panic!("{locale} must format the footer context"));
+            assert!(
+                context.contains(&level) && context.contains(&page),
+                "{locale}: {context}"
+            );
+        }
+    }
+
+    #[test]
     fn doctor_persistence_keys_present_in_all_builtin_catalogues() {
         // The Doctor view surfaces four persistence keys in the detail panel.
         // Every shipped catalogue must define them so the operator-facing
@@ -844,6 +1029,41 @@ mod tests {
                 Some(expected_cpu),
                 "daemon CPU label for {locale}"
             );
+        }
+    }
+
+    #[test]
+    fn restore_sessions_messages_format_in_all_builtin_catalogues() {
+        let catalogues = [
+            ("en", EN_FTL),
+            ("es", include_str!("../locales/es/zerocode.ftl")),
+            ("fr", include_str!("../locales/fr/zerocode.ftl")),
+            ("ja", include_str!("../locales/ja/zerocode.ftl")),
+            ("zh-CN", include_str!("../locales/zh-CN/zerocode.ftl")),
+        ];
+        for (locale, source) in catalogues {
+            let bundle = build_ftl_bundle(source, locale);
+            let dropped = format_ftl_message(
+                &bundle,
+                "zc-app-restore-sessions-dropped",
+                &[("count", "3")],
+            )
+            .unwrap_or_else(|| panic!("dropped message must format for {locale}"));
+            assert!(dropped.contains('3'), "{locale}: {dropped}");
+            let failed = format_ftl_message(
+                &bundle,
+                "zc-app-restore-sessions-save-failed",
+                &[("error", "disk full")],
+            )
+            .unwrap_or_else(|| panic!("save-failed message must format for {locale}"));
+            assert!(failed.contains("disk full"), "{locale}: {failed}");
+            let other = format_ftl_message(
+                &bundle,
+                "zc-app-restore-sessions-other-window",
+                &[("count", "2")],
+            )
+            .unwrap_or_else(|| panic!("other-window message must format for {locale}"));
+            assert!(other.contains('2'), "{locale}: {other}");
         }
     }
 

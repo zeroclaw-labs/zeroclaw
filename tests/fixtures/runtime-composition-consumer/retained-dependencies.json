@@ -1,0 +1,66 @@
+{
+  "issue": "#10993",
+  "normal": {
+    "zeroclaw-api": {
+      "owner": "crates/zeroclaw-kernel/src/composition.rs",
+      "reason": "Composition ports, model/tool/channel/memory traits, principal identity and observer events; this is the capability contract owner."
+    },
+    "zeroclaw-config": {
+      "owner": "crates/zeroclaw-kernel/src/live_config_authority.rs",
+      "reason": "Authoritative schema3 config generation, policy resolution and admitted agent identity; the runtime keeps enforcement and resolves live state at use time."
+    },
+    "zeroclaw-spawn": {
+      "owner": "crates/zeroclaw-kernel/src/tools/shell.rs",
+      "reason": "Existing process/sandbox execution ownership for the compatibility shell tool and managed background children."
+    },
+    "zeroclaw-infra": {
+      "owner": "crates/zeroclaw-kernel/src/agent/agent.rs",
+      "reason": "Existing ACP session persistence and key-free filesystem/HTTP support; the session lifecycle owns those handles."
+    },
+    "zeroclaw-rpc-proto": {
+      "owner": "crates/zeroclaw-kernel/src/config_application.rs",
+      "reason": "Config application results use the shared RPC protocol data types for revision and status projection; transport and session orchestration remain outside the kernel."
+    },
+    "zeroclaw-log": {
+      "owner": "crates/zeroclaw-kernel/src/agent/turn/mod.rs",
+      "reason": "Canonical attributed runtime events and observer projection; the turn lifecycle is the producer."
+    },
+    "zeroclaw-providers": {
+      "owner": "crates/zeroclaw-kernel/src/agent/agent.rs",
+      "reason": "The kernel uses provider integration metadata, routing and multimodal helpers and retains legacy provider construction paths; supplied-capability entry points must not select concrete providers."
+    },
+    "zeroclaw-memory": {
+      "owner": "crates/zeroclaw-kernel/src/tools/mod.rs",
+      "reason": "The native registry uses memory backends and knowledge-graph integration; supplied-memory requests must use MemorySource and cannot fall back to a concrete constructor."
+    },
+    "zeroclaw-tools": {
+      "owner": "crates/zeroclaw-kernel/src/tools/mod.rs",
+      "reason": "The compatibility native registry owns host-coupled tool handles and the existing tier1/tier2 tools; ScopedToolRegistry owns policy/MCP/skill filtering. Generic supplied-tool requests must not invoke the native factory. Application composition owns default adapter selection; retention cannot justify constructing native tools on the consumer path."
+    },
+    "zeroclaw-plugins": {
+      "owner": "crates/zeroclaw-kernel/src/tools/mod.rs",
+      "reason": "Existing optional runtime plugin adapter boundary and host lifetime; policy and reservations remain enforced by the registry. Optionality does not excuse concrete construction on a supplied-capability path."
+    },
+    "zeroclaw-tool-call-parser": {
+      "owner": "crates/zeroclaw-kernel/src/agent/turn/mod.rs",
+      "reason": "Canonical native/text tool-call parser used by the real engine."
+    },
+    "zeroclaw-i18n": {
+      "owner": "crates/zeroclaw-i18n/src/lib.rs",
+      "reason": "The kernel re-exports the extracted Fluent catalogs and localization helpers for its user-facing agent and tool messages."
+    },
+    "zeroclaw-observability": {
+      "owner": "crates/zeroclaw-observability/src/observability/mod.rs",
+      "reason": "The kernel re-exports the extracted observability and cost modules used by agent turns, event projection, and accounting."
+    },
+    "zeroclaw-security": {
+      "owner": "crates/zeroclaw-security/src/security/mod.rs",
+      "reason": "The kernel re-exports extracted security and approval modules for execution policy, audit, and operator approval."
+    },
+    "zeroclaw-service": {
+      "owner": "crates/zeroclaw-service/src/lib.rs",
+      "reason": "The kernel re-exports service process helpers used by the native tool and subprocess execution paths."
+    }
+  },
+  "build": {}
+}
