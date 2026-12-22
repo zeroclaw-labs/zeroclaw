@@ -42355,7 +42355,9 @@ mod tests {
                 tool_call_id: "call-1".into(),
                 content: "ok".into(),
                 tool_name: "shell".into(),
+                success: None,
                 session_prompt_tool_result: false,
+                attachments: Vec::new(),
             }]),
             ConversationMessage::Chat(ChatMessage::assistant("done")),
         ];

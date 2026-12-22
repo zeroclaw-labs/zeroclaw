@@ -673,10 +673,7 @@ mod tests {
         vec![
             ChatMessage::user("run it"),
             ChatMessage::assistant(assistant),
-            ChatMessage {
-                role: "tool".into(),
-                content: "Error: connection refused".into(),
-            },
+            ChatMessage::tool("Error: connection refused"),
         ]
     }
 

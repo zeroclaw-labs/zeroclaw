@@ -28357,10 +28357,7 @@ api_key = "anthropic-key"
     #[test]
     fn normalize_cached_channel_turns_preserves_follow_up_after_tool_result() {
         for result in [
-            ChatMessage {
-                role: "tool".to_string(),
-                content: "finished".to_string(),
-            },
+            ChatMessage::tool("finished"),
             ChatMessage::user("[Tool results]\nfinished"),
         ] {
             let normalized = normalize_cached_channel_turns(vec![
