@@ -3437,8 +3437,9 @@ async fn maybe_apply_runtime_config_update(ctx: &ChannelRuntimeContext) -> Resul
         }
     }
 
-    let (next_config, next_defaults) =
+    let (mut next_config, next_defaults) =
         load_runtime_config_and_defaults(&config_path, ctx.agent_alias.as_str()).await?;
+    next_config.data_dir.clone_from(&ctx.prompt_config.data_dir);
     let next_config = Arc::new(next_config);
     let next_options = zeroclaw_providers::options_for_provider_ref(
         next_config.as_ref(),
@@ -7369,14 +7370,29 @@ async fn run_draft_updater_with_leak_detection(
     // Derive the current phase from the canonical accumulation rather than
     // retaining a second text buffer for speculative speech.
     let mut speech_phase_start = 0;
+    let multi_message_streaming = channel.supports_multi_message_streaming();
+    // A non-empty hook runner may mutate or cancel outbound messages. When it
+    // is present, unprocessed MultiMessage paragraphs must wait for outbound
+    // policy instead of reaching the adapter before the hook can see them.
+    let outbound_hooks_active = outbound_hooks
+        .as_ref()
+        .is_some_and(|hooks| !hooks.is_empty());
+    // MultiMessage narration seen since the last round boundary.
+    let mut pending_multi_narration = false;
+    // Byte offset of the first unprocessed MultiMessage text in `accumulated`.
+    // Text after it is the live draft tail; at a Status boundary it becomes a
+    // completed narration turn and crosses outbound policy before its paragraph
+    // is promoted.
+    let mut multi_message_turn_start = 0usize;
     // Watermark of narration already run through outbound policy this stream, so
     // a completed turn crosses the (non-idempotent) hook exactly once across the
     // `Status` and `FlushBarrier` events.
     let mut last_flushed = String::new();
-    // The guarded narration already owned + flushed this stream: each completed
-    // turn's policy-checked text, concatenated. The channel is handed this (never
-    // the raw accumulation) so a later turn cannot re-guard or rewrite an earlier
-    // one.
+    // The guarded narration already owned this stream: each completed turn's
+    // policy-checked text, concatenated. Turn-flush channels are handed this
+    // snapshot; MultiMessage paragraph channels use it as the approved base of
+    // each frame so a later Text delta cannot revert a hook rewrite or resurrect
+    // a cancelled turn.
     let mut owned_guarded = String::new();
     // Model reasoning surfaced in the draft when the channel opted in. It is
     // display-only and never enters the finalized reply.
@@ -7446,6 +7462,58 @@ async fn run_draft_updater_with_leak_detection(
                         &mut owned_guarded,
                     )
                     .await;
+                } else if multi_message_streaming && pending_multi_narration {
+                    pending_multi_narration = false;
+                    // The runtime closes the round with a single line break and
+                    // the draft sanitizer trims trailing whitespace, so build
+                    // the paragraph boundary the adapters flush on explicitly,
+                    // after the completed turn crosses outbound policy.
+                    let raw_turn = accumulated
+                        .get(multi_message_turn_start..)
+                        .unwrap_or_default();
+                    let new_turn = sanitize_streaming_draft_text(raw_turn, &known_tool_names);
+                    if !new_turn.is_empty() {
+                        let prior_tail = bounded_char_suffix(
+                            owned_guarded.as_str(),
+                            NARRATION_LEAK_CONTEXT_CHARS,
+                        )
+                        .to_string();
+                        if let Some(mut guarded_turn) = apply_multi_message_narration_policy(
+                            outbound_hooks.as_deref(),
+                            &leak_detection,
+                            content_format,
+                            &outbound_channel,
+                            &reply_target,
+                            &prior_tail,
+                            new_turn,
+                        )
+                        .await
+                        {
+                            while guarded_turn.ends_with(['\n', '\r', ' ', '\t']) {
+                                guarded_turn.pop();
+                            }
+                            if !guarded_turn.is_empty() {
+                                owned_guarded.push_str(&guarded_turn);
+                                owned_guarded.push_str("\n\n");
+                            }
+                        }
+                    }
+                    multi_message_turn_start = accumulated.len();
+                    let frame = owned_guarded.clone();
+                    *streamed_text.lock().unwrap_or_else(|e| e.into_inner()) = frame.clone();
+                    if !frame.is_empty()
+                        && let Err(e) = channel.update_draft(&reply_target, &draft_id, &frame).await
+                    {
+                        ::zeroclaw_log::record!(
+                            DEBUG,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            "Draft update failed"
+                        );
+                    }
                 }
                 speech_phase_start = accumulated.len();
                 let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
@@ -7586,11 +7654,51 @@ async fn run_draft_updater_with_leak_detection(
                         );
                     }
                 }
-                let visible = redact_channel_outbound_leaks(
-                    &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
-                    &leak_detection,
-                    content_format,
-                );
+                if multi_message_streaming && !turn_flush_narration && !text.trim().is_empty() {
+                    pending_multi_narration = true;
+                }
+                let visible = if multi_message_streaming && !turn_flush_narration {
+                    if outbound_hooks_active {
+                        // Unprocessed text may contain paragraph breaks that the
+                        // adapter would send permanently without crossing
+                        // `on_message_sending`. Only the approved narration prefix
+                        // is safe to hand to the adapter; completed turns cross
+                        // policy at Status and the final answer crosses policy
+                        // before finalization.
+                        owned_guarded.clone()
+                    } else {
+                        let raw_tail = accumulated
+                            .get(multi_message_turn_start..)
+                            .unwrap_or_default();
+                        let mut tail = sanitize_streaming_draft_text(raw_tail, &known_tool_names);
+                        if !tail.is_empty() {
+                            let prior_tail = bounded_char_suffix(
+                                owned_guarded.as_str(),
+                                NARRATION_LEAK_CONTEXT_CHARS,
+                            )
+                            .to_string();
+                            tail = redact_channel_outbound_leaks_with_prior_context(
+                                &prior_tail,
+                                &tail,
+                                &leak_detection,
+                                content_format,
+                            );
+                        }
+                        // The approved prefix is the cumulative frame coordinate
+                        // base; the unprocessed tail may still be withheld or
+                        // rewritten by the sanitizer without moving that prefix.
+                        let mut frame = String::with_capacity(owned_guarded.len() + tail.len());
+                        frame.push_str(&owned_guarded);
+                        frame.push_str(&tail);
+                        frame
+                    }
+                } else {
+                    redact_channel_outbound_leaks(
+                        &sanitize_streaming_draft_text(&accumulated, &known_tool_names),
+                        &leak_detection,
+                        content_format,
+                    )
+                };
                 // Keep the exact visible frame used for MultiMessage offsets;
                 // retaining the raw accumulation here could reintroduce a
                 // protocol payload during finalization.
@@ -9400,6 +9508,7 @@ pub(super) fn channel_ingress_context(
     };
     // Adapter authentication and allowlist admission do not establish content trust.
     ingress.trust = TrustClass::Untrusted;
+    ingress.thread_ts = msg.thread_ts.clone();
     ingress
 }
 
@@ -23743,6 +23852,20 @@ fixture output",
         assert_eq!(ingress.source_class, SourceClass::External);
         assert_eq!(ingress.trust, TrustClass::Untrusted);
         assert_eq!(ingress.origin, TurnOrigin::Channel);
+        assert_eq!(ingress.thread_ts, None);
+    }
+
+    #[test]
+    fn channel_ingress_context_keeps_the_inbound_thread() {
+        let msg = ChannelMessage {
+            channel: "matrix".into(),
+            thread_ts: Some("$root:server".into()),
+            ..ChannelMessage::default()
+        };
+        assert_eq!(
+            channel_ingress_context(&msg).thread_ts.as_deref(),
+            Some("$root:server")
+        );
     }
 
     #[test]
@@ -27732,6 +27855,52 @@ temperature = 0.3
         assert_eq!(route_b.model_provider, "anthropic.default");
         assert_eq!(route_b.model, "startup-b");
         assert!(!runtime_defaults_snapshot(&agent_b).hot);
+    }
+
+    #[tokio::test]
+    async fn channel_runtime_reload_preserves_resolved_data_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_dir = tmp.path().join("config");
+        let data_dir = tmp.path().join("instance-data");
+        tokio::fs::create_dir(&config_dir).await.unwrap();
+
+        let server = wiremock::MockServer::start().await;
+        tokio::fs::write(
+            config_dir.join("config.toml"),
+            format!(
+                r#"
+schema_version = 4
+
+[agents.agent_a]
+model_provider = "anthropic.hot"
+
+[providers.models.anthropic.hot]
+model = "hot-model"
+api_key = "test-key"
+uri = "{}"
+"#,
+                server.uri()
+            ),
+        )
+        .await
+        .unwrap();
+
+        let mut context = channel_runtime_context_for_defaults_test(
+            &config_dir,
+            "agent_a",
+            "anthropic.default",
+            "startup-model",
+        );
+        Arc::make_mut(&mut context.prompt_config)
+            .data_dir
+            .clone_from(&data_dir);
+
+        maybe_apply_runtime_config_update(&context).await.unwrap();
+
+        let snapshot = runtime_defaults_snapshot(&context);
+        assert!(snapshot.hot);
+        assert_eq!(snapshot.defaults.model, "hot-model");
+        assert_eq!(snapshot.config.data_dir, data_dir);
     }
 
     #[tokio::test]
@@ -34922,6 +35091,89 @@ BTC is currently around $65,000 based on latest tool output."#
         }
     }
 
+    /// Native-tools provider that narrates before a tool call, then answers.
+    /// The narration deliberately ends without a blank line.
+    struct NarratingToolProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for NarratingToolProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("ok".to_string())
+        }
+
+        async fn chat_with_history(
+            &self,
+            _messages: &[ChatMessage],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("ok".to_string())
+        }
+
+        fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+            zeroclaw_api::model_provider::ProviderCapabilities {
+                native_tool_calling: true,
+                vision: false,
+                prompt_caching: false,
+                extended_thinking: false,
+            }
+        }
+
+        async fn chat(
+            &self,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+            {
+                return verdict;
+            }
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(zeroclaw_providers::ChatResponse {
+                    text: Some("Let me check the price.".to_string()),
+                    tool_calls: vec![zeroclaw_providers::ToolCall {
+                        id: "call-1".to_string(),
+                        name: "mock_price".to_string(),
+                        arguments: r#"{"symbol":"BTC"}"#.to_string(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                })
+            } else {
+                Ok(zeroclaw_providers::ChatResponse {
+                    text: Some("Bitcoin is $65,000.".to_string()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                })
+            }
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for NarratingToolProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "NarratingToolProvider"
+        }
+    }
+
     struct MockPriceTool;
 
     impl ::zeroclaw_api::attribution::Attributable for MockPriceTool {
@@ -36624,6 +36876,556 @@ BTC is currently around $65,000 based on latest tool output."#
         assert!(reply.contains("BTC is currently around"));
         assert!(!reply.contains("\"tool_calls\""));
         assert!(!reply.contains("mock_price"));
+    }
+
+    /// End-to-end regression: a pre-tool narration must reach a MultiMessage
+    /// channel as its own message. This drives a real tool round through the
+    /// draft updater into a Discord/Matrix-compatible transport.
+    #[tokio::test]
+    async fn tool_round_narration_reaches_a_multi_message_channel() {
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(NarratingToolProvider {
+                calls: AtomicUsize::new(0),
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(MockPriceTool)],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "msg-1".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-1".to_string(),
+                content: "check the price".to_string(),
+                channel: "discord".into(),
+                timestamp: 1,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            [
+                "Let me check the price.".to_string(),
+                "Bitcoin is $65,000.".to_string(),
+            ],
+            "pre-tool narration must be delivered as its own message ahead of the answer"
+        );
+    }
+
+    /// The paragraph break is a MultiMessage presentation decision. An
+    /// edit-in-place draft keeps the runtime's single line boundary.
+    #[tokio::test]
+    async fn edit_in_place_draft_keeps_a_single_line_round_boundary() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(StreamDelta::Text("Checking the records.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("\n".to_string())).await.unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("Bitcoin is $65,000.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        let drafts = channel_impl.draft_updates.lock().await;
+        assert!(
+            drafts.iter().all(|draft| !draft.contains("\n\n")),
+            "no paragraph break may reach an edit-in-place draft: {drafts:?}"
+        );
+        assert_eq!(
+            drafts.last().map(String::as_str),
+            Some("Checking the records.\nBitcoin is $65,000."),
+            "the single line boundary is kept between the rounds"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_message_status_promotes_the_round_boundary_to_a_paragraph() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(StreamDelta::Text("Checking the records.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("\n".to_string())).await.unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("Bitcoin is $65,000.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        let drafts = channel_impl.draft_updates.lock().await;
+        assert!(
+            drafts.iter().any(|draft| draft.ends_with("\n\n")),
+            "the status boundary must promote the line break to a paragraph: {drafts:?}"
+        );
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            ["Checking the records.".to_string()],
+            "the narration paragraph must be confirmed before the answer"
+        );
+    }
+
+    /// A withheld protocol frame must not shrink the visible frame below a
+    /// paragraph boundary the MultiMessage adapter already confirmed.
+    #[tokio::test]
+    async fn multi_message_withheld_protocol_keeps_the_confirmed_paragraph_boundary() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text("Checking the records.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("\n".to_string())).await.unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        // An incomplete tool envelope is withheld by the draft sanitizer, so
+        // the accumulated frame trims back to the narration alone.
+        tx.send(StreamDelta::Text(
+            "<tool_call>{\"name\":\"shell\"".to_string(),
+        ))
+        .await
+        .unwrap();
+        // Another status rebuilds the confirmed paragraph boundary. If the
+        // adapter's confirmed prefix was reset by the withheld frame, the
+        // narration is emitted again here.
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            String::new(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            ["Checking the records.".to_string()],
+            "a withheld frame must not cause the confirmed narration to be sent twice"
+        );
+        assert_eq!(
+            channel_impl
+                .multi_confirmed_prefix
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_str(),
+            "Checking the records.\n\n",
+            "the confirmed paragraph boundary must survive a withheld frame"
+        );
+    }
+
+    struct MultiMessageRewriteNarrationHook {
+        rewritten: &'static str,
+        seen: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for MultiMessageRewriteNarrationHook {
+        fn name(&self) -> &str {
+            "multi-message-rewrite-narration"
+        }
+
+        async fn on_message_sending(
+            &self,
+            channel: String,
+            recipient: String,
+            content: String,
+        ) -> zeroclaw_runtime::hooks::HookResult<(String, String, String)> {
+            self.seen.lock().push(content);
+            zeroclaw_runtime::hooks::HookResult::Continue((
+                channel,
+                recipient,
+                self.rewritten.to_string(),
+            ))
+        }
+    }
+
+    struct MultiMessageCancelFirstNarrationHook {
+        calls: AtomicUsize,
+        seen: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for MultiMessageCancelFirstNarrationHook {
+        fn name(&self) -> &str {
+            "multi-message-cancel-first-narration"
+        }
+
+        async fn on_message_sending(
+            &self,
+            channel: String,
+            recipient: String,
+            content: String,
+        ) -> zeroclaw_runtime::hooks::HookResult<(String, String, String)> {
+            self.seen.lock().push(content.clone());
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                zeroclaw_runtime::hooks::HookResult::Cancel(
+                    "suppress first multi-message narration".to_string(),
+                )
+            } else {
+                zeroclaw_runtime::hooks::HookResult::Continue((channel, recipient, content))
+            }
+        }
+    }
+
+    struct MultiMessagePrefixNarrationHook {
+        seen: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for MultiMessagePrefixNarrationHook {
+        fn name(&self) -> &str {
+            "multi-message-prefix-narration"
+        }
+
+        async fn on_message_sending(
+            &self,
+            channel: String,
+            recipient: String,
+            content: String,
+        ) -> zeroclaw_runtime::hooks::HookResult<(String, String, String)> {
+            self.seen.lock().push(content.clone());
+            zeroclaw_runtime::hooks::HookResult::Continue((
+                channel,
+                recipient,
+                format!("HOOKED: {content}"),
+            ))
+        }
+    }
+
+    /// A MultiMessage narration paragraph is permanent, so a completed turn
+    /// must cross `on_message_sending` before its paragraph break is promoted.
+    /// The hook's approved text must stay in the cumulative frame when a later
+    /// Text delta arrives.
+    #[tokio::test]
+    async fn multi_message_promoted_narration_crosses_outbound_hook_and_keeps_rewrite() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let mut hook_runner = zeroclaw_runtime::hooks::HookRunner::new();
+        hook_runner.register(Box::new(MultiMessageRewriteNarrationHook {
+            rewritten: "HOOK REVISION",
+            seen: seen.clone(),
+        }));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text("Checking the records.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("\n".to_string())).await.unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("Second narration.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::Text("\n".to_string())).await.unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        let streamed_text = Arc::new(Mutex::new(String::new()));
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::clone(&streamed_text),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            Some(Arc::new(hook_runner)),
+            "discord".to_string(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        assert_eq!(
+            seen.lock().as_slice(),
+            [
+                "Checking the records.".to_string(),
+                "Second narration.".to_string(),
+            ],
+            "the completed narration turn must cross the outbound hook exactly once"
+        );
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            ["HOOK REVISION".to_string(), "HOOK REVISION".to_string(),],
+            "the promoted narration paragraph must be the hook-approved text"
+        );
+        let frame = streamed_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert!(
+            frame == "HOOK REVISION\n\nHOOK REVISION\n\n",
+            "the approved narration must remain the frame base across later turns: {frame:?}"
+        );
+        assert!(
+            !frame.contains("Checking the records."),
+            "a later Text delta must not revert the hook rewrite: {frame:?}"
+        );
+    }
+
+    /// A cancelled narration turn must never be posted or resurrected by a later
+    /// round, while the next completed turn still crosses the outbound hook.
+    #[tokio::test]
+    async fn multi_message_cancelled_narration_is_not_resurrected_and_hook_runs_per_turn() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let mut hook_runner = zeroclaw_runtime::hooks::HookRunner::new();
+        hook_runner.register(Box::new(MultiMessageCancelFirstNarrationHook {
+            calls: AtomicUsize::new(0),
+            seen: seen.clone(),
+        }));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        for delta in [
+            StreamDelta::Text("First narration.".to_string()),
+            StreamDelta::Text("\n".to_string()),
+            StreamDelta::Status("Working.".to_string()),
+            StreamDelta::Text("Second narration.".to_string()),
+            StreamDelta::Text("\n".to_string()),
+            StreamDelta::Status("Working.".to_string()),
+            StreamDelta::Text("Final answer.".to_string()),
+        ] {
+            tx.send(delta).await.unwrap();
+        }
+        drop(tx);
+
+        let streamed_text = Arc::new(Mutex::new(String::new()));
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::clone(&streamed_text),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            Some(Arc::new(hook_runner)),
+            "discord".to_string(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        assert_eq!(
+            seen.lock().as_slice(),
+            [
+                "First narration.".to_string(),
+                "Second narration.".to_string(),
+            ],
+            "each completed narration turn must cross the outbound hook exactly once"
+        );
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            ["Second narration.".to_string()],
+            "a cancelled narration must not be posted or resurrected by a later round"
+        );
+        assert_eq!(
+            channel_impl
+                .multi_confirmed_prefix
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_str(),
+            "Second narration.\n\n",
+            "only the approved narration may become a confirmed paragraph"
+        );
+        let frame = streamed_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert!(
+            frame == "Second narration.\n\n",
+            "the cancelled turn must not return in the final cumulative frame: {frame:?}"
+        );
+        assert!(
+            !frame.contains("First narration."),
+            "the cancelled turn must not return in the final cumulative frame: {frame:?}"
+        );
+    }
+
+    /// Narration that itself contains a paragraph break must not reach the
+    /// adapter before `Status` lets the outbound hook approve it. Otherwise a
+    /// later rewrite replaces already-sent bytes and the adapter re-sends them.
+    #[tokio::test]
+    async fn multi_message_hook_gates_a_pre_status_paragraph_before_it_is_sent() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let mut hook_runner = zeroclaw_runtime::hooks::HookRunner::new();
+        hook_runner.register(Box::new(MultiMessagePrefixNarrationHook {
+            seen: seen.clone(),
+        }));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text(
+            "First paragraph.\n\nSecond paragraph.".to_string(),
+        ))
+        .await
+        .unwrap();
+        tx.send(StreamDelta::Status("Working.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            Some(Arc::new(hook_runner)),
+            "discord".to_string(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        assert_eq!(
+            seen.lock().as_slice(),
+            ["First paragraph.\n\nSecond paragraph.".to_string()],
+            "the whole completed narration turn must cross the hook once"
+        );
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            [
+                "HOOKED: First paragraph.".to_string(),
+                "Second paragraph.".to_string(),
+            ],
+            "the pre-Status paragraph must not be sent before the hook and replayed"
+        );
+        assert_eq!(
+            channel_impl
+                .multi_confirmed_prefix
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_str(),
+            "HOOKED: First paragraph.\n\nSecond paragraph.\n\n",
+            "the approved paragraphs must be the confirmed coordinate"
+        );
+    }
+
+    /// An empty hook runner registers no outbound handler, so it must keep the
+    /// normal live paragraph stream rather than withholding the tail.
+    #[tokio::test]
+    async fn multi_message_empty_hook_runner_keeps_streaming_paragraphs() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::multi_message_cumulative("discord"));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(StreamDelta::Text("First paragraph.\n\nSecond".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater_with_leak_detection(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+            false,
+            Some(Arc::new(zeroclaw_runtime::hooks::HookRunner::new())),
+            "discord".to_string(),
+            None,
+            zeroclaw_config::schema::StreamReasoningMode::Off,
+            rx,
+        )
+        .await;
+
+        assert_eq!(
+            channel_impl.emitted_paragraphs.lock().await.as_slice(),
+            ["First paragraph.".to_string()],
+            "an empty hook runner must not delay live paragraph streaming"
+        );
     }
 
     /// End-to-end multi_message regression: in MultiMessage stream mode the
@@ -45301,6 +46103,7 @@ api_key = "other-key"
                             arguments_summary: "command".to_string(),
                             raw_arguments: None,
                             position: None,
+                            thread_ts: None,
                             strict_session_prompt_approval: false,
                         },
                     )

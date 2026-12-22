@@ -196,6 +196,8 @@ This is a thin signal for the agent-loop spawn path. A dedicated "subagent start
 
 ### Delegation gating
 
+Agentic delegates use the target's configured model route for the duration of the child turn, including any configured provider fallback. They do not expose `model_switch`. To start a delegate on another model, select a target configured for that model.
+
 `delegate` enforces two gates in `crates/zeroclaw-runtime/src/tools/delegate.rs` before a target agent runs, in this order:
 
 1. **`delegation_policy.mode`**: the caller's risk profile must permit delegation. `[risk_profiles.<alias>].delegation_policy` is `{ mode = "forbidden" }` by default; set `mode = "allow"` to permit delegation at all. When forbidden, the refusal is:

@@ -83,7 +83,33 @@ The sandbox passes through only the env vars listed in `[risk_profiles.<alias>].
 
 ### Process limits
 
-Per-tool wall-time timeouts live on the tool's own config block (`[shell_tool].timeout_secs`, etc.). Docker-specific limits (memory, CPU) live on `[runtime.docker]` when the agent's runtime kind is set to `docker`:
+The shell tool uses `[runtime_profiles.<alias>].shell_timeout_secs` when it is
+nonzero (the profile default is 60 seconds). Set it to `0` to inherit
+`[shell_tool].timeout_secs`, or set the profile value to the desired timeout.
+Other per-tool wall-time timeouts live on the tool's own config block.
+
+For the Docker runtime, shell timeout and cancellation remove that invocation's
+container before terminating its local Docker launcher. Cleanup can take up to
+10 additional seconds; a cleanup failure is reported rather than claiming the
+container stopped. Cancellation cleanup continues while the async runtime is
+running; abrupt ZeroClaw process termination cannot guarantee cleanup.
+A zero exit status from forced removal alone does not confirm removal: an
+absent container is accepted only after its launcher has finished creation.
+Runtime-owned cleanup currently requires a sandbox that explicitly authorizes
+cleanup in the same unconfined host boundary as the launcher. The production
+factory does not always select `NoopSandbox`: `sandbox_backend = "auto"` can
+select a confining host sandbox on Linux or macOS. Combining that sandbox with
+runtime-owned cleanup is refused before spawning the launcher; cleanup does
+not bypass the selected sandbox.
+
+With `[runtime] kind = "docker"` and `sandbox_backend = "docker"`, the factory
+uses the runtime's container boundary (`docker-runtime`) and adds no second
+sandbox container. Disabling the additional wrapper with
+`sandbox_enabled = false` or `sandbox_backend = "none"`, or falling back to
+`docker-runtime` when no host backend is available, also retains that container
+boundary. These cases use `NoopSandbox` for the host wrapper and permit cleanup.
+Docker-specific limits (memory, CPU) live on `[runtime.docker]` when the agent's
+runtime kind is set to `docker`.
 
 ### Shell binary
 
