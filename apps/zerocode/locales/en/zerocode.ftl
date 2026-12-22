@@ -380,6 +380,11 @@ zc-dashboard-actions = Actions
 zc-dashboard-cron-action-hint = { $run } run now · { $refresh } refresh
 zc-dashboard-loading-runs = Loading runs…
 zc-dashboard-runs-error = Failed to load runs
+zc-dashboard-session-kill-running = Ending session: { $id }
+zc-dashboard-session-kill-already-running = Session termination is already in progress: { $id }
+zc-dashboard-session-kill-succeeded = Session ended: { $id }
+zc-dashboard-session-kill-not-live = Session was already closed or replaced: { $id }
+zc-dashboard-session-kill-failed = Failed to end session: { $error }
 zc-dashboard-no-runs = No runs recorded yet
 zc-dashboard-run-succeeded = Run succeeded
 zc-dashboard-run-failed = Run failed
@@ -412,9 +417,9 @@ zc-quickstart-new-provider-heading = Create new provider
 zc-quickstart-provider-alias-exists = Alias `{ $alias }` already exists. Pick another alias or use the existing provider.
 
 zc-quickstart-risk-locked-down = Locked Down
-zc-quickstart-risk-locked-down-desc = Tight defaults. Workspace-only fs, approval on med/high risk.
+zc-quickstart-risk-locked-down-desc = Tight defaults. Workspace-only files; medium risk needs approval, high-risk commands stay blocked even when allowlisted.
 zc-quickstart-risk-balanced = Balanced
-zc-quickstart-risk-balanced-desc = Day-to-day defaults. Approval on risky ops. Recommended.
+zc-quickstart-risk-balanced-desc = Day-to-day defaults. Workspace-scoped and sandboxed; high-risk commands stay blocked even when allowlisted. Recommended.
 zc-quickstart-risk-yolo = YOLO
 zc-quickstart-risk-yolo-desc = Full autonomy. No approval gates. Use on disposable machines only.
 
@@ -635,8 +640,7 @@ zc-chat-approval-action-allow = Allow
 zc-chat-approval-action-always = Always
 zc-chat-approval-action-reject = Reject
 zc-chat-approval-action-edit = Edit
-
-
+zc-chat-approval-scroll-hint = scroll
 zc-chat-clipboard-you = You: { $text }
 zc-chat-clipboard-agent = Agent: { $text }
 zc-chat-copied-clipboard = Copied to clipboard
@@ -895,7 +899,7 @@ zc-config-section-model-routes-help = Named model routing hints (for example, re
 zc-config-section-embedding-routes-help = Named embedding routing hints. Each route maps a hint to an embedding-capable provider and model.
 zc-config-section-risk-profiles-help = Named risk profiles that bind allowlists, denylists, and approval thresholds.
 zc-config-section-runtime-profiles-help = Named runtime tuning profiles for token limits, retry policy, and timeouts.
-zc-config-section-storage-help = Configure storage backends such as SQLite, Postgres, Qdrant, Markdown, or Lucid.
+zc-config-section-storage-help = Configure storage backends such as SQLite, Postgres, Qdrant, or Markdown.
 zc-config-section-memory-help = Persistent memory backend. SQLite is the default; choose `none` to disable long-term recall.
 zc-config-section-skills-help = Configure where skill files live and how the skills loader handles community repositories.
 zc-config-section-skill-bundles-help = Named bundles of skill files that agents can load at startup.

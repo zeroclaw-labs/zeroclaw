@@ -6883,9 +6883,11 @@ impl App {
 
 fn scalar_edit_display(text: &str, cursor: usize, secret: bool) -> String {
     let cursor = crate::text_navigation::normalize_grapheme_cursor(text, cursor);
+    // The normalized cursor is a grapheme boundary, so the split succeeds.
+    let (before_cursor, after_cursor) = text.split_at_checked(cursor).unwrap_or((text, ""));
     if secret {
-        let before = text[..cursor].graphemes(true).count();
-        let after = text[cursor..].graphemes(true).count();
+        let before = before_cursor.graphemes(true).count();
+        let after = after_cursor.graphemes(true).count();
         let mut display = String::with_capacity((before + after + 1) * '•'.len_utf8());
         for _ in 0..before {
             display.push('•');
@@ -6896,7 +6898,7 @@ fn scalar_edit_display(text: &str, cursor: usize, secret: bool) -> String {
         }
         display
     } else {
-        format!("{}█{}", &text[..cursor], &text[cursor..])
+        format!("{before_cursor}█{after_cursor}")
     }
 }
 
