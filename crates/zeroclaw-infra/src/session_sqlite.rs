@@ -1506,8 +1506,26 @@ impl SessionBackend for SqliteSessionBackend {
     }
 
     fn list_session_prompts(&self, session_key: &str) -> std::io::Result<Vec<SessionPrompt>> {
-        let owner = self.prompt_owner(session_key)?;
-        self.list_session_prompts_for_owner(&owner)
+        let conn = self.conn.lock();
+        let mut statement = conn
+            .prepare(
+                "SELECT p.prompt_id, p.content, p.updated_at FROM session_prompts AS p
+                 JOIN session_metadata AS m ON m.session_key = p.session_key
+                 AND m.prompt_incarnation = p.prompt_incarnation
+                 WHERE p.session_key = ?1 ORDER BY p.prompt_id ASC",
+            )
+            .map_err(std::io::Error::other)?;
+        statement
+            .query_map(params![session_key], |row| {
+                Ok(SessionPrompt {
+                    id: row.get(0)?,
+                    content: row.get(1)?,
+                    updated_at: row.get(2)?,
+                })
+            })
+            .map_err(std::io::Error::other)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(std::io::Error::other)
     }
 
     fn set_session_prompt(
