@@ -7,7 +7,6 @@ description = "Core ZeroClaw agent loop, runtime composition, control plane, hoo
 repository.workspace = true
 homepage.workspace = true
 publish = true
-description = "Session coordination and execution ports for ZeroClaw"
 
 [dependencies]
 zeroclaw-api.workspace = true
