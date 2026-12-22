@@ -550,6 +550,9 @@ impl GoalOperationAccountant {
                 cached_input_tokens: event.usage.cached_input_tokens.unwrap_or(0),
                 cache_creation_input_tokens: event.usage.cache_creation_input_tokens.unwrap_or(0),
                 total_tokens: input + output,
+                reasoning_tokens: event.usage.reasoning_tokens,
+                provider_total_tokens: event.usage.provider_total_tokens,
+                provider_cost_usd: event.usage.provider_cost_usd,
                 cost_usd: price.cost_usd,
                 unpriced_tokens: price.unpriced_tokens,
                 pricing_available: price.pricing_available,
@@ -760,6 +763,7 @@ impl GoalOperationAccounting for GoalOperationAccountant {
             output_tokens: Some(1),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: Some(0),
+            ..Default::default()
         };
         let configured_route_pricing = self.pricer.price(
             &request.model_provider,
@@ -1585,6 +1589,7 @@ pub(crate) mod tests {
             output_tokens: Some(output),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: Some(0),
+            ..Default::default()
         }
     }
 
@@ -3815,6 +3820,7 @@ pub(crate) mod tests {
                         output_tokens: Some(500),
                         cached_input_tokens: Some(200),
                         cache_creation_input_tokens: Some(300),
+                        ..Default::default()
                     },
                     priceable: true,
                 }],
@@ -4505,6 +4511,7 @@ pub(crate) mod tests {
                     output_tokens: Some(500),
                     cached_input_tokens: Some(200),
                     cache_creation_input_tokens: Some(300),
+                    ..Default::default()
                 },
             )
             .unwrap();

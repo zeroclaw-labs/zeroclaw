@@ -2612,6 +2612,7 @@ impl AnthropicModelProvider {
             output_tokens: output,
             cached_input_tokens: cache_read,
             cache_creation_input_tokens: cache_create,
+            ..Default::default()
         }
     }
 
@@ -2690,6 +2691,15 @@ impl AnthropicModelProvider {
             cache_creation_input_tokens: top
                 .and_then(|u| u.cache_creation_input_tokens)
                 .or_else(|| entry.and_then(|u| u.cache_creation_input_tokens)),
+            reasoning_tokens: top
+                .and_then(|u| u.reasoning_tokens)
+                .or_else(|| entry.and_then(|u| u.reasoning_tokens)),
+            provider_total_tokens: top
+                .and_then(|u| u.provider_total_tokens)
+                .or_else(|| entry.and_then(|u| u.provider_total_tokens)),
+            provider_cost_usd: top
+                .and_then(|u| u.provider_cost_usd)
+                .or_else(|| entry.and_then(|u| u.provider_cost_usd)),
         })
     }
 
@@ -2724,6 +2734,7 @@ impl AnthropicModelProvider {
                 output_tokens: sum_field(entries, |u| u.output_tokens)?,
                 cached_input_tokens: sum_field(entries, |u| u.cached_input_tokens)?,
                 cache_creation_input_tokens: sum_field(entries, |u| u.cache_creation_input_tokens)?,
+                ..Default::default()
             })
         })() else {
             return false;
@@ -2898,6 +2909,7 @@ impl AnthropicModelProvider {
             output_tokens: usage.output_tokens,
             cached_input_tokens: usage.cache_read_input_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            ..TokenUsage::default()
         })
     }
 
@@ -2911,6 +2923,13 @@ impl AnthropicModelProvider {
         );
     }
 
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "callers downcast the concrete error to recover usage and retry eligibility"
+        )
+    )]
     fn check_output_limit(
         response: &NativeChatResponse,
         native_thinking: bool,
@@ -3840,6 +3859,7 @@ impl AnthropicModelProvider {
                                 output_tokens,
                                 cached_input_tokens,
                                 cache_creation_input_tokens,
+                                ..Default::default()
                             })
                         } else {
                             None
@@ -13941,6 +13961,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     output_tokens: Some(0),
                     cached_input_tokens: Some(100),
                     cache_creation_input_tokens: Some(50),
+                    ..
                 })
             }
         ));
