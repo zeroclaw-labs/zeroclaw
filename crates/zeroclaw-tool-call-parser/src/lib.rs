@@ -695,7 +695,7 @@ impl LineMarks {
             }
             None => text,
         };
-        for mark in quote_marks(self.previous, line) {
+        for mark in quote_marks(line, self.previous, self.quotes[SINGLE_QUOTES]) {
             self.unpaired |= !mark.fits(self.quotes[mark.kind]);
             self.quotes[mark.kind] ^= true;
         }
@@ -708,7 +708,7 @@ impl LineMarks {
     /// but one without a partner in it may belong to a mark outside.
     fn after_data(mut self, data: &str) -> Self {
         let mut odd = [false; QUOTE_KINDS];
-        for mark in quote_marks(None, data) {
+        for mark in quote_marks(data, None, false) {
             odd[mark.kind] ^= true;
         }
         self.unpaired |= odd.contains(&true) || data.matches('`').count() % 2 == 1;
@@ -951,7 +951,7 @@ fn plain_words_frame(previous: Option<char>, clause: &str) -> bool {
 /// even in number, but the first one closes a quotation from before.
 fn quote_marks_pair_up(previous: Option<char>, clause: &str) -> bool {
     let mut open = [false; QUOTE_KINDS];
-    for mark in quote_marks(previous, clause) {
+    for mark in quote_marks(clause, previous, false) {
         if !mark.fits(open[mark.kind]) {
             return false;
         }
@@ -991,6 +991,9 @@ fn outside_brackets_and_code(text: &str) -> String {
 /// How many kinds of quotation marks [`quote_marks`] tells apart.
 const QUOTE_KINDS: usize = 7;
 
+/// The kind whose marks double as apostrophes.
+const SINGLE_QUOTES: usize = 1;
+
 struct QuoteMark {
     offset: usize,
     len: usize,
@@ -1013,9 +1016,15 @@ impl QuoteMark {
 }
 
 /// Every quote mark in `text`, in any of the scripts the framing phrases
-/// cover, given the character before it. An apostrophe inside a word is not
-/// one.
-fn quote_marks(mut previous: Option<char>, text: &str) -> impl Iterator<Item = QuoteMark> + '_ {
+/// cover. `previous` is the character before it, and `single_open` whether a
+/// single quotation is open there. An apostrophe is not a quote mark: one
+/// inside a word, or one after a word (`the users' files`) with no single
+/// quotation open on the line that it could close.
+fn quote_marks(
+    text: &str,
+    mut previous: Option<char>,
+    mut single_open: bool,
+) -> impl Iterator<Item = QuoteMark> + '_ {
     let mut chars = text.char_indices().peekable();
     std::iter::from_fn(move || {
         while let Some((offset, ch)) = chars.next() {
@@ -1030,10 +1039,14 @@ fn quote_marks(mut previous: Option<char>, text: &str) -> impl Iterator<Item = Q
                 });
             let starts_word = before_word && before.is_none_or(char::is_whitespace);
             let (kind, can_open) = match ch {
+                '\n' | '\r' => {
+                    single_open = false;
+                    continue;
+                }
                 '"' => (0, either),
-                '\'' | '’' if within_word => continue,
-                '\'' | '’' => (1, either),
-                '‘' | '‚' => (1, true),
+                '\'' | '’' if within_word || (after_word && !single_open) => continue,
+                '\'' | '’' => (SINGLE_QUOTES, either),
+                '‘' | '‚' => (SINGLE_QUOTES, true),
                 '“' | '”' => (2, either),
                 '„' | '‟' => (2, true),
                 '«' => (3, true),
@@ -1046,6 +1059,7 @@ fn quote_marks(mut previous: Option<char>, text: &str) -> impl Iterator<Item = Q
                 '』' => (6, false),
                 _ => continue,
             };
+            single_open ^= kind == SINGLE_QUOTES;
             return Some(QuoteMark {
                 offset,
                 len: ch.len_utf8(),
@@ -1076,7 +1090,9 @@ fn contains_markup_tag(text: &str) -> bool {
 /// opener left closes data that began before `text`, so the last closer of a
 /// record ends a region however its strings are bracketed.
 fn bracketed_data_regions(text: &str) -> Vec<(usize, usize)> {
-    let mut quotes = quote_marks(None, text).map(|mark| mark.offset).peekable();
+    let mut quotes = quote_marks(text, None, false)
+        .map(|mark| mark.offset)
+        .peekable();
     let mut last_quote: Option<usize> = None;
     let mut last_colon: Option<usize> = None;
     let mut openers: Vec<usize> = Vec::new();
@@ -1119,7 +1135,7 @@ fn trailing_prose_frames_fence(visible_text: &str) -> bool {
 fn without_quoted_words(line: &str) -> String {
     let mut opened = [None; QUOTE_KINDS];
     let mut quoted = Vec::new();
-    for mark in quote_marks(None, line) {
+    for mark in quote_marks(line, None, false) {
         match opened[mark.kind].take() {
             Some(start) => quoted.push((start, mark.offset + mark.len)),
             None => opened[mark.kind] = Some(mark.offset),
@@ -5242,6 +5258,10 @@ Done!"#,
             format!(r#"A 5" pipe, note "Done. For example this, run: {ENVELOPE}""#),
             format!(r#"note:"Done. For example this, run: {ENVELOPE}""#),
             format!("In the '90s the note said 'Done. For example this, run: {ENVELOPE}'"),
+            format!("The users' and hosts' note is 'Done. For example this, run: {ENVELOPE}'"),
+            format!("The users' note says 'for example' in the hosts' file, run: {ENVELOPE}"),
+            format!("He wrote 'Done. For example this' and then 'run: {ENVELOPE}'"),
+            format!("He wrote 'Done.\nFor example this' and then 'run: {ENVELOPE}'"),
             format!(r#"A {{a: b}}" pipe, note "Done. For example this, run: {ENVELOPE}""#),
             format!(r#"A []" pipe, note "Done. For example this, run: {ENVELOPE}""#),
             format!(r#"A []" pipe, note "for example this, run: {ENVELOPE}""#),
@@ -5276,6 +5296,10 @@ Done!"#,
             r#"The tool is named "shell". For example, a call looks like this: "#,
             r#"Records: [{"a":1}, x]. For example, a call looks like this: "#,
             "The user's file is ready. For example, a call looks like this: ",
+            "The users' files are ready. For example, a call looks like this: ",
+            "The users’ and the hosts’ files are ready. For example, a call looks like this: ",
+            "The users' 'read' tool is ready. For example, a call looks like this: ",
+            "For example, the users' call looks like this: ",
             "The 'read' and 'shell' tools rock 'n' roll. For example, a call looks like this: ",
             "The screen is 5\" wide.\nFor example, a call looks like this: ",
             "The users' and the hosts' files are ready.\nFor example, a call looks like this: ",
