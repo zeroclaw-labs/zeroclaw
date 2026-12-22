@@ -8,7 +8,7 @@ pricing rules live in config so operators can edit them without a rebuild.
 
 This page describes the schema, the lookup pipeline, and the operator
 surfaces. The code lives in `crates/zeroclaw-config/src/cost/` and
-`crates/zeroclaw-runtime/src/agent/cost.rs`.
+`crates/zeroclaw-kernel/src/agent/cost.rs`.
 
 ## Config schema
 

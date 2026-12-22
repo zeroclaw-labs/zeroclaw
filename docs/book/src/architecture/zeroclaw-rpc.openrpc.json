@@ -2824,7 +2824,7 @@
         "type": "string"
       },
       "ProviderUsageTotals": {
-        "description": "Per-(provider, model) usage for one turn. Counts every billable\nattempt, including rejected fallback attempts.",
+        "description": "Per-(provider, model) usage for one turn. Counts every usage-bearing\nattempt, including rejected fallback attempts.",
         "properties": {
           "cached_input_tokens": {
             "format": "uint64",
@@ -4905,7 +4905,7 @@
         "type": "string"
       },
       "TurnUsageTotals": {
-        "description": "Turn-wide usage totals on `TurnComplete`, the RPC counterpart of the\ngateway chat socket's `done` frame. Totals and `usage_by_provider`\ninclude recorded usage for billable attempts and may be incomplete.\nThe `model` and `last_*` fields describe the accepted attempt; an\nunknown model can be labelled `(unattributed)`. Context limits follow\nthe route used to dispatch that call, which can differ from the\nprovider-reported model after server-side fallback.",
+        "description": "Turn-wide usage totals on `TurnComplete`, the RPC counterpart of the\ngateway chat socket's `done` frame. Totals and `usage_by_provider`\ninclude recorded usage for usage-bearing attempts and may be incomplete.\nThe `model` and `last_*` fields describe the accepted attempt; an\nunknown model can be labelled `(unattributed)`. Context limits follow\nthe route used to dispatch that call, which can differ from the\nprovider-reported model after server-side fallback.",
         "properties": {
           "cost_usd": {
             "description": "Sum of `usage_by_provider[*].cost_usd`; absent when the sum is\nnot positive (an unpriced turn).",

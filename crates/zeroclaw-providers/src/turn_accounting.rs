@@ -13,7 +13,7 @@ use zeroclaw_config::schema::{
 };
 
 /// Per-provider usage snapshot in a turn's `usage_by_provider` breakdown.
-/// Tracks ALL billable attempts (accepted + rejected Reliable attempts).
+/// Tracks usage-bearing attempts, including accepted and rejected attempts.
 /// The scalar `cost_usd` is the sum of `usage_by_provider[*].cost_usd`,
 /// making the breakdown the single source of truth for both token counts and cost.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -29,7 +29,7 @@ pub struct ProviderUsageEntry {
 /// Fold state for [`TurnEvent::Usage`] across one agent turn.
 ///
 /// Billing aggregation (turn-wide totals plus the per-`(provider, model)`
-/// breakdown) accumulates every billable attempt, including rejected ones.
+/// breakdown) accumulates every usage-bearing attempt, including rejected ones.
 /// The accepted-serving snapshot (`last_provider_ref` / `last_model` /
 /// `last_input_tokens` / `last_context_token_budget` / `last_model_context_window`)
 /// advances only on `accepted: true` events, so a later billed rejected attempt
@@ -155,7 +155,7 @@ impl UsageFold {
     }
 
     /// Turn-wide cost total over the sorted breakdown; `None` when nothing
-    /// billable was recorded.
+    /// positive cost was recorded.
     pub fn total_cost_usd(entries: &[ProviderUsageEntry]) -> Option<f64> {
         let sum: f64 = entries.iter().map(|e| e.cost_usd).sum();
         (sum > 0.0).then_some(sum)
@@ -166,7 +166,7 @@ impl UsageFold {
 ///
 /// The trim event is authoritative for this retained-context estimate;
 /// [`UsageFold`] remains the provider-measured ledger. Any later accepted call
-/// (even one without usage) supersedes the estimate. Rejected billable attempts
+/// (even one without usage) supersedes the estimate. Rejected attempts
 /// do not.
 #[derive(Debug, Default, Clone)]
 pub struct ContextDisplay {
