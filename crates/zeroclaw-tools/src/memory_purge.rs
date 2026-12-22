@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
@@ -25,7 +25,8 @@ impl Tool for MemoryPurgeTool {
     }
 
     fn description(&self) -> &str {
-        "Remove all memories in a namespace or session. Use to bulk-delete per-tenant or per-conversation data. Returns the number of deleted entries. WARNING: This operation cannot be undone."
+        static DESCRIPTION: OnceLock<String> = OnceLock::new();
+        DESCRIPTION.get_or_init(|| crate::i18n::get_required_tool_string("tool-memory-purge"))
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -80,7 +81,10 @@ impl Tool for MemoryPurgeTool {
             match self.memory.purge_namespace(ns).await {
                 Ok(count) => {
                     total_purged += count;
-                    output_parts.push(format!("Purged {count} memories from namespace '{ns}'"));
+                    output_parts.push(crate::i18n::get_required_tool_string_with_args(
+                        "tool-memory-purge-namespace",
+                        &[("count", &count.to_string()), ("namespace", ns)],
+                    ));
                 }
                 Err(e) => {
                     return Ok(ToolResult {
@@ -96,13 +100,21 @@ impl Tool for MemoryPurgeTool {
             match self.memory.purge_session(sid).await {
                 Ok(count) => {
                     total_purged += count;
-                    output_parts.push(format!("Purged {count} memories from session '{sid}'"));
+                    output_parts.push(crate::i18n::get_required_tool_string_with_args(
+                        "tool-memory-purge-session",
+                        &[("count", &count.to_string()), ("session_id", sid)],
+                    ));
                 }
                 Err(e) => {
+                    // The namespace deletion, if requested, has already committed.
+                    output_parts.push(crate::i18n::get_required_tool_string_with_args(
+                        "tool-memory-purge-error-session",
+                        &[("error", &e.to_string())],
+                    ));
                     return Ok(ToolResult {
                         success: false,
                         output: ToolOutput::default(),
-                        error: Some(format!("Failed to purge session: {e}")),
+                        error: Some(output_parts.join(". ")),
                     });
                 }
             }
@@ -244,6 +256,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn purge_session_failure_reports_completed_namespace_deletion() -> anyhow::Result<()> {
+        use zeroclaw_api::memory_traits::PrincipalScope;
+        use zeroclaw_memory::PrincipalPlaneMemory;
+
+        let tmp = TempDir::new()?;
+        let db = Arc::new(SqliteMemory::new("test", tmp.path())?);
+        let scope = PrincipalScope::new("test-principal");
+        let team = scope.clone().with_namespace(Some("team".into()));
+        for key in ["plan", "notes"] {
+            db.store_for_principal(&team, key, "first", MemoryCategory::Core, Some("earlier"))
+                .await?;
+        }
+        db.store_for_principal(
+            &scope,
+            "log",
+            "second",
+            MemoryCategory::Core,
+            Some("current"),
+        )
+        .await?;
+        db.connection().lock().execute_batch(
+            "CREATE TRIGGER fail_session BEFORE DELETE ON memories
+             WHEN OLD.session_id = 'current'
+             BEGIN SELECT RAISE(ABORT, 'session write failed'); END;",
+        )?;
+        let private = Arc::new(PrincipalPlaneMemory::new(db.clone(), scope.clone()));
+        let tool = MemoryPurgeTool::new(private, test_security());
+        let result = tool
+            .execute(json!({"namespace": "team", "session_id": "current"}))
+            .await?;
+        assert!(!result.success);
+        assert!(db.get_for_principal(&team, "plan").await?.is_none());
+        assert!(db.get_for_principal(&team, "notes").await?.is_none());
+        assert!(db.get_for_principal(&scope, "log").await?.is_some());
+        let error = result.error.unwrap();
+        assert!(error.contains("session write failed"), "{error}");
+        assert!(error.contains("team") && error.contains('2'), "{error}");
+
+        let session_only = tool.execute(json!({"session_id": "current"})).await?;
+        assert!(!session_only.success);
+        let error = session_only.error.unwrap();
+        assert!(error.contains("session write failed"), "{error}");
+        assert!(!error.contains("team"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn purge_session_removes_all_memories() {
         let (_tmp, mem) = test_mem();
         mem.store("a1", "data1", MemoryCategory::Core, Some("sess-x"))
@@ -259,7 +318,7 @@ mod tests {
         let tool = MemoryPurgeTool::new(mem.clone(), test_security());
         let result = tool.execute(json!({"session_id": "sess-x"})).await.unwrap();
         assert!(result.success);
-        assert!(result.output.contains("2 memories"));
+        assert_eq!(result.output, "Purged 2 memories from session 'sess-x'");
 
         assert_eq!(mem.count().await.unwrap(), 1);
     }

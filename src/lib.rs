@@ -1,4 +1,5 @@
 #![warn(clippy::all, clippy::pedantic)]
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 #![allow(
     clippy::assigning_clones,
     clippy::bool_to_int_with_if,
@@ -43,6 +44,8 @@ pub mod agent;
 pub mod channels;
 #[cfg(feature = "agent-runtime")]
 pub mod cli_input;
+#[cfg(feature = "agent-runtime")]
+pub mod composition;
 pub mod config;
 #[cfg(feature = "agent-runtime")]
 pub mod cron;
@@ -235,6 +238,16 @@ pub enum ServiceCommands {
 /// Channel management subcommands
 #[derive(Subcommand, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ChannelCommands {
+    /// Inspect native OMEMO ingress or recover a reviewed peer session while offline.
+    #[cfg(all(feature = "channel-xmpp", target_os = "linux"))]
+    // i18n-exempt: clap derive help requires a compile-time literal.
+    #[command(
+        long_about = "Offline native OMEMO inbox administration. Stop the owning daemon first. Arguments: OP VAULT_ROOT STATE_DIR ALIAS ACCOUNT PEER ID [REVIEW_TOKEN EVIDENCE]. OP is inspect, inspect-release, release-returned, inspect-session, reset-session, inspect-outbox, or retire-outbox. For session operations ID is the peer device ID; for outbox operations it is the stanza ID. Retirement requires a fresh review token and evidence and leaves delivery unknown. A reset requires a fresh review token and evidence; settle pending/uncertain peer ingress and all outbox reservations first."
+    )]
+    XmppInbox {
+        #[arg(required = true, num_args = 1..)]
+        args: Vec<String>,
+    },
     /// List all configured channels
     List,
     /// Start all configured channels (handled in main.rs for async)
@@ -597,6 +610,11 @@ pub enum MigrateCommands {
         #[arg(long)]
         source: Option<std::path::PathBuf>,
 
+        /// Agent whose memory receives the imported entries (defaults to the
+        /// only configured agent)
+        #[arg(long)]
+        agent: Option<String>,
+
         /// Validate and preview migration without writing any data
         #[arg(long)]
         dry_run: bool,
@@ -604,6 +622,28 @@ pub enum MigrateCommands {
         /// Rebuild backend indexes after importing entries
         #[arg(long)]
         reindex: bool,
+    },
+
+    /// Backfill session ownership metadata for pre-migration sessions
+    SessionOwnership {
+        /// List unowned sessions without claiming any
+        #[arg(long)]
+        list: bool,
+
+        /// Session key to claim ownership of. Requires
+        /// `--agent-alias` to record a target owner — without it,
+        /// the session would be permanently inaccessible, so the
+        /// CLI refuses the write.
+        #[arg(long, requires = "agent_alias")]
+        claim: Option<String>,
+
+        /// Agent alias to assign ownership to
+        #[arg(long)]
+        agent_alias: Option<String>,
+
+        /// Skip the confirmation prompt and proceed
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 }
 
@@ -704,6 +744,15 @@ impl CronDeliveryArgs {
 pub enum CronCommands {
     /// List all scheduled tasks
     List,
+    /// Show recent cron run history
+    Runs {
+        /// Filter by job ID (shows runs for all jobs when omitted)
+        #[arg(long)]
+        job: Option<String>,
+        /// Maximum number of runs to show (1-50, default 10)
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=50))]
+        limit: u64,
+    },
     /// Add a new scheduled task
     // i18n-exempt: clap derive help — framework requires a compile-time literal
     #[command(long_about = "\
