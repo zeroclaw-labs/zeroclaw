@@ -85,7 +85,12 @@ impl Invitation {
         &self.qr
     }
 
-    pub async fn wait(mut self) -> Result<Contact> {
+    /// Use the same CLI connection and account that issued the invitation.
+    pub async fn configure_flux(&mut self) -> Result<()> {
+        super::flux::configure(&mut self.cli, self.user).await
+    }
+
+    pub async fn wait(&mut self) -> Result<Contact> {
         tokio::time::timeout(Duration::from_secs(180), async {
             loop {
                 let reply = self
@@ -110,6 +115,17 @@ impl Invitation {
         .await
         .context("simplex_pairing_timeout")?
     }
+}
+
+/// Only call after the operator explicitly approves Flux download access.
+pub async fn configure_flux(settings: &SimplexConfig, alias: &str) -> Result<()> {
+    let mut cli = Cli::connect(settings, alias).await?;
+    let active = cli.command("/u").await?;
+    ensure!(
+        active["type"] == "activeUser",
+        "simplex_active_user_missing"
+    );
+    super::flux::configure(&mut cli, positive(&active["user"]["userId"])?).await
 }
 
 #[cfg(test)]
@@ -156,7 +172,7 @@ mod tests {
                 .unwrap();
             }
         });
-        let invitation = Invitation::create(&settings, "phone").await.unwrap();
+        let mut invitation = Invitation::create(&settings, "phone").await.unwrap();
         assert!(!invitation.qr().contains("example.invalid"));
         assert_eq!(invitation.wait().await.unwrap().id, 42);
         server.await.unwrap();

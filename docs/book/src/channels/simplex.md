@@ -42,7 +42,11 @@ zeroclaw channel setup simplex
    minutes. Only confirm the contact if you initiated that connection.
    Approval lets this contact use the selected agent's tools and permissions.
    Calls and file transfers stay off.
-4. Finish quickstart if applicable. Start or restart the daemon, then send
+4. If your phone uses Flux, approve the optional Flux download prompt.
+   This saves the six official Flux file relays in the dedicated SimpleX
+   profile. They may see your IP address when you download a file. Declining
+   leaves the server list unchanged.
+5. Finish quickstart if applicable. Start or restart the daemon, then send
    a new message from the phone.
 
 The wizard binds the numeric ID matching the invitation's connection, even
@@ -222,11 +226,27 @@ The final answer is still delivered with its configured voice
 note; intermediate text does not create additional voice notes. During a call,
 that same narration already uses the existing live speech stream.
 
-The CLI’s configured server list owns relay approval. Configure the official
-file-relay presets used by your phone (including Flux when enabled there).
-A note can reference several relay replicas; all must satisfy the CLI’s policy.
-The adapter does not bypass this with `approved_relays=on`. A policy rejection
-after a multipart file description arrives produces an immediate text notice.
+### When a phone voice note fails before transcription
+
+A phone can upload a voice note to Flux even when the bot only knows
+SimpleX Chat file servers. The CLI checks every replica in the invitation.
+An unknown relay can reset a download to pending and trigger a failure reply
+even when outgoing audio works.
+
+For an existing pairing, stop the daemon, keep an externally managed SimpleX
+CLI running, and run `zeroclaw channel setup simplex --alias personal` with
+your configured alias. Confirm the Flux prompt and restart the daemon.
+This preserves the pairing. Avoid simultaneous server edits during setup.
+The listener can retry the newest pending voice invitation per direct chat
+from the last hour. Send a fresh note if the old invitation has expired.
+
+The CLI recognizes disabled file servers for downloads. Setup adds only
+missing [official Flux addresses](https://github.com/simplex-chat/simplex-chat/blob/v7.1.6/src/Simplex/Chat/Operators/Presets.hs#L118-L128)
+with uploads disabled. Existing servers and their upload settings stay in
+place. The CLI validates the list before saving. The adapter never uses
+`approved_relays=on` or learns server addresses from an incoming file.
+To undo this choice, remove the added custom Flux entries in the dedicated
+CLI profile. Disabling uploads alone leaves them known for downloads.
 
 Ordinary text follow-ups use the existing queue behavior unless `interrupt_on_new_message` is enabled. Speech onset cancels the current call scope immediately; a passive playback observation then records what audio was heard without starting another model turn.
 

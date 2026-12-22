@@ -3,7 +3,10 @@
 use anyhow::{Result, ensure};
 use dialoguer::{Confirm, Input, Select};
 use std::io::IsTerminal;
-use zeroclaw_channels::simplex::{managed, setup::Invitation};
+use zeroclaw_channels::simplex::{
+    managed,
+    setup::{Invitation, configure_flux},
+};
 use zeroclaw_config::{
     multi_agent::{PeerGroupConfig, PeerUsername},
     presets::QuickstartPeerGroup,
@@ -38,6 +41,14 @@ fn available(config: &Config, alias: &str) -> Result<()> {
         tr("cli-simplex-in-use")
     );
     Ok(())
+}
+
+fn confirm_flux() -> Result<bool> {
+    Ok(Confirm::new()
+        .wait_for_newline(true)
+        .with_prompt(tr("cli-simplex-flux"))
+        .default(false)
+        .interact()?)
 }
 
 pub async fn pair(config: &Config, alias: &str) -> Result<Option<Pairing>> {
@@ -101,7 +112,7 @@ pub async fn pair(config: &Config, alias: &str) -> Result<Option<Pairing>> {
     } else {
         None
     };
-    let invitation = Invitation::create(&settings, alias).await?;
+    let mut invitation = Invitation::create(&settings, alias).await?;
     eprintln!("{}\n{}", tr("cli-simplex-scan"), invitation.qr());
     let contact = invitation.wait().await?;
     let id = contact.id.to_string();
@@ -115,6 +126,10 @@ pub async fn pair(config: &Config, alias: &str) -> Result<Option<Pairing>> {
         .interact()?
     {
         return Ok(None);
+    }
+    if confirm_flux()? {
+        invitation.configure_flux().await?;
+        eprintln!("{}", tr("cli-simplex-flux-ready"));
     }
     Ok(Some(Pairing {
         settings,
@@ -153,6 +168,18 @@ pub async fn run(config: &Config, alias: &str) -> Result<()> {
         "{}",
         tr("cli-simplex-tty")
     );
+    if let Some(settings) = config.channels.simplex.get(alias) {
+        if confirm_flux()? {
+            let _child = if settings.managed_cli {
+                Some(managed::start(&config.data_dir, alias, settings, false).await?)
+            } else {
+                None
+            };
+            configure_flux(settings, alias).await?;
+            println!("{}", tr("cli-simplex-flux-ready"));
+        }
+        return Ok(());
+    }
     let mut agents: Vec<_> = config
         .agents
         .iter()
