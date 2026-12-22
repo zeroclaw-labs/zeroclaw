@@ -23,6 +23,7 @@ pub enum WebSearchProvider {
     Autom,
     Sofya,
     SearchApi,
+    TinyFish,
     Perplexity,
     DeepSeek,
     ContextDev,
@@ -31,7 +32,7 @@ pub enum WebSearchProvider {
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -47,6 +48,7 @@ impl WebSearchProvider {
         Self::Autom,
         Self::Sofya,
         Self::SearchApi,
+        Self::TinyFish,
         Self::Perplexity,
         Self::DeepSeek,
         Self::ContextDev,
@@ -74,6 +76,7 @@ impl WebSearchProvider {
             Self::Autom => "autom",
             Self::Sofya => "sofya",
             Self::SearchApi => "searchapi",
+            Self::TinyFish => "tinyfish",
             Self::Perplexity => "perplexity",
             Self::DeepSeek => "deepseek",
             Self::ContextDev => "contextdev",
@@ -108,6 +111,7 @@ impl WebSearchProvider {
             "autom" | "autom-dev" | "autom_dev" => Self::Autom,
             "sofya" | "sofya-search" | "sofya_search" => Self::Sofya,
             "searchapi" | "searchapi-io" | "searchapi_io" => Self::SearchApi,
+            "tinyfish" | "tinyfish-search" | "tinyfish_search" => Self::TinyFish,
             "perplexity" | "perplexity-search" | "perplexity_search" => Self::Perplexity,
             "deepseek" => Self::DeepSeek,
             "contextdev" | "context.dev" | "context-dev" | "context_dev" => Self::ContextDev,
