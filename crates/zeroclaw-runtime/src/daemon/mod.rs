@@ -5063,9 +5063,16 @@ mod tests {
         let _broadcast_guard = hold_broadcast_hooks().await;
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);
+        let mut ownership =
+            crate::live_config_authority::ConfigOwnershipGuard::acquire(&config.data_dir).unwrap();
         let mut previous: Option<zeroclaw_infra::gateway_session::GatewaySessionCoordination> =
             None;
         for _ in 0..2 {
+            // The production daemon transfers ownership between reloads. Reuse
+            // that guard instead of dropping and immediately reacquiring the
+            // lock while a parallel test may be spawning a child process.
+            let authority =
+                crate::LiveConfigAuthority::new_with_ownership(config.clone(), ownership);
             let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
             let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::unbounded_channel();
             let attempts = Arc::new(AtomicUsize::new(0));
@@ -5102,21 +5109,14 @@ mod tests {
                     Ok(())
                 })
             }));
-            let (exit, current) = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, async {
+            let (daemon_result, current) = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, async {
                 tokio::join!(
                     async {
                         // Preserve startup errors instead of masking them with
                         // a closed observation channel in the sibling future.
-                        run(
-                            config.clone(),
-                            "127.0.0.1".into(),
-                            0,
-                            registry,
-                            false,
-                            false,
-                        )
-                        .await
-                        .expect("coordination fixture daemon must start and reload")
+                        run_with_authority(authority, "127.0.0.1".into(), 0, registry, false, false)
+                            .await
+                            .expect("coordination fixture daemon must start and reload")
                     },
                     async {
                         let (first, _) = gateway_rx.recv().await.unwrap();
@@ -5133,13 +5133,16 @@ mod tests {
             })
             .await
             .expect("supervised restart and reload must complete");
+            let (exit, transferred_ownership) = daemon_result;
             assert_eq!(exit, DaemonExit::Reload);
+            ownership = transferred_ownership.expect("reload transfers process ownership");
             if let Some(old) = previous {
                 assert!(!Arc::ptr_eq(old.queue(), current.queue()));
                 assert!(!Arc::ptr_eq(old.cancellations(), current.cancellations()));
             }
             previous = Some(current);
         }
+        drop(ownership);
     }
 
     #[allow(clippy::await_holding_lock)]
