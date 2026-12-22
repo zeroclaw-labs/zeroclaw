@@ -132,6 +132,9 @@ pub struct ManualCronRunResult {
     pub duration_ms: i64,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
+    /// Delivery axis when execution reached the delivery classifier. `None`
+    /// means the run was refused before either execution or delivery began.
+    pub delivery: Option<DeliveryDisposition>,
 }
 
 /// How the configured delivery attempt for a run resolved — the delivery
@@ -393,6 +396,7 @@ async fn run_manual_job_inner(
                         duration_ms: (finished_at - started_at).num_milliseconds(),
                         started_at,
                         finished_at,
+                        delivery: None,
                     };
                 }
                 return ManualCronRunResult {
@@ -403,6 +407,7 @@ async fn run_manual_job_inner(
                     duration_ms: 0,
                     started_at,
                     finished_at: Utc::now(),
+                    delivery: None,
                 };
             }
         };
@@ -485,6 +490,7 @@ async fn run_manual_job_inner(
         duration_ms,
         started_at,
         finished_at,
+        delivery: Some(outcome.delivery),
     }
 }
 
