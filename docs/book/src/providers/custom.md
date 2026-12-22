@@ -64,6 +64,56 @@ OpenAI-compatible providers warm the connection with `GET {base_url}/models`, us
 The probe consumes the response body and accepts non-success HTTP status codes, so a service without a models endpoint can still start.
 Chat-completion requests continue to use POST; warmup does not invoke inference or require a model catalog.
 
+### Recipe: Tsubasa (Chat Completions)
+
+Tsubasa exposes an OpenAI-compatible Chat Completions API through the `custom` slot. The [Tsubasa integration catalog](https://github.com/PalmAndWand/tsubasa-integrations) reports a **32,768-token** combined input/output budget for both public model IDs. This recipe sets explicit input and output limits using that published budget. ZeroClaw's unknown-model fallback is 32,000 input tokens.
+
+The reported validation covers controlled Chat Completions transport (JSON and streaming) and rejected credentials. Native tool quality, vision, reasoning, and end-to-end live agent use remain unverified.
+
+```toml
+[providers.models.custom.tsubasa_fast]
+uri            = "https://api.tsubasa.sh/v1"
+model          = "tsubasa-fast"
+api_key        = "op://platform/tsubasa/api-key"
+wire_api       = "chat_completions"
+native_tools   = false
+context_window = 24576
+max_tokens     = 8192
+
+[providers.models.custom.tsubasa_pro]
+uri            = "https://api.tsubasa.sh/v1"
+model          = "tsubasa-pro"
+api_key        = "op://platform/tsubasa/api-key"
+wire_api       = "chat_completions"
+native_tools   = false
+context_window = 24576
+max_tokens     = 8192
+
+[runtime_profiles.tsubasa]
+max_context_tokens = 24576
+
+[agents.default]
+model_provider  = "custom.tsubasa_fast"
+runtime_profile = "tsubasa"
+```
+
+ZeroClaw uses `context_window = 24576` as the hard input limit based on its token count, and `max_tokens = 8192` as the requested output cap. Their sum is the reported 32,768-token combined budget. Keep the runtime profile attached so `max_context_tokens = 24576` sets the matching proactive history-trimming target. A newest complete turn can exceed that target, but the hard input limit is checked before dispatch. Confirm the model limits for your deployment and leave additional headroom if its token counting differs.
+
+Point `api_key` at your secrets store (see
+[Configuration → Credentials](./configuration.md#credentials)). Config loading
+resolves stored `op://` references before schema-mirror environment overrides,
+so a failed `op read` stops startup before any `ZEROCLAW_…__api_key` export can
+help. If you prefer a shell key instead of 1Password, **omit both `api_key`
+lines** from the TOML above and bridge the value:
+
+```sh
+export ZEROCLAW_providers__models__custom__tsubasa_fast__api_key="$TSUBASA_API_KEY"
+export ZEROCLAW_providers__models__custom__tsubasa_pro__api_key="$TSUBASA_API_KEY"
+```
+
+`GET /v1/models` may be unavailable on some Tsubasa deployments; pin `model`
+explicitly as above rather than relying on catalog discovery.
+
 ## First-class local-inference servers
 
 ZeroClaw ships canonical slots for popular local-inference stacks. They're all OpenAI-compatible under the hood but with default `uri` values pre-applied so you can usually omit `uri` entirely.
@@ -169,6 +219,31 @@ zeroclaw agent -a <alias> -m "hello"          # smoke-test against the agent at 
 ```
 
 </div>
+
+## Rust request construction
+
+`zeroclaw_api::model_provider::ChatRequest` includes an optional neutral
+`thinking_level` independent of its legacy `thinking` token-budget payload.
+Initialize `thinking_level: None` for an unrelated request. When rebuilding an
+existing request, copy its `thinking_level` (or use a struct update) so routing,
+fallback and recovery preserve the selected level. Exhaustive destructuring
+must include `thinking_level` or `..`. Providers that do not support it can
+ignore the field.
+
+`ThinkingLevel` is canonical in `zeroclaw_api::model_provider`; existing config
+and runtime re-exports retain their paths and serialized values. Rust callers
+of `default_budget_tokens()` must import
+`zeroclaw_config::scattered_types::ThinkingLevelBudget`, which keeps the budget
+policy in configuration. Existing TOML keys, values and budgets are unchanged.
+
+Downstream literals of the runtime's `ThinkingParams` also need its new
+`native_level` field. Use `apply_thinking_level_with_config` to resolve it from
+the existing opt-in and selected level; use `None` for a context without an
+explicit native level.
+
+The future returned by `zeroclaw_runtime::agent::loop_::run_tool_call_loop`
+now explicitly guarantees `Send`. It still borrows the supplied turn data
+for the same lifetime.
 
 ## Implementing a new `ModelProvider` trait
 

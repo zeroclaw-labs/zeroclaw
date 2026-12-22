@@ -9,8 +9,10 @@ homepage.workspace = true
 publish = true
 
 [dependencies]
+zeroize = { workspace = true, optional = true }
 zeroclaw-log.workspace = true
 zeroclaw-api.workspace = true
+zeroclaw-a2a.workspace = true
 zeroclaw-spawn.workspace = true
 zeroclaw-config = { workspace = true, default-features = false }
 zeroclaw-providers.workspace = true
@@ -28,6 +30,10 @@ futures-util = { version = "0.3", default-features = false }
 fluent = "0.16"
 glob = "0.3"
 hex = "0.4"
+# direct-image decode plus tiff encode/decode. Vision providers accept png,
+# jpeg, webp, and gif only, so read_image transcodes tiff to png before
+# attaching.
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "gif", "jpeg", "webp"] }
 infer = { version = "0.19", default-features = false }
 fantoccini = { version = "0.22.1", optional = true, default-features = false, features = ["rustls-tls"] }
 nanohtml2text = "0.2"
@@ -73,6 +79,7 @@ windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_F
 libc = "0.2"
 
 [features]
+task-ssh-broker = ["tokio/signal", "dep:zeroize"]
 default = []
 browser-native = ["tools-external", "dep:fantoccini"]
 tools-external = ["zeroclaw-config/tools-external"]
@@ -103,7 +110,7 @@ test-helpers = []
 [dev-dependencies]
 zeroclaw-infra.workspace = true
 zeroclaw-providers = { workspace = true, features = ["test-helpers"] }
-rcgen = "0.13"
+rcgen = "0.14"
 tempfile = "3.26"
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 wiremock = "0.6"
@@ -114,6 +121,11 @@ tokio-test = "0.4"
 serial_test = "3"
 # flate2 / brotli are regular dependencies (see `http_decode`); the tests reuse
 # them to produce deterministic gzip/deflate/brotli fixtures.
+
+[[bin]]
+name = "zeroclaw-ssh-task"
+path = "src/bin/zeroclaw-ssh-task.rs"
+required-features = ["task-ssh-broker"]
 
 [lints.clippy]
 allow_attributes = "deny"

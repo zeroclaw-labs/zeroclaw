@@ -105,7 +105,7 @@ impl WebSearchTool {
     /// adding, rotating, or removing the key takes effect without a restart.
     /// An active env override wins outright; a blank override means "not
     /// configured" rather than silently sending the on-disk value.
-    fn resolve_sofya_api_key(&self) -> anyhow::Result<String> {
+    pub(super) fn resolve_sofya_api_key(&self) -> anyhow::Result<String> {
         if let Some(override_key) = &self.sofya_api_key_override {
             return override_key
                 .clone()
@@ -138,36 +138,41 @@ impl WebSearchTool {
             ))
         })?;
 
+        // Read through the loader the daemon uses, so an older file layout or
+        // a broken unrelated section does not stop the lookup.
+        //
         // Deliberately not `format!("{e}")`: the parser's message quotes the
         // offending source line, and a malformed `sofya_api_key` line is the
         // credential itself. Only the stable code and a line number derived
         // from the error span leave this function.
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
-            let line = toml_error_line(&contents, &e);
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(config_parse_attrs(&self.config_path, line)),
-                "web_search: failed to parse config for Sofya API key"
-            );
-            let path = self.config_path.display().to_string();
-            let location = line.map_or_else(String::new, |line| {
-                let line = line.to_string();
-                get_required_tool_string_with_args(
-                    "tool-web-search-tool-error-sofya-config-parse-line",
-                    &[("line", &line)],
-                )
-            });
-            anyhow::Error::msg(get_required_tool_string_with_args(
-                "tool-web-search-tool-error-sofya-config-parse",
-                &[
-                    ("path", &path),
-                    ("error_code", CONFIG_PARSE_ERROR_CODE),
-                    ("location", &location),
-                ],
-            ))
-        })?;
+        let config =
+            crate::config_file::parse_for_section(&contents, "web_search").map_err(|e| {
+                let line = crate::config_file::toml_error(&e)
+                    .and_then(|parse_error| toml_error_line(&contents, parse_error));
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(config_parse_attrs(&self.config_path, line)),
+                    "web_search: failed to parse config for Sofya API key"
+                );
+                let path = self.config_path.display().to_string();
+                let location = line.map_or_else(String::new, |line| {
+                    let line = line.to_string();
+                    get_required_tool_string_with_args(
+                        "tool-web-search-tool-error-sofya-config-parse-line",
+                        &[("line", &line)],
+                    )
+                });
+                anyhow::Error::msg(get_required_tool_string_with_args(
+                    "tool-web-search-tool-error-sofya-config-parse",
+                    &[
+                        ("path", &path),
+                        ("error_code", CONFIG_PARSE_ERROR_CODE),
+                        ("location", &location),
+                    ],
+                ))
+            })?;
 
         let raw_key = config
             .web_search
