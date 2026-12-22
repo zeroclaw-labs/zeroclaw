@@ -253,7 +253,7 @@ pub fn build_spec() -> serde_json::Value {
                             "encryption_enabled": {"type": "boolean"},
                             "credentials": {"type": "array", "items": {
                                 "type": "object",
-                                "required": ["name", "origin", "kind", "source"],
+                                "required": ["name", "origin", "kind", "source", "revision"],
                                 "properties": {
                                     "name": {"type": "string"},
                                     "origin": {"type": "string"},
