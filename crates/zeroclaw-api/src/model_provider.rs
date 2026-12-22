@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::sync::Arc;
 
+mod attempt_budget;
+pub use attempt_budget::{
+    BoundedChatUnsupported, GenerationAttemptBudget, GenerationAttemptBudgetExhausted,
+};
+
 /// How deeply the model should reason for a given message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -214,6 +219,19 @@ pub struct TokenUsage {
     /// `prompt_tokens_details.cache_creation_input_tokens`). Providers
     /// bill these at a premium over the plain input rate.
     pub cache_creation_input_tokens: Option<u64>,
+    /// Provider-reported reasoning / thinking tokens when the wire exposes
+    /// them separately (for example OpenAI-compatible
+    /// `completion_tokens_details.reasoning_tokens`). Not folded into
+    /// `output_tokens` and not priced by the ledger's rate sheet.
+    pub reasoning_tokens: Option<u64>,
+    /// Provider-reported `total_tokens` when present. May exceed
+    /// `input_tokens + output_tokens` when the provider hides reasoning
+    /// tokens outside the prompt/completion fields. Distinct from the
+    /// ledger's recomputed `total_tokens`.
+    pub provider_total_tokens: Option<u64>,
+    /// Provider-reported spend in USD when the wire exposes it (for example
+    /// OpenRouter `usage.cost`). Distinct from rate-sheet `cost_usd`.
+    pub provider_cost_usd: Option<f64>,
 }
 
 /// An LLM response that may contain text, tool calls, or both.
@@ -395,6 +413,9 @@ impl From<Option<f64>> for CallSampling {
     }
 }
 
+/// Reserved host-envelope key carrying private session-prompt result provenance.
+pub const SESSION_PROMPT_HISTORY_RESULT_KEY: &str = "session_prompt_tool_result";
+
 /// A tool result to feed back to the LLM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResultMessage {
@@ -402,6 +423,16 @@ pub struct ToolResultMessage {
     pub content: String,
     #[serde(default)]
     pub tool_name: String,
+    /// Host-derived privacy provenance of the executed tool result. Preserve
+    /// this through history replay even when a hook changed the original tool
+    /// name. It grants no capability and leaves the opaque result text unchanged.
+    /// Older serialized results default to ordinary, unmarked content.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub session_prompt_tool_result: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A message in a multi-turn conversation, including tool interactions.
@@ -1016,6 +1047,13 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         false
     }
 
+    /// Whether this model's reachable routes honor `TOOL_CHOICE_OVERRIDE = "any"`
+    /// with one native tool and no native thinking. Schema compatibility still
+    /// needs to be established by the caller for its tool contract.
+    fn supports_forced_tool_choice(&self, _model: &str) -> bool {
+        false
+    }
+
     /// Explicit per-request policy. Unsupported adapters retain their batch path.
     async fn chat_with_tool_round_policy(
         &self,
@@ -1025,6 +1063,23 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         _policy: ToolRoundPolicy,
     ) -> anyhow::Result<ChatResponse> {
         self.chat(request, model, temperature).await
+    }
+
+    /// Non-streaming chat sharing one cumulative generation allowance.
+    ///
+    /// Implementations must forward the same budget through recovery and spend
+    /// before every generation submission, including internal transport retries.
+    /// Adapter recovery preserves the request's native or prompt tool protocol.
+    /// Unsupported providers decline before I/O rather than calling unbounded chat.
+    async fn chat_with_attempt_budget(
+        &self,
+        _request: ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+        _policy: ToolRoundPolicy,
+        _budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        Err(BoundedChatUnsupported.into())
     }
 
     fn stream_chat_with_tool_round_policy(
@@ -1319,6 +1374,19 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
 /// boilerplate in test and production code.
 #[async_trait]
 impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: ToolRoundPolicy,
+        budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        self.as_ref()
+            .chat_with_attempt_budget(request, model, temperature, policy, budget)
+            .await
+    }
+
     async fn chat_with_sampling_and_tool_round_policy(
         &self,
         request: ChatRequest<'_>,
@@ -1513,6 +1581,10 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
 
     fn supports_native_tools(&self) -> bool {
         self.as_ref().supports_native_tools()
+    }
+
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        self.as_ref().supports_forced_tool_choice(model)
     }
 
     fn supports_vision(&self) -> bool {
@@ -1947,6 +2019,7 @@ mod projected_entry_count_tests {
 
     fn result(id: &str) -> ToolResultMessage {
         ToolResultMessage {
+            session_prompt_tool_result: false,
             tool_call_id: id.into(),
             content: "out".into(),
             tool_name: "shell".into(),
@@ -2022,5 +2095,30 @@ mod thinking_display_tests {
             !json.contains("display"),
             "expected display field to be omitted, got: {json}"
         );
+    }
+}
+
+#[cfg(test)]
+mod private_result_provenance_tests {
+    use super::*;
+
+    #[test]
+    fn old_tool_results_keep_their_wire_shape_and_private_results_round_trip() {
+        let old_wire = serde_json::json!({
+            "tool_call_id": "ordinary",
+            "tool_name": "ordinary_tool",
+            "content": "ordinary output",
+        });
+        let mut result: ToolResultMessage = serde_json::from_value(old_wire.clone()).unwrap();
+        assert!(!result.session_prompt_tool_result);
+        assert_eq!(serde_json::to_value(&result).unwrap(), old_wire);
+
+        result.session_prompt_tool_result = true;
+        let marked = serde_json::to_value(&result).unwrap();
+        assert_eq!(marked[SESSION_PROMPT_HISTORY_RESULT_KEY], true);
+        let restored: ToolResultMessage = serde_json::from_value(marked).unwrap();
+        assert!(restored.session_prompt_tool_result);
+        assert_eq!(restored.content, result.content);
+        assert_eq!(restored.tool_name, result.tool_name);
     }
 }

@@ -2502,14 +2502,15 @@ mod tests {
         let mut ca_params = CertificateParams::new(vec!["ZeroClaw plugin egress test CA".into()])
             .expect("CA params");
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_cert = ca_params.self_signed(ca_key).expect("a self-signed CA");
+        let ca_cert =
+            rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).expect("a self-signed CA");
 
         let server_key = KeyPair::generate().expect("a leaf key");
         let mut server_params =
             CertificateParams::new(vec![server_san.to_string()]).expect("leaf params");
         server_params.is_ca = IsCa::NoCa;
         let server_cert = server_params
-            .signed_by(&server_key, &ca_cert, ca_key)
+            .signed_by(&server_key, &ca_cert)
             .expect("a leaf signed by the CA");
 
         let server_config = rustls::ServerConfig::builder()

@@ -16,6 +16,15 @@ The general-purpose email channel. Polls IMAP for new messages and, when SMTP is
 
 {{#secret-config channels.email.<alias>.password}}
 
+### Mail servers signed by a private CA
+
+If the IMAP or SMTP server's certificate chains to an internal or corporate CA, set `tls_ca_cert_path` to the absolute path of a PEM file with that CA (a bundle is fine). It is trusted in addition to the bundled web PKI roots, for IMAP (the channel and the email tools) and for SMTP with `smtp_tls = true` or `smtp_starttls = true`; certificate and hostname checks stay on. The file follows the same rules as an MCP server's `tls_ca_cert_path`: absolute path (no `~`), a regular file of at most 1 MiB, and any problem with it fails the connection instead of falling back to the default roots.
+
+```toml
+[channels.email.<alias>]
+tls_ca_cert_path = "/etc/zeroclaw/mail-ca.pem"
+```
+
 ### Inbound-only mode (no SMTP)
 
 `imap_host` is the only transport endpoint required. Leave `smtp_host` and
@@ -86,6 +95,20 @@ email alias is enabled).
 - Consider the Gmail Push channel below for real-time delivery instead of polling.
 
 ### Outlook / Office 365
+
+Office 365 accepts SMTP submissions on `smtp.office365.com:587` with STARTTLS only, not on port 465. Set:
+
+```toml
+[channels.email.<alias>]
+imap_host = "outlook.office365.com"
+imap_port = 993
+smtp_host = "smtp.office365.com"
+from_address = "bot@example.invalid" # Replace with the sending mailbox.
+smtp_port = 587
+smtp_starttls = true
+```
+
+With `smtp_starttls = true` the connection starts in plain text and must be upgraded with STARTTLS before any credentials are sent; if the server refuses the upgrade, the send fails. It takes precedence over `smtp_tls`. SMTP signs in with the password (or `smtp_username` / `smtp_password`), so SMTP AUTH must be enabled for the mailbox; the `oauth2` block applies to IMAP only.
 
 `password` (and `smtp_password`) are secrets:
 

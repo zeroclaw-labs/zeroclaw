@@ -42,7 +42,19 @@ remain unsupported.
 
 ### Gemini: slot `gemini`
 
-Google's Gemini API. Supports vision and pre-executed grounded search (see [Streaming](./streaming.md) for `PreExecutedToolCall` events).
+Google's Gemini API (`generateContent` and the modern **Interactions API**). Supports native function calling (with Gemini 3/4 `thoughtSignature` round-tripping), native SSE streaming (`:streamGenerateContent?alt=sse` and Interactions `stream: true`), extended thinking (`thinkingConfig` / `thinking_level` and `thinking_summaries`), vision, implicit prompt caching (`cachedContentTokenCount` / `total_cached_tokens`), and OAuth:
+
+- **API key** (`auth_mode = "api_key"`, default): sends `x-goog-api-key` against `https://generativelanguage.googleapis.com/v1beta` (or custom `uri`). Set `api_mode = "interactions"` to target `/v1beta/interactions` instead of `:generateContent`.
+- **Personal OAuth (Google AI Ultra 30-day pilot)** (`auth_mode = "o_auth"`, `oauth_mode = "per_user_quota"`): requests the `https://www.googleapis.com/auth/generative-language.peruserquota` scope using PKCE and RFC 9449 DPoP (ES256 device-bound tokens, private key stored encrypted in `auth-profiles.json`), and routes inference through `POST /v1beta/interactions:createPerUserQuota`. Requires a Google-allowlisted Desktop OAuth `oauth_client_id` (`oauth_client_secret` is optional).
+- **Enterprise Code Assist OAuth** (`auth_mode = "o_auth"`, `oauth_mode = "code_assist"`): uses `cloud-platform` scope against `cloudcode-pa.googleapis.com/v1internal` for accounts licensed for Gemini Code Assist Standard or Enterprise.
+
+```toml
+[providers.models.gemini.ultra]
+auth_mode = "o_auth"
+oauth_mode = "per_user_quota"
+oauth_client_id = "your-allowlisted-desktop-client.apps.googleusercontent.com"
+model = "gemini-4-neon"
+```
 
 ### Gemini CLI: slot `gemini_cli` (retired)
 
@@ -645,6 +657,27 @@ model = "..."
 api_key = "..."
 ```
 
+**Opper**: slot `opper`. The EU-hosted AI gateway, with models from 50+
+providers behind one OpenAI-compatible endpoint. The endpoint is
+`https://api.opper.ai/v3/compat` with bearer-token auth. Model IDs are bare
+pool names, for example `claude-sonnet-4-6` or `gpt-5.4-mini`, and Opper picks
+the route for each request. A `provider/model` ID such as
+`anthropic/claude-sonnet-4-6` pins one route. Without a key, the model picker
+lists Opper's models from models.dev. Once a key is set, ZeroClaw lists models
+from Opper's live `/models` endpoint. Key from
+[platform.opper.ai](https://platform.opper.ai). Use the canonical `opper` slot
+only. `opper-ai` and `opper_ai` are not runtime aliases.
+
+```toml
+[providers.models.opper.default]
+model = "claude-sonnet-4-6"
+api_key = "..."
+```
+
+To bridge an existing `OPPER_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__opper__default__api_key="$OPPER_API_KEY"`.
+
 **Standard Compute**: slot `standardcompute`. OpenAI-compatible endpoint
 `https://api.stdcmpt.com/v1` with bearer-token auth; monthly plans with a fixed
 compute budget. The model `standardcompute` routes each request to one of the
@@ -708,6 +741,44 @@ Set the key through the typed profile's environment override:
 export ZEROCLAW_providers__models__lowrefusal__default__api_key="$LOWREFUSAL_API_KEY"
 ```
 
+**Hopscotch** uses the `hopscotch` slot for OpenAI Chat Completions. It is an
+OpenAI-compatible LLM router; model ids are pinned as `provider/model` (for
+example `z-ai/glm-5.3` or `google-aistudio/gemini-4-neon`), and the keyed
+`GET /v1/models` endpoint lists them. Create an
+[API key](https://platform.hopscotchlabs.ai/keys) first. The default API base is
+`https://api.hopscotchlabs.ai/v1`. The `hopscotch` slot covers chat.
+
+```toml
+schema_version = 4
+
+[providers.models.hopscotch.default]
+model = "z-ai/glm-5.3"
+
+[agents.main]
+model_provider = "hopscotch.default"
+```
+
+Set the key through the typed profile's environment override:
+
+```sh
+export ZEROCLAW_providers__models__hopscotch__default__api_key="$HOPSCOTCH_API_KEY"
+```
+
+Hopscotch also serves embeddings at `/v1/embeddings`. Memory can use them
+through the generic `custom:` embedding provider, with an embedding model id
+such as `cohere/embed-english-v3.0` (1024 dimensions):
+
+```toml
+[memory]
+embedding_provider = "custom:https://api.hopscotchlabs.ai/v1"
+embedding_model = "cohere/embed-english-v3.0"
+embedding_dimensions = 1024
+```
+
+```sh
+export ZEROCLAW_memory__embedding_api_key="$HOPSCOTCH_API_KEY"
+```
+
 **Cheaper Inference**: slot `cheaperinference`. An OpenAI-compatible LLM
 gateway with one endpoint for models from several labs. Current models and
 prices are on [cheaperinference.com](https://cheaperinference.com/#models). The
@@ -761,6 +832,17 @@ key. Create a key at
 ```toml
 [providers.models.martllm.default]
 model = "deepseek/deepseek-v4.1-flash"
+api_key = "..."
+```
+
+**AtmoRouter**: slot `atmorouter`. OpenAI-compatible endpoint
+`https://atmorouter.dev/v1` with bearer-token auth.
+`GET https://atmorouter.dev/v1/models` lists available model IDs without a
+key. Model IDs carry a route prefix, for example `zai/glm-5.4`.
+
+```toml
+[providers.models.atmorouter.default]
+model = "zai/glm-5.4"
 api_key = "..."
 ```
 

@@ -113,6 +113,9 @@ export interface AgentContextValue {
   currentModel: string | null;
   availableModels: string[];
   switchModel: (model: string) => Promise<void>;
+  checkCodexUsage: () => Promise<unknown>;
+  /** An explicit model refresh can change credentials even at the same alias. */
+  modelInfoVersion: number;
   modelLoading: boolean;
   /** Re-fetch model list from server. Useful after user edits config externally. */
   refreshModels: () => void;
@@ -250,6 +253,7 @@ export interface SessionSocket {
   disconnect(): void;
   readonly connected: boolean;
   sendMessage(content: string): void;
+  checkCodexUsage?(expectedSessionId: string): Promise<unknown>;
   sendApprovalResponse(requestId: string, decision: ApprovalDecision): void;
 }
 
@@ -1065,6 +1069,9 @@ export function AgentProvider({
           toolName: msg.tool ?? 'unknown',
           argumentsSummary: msg.arguments_summary ?? '',
           timeoutSecs: msg.timeout_secs ?? 120,
+          // Older daemons did not send the policy marker; preserve the
+          // ordinary approval affordance for those compatibility frames.
+          allowAlways: msg.allow_always ?? true,
           receivedAt: Date.now(),
         });
         break;
@@ -1093,6 +1100,8 @@ export function AgentProvider({
         if (perSocket && msg.code === 'CONVERSATION_LIMIT') break;
         const friendlyMessage = msg.code === 'TURN_RESULT_LOST'
           ? t('agent.turn_result_lost')
+          : msg.code === 'APPROVAL_ACTION_UNAVAILABLE'
+            ? t('agent.approval_action_unavailable')
           : friendlyAgentError(msg.message);
         localMessageMutationVersionRef.current += 1;
         setMessages((prev) => [
@@ -1461,6 +1470,17 @@ export function AgentProvider({
       setError(t('agent.send_error'));
     }
   }, [foldTurnStream, perSocket]);
+
+  const checkCodexUsage = useCallback(async () => {
+    if (activeSessionIdRef.current !== sessionId || pendingModelSwitchRef.current || typingRef.current) return null;
+    const socket: SessionSocket | null = wsRef.current;
+    const version = wsVersionRef.current;
+    const reply = await socket?.checkCodexUsage?.(sessionId);
+    return socket === wsRef.current && version === wsVersionRef.current &&
+      activeSessionIdRef.current === sessionId && !pendingModelSwitchRef.current && !typingRef.current
+      ? reply
+      : null;
+  }, [sessionId]);
 
   const switchModel = useCallback(async (model: string) => {
     if (modelLoading) return; // debounce
@@ -1861,6 +1881,8 @@ export function AgentProvider({
     currentModel,
     availableModels,
     switchModel,
+    checkCodexUsage,
+    modelInfoVersion,
     modelLoading,
     refreshModels: () => setModelInfoVersion((v) => v + 1),
     deleteMessage,
