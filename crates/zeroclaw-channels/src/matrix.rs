@@ -2529,9 +2529,10 @@ mod inbound {
         config::SyncSettings,
         event_handler::RawEvent,
         ruma::{
-            OwnedEventId, OwnedRoomId, OwnedUserId, UserId,
+            OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
             events::{
                 AnySyncTimelineEvent,
+                direct::DirectEventContent,
                 reaction::{OriginalSyncReactionEvent, ReactionEventContent},
                 relation::Annotation,
                 room::{
@@ -3078,6 +3079,24 @@ mod inbound {
         Some((notice, owner.to_string(), client))
     }
 
+    /// Prepare a replacement for the account's direct-room mapping only
+    /// when the existing account data can be read and decoded. A successful
+    /// lookup with no event is the only case that starts with an empty map.
+    pub(super) fn owner_notice_direct_mapping(
+        current: matrix_sdk::Result<Option<Raw<DirectEventContent>>>,
+        user_id: &UserId,
+        room_id: &RoomId,
+    ) -> anyhow::Result<DirectEventContent> {
+        let mut direct = current?
+            .map(|raw| raw.deserialize())
+            .transpose()?
+            .unwrap_or_default();
+        // Replace only the owner's entry: it may hold a stale room the
+        // owner left. Keep every other user's DM classification intact.
+        direct.insert(user_id.to_owned().into(), vec![room_id.to_owned()]);
+        Ok(direct)
+    }
+
     /// Deliver the owner heads-up DM off the serial inbound loop. Reuses the
     /// cached DM room while it still belongs to the configured owner, falls
     /// back to an existing DM with that user, and creates one (`is_direct`,
@@ -3145,25 +3164,17 @@ mod inbound {
                                 // People. Best-effort — a failure here only
                                 // degrades presentation, never the notice.
                                 let account = client.account();
-                                let mut direct = account
-                                    .account_data::<
-                                        matrix_sdk::ruma::events::direct::DirectEventContent,
-                                    >()
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|raw| raw.deserialize().ok())
-                                    .unwrap_or_default();
-                                let key: matrix_sdk::ruma::events::direct::OwnedDirectUserIdentifier =
-                                    user_id.clone().into();
-                                let entry = direct.entry(key).or_default();
-                                let room_id_owned = room.room_id().to_owned();
-                                // Replace rather than append: the previous
-                                // entry may hold stale rooms the owner has
-                                // left, which would keep clients offering a
-                                // dead DM under People.
-                                *entry = vec![room_id_owned];
-                                if let Err(e) = account.set_account_data(direct).await {
+                                let result: anyhow::Result<()> = async {
+                                    let direct = owner_notice_direct_mapping(
+                                        account.account_data::<DirectEventContent>().await,
+                                        &user_id,
+                                        room.room_id(),
+                                    )?;
+                                    account.set_account_data(direct).await?;
+                                    Ok(())
+                                }
+                                .await;
+                                if let Err(e) = result {
                                     ::zeroclaw_log::record!(
                                         WARN,
                                         ::zeroclaw_log::Event::new(
@@ -15515,13 +15526,13 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::time::{Duration, Instant};
 
-        use matrix_sdk::ruma::user_id;
+        use matrix_sdk::ruma::{room_id, serde::Raw, user_id};
         use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc};
         use zeroclaw_config::schema::MatrixConfig;
 
         use super::super::inbound::{
-            HandlerCtx, compose_owner_notice, owner_notice_preview, owner_notice_throttle_admits,
-            prepare_owner_notice,
+            HandlerCtx, compose_owner_notice, owner_notice_direct_mapping, owner_notice_preview,
+            owner_notice_throttle_admits, prepare_owner_notice,
         };
 
         fn ctx_with_owner(owner: Option<&str>) -> HandlerCtx {
@@ -15648,6 +15659,41 @@ mod tests {
             assert!(notice.contains("!room:example.org"));
             assert!(notice.contains("hi there"));
             assert!(notice.contains("mybot"));
+        }
+
+        #[test]
+        fn owner_notice_direct_mapping_preserves_other_dms_and_rejects_unreadable_data() {
+            let owner = user_id!("@owner:example.org");
+            let room = room_id!("!new:example.org");
+            let existing = ::serde_json::json!({
+                "@owner:example.org": ["!old:example.org"],
+                "@other:example.org": ["!a:example.org", "!b:example.org"],
+            });
+            let raw = Raw::new(&existing).unwrap().cast_unchecked();
+            let updated = owner_notice_direct_mapping(Ok(Some(raw)), owner, room).unwrap();
+            assert_eq!(
+                ::serde_json::to_value(updated).unwrap(),
+                ::serde_json::json!({
+                    "@owner:example.org": ["!new:example.org"],
+                    "@other:example.org": ["!a:example.org", "!b:example.org"],
+                })
+            );
+
+            let absent = owner_notice_direct_mapping(Ok(None), owner, room).unwrap();
+            assert_eq!(
+                ::serde_json::to_value(absent).unwrap(),
+                ::serde_json::json!({"@owner:example.org": ["!new:example.org"]})
+            );
+
+            // Neither failure may produce a replacement mapping the caller
+            // could send to set_account_data.
+            let read_error = matrix_sdk::Error::Io(std::io::Error::other("store read failed"));
+            assert!(owner_notice_direct_mapping(Err(read_error), owner, room).is_err());
+
+            let malformed = Raw::new(&::serde_json::json!({"@other:example.org": false}))
+                .unwrap()
+                .cast_unchecked();
+            assert!(owner_notice_direct_mapping(Ok(Some(malformed)), owner, room).is_err());
         }
 
         #[test]
