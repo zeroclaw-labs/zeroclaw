@@ -1910,6 +1910,39 @@ mod tests {
     /// a turn whose prompt says `slow please` for a few seconds.
     async fn model() -> MockServer {
         let server = MockServer::start().await;
+        // This turn exercises strict session-prompt approval through the
+        // same core-RPC-to-dashboard relay used by a signed-in chat.
+        Mock::given(http_method("POST"))
+            .and(http_path("/chat/completions"))
+            .and(body_string_contains("remember this task"))
+            .and(body_string_contains("call_session_prompt_fixture"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "done"}}]
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(http_path("/chat/completions"))
+            .and(body_string_contains("remember this task"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant", "content": null,
+                        "tool_calls": [{
+                            "id": "call_session_prompt_fixture", "type": "function",
+                            "function": {
+                                "name": "session_prompt_set",
+                                "arguments": "{\"id\":\"task\",\"content\":\"finish the report\"}",
+                            },
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }]
+            })))
+            .with_priority(2)
+            .mount(&server)
+            .await;
         // "please read the note" calls `file_read`; once the tool's answer
         // (or its refusal) is in the conversation, the turn ends in text.
         Mock::given(http_method("POST"))
@@ -2775,6 +2808,125 @@ mod tests {
                 .iter()
                 .any(|message| message.content.contains("remember me")),
             "closed, not deleted: {transcript:?}"
+        );
+    }
+
+    /// A trim the core makes after the reply survives the scoped chat's
+    /// `done`, as it does the in-process chat's, without standing in for the
+    /// measured prompt size. The next turn, with no trim, does not inherit it.
+    #[tokio::test]
+    async fn a_scoped_chats_terminal_trim_survives_done_without_changing_usage_or_next_turn() {
+        let fixture = Fixture::with_config(|config| {
+            config
+                .runtime_profiles
+                .get_mut("test-runtime")
+                .expect("the fixture's runtime")
+                .max_context_tokens = Some(100_000);
+            config
+                .providers
+                .models
+                .ensure("openai", "test-provider")
+                .expect("the fixture's provider")
+                .context_window = Some(200_000);
+        })
+        .await;
+        // One call measured over the budget, so the core trims after it.
+        Mock::given(http_method("POST"))
+            .and(http_path("/chat/completions"))
+            .and(body_string_contains("measure this one large"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "measured"}}],
+                "usage": {"prompt_tokens": 180_000, "completion_tokens": 1, "total_tokens": 180_001},
+            })))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&fixture._model)
+            .await;
+        let addr = serve(fixture.router()).await;
+        let (alice, _) = fixture.sign_in("alice").await;
+        let mut socket = open_chat(addr, &alice, "support", "trimmed-chat")
+            .await
+            .expect("alice may chat with support");
+        await_frame(&mut socket, "session_start").await;
+        let old = chat_once(&mut socket, &"old request ".repeat(2_000)).await;
+        assert_eq!(old["type"], "done", "{old}");
+
+        socket
+            .send(ClientMessage::Text(
+                json!({"type": "message", "content": "measure this one large"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let mut trims = Vec::new();
+        let done = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let frame = socket.next().await.expect("socket open").expect("frame");
+                let Ok(text) = frame.into_text() else {
+                    continue;
+                };
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                match frame["type"].as_str() {
+                    Some("history_trimmed") => trims.push(frame),
+                    Some("done") => return frame,
+                    Some("error" | "aborted") => panic!("unexpected turn end: {frame}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the turn ends");
+        let trim = trims
+            .last()
+            .expect("the core's terminal trim reaches the socket");
+        assert!(
+            trim["dropped_messages"].as_u64().expect("dropped count") > 0,
+            "{trim}"
+        );
+        assert_eq!(trim["tokens_after_source"], "calibrated", "{trim}");
+        assert_eq!(done["context_input_tokens"], trim["tokens_after"], "{done}");
+        assert_eq!(done["context_input_tokens_source"], "calibrated", "{done}");
+        assert_eq!(done["last_input_tokens"], 180_000, "{done}");
+        assert_eq!(done["input_tokens"], 180_000, "{done}");
+        assert_eq!(done["max_context_tokens"], 100_000, "{done}");
+        assert_eq!(done["model_context_window"], 200_000, "{done}");
+        assert_ne!(done["context_input_tokens"], done["last_input_tokens"]);
+
+        let next = chat_once(&mut socket, "one more").await;
+        assert_eq!(next["type"], "done", "{next}");
+        assert!(next.get("context_input_tokens").is_none(), "{next}");
+        assert!(next.get("context_input_tokens_source").is_none(), "{next}");
+    }
+
+    #[tokio::test]
+    async fn codex_usage_is_not_granted_by_a_scoped_chat() {
+        use crate::api_codex_usage as usage;
+        let fixture = Fixture::new().await;
+        let addr = serve(fixture.router()).await;
+        let (alice, _) = fixture.sign_in("alice").await;
+        let mut socket = open_chat(addr, &alice, "support", "scoped-usage")
+            .await
+            .expect("alice may chat with support");
+        await_frame(&mut socket, "session_start").await;
+        socket
+            .send(ClientMessage::Text(
+                json!({"type": "connect"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        await_frame(&mut socket, "connected").await;
+        socket
+            .send(ClientMessage::Text(
+                json!({"type": usage::REQUEST, "request_id": 10})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            await_frame(&mut socket, "codex_usage").await,
+            usage::unavailable(10, "not_permitted")
         );
     }
 
@@ -5381,7 +5533,9 @@ mod tests {
             .send(ClientMessage::Text(ask.to_string().into()))
             .await
             .unwrap();
-        await_frame(socket, "approval_request").await["request_id"]
+        let approval = await_frame(socket, "approval_request").await;
+        assert_eq!(approval["allow_always"], true, "{approval}");
+        approval["request_id"]
             .as_str()
             .expect("the request names itself")
             .to_string()
@@ -5606,6 +5760,170 @@ mod tests {
         .expect("the first tab's approval is answered at once");
         assert_eq!(end["type"], "done", "{end}");
         drop(second);
+    }
+
+    #[tokio::test]
+    async fn strict_session_prompt_approval_survives_the_core_dashboard_relay() {
+        let fixture = Fixture::with_config(|config| {
+            config.channels.session_prompts_enabled = true;
+            config.channels.session_persistence = true;
+            config.tools.optional.extend(
+                zeroclaw_api::SESSION_PROMPT_TOOL_NAMES
+                    .iter()
+                    .map(|name| (*name).to_string()),
+            );
+            let chatters = config.permission_profiles.get_mut("chat-user").unwrap();
+            chatters.allowed_tools = vec!["session_prompt_set".to_string()];
+            chatters.grants.insert(Resource::Tools, vec![Verb::Execute]);
+        })
+        .await;
+        let addr = serve(fixture.router()).await;
+        let (alice, _) = fixture.sign_in("alice").await;
+        let mut socket = open_chat(addr, &alice, "support", "web-1")
+            .await
+            .expect("alice may chat");
+        let _ = socket.next().await;
+        socket
+            .send(ClientMessage::Text(
+                json!({
+                    "type": "message", "content": "remember this task"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let approval = await_frame(&mut socket, "approval_request").await;
+        assert_eq!(approval["tool"], "session_prompt_set", "{approval}");
+        assert_eq!(approval["allow_always"], false, "{approval}");
+        assert!(
+            approval["arguments_summary"]
+                .as_str()
+                .unwrap()
+                .contains("finish the report")
+        );
+        let request_id = approval["request_id"].as_str().unwrap();
+        socket
+            .send(ClientMessage::Text(
+                json!({ "type": "approval_response", "request_id": request_id, "decision": "always" })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let refused = await_frame(&mut socket, "error").await;
+        assert_eq!(refused["code"], "APPROVAL_ACTION_UNAVAILABLE");
+        let retried = await_frame(&mut socket, "approval_request").await;
+        assert_eq!(retried, approval, "the same preview must remain available");
+        assert_eq!(
+            deny_and_finish(&mut socket, request_id).await["type"],
+            "done"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_dashboard_approval_is_not_redisplayed() {
+        let fixture = Fixture::with_config(|config| {
+            config.channels.session_prompts_enabled = true;
+            config.channels.session_persistence = true;
+            config.tools.optional.extend(
+                zeroclaw_api::SESSION_PROMPT_TOOL_NAMES
+                    .iter()
+                    .map(|name| (*name).to_string()),
+            );
+            let chatters = config.permission_profiles.get_mut("chat-user").unwrap();
+            chatters.allowed_tools = vec!["session_prompt_set".to_string()];
+            chatters.grants.insert(Resource::Tools, vec![Verb::Execute]);
+        })
+        .await;
+        fixture._model.reset().await;
+        Mock::given(http_method("POST"))
+            .and(http_path("/chat/completions"))
+            .and(body_string_contains("remember this task"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": null,
+                    "tool_calls": [{"id": "call_session_prompt_fixture", "type": "function",
+                        "function": {"name": "session_prompt_set",
+                            "arguments": "{\"id\":\"task\",\"content\":\"finish the report\"}"}}]},
+                    "finish_reason": "tool_calls"}]
+            })))
+            .with_priority(2)
+            .mount(&fixture._model)
+            .await;
+        Mock::given(http_method("POST"))
+            .and(http_path("/chat/completions"))
+            .and(body_string_contains("remember this task"))
+            .and(body_string_contains("call_session_prompt_fixture"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(2))
+                    .set_body_json(
+                        json!({"choices":[{"message":{"role":"assistant","content":"done"}}]}),
+                    ),
+            )
+            .with_priority(1)
+            .mount(&fixture._model)
+            .await;
+        let addr = serve(fixture.router()).await;
+        let (alice, session) = fixture.sign_in("alice").await;
+        let mut socket = open_chat(addr, &alice, "support", "web-1").await.unwrap();
+        let start = await_frame(&mut socket, "session_start").await;
+        let core_id = start["session_id"].as_str().unwrap().to_string();
+        socket
+            .send(ClientMessage::Text(
+                json!({"type":"message", "content":"remember this task"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let approval = await_frame(&mut socket, "approval_request").await;
+        let request_id = approval["request_id"].as_str().unwrap();
+        let binding = fixture.auth.core_binding(&session).unwrap();
+        let (client, _) = binding.reach(&core_id).unwrap();
+        let result = client
+            .call::<Value>(
+                Method::SessionApprove,
+                json!({
+                    "session_id": core_id, "request_id": request_id, "decision": "reject"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["acknowledged"], true);
+        socket
+            .send(ClientMessage::Text(
+                json!({"type":"approval_response", "request_id":request_id, "decision":"always"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let refused = await_frame(&mut socket, "error").await;
+        assert_eq!(refused["code"], "APPROVAL_ACTION_UNAVAILABLE");
+        assert!(
+            refused["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not be confirmed")
+        );
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let ClientMessage::Text(text) = frame {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                assert_ne!(
+                    value["type"], "approval_request",
+                    "stale preview was redisplayed: {value}"
+                );
+                if value["type"] == "done" {
+                    break;
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -5969,6 +6287,11 @@ mod tests {
         drop(socket);
     }
 
+    // Not on Windows, where small socket buffers can't hold up this write:
+    // Winsock takes a send of any size while less than `SO_SNDBUF` is
+    // queued. Once the browser has read the chunk, the turn's end is
+    // written whole and the conversation rightly stays live.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_chat_whose_reply_end_cannot_be_written_ends() {
         // No pings, which would otherwise find the stuck socket later.

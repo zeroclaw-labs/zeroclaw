@@ -724,28 +724,21 @@ pub fn snapshot_state(cfg: &Config) -> QuickstartState {
 /// the wire key so there's no parallel mapping.
 fn memory_kind_keys() -> Vec<String> {
     use zeroclaw_config::multi_agent::MemoryBackendKind as M;
-    [
-        M::Sqlite,
-        M::Markdown,
-        M::Postgres,
-        M::Qdrant,
-        M::Lucid,
-        M::None,
-    ]
-    .into_iter()
-    .map(|k| {
-        // Exhaustiveness guard: adding a new variant forces this match to fail
-        // to compile until the contributor decides whether the new backend
-        // belongs in the quickstart picker.
-        match k {
-            M::Sqlite | M::Markdown | M::Postgres | M::Qdrant | M::Lucid | M::None => (),
-        }
-        serde_json::to_value(k)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default()
-    })
-    .collect()
+    [M::Sqlite, M::Markdown, M::Postgres, M::Qdrant, M::None]
+        .into_iter()
+        .map(|k| {
+            // Exhaustiveness guard: adding a new variant forces this match to fail
+            // to compile until the contributor decides whether the new backend
+            // belongs in the quickstart picker.
+            match k {
+                M::Sqlite | M::Markdown | M::Postgres | M::Qdrant | M::None => (),
+            }
+            serde_json::to_value(k)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 fn build_channel_type_options(
@@ -852,29 +845,48 @@ pub struct FieldDescriptor {
 /// filters to the per-section "essential" allowlist.
 pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor> {
     const SYNTHETIC_ALIAS: &str = "qs0probe";
-    let (section_path, essentials, codex_auth_preselected) = match section {
-        FieldSection::ModelProvider => {
-            let Some((provider_type, codex_auth_preselected)) =
-                resolve_model_provider_type(type_key)
-            else {
-                return Vec::new();
-            };
-            (
-                format!("providers.models.{provider_type}"),
-                MODEL_PROVIDER_ESSENTIALS,
-                codex_auth_preselected,
-            )
-        }
-        FieldSection::Channel => {
-            let essentials = if type_key == "webhook" {
-                WEBHOOK_CHANNEL_ESSENTIALS
-            } else {
-                CHANNEL_ESSENTIALS
-            };
-            (format!("channels.{type_key}"), essentials, false)
-        }
-        FieldSection::PeerGroup => ("peer_groups".to_string(), PEER_GROUP_ESSENTIALS, false),
-    };
+    let (section_path, essentials, required_extras, optional_extras, codex_auth_preselected) =
+        match section {
+            FieldSection::ModelProvider => {
+                let Some((provider_type, codex_auth_preselected)) =
+                    resolve_model_provider_type(type_key)
+                else {
+                    return Vec::new();
+                };
+                (
+                    format!("providers.models.{provider_type}"),
+                    if provider_type == "azure" {
+                        AZURE_PROVIDER_ESSENTIALS
+                    } else {
+                        MODEL_PROVIDER_ESSENTIALS
+                    },
+                    NO_ESSENTIAL_EXTRAS,
+                    NO_ESSENTIAL_EXTRAS,
+                    codex_auth_preselected,
+                )
+            }
+            FieldSection::Channel => {
+                let essentials = if type_key == "webhook" {
+                    WEBHOOK_CHANNEL_ESSENTIALS
+                } else {
+                    CHANNEL_ESSENTIALS
+                };
+                (
+                    format!("channels.{type_key}"),
+                    essentials,
+                    channel_required_credentials(type_key),
+                    channel_optional_credentials(type_key),
+                    false,
+                )
+            }
+            FieldSection::PeerGroup => (
+                "peer_groups".to_string(),
+                PEER_GROUP_ESSENTIALS,
+                NO_ESSENTIAL_EXTRAS,
+                NO_ESSENTIAL_EXTRAS,
+                false,
+            ),
+        };
 
     // A throwaway Config we can mutate freely. Inject one default
     // entry under the requested type so `prop_fields()` enumerates
@@ -893,7 +905,10 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
         let Some(field_path) = info.name.strip_prefix(&leaf_prefix) else {
             continue;
         };
-        if !essentials.contains(&field_path) {
+        if !essentials.contains(&field_path)
+            && !required_extras.contains(&field_path)
+            && !optional_extras.contains(&field_path)
+        {
             continue;
         }
         let default = if section_path == "channels.webhook" && field_path == "port" {
@@ -927,7 +942,8 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
             // error at request time if a remote provider is missing its key.
             // Everything else in the essentials list is required to actually
             // issue a request.
-            required: !matches!(field_path, "uri" | "api_key"),
+            required: !optional_extras.contains(&field_path)
+                && !matches!(field_path, "uri" | "api_key" | "managed_identity_client_id"),
             default,
         });
     }
@@ -952,6 +968,14 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
 /// without. `model` comes last for model providers: the model catalog
 /// is listed from the endpoint and credentials asked before it.
 const MODEL_PROVIDER_ESSENTIALS: &[&str] = &[QUICKSTART_AUTH_MODE_FIELD, "api_key", "uri", "model"];
+const AZURE_PROVIDER_ESSENTIALS: &[&str] = &[
+    "auth_method",
+    "api_key",
+    "managed_identity_client_id",
+    "resource",
+    "deployment",
+    "model",
+];
 const CHANNEL_ESSENTIALS: &[&str] = &["bot_token", "token", "webhook_url", "allowed_users"];
 const WEBHOOK_CHANNEL_ESSENTIALS: &[&str] = &[
     "bot_token",
@@ -962,6 +986,27 @@ const WEBHOOK_CHANNEL_ESSENTIALS: &[&str] = &[
     "secret",
 ];
 const PEER_GROUP_ESSENTIALS: &[&str] = &["channel", "external_peers", "agents", "ignore"];
+
+const NO_ESSENTIAL_EXTRAS: &[&str] = &[];
+
+/// Required credential leaves for a channel family. This is the same list
+/// `Config::validate` reads, so Quickstart cannot advertise a different set
+/// from the one config validation enforces.
+fn channel_required_credentials(channel_type: &str) -> &'static [&'static str] {
+    zeroclaw_config::schema::CHANNEL_REQUIRED_CREDENTIALS
+        .iter()
+        .find_map(|(kind, fields)| (*kind == channel_type).then_some(*fields))
+        .unwrap_or(NO_ESSENTIAL_EXTRAS)
+}
+
+/// Optional fields Quickstart should still collect (regional choice,
+/// alternative Matrix auth modes). Not required individually.
+fn channel_optional_credentials(channel_type: &str) -> &'static [&'static str] {
+    zeroclaw_config::schema::CHANNEL_OPTIONAL_CREDENTIALS
+        .iter()
+        .find_map(|(kind, fields)| (*kind == channel_type).then_some(*fields))
+        .unwrap_or(NO_ESSENTIAL_EXTRAS)
+}
 
 const QUICKSTART_AUTH_MODE_FIELD: &str = "auth_mode";
 const QUICKSTART_AUTH_MODE_API_KEY: &str = "api_key";
@@ -1431,6 +1476,21 @@ fn apply_model_provider(
                     return None;
                 }
             }
+            if provider_type == "azure"
+                && let Some(profile) = config.providers.models.azure.get(&choice.alias)
+                && let Err(err) = profile.validate_auth(&choice.alias)
+            {
+                let err = err.to_string();
+                errors.push(QuickstartError::for_surface(
+                    ctx,
+                    QuickstartStep::ModelProvider,
+                    "",
+                    format!("Azure authentication config rejected before persistence: {err}"),
+                    "cli-quickstart-error-auth-validation",
+                    &[("err", &err)],
+                ));
+                return None;
+            }
             // Auto-populate context_window from provider's /models endpoint if supported.
             // Silently ignores failures (falls back to config default).
             // Only runs on multi-threaded Tokio runtime (actual CLI), not single-threaded test runtime.
@@ -1743,6 +1803,56 @@ fn apply_channels(
                         &[("field", key.as_str())],
                     ));
                     continue;
+                }
+                let channel_reference = format!("{config_channel_type}.{alias}");
+                let missing: Vec<&'static str> = channel_required_credentials(config_channel_type)
+                    .iter()
+                    .copied()
+                    .filter(|field| {
+                        entry
+                            .fields
+                            .get(*field)
+                            .and_then(|value| usable_quickstart_value(value))
+                            .is_none()
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    for missing in missing {
+                        errors.push(QuickstartError::for_surface(
+                            ctx,
+                            QuickstartStep::Channels,
+                            format!("channels[{idx}].fields.{missing}"),
+                            format!("channel `{channel_reference}` requires `{missing}`"),
+                            "cli-quickstart-error-channel-credentials-required",
+                            &[
+                                ("reference", channel_reference.as_str()),
+                                ("field", missing),
+                            ],
+                        ));
+                    }
+                    continue;
+                }
+                if config_channel_type == "matrix" {
+                    let has = |field: &str| {
+                        entry
+                            .fields
+                            .get(field)
+                            .and_then(|value| usable_quickstart_value(value))
+                            .is_some()
+                    };
+                    let has_token = has("access_token");
+                    let has_password_login = has("user_id") && has("password");
+                    if !has_token && !has_password_login {
+                        errors.push(QuickstartError::for_surface(
+                            ctx,
+                            QuickstartStep::Channels,
+                            format!("channels[{idx}].fields.access_token"),
+                            "Matrix requires an access token, or both a user ID and password",
+                            "cli-quickstart-error-matrix-auth-required",
+                            &[],
+                        ));
+                        continue;
+                    }
                 }
                 if config_channel_type == "webhook"
                     && entry
@@ -2340,13 +2450,13 @@ fn storage_has_ref(config: &Config, reference: &str) -> bool {
         .any(|configured| configured == reference)
 }
 
-pub async fn model_catalog(
-    model_provider: &str,
-) -> (
+type ModelCatalog = (
     Vec<String>,
     Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
     bool,
-) {
+);
+
+pub async fn model_catalog(model_provider: &str) -> ModelCatalog {
     model_catalog_with_config(None, model_provider).await
 }
 
@@ -2357,11 +2467,38 @@ pub async fn model_catalog(
 pub async fn model_catalog_for_fields(
     type_key: &str,
     fields: &std::collections::HashMap<String, String>,
-) -> (
-    Vec<String>,
-    Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
-    bool,
-) {
+) -> ModelCatalog {
+    model_catalog_for_fields_result(type_key, fields)
+        .await
+        .unwrap_or_default()
+}
+
+/// Discover models at an unsaved HTTP endpoint without loading credentials
+/// or headers from a configured profile.
+pub async fn model_catalog_for_draft_uri(
+    type_key: &str,
+    uri: &str,
+) -> anyhow::Result<ModelCatalog> {
+    let Some(uri) = reqwest::Url::parse(uri.trim()).ok().filter(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    }) else {
+        anyhow::bail!(
+            "Model catalog URI must be an absolute HTTP(S) URL without credentials, a query, or a fragment"
+        );
+    };
+    let fields = std::collections::HashMap::from([("uri".to_string(), uri.to_string())]);
+    model_catalog_for_fields_result(type_key, &fields).await
+}
+
+async fn model_catalog_for_fields_result(
+    type_key: &str,
+    fields: &std::collections::HashMap<String, String>,
+) -> anyhow::Result<ModelCatalog> {
     const PROBE_ALIAS: &str = "quickstart";
     let entered = |key: &str| {
         fields
@@ -2372,18 +2509,18 @@ pub async fn model_catalog_for_fields(
     };
     let (uri, api_key) = (entered("uri"), entered("api_key"));
     if uri.is_none() && api_key.is_none() {
-        return model_catalog(type_key).await;
+        return model_catalog_with_config_result(None, type_key).await;
     }
     let Some((provider_type, _)) = resolve_model_provider_type(type_key) else {
-        return model_catalog(type_key).await;
+        return model_catalog_with_config_result(None, type_key).await;
     };
     let mut probe = Config::default();
     let Some(entry) = probe.providers.models.ensure(provider_type, PROBE_ALIAS) else {
-        return model_catalog(type_key).await;
+        return model_catalog_with_config_result(None, type_key).await;
     };
     entry.uri = uri;
     entry.api_key = api_key;
-    model_catalog_with_config(Some(&probe), &format!("{provider_type}.{PROBE_ALIAS}")).await
+    model_catalog_with_config_result(Some(&probe), &format!("{provider_type}.{PROBE_ALIAS}")).await
 }
 
 /// Backward-compatible catalog projection for callers that intentionally treat
@@ -2392,11 +2529,7 @@ pub async fn model_catalog_for_fields(
 pub async fn model_catalog_with_config(
     config: Option<&Config>,
     model_provider: &str,
-) -> (
-    Vec<String>,
-    Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
-    bool,
-) {
+) -> ModelCatalog {
     model_catalog_with_config_result(config, model_provider)
         .await
         .unwrap_or_default()
@@ -2405,16 +2538,8 @@ pub async fn model_catalog_with_config(
 pub async fn model_catalog_with_config_result(
     config: Option<&Config>,
     model_provider: &str,
-) -> anyhow::Result<(
-    Vec<String>,
-    Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
-    bool,
-)> {
+) -> anyhow::Result<ModelCatalog> {
     zeroclaw_providers::catalog::model_catalog_with_config_result(config, model_provider).await
-}
-
-pub(crate) fn model_listing_is_unsupported(error: &anyhow::Error) -> bool {
-    zeroclaw_providers::catalog::model_listing_is_unsupported(error)
 }
 
 /// `true` for model_provider families that need no remote credential.
@@ -2504,8 +2629,8 @@ mod tests {
         let cli_shim = snapshot
             .model_provider_types
             .iter()
-            .find(|provider| provider.kind == "gemini_cli")
-            .expect("Gemini CLI should be present in the canonical provider registry");
+            .find(|provider| provider.kind == "grok_cli")
+            .expect("Grok Build CLI should be present in the canonical provider registry");
         assert!(cli_shim.local);
         assert_eq!(
             cli_shim.default_runtime_profile.as_deref(),
@@ -2962,6 +3087,65 @@ mod tests {
     }
 
     #[test]
+    fn quickstart_saves_keyless_azure_alias() {
+        use zeroclaw_config::schema::AzureOpenAiAuthMethod;
+
+        let fields = field_shape(FieldSection::ModelProvider, "azure");
+        let auth = fields
+            .iter()
+            .find(|field| field.key == "auth_method")
+            .unwrap();
+        assert!(
+            auth.enum_variants
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|value| value == "managed_identity")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.key == "api_key" && !field.required)
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.key == "managed_identity_client_id" && !field.required)
+        );
+        for required in ["resource", "deployment"] {
+            assert!(
+                fields
+                    .iter()
+                    .any(|field| field.key == required && field.required)
+            );
+        }
+
+        let mut config = Config::default();
+        let mut errors = Vec::new();
+        let alias = apply_model_provider(
+            &mut config,
+            &SelectorChoice::Fresh(ModelProviderChoice {
+                provider_type: "azure".into(),
+                alias: "work".into(),
+                model: "gpt-4o".into(),
+                fields: std::collections::HashMap::from([
+                    ("auth_method".into(), "managed_identity".into()),
+                    ("resource".into(), "example-resource".into()),
+                    ("deployment".into(), "example-deployment".into()),
+                ]),
+            }),
+            &mut errors,
+            None,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(alias.as_deref(), Some("azure.work"));
+        let profile = &config.providers.models.azure["work"];
+        assert_eq!(profile.auth_method, AzureOpenAiAuthMethod::ManagedIdentity);
+        assert!(profile.base.api_key.is_none());
+        profile.validate_auth("work").unwrap();
+    }
+
+    #[test]
     fn field_shape_returns_model_provider_rows_for_canonical_types() {
         for kind in ["anthropic", "openai", "ollama", "openrouter", "groq"] {
             let rows = super::field_shape(super::FieldSection::ModelProvider, kind);
@@ -3115,12 +3299,85 @@ mod tests {
 
     #[test]
     fn non_webhook_channel_quickstart_fields_exclude_webhook_requirements() {
-        for channel_type in ["irc", "lark"] {
+        for channel_type in ["email", "lark"] {
             let rows = super::field_shape(super::FieldSection::Channel, channel_type);
             assert!(
                 rows.iter()
                     .all(|row| row.key != "port" && row.key != "secret"),
                 "{channel_type} must not inherit webhook-only fields; got {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_credential_help_is_operator_facing() {
+        for channel_type in ["lark", "qq", "dingtalk", "wecom", "wecom_ws", "matrix"] {
+            for row in super::field_shape(super::FieldSection::Channel, channel_type) {
+                for leak in ["prune_empty_leaves", "serde(default)", "Config::validate"] {
+                    assert!(
+                        !row.help.contains(leak),
+                        "{channel_type}.{} help leaks `{leak}`: {}",
+                        row.key,
+                        row.help
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn channel_quickstart_fields_include_required_credentials() {
+        let cases: &[(&str, &[&str])] = &[
+            ("lark", &["app_id", "app_secret", "use_feishu"]),
+            ("qq", &["app_id", "app_secret"]),
+            ("dingtalk", &["client_id", "client_secret"]),
+            ("wecom", &["webhook_key"]),
+            ("wecom_ws", &["bot_id", "secret"]),
+            (
+                "matrix",
+                &["homeserver", "access_token", "user_id", "password"],
+            ),
+        ];
+        for (channel_type, expected) in cases {
+            let keys: Vec<String> = super::field_shape(super::FieldSection::Channel, channel_type)
+                .into_iter()
+                .map(|row| row.key)
+                .collect();
+            for key in *expected {
+                assert!(
+                    keys.iter().any(|candidate| candidate == key),
+                    "{channel_type} Quickstart fields must include `{key}`; got {keys:?}"
+                );
+            }
+        }
+
+        let lark = super::field_shape(super::FieldSection::Channel, "lark");
+        assert!(
+            !lark
+                .iter()
+                .find(|row| row.key == "use_feishu")
+                .expect("lark use_feishu row")
+                .required,
+            "use_feishu is a regional choice, not a required credential"
+        );
+
+        let matrix = super::field_shape(super::FieldSection::Channel, "matrix");
+        assert!(
+            matrix
+                .iter()
+                .find(|row| row.key == "homeserver")
+                .expect("matrix homeserver row")
+                .required,
+            "matrix homeserver is required"
+        );
+        for key in ["access_token", "user_id", "password"] {
+            assert!(
+                !matrix
+                    .iter()
+                    .find(|row| row.key == key)
+                    .expect("matrix auth row")
+                    .required,
+                "{key} is an alternative auth mode, not individually required"
             );
         }
     }
@@ -3176,6 +3433,44 @@ mod tests {
             before, after,
             "a rejected policy must not reach disk before the caller is told nothing was saved"
         );
+    }
+
+    #[tokio::test]
+    async fn quickstart_apply_rejects_invalid_azure_identity_before_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            config_path: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        config.save().await.unwrap();
+        let before = std::fs::read(&config.config_path).unwrap();
+        let mut submission = fresh_submission("bot");
+        submission.model_provider = SelectorChoice::Fresh(ModelProviderChoice {
+            provider_type: "azure".into(),
+            alias: "work".into(),
+            model: "gpt-4o".into(),
+            fields: std::collections::HashMap::from([
+                ("auth_method".into(), "managed_identity".into()),
+                ("resource".into(), "example.resource".into()),
+                ("deployment".into(), "example-deployment".into()),
+            ]),
+        });
+
+        let errors = apply_with_surface(submission, &mut config, Surface::Cli)
+            .await
+            .expect_err("an invalid Azure identity alias must be rejected");
+
+        assert!(
+            errors.iter().any(|error| {
+                error.step == QuickstartStep::ModelProvider
+                    && error
+                        .message
+                        .contains("providers.models.azure.work.resource")
+            }),
+            "{errors:?}"
+        );
+        assert_eq!(std::fs::read(&config.config_path).unwrap(), before);
     }
 
     #[tokio::test]
@@ -3324,6 +3619,176 @@ mod tests {
             "123:ABC"
         );
         assert!(reloaded.channels.telegram["ops"].enabled);
+    }
+
+    #[tokio::test]
+    async fn lark_channel_fields_persist_credentials_and_region() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "lark",
+            "feishu",
+            &[
+                ("app_id", "cli_test_app"),
+                ("app_secret", "lark-secret"),
+                ("use_feishu", "true"),
+            ],
+        ))];
+
+        let (dir, _) = apply_to_temp(submission).await;
+        let reloaded = reload(&dir);
+        let lark = &reloaded.channels.lark["feishu"];
+        assert_eq!(lark.app_id, "cli_test_app");
+        assert!(lark.use_feishu);
+        assert!(lark.enabled);
+        let store = zeroclaw_config::secrets::SecretStore::new(dir.path(), true);
+        assert_eq!(store.decrypt(&lark.app_secret).unwrap(), "lark-secret");
+    }
+
+    #[tokio::test]
+    async fn matrix_channel_fields_persist_token_auth() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "matrix",
+            "probe",
+            &[
+                ("homeserver", "matrix.example.org"),
+                ("access_token", "matrix-token"),
+            ],
+        ))];
+
+        let (dir, _) = apply_to_temp(submission).await;
+        let reloaded = reload(&dir);
+        let matrix = &reloaded.channels.matrix["probe"];
+        assert_eq!(matrix.homeserver, "matrix.example.org");
+        assert!(matrix.enabled);
+        let stored_token = matrix.access_token.as_deref().expect("persisted token");
+        let store = zeroclaw_config::secrets::SecretStore::new(dir.path(), true);
+        assert_eq!(store.decrypt(stored_token).unwrap(), "matrix-token");
+    }
+
+    #[tokio::test]
+    async fn matrix_channel_fields_persist_password_login() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "matrix",
+            "probe",
+            &[
+                ("homeserver", "matrix.example.org"),
+                ("user_id", "@bot:matrix.org"),
+                ("password", "matrix-password"),
+            ],
+        ))];
+
+        let (dir, _) = apply_to_temp(submission).await;
+        let reloaded = reload(&dir);
+        let matrix = &reloaded.channels.matrix["probe"];
+        assert_eq!(matrix.user_id.as_deref(), Some("@bot:matrix.org"));
+        assert!(matrix.enabled);
+        let stored_password = matrix.password.as_deref().expect("persisted password");
+        let store = zeroclaw_config::secrets::SecretStore::new(dir.path(), true);
+        assert_eq!(store.decrypt(stored_password).unwrap(), "matrix-password");
+    }
+
+    #[test]
+    fn channel_apply_rejects_missing_required_credentials() {
+        let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            ("lark", vec![]),
+            ("lark", vec![("app_id", "cli_test")]),
+            ("qq", vec![("app_id", "qq-id")]),
+            ("dingtalk", vec![("client_id", "ding-id")]),
+            ("wecom", vec![]),
+            ("wecom_ws", vec![("bot_id", "bot-id")]),
+            ("matrix", vec![]),
+            ("matrix", vec![("homeserver", "matrix.example.org")]),
+        ];
+
+        for (channel_type, fields) in cases {
+            let mut cfg = Config::default();
+            let channels = vec![SelectorChoice::Fresh(fresh_channel(
+                channel_type,
+                "probe",
+                &fields,
+            ))];
+            let mut errors = Vec::new();
+
+            let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+            assert!(
+                refs.is_empty(),
+                "{channel_type} with {fields:?} must not stage an alias"
+            );
+            if channel_type == "lark" && fields.is_empty() {
+                for field in ["app_id", "app_secret"] {
+                    assert!(
+                        errors
+                            .iter()
+                            .any(|error| { error.field == format!("channels[0].fields.{field}") }),
+                        "a lark alias with no credentials must report `{field}`; got {errors:?}"
+                    );
+                }
+            }
+            assert!(
+                errors.iter().any(|error| {
+                    error.field.starts_with("channels[0].fields.")
+                        && error.message.contains("requires")
+                }),
+                "{channel_type} with {fields:?} must report the missing credential; got {errors:?}"
+            );
+            assert!(
+                !channel_exists(&cfg, channel_type, "probe"),
+                "{channel_type} must not leave a partial alias behind"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_apply_accepts_complete_required_credentials() {
+        let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            (
+                "lark",
+                vec![("app_id", "cli_test"), ("app_secret", "secret")],
+            ),
+            ("qq", vec![("app_id", "qq-id"), ("app_secret", "qq-secret")]),
+            (
+                "dingtalk",
+                vec![("client_id", "ding-id"), ("client_secret", "ding-secret")],
+            ),
+            ("wecom", vec![("webhook_key", "hook-key")]),
+            (
+                "wecom_ws",
+                vec![("bot_id", "bot-id"), ("secret", "bot-secret")],
+            ),
+            (
+                "matrix",
+                vec![
+                    ("homeserver", "matrix.example.org"),
+                    ("access_token", "matrix-token"),
+                ],
+            ),
+            (
+                "matrix",
+                vec![
+                    ("homeserver", "matrix.example.org"),
+                    ("user_id", "@bot:matrix.org"),
+                    ("password", "matrix-password"),
+                ],
+            ),
+        ];
+
+        for (channel_type, fields) in cases {
+            let mut cfg = Config::default();
+            let channels = vec![SelectorChoice::Fresh(fresh_channel(
+                channel_type,
+                "probe",
+                &fields,
+            ))];
+            let mut errors = Vec::new();
+
+            let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+            assert!(errors.is_empty(), "{channel_type} apply errors: {errors:?}");
+            assert_eq!(refs, [format!("{channel_type}.probe")]);
+        }
     }
 
     #[tokio::test]
@@ -3907,6 +4372,7 @@ mod tests {
 
     #[test]
     fn model_listing_unsupported_classification_preserves_typed_error_chain() {
+        use zeroclaw_providers::catalog::model_listing_is_unsupported;
         let direct = anyhow::Error::new(zeroclaw_api::model_provider::ModelListingUnsupportedError);
         assert!(model_listing_is_unsupported(&direct));
 
@@ -3935,7 +4401,9 @@ mod tests {
             .await
             .expect_err("Bedrock intentionally has no live listing endpoint");
 
-        assert!(model_listing_is_unsupported(&error));
+        assert!(zeroclaw_providers::catalog::model_listing_is_unsupported(
+            &error
+        ));
         let (models_dev, openrouter) = zeroclaw_providers::catalog::catalog_source_for("bedrock")
             .expect("Bedrock must have a canonical family catalog source");
         assert_eq!(models_dev, Some("amazon-bedrock"));

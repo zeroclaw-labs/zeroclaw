@@ -40,9 +40,29 @@ Uncovered tool calls flagged low/medium/high run without asking. `always_ask` st
 
 This is appropriate for trusted local dev, CI, or SOPs that need to run end-to-end without a human in the loop. Keep sensitive tools in `always_ask` if you need Full for everything else but still want a prompt (or a fail-closed deny) for those tools. If you need `full` + no workspace constraints + no sandboxing, see [YOLO mode](../getting-started/yolo.md).
 
+## Unattended runs
+
+Cron agent jobs, heartbeat phases, headless SOP steps, and `spawn_subagent` children run with no operator to answer a prompt. They enforce the owning agent's risk profile the same way a channel turn does: a tool the profile auto-approves (or Full autonomy allows) runs, and anything that would need a decision is denied before the tool runs. That covers every `always_ask` entry and, under `supervised`, every tool outside `auto_approve`.
+
+To let a scheduled agent use a tool unattended, add it to that profile's `auto_approve`. Keep tools that must never act without a person in `always_ask`.
+
+Outside headless SOP steps, approving a tool does not approve the command it carries. If a cron agent job, heartbeat phase, or `spawn_subagent` child calls `shell`, `schedule`, `cron_add`, `cron_update`, or `cron_run`, the command is checked as unapproved, so on a `supervised` profile with `require_approval_for_medium_risk` (the default) a medium-risk command is refused even when the profile auto-approves the tool.
+
 ## Per-tool overrides
 
-`auto_approve`, `always_ask`, and `excluded_tools` live as flat lists of tool names on the risk profile (not nested tables). `always_ask` outranks Full autonomy, `auto_approve`, and a session-level "Always" grant: a listed tool (or `"*"`) still prompts. `excluded_tools` is also available per-channel (`channels.<type>.<alias>.excluded_tools`) to hide tools from specific surfaces without changing the profile.
+`auto_approve`, `always_ask`, and `excluded_tools` live as flat lists of tool names on the risk profile (not nested tables). `always_ask` outranks Full autonomy, `auto_approve`, and a session-level "Always" grant: a listed tool (or `"*"`) still prompts. `excluded_tools` is also available per-channel (`channels.<type>.<alias>.excluded_tools`) to hide tools from specific surfaces without changing the profile. The per-channel list adds to the profile's and, unlike the profile's, still applies under Full autonomy. It also follows the work a turn starts: a delegate or sub-agent launched from that channel cannot use the excluded tools either. Work the restriction cannot follow (cron and scheduled jobs, SOP steps, changes to what later work runs through `sop_workshop`, `skill_manage` and `model_routing_config`, peer and A2A messages, external agent CLIs, `execute_pipeline`) is refused on a channel that sets `excluded_tools`, unless `[channels] restricted_channels_allow_detached_work = true`. Reading SOPs and skills with `sop_list`, `sop_status`, `skills_list` and `skill_view` stays available. The list goes by tool name, so it does not cover a file tool such as `file_write` or `file_edit` editing a skill or SOP file inside the workspace; on a restricted channel, exclude those tools as well if the workspace holds skills or SOPs. One path is not covered: a plugin tool that wakes another agent is not refused, and the woken agent runs under its own profile without the channel's list. On a restricted channel, add such plugin tools to `excluded_tools` as well.
+
+## Approval prompt preview length
+
+A channel approval prompt (Telegram, Slack, Discord, and the rest) shows each tool argument cut to `approval_preview_chars` characters, followed by `…`. The default is 80. Raise it on the risk profile when the operator needs to read more of a call, such as the content of a `file_write`, before approving it:
+
+```toml
+[risk_profiles.default]
+always_ask = ["file_write"]
+approval_preview_chars = 400
+```
+
+The limit applies to each argument value, so the prompt grows with the number of long arguments. Accepted values are 1 to 500. Channels refuse messages over their own size limit (Discord at 2,000 characters, Telegram at 4,096), and a prompt that can't be sent counts as a denial, so keep the value modest for tools that take several long arguments. The CLI prompt and the approval audit log keep the 80-character summary.
 
 ## Cross-channel approval routing
 

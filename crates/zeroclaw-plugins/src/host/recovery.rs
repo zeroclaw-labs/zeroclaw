@@ -5,6 +5,7 @@
 //! generation and its OS lease until publication, restoration, or deletion.
 use super::PluginError;
 use cap_std::fs::{Dir, OpenOptions};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -389,9 +390,16 @@ impl Transaction {
 /// type before a replacing rename does not pin the entry against substitution.
 /// Only single entry names reach this helper.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn rename_new(from: &Dir, name: &str, to: &Dir, dest: &str) -> std::io::Result<()> {
+pub(super) fn rename_new(
+    from: &Dir,
+    name: impl AsRef<OsStr>,
+    to: &Dir,
+    dest: impl AsRef<OsStr>,
+) -> std::io::Result<()> {
     use rustix::io::Errno;
 
+    let name = name.as_ref();
+    let dest = dest.as_ref();
     #[cfg(test)]
     pause("rename-before-move");
     let rename =
@@ -420,7 +428,12 @@ fn rename_new(from: &Dir, name: &str, to: &Dir, dest: &str) -> std::io::Result<(
     unix,
     not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
 ))]
-fn rename_new(_: &Dir, _: &str, _: &Dir, _: &str) -> std::io::Result<()> {
+pub(super) fn rename_new(
+    _: &Dir,
+    _: impl AsRef<OsStr>,
+    _: &Dir,
+    _: impl AsRef<OsStr>,
+) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "atomic no-replace package move unavailable",
@@ -438,13 +451,27 @@ thread_local! {
 }
 
 #[cfg(windows)]
-fn rename_new(from: &Dir, name: &str, to: &Dir, dest: &str) -> std::io::Result<()> {
+pub(super) fn rename_new(
+    from: &Dir,
+    name: impl AsRef<OsStr>,
+    to: &Dir,
+    dest: impl AsRef<OsStr>,
+) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::WIN32_ERROR;
     use windows::Win32::Storage::FileSystem::MoveFileW;
     use windows::core::PCWSTR;
 
+    let name = name.as_ref();
+    let dest = dest.as_ref();
     for entry in [name, dest] {
-        if entry.is_empty() || matches!(entry, "." | "..") || entry.contains(['\\', '/', ':', '\0'])
+        let wide: Vec<u16> = entry.encode_wide().collect();
+        if entry.is_empty()
+            || entry == OsStr::new(".")
+            || entry == OsStr::new("..")
+            || wide.iter().any(|unit| {
+                *unit == 0 || *unit == '\\' as u16 || *unit == '/' as u16 || *unit == ':' as u16
+            })
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -470,12 +497,21 @@ fn rename_new(from: &Dir, name: &str, to: &Dir, dest: &str) -> std::io::Result<(
     // SAFETY: owned UTF-16 buffers each have one terminating NUL, no interior
     // NUL, and live through this synchronous call. Neither pointer escapes.
     // MoveFileW refuses ANY existing destination; never use a replacing fallback.
-    unsafe { MoveFileW(PCWSTR(source.as_ptr()), PCWSTR(destination.as_ptr())) }
-        .map_err(std::io::Error::other)
+    unsafe { MoveFileW(PCWSTR(source.as_ptr()), PCWSTR(destination.as_ptr())) }.map_err(|error| {
+        match WIN32_ERROR::from_error(&error) {
+            Some(code) => std::io::Error::from_raw_os_error(code.0 as i32),
+            None => std::io::Error::other(error),
+        }
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
-fn rename_new(_: &Dir, _: &str, _: &Dir, _: &str) -> std::io::Result<()> {
+pub(super) fn rename_new(
+    _: &Dir,
+    _: impl AsRef<OsStr>,
+    _: &Dir,
+    _: impl AsRef<OsStr>,
+) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "atomic no-clobber directory move unavailable",
@@ -963,6 +999,17 @@ mod rename_tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+
+    #[test]
+    fn move_reports_a_missing_source_as_a_win32_file_error() {
+        use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = Root::open(temp.path()).unwrap();
+        let error = rename_new(&root.dir, "missing", &root.dir, "dest").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(error.raw_os_error(), Some(ERROR_FILE_NOT_FOUND.0 as i32));
+    }
 
     #[test]
     fn move_refuses_existing_files_and_directories_without_clobbering() {

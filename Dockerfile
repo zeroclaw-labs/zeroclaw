@@ -1,16 +1,16 @@
 # syntax=docker/dockerfile:1.7-labs
 
 # >>> generated:base-arg-node from dev/ci/container-base-images.toml by `cargo generate installers` - do not edit <<<
-ARG ZEROCLAW_BASE_NODE=node:24-bookworm-slim@sha256:91acba91b842bec0bf7ea6f5e09c644c7ccad72c4996ed9616d861d1c7cd60d4
+ARG ZEROCLAW_BASE_NODE=node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
 # >>> end generated:base-arg-node <<<
 # >>> generated:base-arg-rust-slim from dev/ci/container-base-images.toml by `cargo generate installers` - do not edit <<<
-ARG ZEROCLAW_BASE_RUST_SLIM=rust:1.98-slim@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7
+ARG ZEROCLAW_BASE_RUST_SLIM=rust:1.100.1-slim@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578
 # >>> end generated:base-arg-rust-slim <<<
 # >>> generated:base-arg-debian from dev/ci/container-base-images.toml by `cargo generate installers` - do not edit <<<
-ARG ZEROCLAW_BASE_DEBIAN=debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
+ARG ZEROCLAW_BASE_DEBIAN=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 # >>> end generated:base-arg-debian <<<
 # >>> generated:base-arg-distroless from dev/ci/container-base-images.toml by `cargo generate installers` - do not edit <<<
-ARG ZEROCLAW_BASE_DISTROLESS=gcr.io/distroless/cc-debian13:nonroot@sha256:b7e81cb1af38d9345680e68bcf564d388f96304e25222030fc8c051faf8565b3
+ARG ZEROCLAW_BASE_DISTROLESS=gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
 # >>> end generated:base-arg-distroless <<<
 
 # ── Stage 0: Frontend build ─────────────────────────────────────
@@ -53,7 +53,7 @@ FROM --platform=$BUILDPLATFORM ${ZEROCLAW_BASE_RUST_SLIM} AS builder
 WORKDIR /app
 ARG TARGETARCH
 # >>> generated:docker-features-arg by `cargo generate installers` - do not edit <<<
-ARG ZEROCLAW_CARGO_FLAGS="--no-default-features --features acp-bridge,agent-runtime,channel-acp-server,channel-discord,channel-email,channel-filesystem,channel-git,channel-lark,channel-matrix,channel-telegram,channel-webhook,gateway,observability-prometheus,plugins-wasm-cranelift,schema-export,tool-claude-code,tool-claude-code-runner,tool-codex-cli,tool-composio,tool-gemini-cli,tool-google-workspace,tool-jira,tool-linkedin,tool-microsoft365,tool-notion,tool-opencode-cli,tool-project-intel,tools-external,whatsapp-web"
+ARG ZEROCLAW_CARGO_FLAGS="--no-default-features --features acp-bridge,agent-runtime,channel-acp-server,channel-discord,channel-email,channel-filesystem,channel-git,channel-lark,channel-matrix,channel-telegram,channel-webhook,gateway,observability-prometheus,plugins-wasm-cranelift,schema-export,tool-claude-code,tool-claude-code-runner,tool-codex-cli,tool-composio,tool-google-workspace,tool-jira,tool-linkedin,tool-microsoft365,tool-notion,tool-opencode-cli,tool-project-intel,tools-external,whatsapp-web"
 # >>> end generated:docker-features-arg <<<
 
 # No `.git` in the build context (`.dockerignore`); the commit is passed in here.
@@ -62,13 +62,15 @@ ENV ZEROCLAW_BUILD_ID=${ZEROCLAW_BUILD_ID}
 
 # Install build dependencies. g++ is required by inkjet (zerocode's syntax
 # highlighter) to compile its tree-sitter grammars; the slim base ships cc but
-# not a C++ compiler. For arm64 cross-builds, also install the aarch64 GNU
+# not a C++ compiler. jq reads workspace package names from Cargo metadata.
+# For arm64 cross-builds, also install the aarch64 GNU
 # cross toolchain (C and C++, for cc-crate-built C/C++ deps such as inkjet's
 # grammars), the arm64 libc dev files, and the Rust target.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y \
         pkg-config \
+        jq \
         g++ \
     && if [ "$TARGETARCH" = "arm64" ]; then \
         dpkg --add-architecture arm64 && apt-get update && apt-get install -y \
@@ -121,6 +123,7 @@ COPY apps/zerorelay/Cargo.toml apps/zerorelay/Cargo.toml
 # dependency pre-fetch step succeeds without building them into the image.
 COPY tools/fill-translations/Cargo.toml tools/fill-translations/Cargo.toml
 COPY xtask/Cargo.toml xtask/Cargo.toml
+COPY xtask/mcp-echo-fixture/Cargo.toml xtask/mcp-echo-fixture/Cargo.toml
 # Create dummy targets for all workspace members so manifest parsing succeeds.
 # `src/bin/zeroclaw-acp-bridge.rs` is required because the `acp-bridge` feature
 # is in the root crate's default set; cargo selects the bin target during the
@@ -138,6 +141,8 @@ RUN mkdir -p src src/bin benches apps/tauri/src apps/zerocode/src apps/zerorelay
     && echo "" > apps/zerorelay/src/lib.rs \
     && echo "fn main() {}" > tools/fill-translations/src/main.rs \
     && echo "" > xtask/src/lib.rs \
+    && mkdir -p xtask/mcp-echo-fixture/src \
+    && echo "fn main() {}" > xtask/mcp-echo-fixture/src/main.rs \
     && echo "fn main() {}" > xtask/src/bin/mdbook.rs \
     && echo "fn main() {}" > xtask/src/bin/fluent.rs \
     && echo "fn main() {}" > xtask/src/bin/web.rs \
@@ -148,7 +153,9 @@ RUN mkdir -p src src/bin benches apps/tauri/src apps/zerocode/src apps/zerorelay
     && for d in crates/*/; do [ "$d" = "crates/zeroclaw-macros/" ] && continue; mkdir -p "${d}src" && printf '' > "${d}src/lib.rs"; done \
     && for d in crates/*/tests/fixtures/*/; do [ -f "${d}Cargo.toml" ] || continue; mkdir -p "${d}src" && printf '' > "${d}src/lib.rs"; done \
     && for d in tests/fixtures/*/; do [ -f "${d}Cargo.toml" ] || continue; mkdir -p "${d}src" && printf '' > "${d}src/lib.rs"; done \
-    && printf 'fn main() {}' > crates/zeroclaw-log/tests/fixtures/attribution-macro-consumer/src/main.rs
+    && printf 'fn main() {}' > crates/zeroclaw-log/tests/fixtures/attribution-macro-consumer/src/main.rs \
+    && mkdir -p crates/zeroclaw-infra/benches \
+    && printf 'fn main() {}' > crates/zeroclaw-infra/benches/session_sqlite.rs
 RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=zeroclaw-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=zeroclaw-target,target=/app/target,sharing=locked \
@@ -184,11 +191,9 @@ COPY web/src/ web/src/
 COPY locales.toml .
 COPY *.rs .
 RUN touch src/main.rs apps/zerocode/src/main.rs
-# Bust the stubbed workspace crates so the real sources rebuild. zerocode is
-# purged from BOTH the target tree and the host tree (target/release/): with
-# --target, build scripts compile in the host tree, so its real build.rs (which
-# generates theme_presets.rs into OUT_DIR) must replace the no-op stub compiled
-# during the dependency pre-fetch, otherwise the include! finds no file.
+# Let Cargo invalidate workspace stubs in both the host and target layouts.
+# Resolve every workspace package from metadata so new members are covered;
+# package-scoped cleanup preserves third-party dependency artifacts.
 RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=zeroclaw-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=zeroclaw-target,target=/app/target,sharing=locked \
@@ -202,21 +207,12 @@ RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/regist
     else \
       export RUST_TARGET=x86_64-unknown-linux-gnu STRIP=strip; \
     fi && \
-    rm -rf target/"$RUST_TARGET"/release/.fingerprint/zeroclaw-* \
-           target/"$RUST_TARGET"/release/deps/zeroclaw-* \
-           target/"$RUST_TARGET"/release/incremental/zeroclaw-* \
-           target/"$RUST_TARGET"/release/deps/zeroclaw_* \
-           target/"$RUST_TARGET"/release/incremental/zeroclaw_* \
-           target/"$RUST_TARGET"/release/.fingerprint/xtask-* \
-           target/"$RUST_TARGET"/release/deps/xtask-* \
-           target/"$RUST_TARGET"/release/.fingerprint/fill-translations-* \
-           target/"$RUST_TARGET"/release/deps/fill_translations-* \
-           target/"$RUST_TARGET"/release/.fingerprint/zerocode-* \
-           target/"$RUST_TARGET"/release/deps/zerocode-* \
-           target/"$RUST_TARGET"/release/incremental/zerocode-* \
-           target/"$RUST_TARGET"/release/build/zerocode-* \
-           target/release/.fingerprint/zerocode-* \
-           target/release/build/zerocode-* && \
+    cargo metadata --locked --no-deps --format-version 1 > /tmp/workspace.json && \
+    workspace_packages="$(jq -er '.packages[].name' /tmp/workspace.json)" && \
+    set -- && \
+    for package in $workspace_packages; do set -- "$@" -p "$package"; done && \
+    test "$#" -gt 0 && \
+    cargo clean --release --target "$RUST_TARGET" "$@" && \
     if [ -n "$ZEROCLAW_CARGO_FLAGS" ]; then \
       cargo build --release --locked --target "$RUST_TARGET" -p zeroclaw -p zerocode $ZEROCLAW_CARGO_FLAGS; \
     else \
@@ -241,7 +237,7 @@ RUN mkdir -p /zeroclaw-data/.zeroclaw /zeroclaw-data/data && \
         'port = 42617' \
         'host = "[::]"' \
         'allow_public_bind = true' \
-        'require_pairing = false' \
+        'require_pairing = true' \
         'web_dist_dir = "/usr/share/zeroclawlabs/web/dist"' \
         '' \
         '[providers.models.openrouter.default]' \
@@ -258,7 +254,7 @@ RUN mkdir -p /zeroclaw-data/.zeroclaw /zeroclaw-data/data && \
         '' \
         '[risk_profiles.default]' \
         'level = "supervised"' \
-        'auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "weather", "git_operations"]' \
+        'auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "read_image", "weather", "git_operations"]' \
         > /zeroclaw-data/.zeroclaw/config.toml && \
     chown -R 65534:65534 /zeroclaw-data
 

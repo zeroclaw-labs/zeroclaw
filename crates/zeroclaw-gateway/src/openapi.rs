@@ -109,13 +109,17 @@ pub fn build_spec() -> serde_json::Value {
             "TriggerSourceRegistry": schema_value::<zeroclaw_runtime::sop::TriggerSourceRegistry>(),
             "SlashOptionKindsResult": schema_value::<crate::api_skills::SlashOptionKindsResult>(),
             "StatusResponse": response_schema_value::<StatusResponse>(),
+            "OpenRouterCreditsResponse": schema_value::<crate::api::OpenRouterCreditsResponse>(),
             "InstalledPluginPackage": schema_value::<crate::api_plugins::InstalledPluginPackage>(),
             "AvailablePluginPackage": schema_value::<crate::api_plugins::AvailablePluginPackage>(),
+            "OriginAvailablePluginPackage": schema_value::<crate::api_plugins::OriginAvailablePluginPackage>(),
+            "OriginPluginCatalogEntry": schema_value::<crate::api_plugins::OriginPluginCatalogEntry>(),
+            "OriginPluginsResponse": schema_value::<crate::api_plugins::OriginPluginsResponse>(),
             "PluginCatalogEntry": schema_value::<crate::api_plugins::PluginCatalogEntry>(),
             "PluginCatalogIssueSource": schema_value::<crate::api_plugins::PluginCatalogIssueSource>(),
             "PluginCatalogIssueCode": schema_value::<crate::api_plugins::PluginCatalogIssueCode>(),
             "PluginCatalogIssue": schema_value::<crate::api_plugins::PluginCatalogIssue>(),
-            "PluginsResponse": schema_value::<crate::api_plugins::PluginsResponse>(),
+            "PluginsResponse": schema_value::<crate::api_plugins::OriginPluginsResponse>(),
         },
         "securitySchemes": {
             "bearerAuth": {
@@ -225,6 +229,91 @@ pub fn build_spec() -> serde_json::Value {
         "404": error_responses["404"].clone(),
     });
 
+    let http_credentials = serde_json::json!({
+        "get": {
+            "tags": ["config"],
+            "summary": "List scoped credential metadata",
+            "responses": {
+                "200": {
+                    "description": "Credential metadata. Secret values and references are omitted.",
+                    "content": {"application/json": {"schema": {
+                        "type": "object",
+                        "required": ["encryption_enabled", "credentials", "unavailable_credentials"],
+                        "properties": {
+                            "encryption_enabled": {"type": "boolean"},
+                            "unavailable_credentials": {"type": "array", "items": {"type": "string"}, "description": "Aliases with unreadable records. Only deletion is available; no secret material or decoding error is returned."},
+                            "credentials": {"type": "array", "items": {
+                                "type": "object",
+                                "required": ["name", "origin", "kind", "http_use_allowed", "revision"],
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "origin": {"type": "string"},
+                                    "kind": {"type": "string"},
+                                    "http_use_allowed": {"type": "boolean"},
+                                    "revision": {"type": "string"},
+                                    "header": {"type": ["string", "null"], "enum": ["bearer", "x_api_key", "token", null]}
+                                }
+                            }}
+                        }
+                    }}}
+                },
+                "403": {"description": "Authenticated operator required"},
+                "503": {"description": "Credential catalog unavailable"}
+            }
+        },
+        "post": {
+            "tags": ["config"],
+            "summary": "Create, replace or remove a scoped credential or update its grant",
+            "description": "New aliases have no HTTP grant. Grant changes use a separate replace request with permissions.",
+            "requestBody": {
+                "required": true,
+                "content": {"application/json": {"schema": {
+                    "type": "object",
+                    "required": ["name", "operation"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "operation": {"type": "string", "enum": ["create", "replace", "delete"]},
+                        "credential": {
+                            "type": "object",
+                            "required": ["origin", "auth"],
+                            "properties": {
+                                "origin": {"type": "string"},
+                                "auth": {
+                                    "type": "object",
+                                    "required": ["kind"],
+                                    "properties": {
+                                        "kind": {"type": "string", "enum": ["api_key", "user_password"]},
+                                        "header": {"type": "string", "enum": ["bearer", "x_api_key", "token"]},
+                                        "username": {"type": "string", "writeOnly": true},
+                                        "value": {"type": "string", "writeOnly": true},
+                                        "password": {"type": "string", "writeOnly": true}
+                                    }
+                                }
+                            }
+                        },
+                        "permissions": {
+                            "type": "object",
+                            "required": ["expected_revision", "http_use_allowed"],
+                            "properties": {
+                                "http_use_allowed": {"type": "boolean"},
+                                "expected_revision": {"type": "string"}
+                            }
+                        }
+                    }
+                }}}
+            },
+            "responses": {
+                "204": {"description": "Mutation saved"},
+                "400": {"description": "Invalid credential or grant"},
+                "403": {"description": "Authenticated operator required"},
+                "409": {"description": "Alias already exists on create, is absent on replace/delete, has a stale grant revision, or changed on disk. Reload daemon configuration before editing an externally changed alias"},
+                "412": {"description": "Initialized encryption required"},
+                "423": {"description": "Alias is controlled by a daemon environment override. Change or remove that override and restart the daemon; no mutation was saved"},
+                "422": {"description": "Existing credential record is unreadable; delete and recreate the alias before replacing it or changing its grant"},
+                "503": {"description": "Configuration commit admission is temporarily unavailable"}
+            }
+        }
+    });
     let paths = serde_json::json!({
         "/api/status": {
             "get": {
@@ -236,6 +325,25 @@ pub fn build_spec() -> serde_json::Value {
                     "200": {
                         "description": "Current gateway status.",
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StatusResponse" } } }
+                    }
+                }
+            }
+        },
+        "/api/openrouter/credits": {
+            "get": {
+                "tags": ["providers"],
+                "summary": "Read OpenRouter account credits",
+                "description": "Returns account-level OpenRouter credit totals only when an enabled agent uses a configured OpenRouter alias and that alias has working inference and management API credentials. Secrets are never returned. Otherwise responds with 204 so dashboard clients can omit the balance card.",
+                "responses": {
+                    "200": {
+                        "description": "Current OpenRouter account credit totals.",
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OpenRouterCreditsResponse" } } }
+                    },
+                    "204": {
+                        "description": "OpenRouter credit reporting is not configured or the credits API is unavailable."
+                    },
+                    "401": {
+                        "description": "A valid pairing-derived bearer token is required."
                     }
                 }
             }
@@ -264,6 +372,69 @@ pub fn build_spec() -> serde_json::Value {
                 "parameters": [path_param.clone()],
                 "responses": prop_get_responses,
             },
+        },
+        "/api/config/http-credentials": http_credentials,
+        "/api/config/plugin-tls-credentials": {
+            "get": {
+                "tags": ["config"],
+                "summary": "List plugin TLS credential bindings",
+                "description": "An authenticated operator receives binding metadata and configured state. Credential values are write-only.",
+                "responses": {
+                    "200": {
+                        "description": "Credential binding metadata",
+                        "content": {"application/json": {"schema": {
+                            "type": "object",
+                            "required": ["encryption_enabled", "credentials"],
+                            "properties": {
+                                "encryption_enabled": {"type": "boolean"},
+                                "credentials": {"type": "array", "items": {
+                                    "type": "object",
+                                    "required": ["instance", "property", "configured", "profiles"],
+                                    "properties": {
+                                        "instance": {"type": "string"},
+                                        "property": {"type": "string"},
+                                        "configured": {"type": "boolean"},
+                                        "profiles": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}}
+                                    }
+                                }}
+                            }
+                        }}}
+                    },
+                    "403": {"description": "Authenticated operator required"}
+                }
+            },
+            "post": {
+                "tags": ["config"],
+                "summary": "Set, replace or delete a bound plugin TLS credential",
+                "description": "Uses the existing encrypted plugin configuration. Deleting a credential removes the local value and can interrupt dependent TLS profiles.",
+                "requestBody": {
+                    "required": true,
+                    "content": {"application/json": {"schema": {
+                        "type": "object",
+                        "required": ["instance", "property", "operation"],
+                        "properties": {
+                            "instance": {"type": "string"},
+                            "property": {"type": "string"},
+                            "operation": {"type": "string", "enum": ["create", "replace", "delete"]},
+                            "value": {"type": "string", "writeOnly": true, "maxLength": 32768}
+                        }
+                    }}}
+                },
+                "responses": {
+                    "200": {
+                        "description": "Only the resulting configured state",
+                        "content": {"application/json": {"schema": {
+                            "type": "object", "required": ["configured"],
+                            "properties": {"configured": {"type": "boolean"}}
+                        }}}
+                    },
+                    "400": {"description": "Invalid credential request"},
+                    "403": {"description": "Authenticated operator required"},
+                    "404": {"description": "Binding not found"},
+                    "409": {"description": "Credential state no longer matches the operation"},
+                    "412": {"description": "Secret encryption and an initialized encryption key are required"}
+                }
+            }
         },
         "/api/config/list": {
             "get": {
@@ -460,9 +631,9 @@ pub fn build_spec() -> serde_json::Value {
     #[cfg(feature = "a2a")]
     augment_spec_with_a2a(
         &mut spec,
-        schema_value::<zeroclaw_api::a2a_wire::JsonRpcRequest>(),
-        schema_value::<zeroclaw_api::a2a_wire::Task>(),
-        schema_value::<zeroclaw_api::a2a_wire::Message>(),
+        schema_value::<zeroclaw_a2a::a2a::a2a_wire::JsonRpcRequest>(),
+        schema_value::<zeroclaw_a2a::a2a::a2a_wire::Task>(),
+        schema_value::<zeroclaw_a2a::a2a::a2a_wire::Message>(),
     );
     flatten_defs_into_components(&mut spec);
     spec
@@ -684,6 +855,18 @@ pub fn build_spec() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "schema-export")]
+    #[test]
+    fn plugin_tls_mutation_success_describes_the_write_only_result() {
+        let spec = build_spec();
+        let response =
+            &spec["paths"]["/api/config/plugin-tls-credentials"]["post"]["responses"]["200"];
+        let schema = &response["content"]["application/json"]["schema"];
+        assert_eq!(schema["required"], serde_json::json!(["configured"]));
+        assert_eq!(schema["properties"]["configured"]["type"], "boolean");
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
+    }
 
     #[cfg(feature = "schema-export")]
     #[test]
@@ -974,6 +1157,31 @@ mod tests {
     }
 
     #[test]
+    fn docs_html_pins_scalar_with_sri() {
+        // include_str! is what handle_docs serves; assert the pin + SRI here so
+        // a regression cannot silently drop them without touching the handler.
+        let html = include_str!("openapi_docs.html");
+        assert!(
+            html.contains(
+                "cdn.jsdelivr.net/npm/@scalar/api-reference@1.76.3/dist/browser/standalone.js"
+            ),
+            "docs page must pin an exact Scalar version"
+        );
+        assert!(
+            html.contains(r#"integrity="sha384-H/jJ+XQ0S+5wKmVCrODlHKRKyDzdSBog4sUPc+AQTZddtU1FyQsiCrA47EUte2Fd""#),
+            "docs page must set Subresource Integrity on the Scalar script"
+        );
+        assert!(
+            html.contains(r#"crossorigin="anonymous""#),
+            "SRI requires crossorigin=anonymous"
+        );
+        assert!(
+            !html.contains(r#"src="https://cdn.jsdelivr.net/npm/@scalar/api-reference""#),
+            "unversioned Scalar CDN URL must not remain"
+        );
+    }
+
+    #[test]
     fn docs_csp_survives_default_security_layer() {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
@@ -989,6 +1197,42 @@ mod tests {
         assert!(
             csp.contains("https://cdn.jsdelivr.net"),
             "default layer must not clobber the handler-owned docs CSP: {csp}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "schema-export")]
+    fn scoped_credential_openapi_marks_secret_inputs_write_only() {
+        let spec = build_spec();
+        let path = &spec["paths"]["/api/config/http-credentials"];
+        assert!(path["get"]["responses"]["200"].is_object());
+        assert!(
+            path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+                ["credentials"]["items"]["properties"]["header"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("token"))
+        );
+        assert!(path["post"]["responses"]["204"].is_object());
+        assert!(path["post"]["responses"]["409"].is_object());
+        assert!(path["post"]["responses"]["422"].is_object());
+        assert!(path["post"]["responses"]["503"].is_object());
+        assert!(path["post"]["responses"]["404"].is_null());
+        assert_eq!(
+            path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+                ["unavailable_credentials"]["items"]["type"],
+            "string"
+        );
+        let auth = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            ["credential"]["properties"]["auth"]["properties"];
+        for name in ["value", "password", "username"] {
+            assert_eq!(auth[name]["writeOnly"], true);
+        }
+        let permissions = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+            ["permissions"];
+        assert_eq!(
+            permissions["required"],
+            serde_json::json!(["expected_revision", "http_use_allowed"])
         );
     }
 

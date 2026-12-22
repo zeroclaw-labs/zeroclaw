@@ -36,7 +36,7 @@ for how a risk profile slots into the rest of the config.
 
 Bubblewrap is not in the Linux auto-detection chain; it is only reachable by naming it explicitly. Landlock and Bubblewrap are compile-time features, and a build that does not enable one skips that backend entirely. Neither feature is in the `default` feature set or in the `dist` set the release build uses, so a stock build starts the Linux list at Firejail and the macOS list at Seatbelt.
 
-After the platform list, `auto` tries Docker only when the runtime kind is neither `native` nor `docker`. Docker is not part of the native runtime's automatic fallback: with `[runtime] kind = "native"` (the default), `auto` never selects Docker even when the daemon is reachable. Docker is also skipped when the runtime is already `docker`, because the runtime container is the boundary. The only other runtime kind, `cloudflare`, is rejected by `create_runtime` in `crates/zeroclaw-config/src/platform/mod.rs` as not implemented, so on a runnable configuration `auto` never reaches the Docker backend.
+`auto` never selects the Docker sandbox backend. With `[runtime] kind = "native"` (the default), Docker is not part of the automatic fallback even when the daemon is reachable; set `sandbox_backend = "docker"` to use it. With `kind = "docker"`, the runtime container is already the boundary.
 
 When nothing on the list is available, selection ends at `none` on the native runtime: no OS-level sandbox wraps tool calls, and only the application-layer security described above applies. On the Docker runtime it ends at `docker-runtime` instead, keeping the container boundary with no second sandbox wrapper.
 
@@ -69,13 +69,47 @@ Tool-specific network gates (browser, HTTP, web_fetch) live on those tools' own 
 
 For `http_request`, private/local targets remain blocked by default. Use `[http_request].allowed_private_hosts` to allow only named private/local hosts such as `localhost` or `10.0.0.1` while keeping `[http_request].allowed_domains` non-empty; `allowed_domains = []` still disables requests. The existing `[http_request].allow_private_hosts = true` setting remains a broader compatibility opt-in.
 
+`[web_fetch].allowed_domains = ["*"]` lets the model build any public address, and a model-built path or query can carry conversation data out without a click. `[web_fetch].provenance` adds a rule keyed on who pointed at the address. In `enforce` mode a URL is fetched only when one of these holds:
+
+1. It is an exact link that reached the conversation from outside the model: in an operator or channel message (a message sent while a turn is running included), a `web_search_tool` result, or a page `web_fetch` returned. The comparison drops the scheme, a leading `www.`, the default port, a trailing slash and the fragment, but keeps the path and query.
+2. Its host was named by the trusted principal in this conversation. Hosts in untrusted input don't count: a channel message, a message through the gateway's `/webhook`, channel webhook or A2A routes (authenticating the caller doesn't show who wrote the text), or a message that steers a running turn. The message that opens a CLI, WebSocket, ACP or RPC turn counts as the trusted principal's, including the text of resources attached to it.
+3. Its host, or a parent domain of it, is listed in `[web_fetch].known_hosts_file` (one host per line, `#` comments). The file is read on each checked fetch.
+
+Otherwise the fetch is refused before any DNS lookup or request, with an error that tells the model to search and open a result link. A redirect to a different host has to pass the same rule before it is followed (`example.com` to `www.example.com` doesn't count as different), and links on a redirected page belong to the host that served it. Redirects that the optional Firecrawl fallback follows on its own servers are not checked. Hosts never join rule 2 or 3 automatically. Links on hosts that the model's own search query or fetch URL names are not recorded, so a page that repeats its query does not make an address count as seen. The comparison ignores spelling and punctuation, so a very short host can be skipped by chance; another wording of the search gets round that. Links to an IP address in a search result or on another site's page are never recorded. Not covered: a site that stores the text it is sent and shows it on a later page, and a site that reads a non-ASCII query in a legacy character set or converts an internationalised host by older rules (`ß` to `ss`). `record` mode logs each would-be refusal (host only) and fetches anyway; `off`, the default, skips the rule. The record of links is kept in memory per conversation: a chat session, a channel or webhook room, a `/webhook` session id, or one run of the interactive CLI, up to its next `/clear`. A `/webhook` caller that sends the `X-Session-Id` of a gateway chat shares that chat's record, the hosts its operator named included. An A2A task has a record of its own. After a restart earlier links must be seen again. Leave hosts that pass data on off the list: archivers, translation proxies, URL shorteners, form and paste services, and request catchers.
+
 ### Environment
 
 The sandbox passes through only the env vars listed in `[risk_profiles.<alias>].shell_env_passthrough`. Inherited secrets do not reach sandboxed tools unless explicitly passed.
 
 ### Process limits
 
-Per-tool wall-time timeouts live on the tool's own config block (`[shell_tool].timeout_secs`, etc.). Docker-specific limits (memory, CPU) live on `[runtime.docker]` when the agent's runtime kind is set to `docker`:
+The shell tool uses `[runtime_profiles.<alias>].shell_timeout_secs` when it is
+nonzero (the profile default is 60 seconds). Set it to `0` to inherit
+`[shell_tool].timeout_secs`, or set the profile value to the desired timeout.
+Other per-tool wall-time timeouts live on the tool's own config block.
+
+For the Docker runtime, shell timeout and cancellation remove that invocation's
+container before terminating its local Docker launcher. Cleanup can take up to
+10 additional seconds; a cleanup failure is reported rather than claiming the
+container stopped. Cancellation cleanup continues while the async runtime is
+running; abrupt ZeroClaw process termination cannot guarantee cleanup.
+A zero exit status from forced removal alone does not confirm removal: an
+absent container is accepted only after its launcher has finished creation.
+Runtime-owned cleanup currently requires a sandbox that explicitly authorizes
+cleanup in the same unconfined host boundary as the launcher. The production
+factory does not always select `NoopSandbox`: `sandbox_backend = "auto"` can
+select a confining host sandbox on Linux or macOS. Combining that sandbox with
+runtime-owned cleanup is refused before spawning the launcher; cleanup does
+not bypass the selected sandbox.
+
+With `[runtime] kind = "docker"` and `sandbox_backend = "docker"`, the factory
+uses the runtime's container boundary (`docker-runtime`) and adds no second
+sandbox container. Disabling the additional wrapper with
+`sandbox_enabled = false` or `sandbox_backend = "none"`, or falling back to
+`docker-runtime` when no host backend is available, also retains that container
+boundary. These cases use `NoopSandbox` for the host wrapper and permit cleanup.
+Docker-specific limits (memory, CPU) live on `[runtime.docker]` when the agent's
+runtime kind is set to `docker`.
 
 ### Shell binary
 
@@ -86,7 +120,7 @@ When `[runtime].shell` is unset, the native runtime detects a platform default. 
 shell = "bash"      # resolves through PATH, or use an absolute path
 ```
 
-On Unix, POSIX-compatible shells are called as `<shell> -c "<command>"`. `powershell`/`pwsh` select PowerShell syntax and policy on every supported desktop host and run as `<interpreter> -NoProfile -NonInteractive -Command <command>`, so profile scripts cannot redefine commands behind policy's back and prompts cannot block execution. The value must be either a bare command name found on `PATH` (e.g. `"bash"` or `"pwsh"`) or an absolute path to an executable (e.g. `"/bin/bash"`); configuration validation rejects empty values and relative paths with separators (e.g. `"./sh"`, `"bin/sh"`). Before spawn, ZeroClaw canonicalizes an absolute shell path directly and resolves a bare name against the effective `PATH` when one is supplied; a runtime factory may resolve and retain that canonical launcher earlier, while other paths use the retained or ambient resolution during command preparation. The target must be a regular executable file, and failure returns from runtime construction or command preparation before execution. Explicit configuration takes precedence over default detection. Unix login-shell lookup uses `getpwuid_r`; if it fails or names an unavailable executable, the platform fallback order is used. If an injected `PATH` omits a selected bare default, preparation fails rather than switching interpreters.
+On Unix, POSIX-compatible shells are called as `<shell> -c "<command>"`. `powershell`/`pwsh` select PowerShell syntax and policy on every supported desktop host and run as `<interpreter> -NoProfile -NonInteractive -Command <command>`, so profile scripts cannot redefine commands behind policy's back and prompts cannot block execution. The value must be either a bare command name found on `PATH` (e.g. `"bash"` or `"pwsh"`) or an absolute path to an executable (e.g. `"/bin/bash"`); configuration validation rejects empty values and relative paths with separators (e.g. `"./sh"`, `"bin/sh"`). Before spawn, ZeroClaw canonicalizes an absolute shell path again for each command and resolves a bare name against the effective `PATH` when one is supplied; a runtime factory may resolve and retain a bare name's canonical launcher earlier, while other paths use the retained or ambient resolution during command preparation. The target must be a regular executable file, and failure returns from runtime construction or command preparation before execution. Explicit configuration takes precedence over default detection. Unix login-shell lookup uses `getpwuid_r`; if it fails or names an unavailable executable, the platform fallback order is used. If an injected `PATH` omits a selected bare default, preparation fails rather than switching interpreters.
 
 Firejail, Bubblewrap, and macOS Seatbelt replace the host command with a sandbox launcher. When the requested shell identity differs from the canonical executable path, the wrapper must preserve that identity (for example, `sh` selecting a BusyBox applet or Bash compatibility mode) while executing the validated canonical target. On Linux, Firejail and Bubblewrap require a GNU-compatible `env` or `genv` with `--argv0` support on the host process's absolute `PATH` entries. ZeroClaw probes each candidate for up to two seconds; the helper and its libraries must be accessible inside the sandbox. On macOS, Seatbelt uses the system `/bin/bash` with a fixed `exec -a` trampoline, so a separate GNU coreutils installation is not required. The trampoline passes the requested identity and command arguments as process arguments, not interpolated shell source. ZeroClaw does not widen filesystem access or fall back to an unsandboxed command when a required helper cannot execute. The Linux host-helper lookup does not use the TUI-only environment overlay.
 
@@ -105,9 +139,11 @@ shell = "pwsh"        # PowerShell 7+   -> pwsh -NoProfile -NonInteractive -Comm
 
 The shell tool, shell-backed skill tools, and cron/schedule shell jobs all use this runtime selection. The runtime also reports the shell dialect to security policy, so policy validates the same language that will execute the command.
 
+POSIX shells disagree on a few forms that decide where a heredoc body ends or whether text runs as a command: bash expands a `<<$'EOF'` delimiter, joins a backslash-continued body line into its terminator, and reads `((x << 1))` as arithmetic, while dash ends that heredoc at a literal `$EOF` line, does not join the terminator, and runs `((...))` as nested subshells. Security policy reads commands in bash's grammar only when it can tell that bash runs them: the runtime is native, the configured `[runtime].shell` (or the detected default) is an absolute path that canonicalizes to an executable named `bash` (such as `/bin/bash`, or `/bin/sh` linked to bash), and the risk profile's sandbox cannot be a container. A bare name such as `bash` does not count, because it resolves on whichever `PATH` the command runs with, and a connected TUI forwards its own. `auto` counts as possibly a container, because it may select Docker, which runs its image's program at the configured name or path. In every other case, including the Docker runtime, policy refuses the forms the shells read differently. A `$'...'` delimiter whose escapes changed meaning between bash versions (`\c`, `\u`, `\U`) is refused for bash too.
+
 The same runtime selection is reported to the model. The system prompt's `## Runtime` line carries a `Shell:` field naming the configured interpreter (`bash`, `zsh`, `pwsh`, `powershell`, `cmd`), and when a registered tool takes a model-authored command (`shell`, `cron_add`, `cron_update`, `schedule`) a `## Shell` section lists the command forms that dialect accepts, so the model writes `Get-ChildItem` under PowerShell and `dir /a` under `cmd.exe` instead of guessing from the OS name. Both come from the same adapter that builds the command, so the reported shell cannot drift from the executed one. Runtimes without shell access (such as WASM) omit both. Deletion advice in the safety section follows the dialect too: `trash` is only suggested where it exists.
 
-PowerShell policy accepts a bounded grammar: simple command invocations, plain or quoted arguments, and pipelines. Simple variable reads such as `$PSHOME` and `$PSVersionTable.PSVersion` are limited to a standalone `Write-Output`/`echo` command so they cannot hide filesystem paths from later commands. Expressions and alternate invocation forms, including subexpressions, parentheses, script blocks, type literals/static method calls, call operators, redirection, statement separators, backtick escapes, scoped variables such as `$env:NAME`, PowerShell provider paths, direct script execution, and nested command interpreters, are classified as high risk. PowerShell-only command names are not added to the cross-dialect default allowlist; add the cmdlets you need to `allowed_commands`, or opt into `"*"` with the corresponding approval and high-risk settings. Known mutation cmdlets follow the medium/high-risk approval gates; unknown bare commands and `Verb-Noun` cmdlets are high risk by default.
+PowerShell policy accepts a bounded grammar: simple command invocations, plain or quoted arguments, and pipelines. Simple variable reads such as `$PSHOME` and `$PSVersionTable.PSVersion` are limited to a standalone `Write-Output`/`echo` command so they cannot hide filesystem paths from later commands. Expressions and alternate invocation forms, including subexpressions, parentheses, script blocks, type literals/static method calls, call operators, redirection, statement separators, backtick escapes, scoped variables such as `$env:NAME`, PowerShell provider paths, direct script execution, and nested command interpreters, are classified as high risk. PowerShell-only command names are not added to the cross-dialect default allowlist. Add the cmdlets you need to `allowed_commands`; the allowlist decides whether a command may run at all, but `block_high_risk_commands` blocks a high-risk command regardless of the allowlist, so an unknown cmdlet also needs `block_high_risk_commands = false` before the remaining approval gates apply. Opting into `"*"` with the corresponding approval and high-risk settings is the alternative. Known mutation cmdlets follow the medium/high-risk approval gates; unknown bare commands and `Verb-Noun` cmdlets are high risk by default.
 
 Cron shell jobs inherit the global runtime boundary at both validation and execution time. Native jobs use the configured native shell, while Docker jobs run through the configured image, mount, network, CPU, memory, and read-only-root settings. A cron row stores the command, not a copied runtime or dialect. After a daemon reload recreates the scheduler and tool registry, existing jobs therefore use the newly loaded `[runtime]` configuration on their next run. Scheduled cron runs are revalidated and are never pre-approved.
 
@@ -200,6 +236,6 @@ No sandboxing. Tools run with the full privileges of the ZeroClaw service user. 
 
 ## Code reference
 
-- Detection: `crates/zeroclaw-runtime/src/security/detect.rs`
-- Backends: `crates/zeroclaw-runtime/src/security/` (`landlock.rs`, `firejail.rs`, `bubblewrap.rs`, `docker.rs`, `seatbelt.rs`)
+- Detection: `crates/zeroclaw-security/src/security/detect.rs`
+- Backends: `crates/zeroclaw-security/src/security/` (`landlock.rs`, `firejail.rs`, `bubblewrap.rs`, `docker.rs`, `seatbelt.rs`)
 - Schema: `RiskProfileConfig` and `DockerRuntimeConfig` in `crates/zeroclaw-config/src/schema.rs`
