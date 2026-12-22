@@ -473,9 +473,27 @@ impl SqliteSessionBackend {
                 "prompt_incarnation",
                 "ALTER TABLE session_metadata ADD COLUMN prompt_incarnation TEXT",
             ),
+            (
+                "title",
+                "ALTER TABLE session_metadata ADD COLUMN title TEXT",
+            ),
+            (
+                "transcript_generation",
+                "ALTER TABLE session_metadata ADD COLUMN transcript_generation INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
             Self::ensure_metadata_column(&tx, column, ddl)?;
         }
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS session_metadata_prompt_owner
+             AFTER INSERT ON session_metadata WHEN new.prompt_incarnation IS NULL BEGIN
+                UPDATE session_metadata SET prompt_incarnation = lower(hex(randomblob(16)))
+                WHERE session_key = new.session_key;
+             END;
+             UPDATE session_metadata SET prompt_incarnation = lower(hex(randomblob(16)))
+             WHERE prompt_incarnation IS NULL;",
+        )
+        .context("Failed to reconcile session prompt ownership")?;
         for (index, ddl) in [
             (
                 "idx_session_metadata_agent_alias",
@@ -1807,7 +1825,7 @@ impl SessionBackend for SqliteSessionBackend {
     fn list_sessions_with_metadata(&self) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata ORDER BY last_activity DESC",
         ) {
             Ok(s) => s,
@@ -1825,6 +1843,7 @@ impl SessionBackend for SqliteSessionBackend {
             let room_id: Option<String> = row.get(7)?;
             let sender_id: Option<String> = row.get(8)?;
             let principal_id: Option<String> = row.get(9)?;
+            let title: Option<String> = row.get(10)?;
 
             let created = DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&Utc))
@@ -1835,7 +1854,7 @@ impl SessionBackend for SqliteSessionBackend {
             Ok(SessionMetadata {
                 key,
                 name,
-                title: None,
+                title,
                 created_at: created,
                 last_activity: activity,
                 message_count: usize::try_from(count).unwrap_or_default(),
@@ -1896,7 +1915,7 @@ impl SessionBackend for SqliteSessionBackend {
         // and a stale recorded `true` on an already-empty session must not
         // survive to misclassify the next first message.
         conn.execute(
-            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL WHERE session_key = ?2",
+            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL, title = NULL, transcript_generation = transcript_generation + 1 WHERE session_key = ?2",
             params![Utc::now().to_rfc3339(), session_key],
         )
         .map_err(std::io::Error::other)?;
@@ -2120,7 +2139,7 @@ impl SessionBackend for SqliteSessionBackend {
     fn get_session_metadata(&self, session_key: &str) -> Option<SessionMetadata> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata WHERE session_key = ?1",
             params![session_key],
             |row| {
@@ -2134,6 +2153,7 @@ impl SessionBackend for SqliteSessionBackend {
                 let room_id: Option<String> = row.get(7)?;
                 let sender_id: Option<String> = row.get(8)?;
                 let principal_id: Option<String> = row.get(9)?;
+                let title: Option<String> = row.get(10)?;
 
                 let created = DateTime::parse_from_rfc3339(&created_str)
                     .map(|dt| dt.with_timezone(&Utc))
@@ -2145,7 +2165,7 @@ impl SessionBackend for SqliteSessionBackend {
                 Ok(SessionMetadata {
                     key,
                     name,
-                    title: None,
+                    title,
                     created_at: created,
                     last_activity: activity,
                     message_count: usize::try_from(count).unwrap_or_default(),
@@ -2213,7 +2233,7 @@ impl SessionBackend for SqliteSessionBackend {
     fn list_running_sessions(&self) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata WHERE state = 'running' ORDER BY turn_started_at DESC",
         ) {
             Ok(s) => s,
@@ -2231,6 +2251,7 @@ impl SessionBackend for SqliteSessionBackend {
             let room_id: Option<String> = row.get(7)?;
             let sender_id: Option<String> = row.get(8)?;
             let principal_id: Option<String> = row.get(9)?;
+            let title: Option<String> = row.get(10)?;
             let created = DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
@@ -2240,7 +2261,7 @@ impl SessionBackend for SqliteSessionBackend {
             Ok(SessionMetadata {
                 key,
                 name,
-                title: None,
+                title,
                 created_at: created,
                 last_activity: activity,
                 message_count: usize::try_from(count).unwrap_or_default(),
@@ -2264,7 +2285,7 @@ impl SessionBackend for SqliteSessionBackend {
             - chrono::Duration::seconds(i64::try_from(threshold_secs).unwrap_or(i64::MAX)))
         .to_rfc3339();
         let mut stmt = match conn.prepare(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata
              WHERE state = 'running' AND turn_started_at < ?1
              ORDER BY turn_started_at ASC",
@@ -2284,6 +2305,7 @@ impl SessionBackend for SqliteSessionBackend {
             let room_id: Option<String> = row.get(7)?;
             let sender_id: Option<String> = row.get(8)?;
             let principal_id: Option<String> = row.get(9)?;
+            let title: Option<String> = row.get(10)?;
             let created = DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
@@ -2293,7 +2315,7 @@ impl SessionBackend for SqliteSessionBackend {
             Ok(SessionMetadata {
                 key,
                 name,
-                title: None,
+                title,
                 created_at: created,
                 last_activity: activity,
                 message_count: usize::try_from(count).unwrap_or_default(),
