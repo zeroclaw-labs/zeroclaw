@@ -7,7 +7,8 @@
 //! another. The functions here remove escape sequences whole (not just the
 //! escape byte, which would leave `[31m` behind), including their 8-bit
 //! forms and intermediate bytes, and drop the remaining control characters
-//! and invisible formatting characters.
+//! and invisible formatting characters ([`exact_line`] shows them escaped
+//! instead, so identifiers stay distinct).
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
 
@@ -52,24 +53,40 @@ pub fn multi_line(text: &str) -> String {
     cleaned
 }
 
-/// Clean an identifier the operator may copy back into a command, such as a
-/// memory key. Escape sequences and invisible formatting characters are
-/// removed as in [`single_line`], but every space is kept as it is, so two
-/// keys that differ only in their spacing still print differently. Any other
-/// whitespace or control character is shown escaped (`\n`, `\t`, `\u{7}`)
-/// rather than dropped, for the same reason.
+/// Appended to an identifier [`exact_line`] had to escape, so the operator
+/// can tell the printed text from what a command accepts.
+pub const ESCAPED_MARKER: &str = " (escaped)";
+
+/// Show an identifier the operator may copy back into a command, such as a
+/// memory key, so that two different identifiers never print the same.
+///
+/// An identifier made only of printable characters and spaces prints as it
+/// is, every space kept, so it can be copied back. Otherwise every control
+/// character, other whitespace and invisible formatting character is shown
+/// escaped (`\n`, `\t`, `\u{1b}`, `\u{200b}`), backslashes are doubled so a
+/// literal `\n` stays distinct from a line break, and [`ESCAPED_MARKER`] is
+/// appended. A printable identifier that already ends with the marker is
+/// escaped the same way, so it cannot pass for an escaped one. Nothing an
+/// escape sequence needs reaches the terminal raw.
 #[must_use]
 pub fn exact_line(text: &str) -> String {
-    let mut cleaned = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = next_visible(&mut chars) {
-        if ch != ' ' && (ch.is_whitespace() || ch.is_control()) {
-            cleaned.extend(ch.escape_default());
+    let hidden =
+        |c: char| c != ' ' && (c.is_whitespace() || c.is_control() || is_invisible_format(c));
+    if !text.ends_with(ESCAPED_MARKER) && !text.chars().any(hidden) {
+        return text.to_owned();
+    }
+    let mut shown = String::with_capacity(text.len() + ESCAPED_MARKER.len() + 8);
+    for ch in text.chars() {
+        if ch == '\\' {
+            shown.push_str("\\\\");
+        } else if hidden(ch) {
+            shown.extend(ch.escape_default());
         } else {
-            cleaned.push(ch);
+            shown.push(ch);
         }
     }
-    cleaned
+    shown.push_str(ESCAPED_MARKER);
+    shown
 }
 
 /// The next character that is not part of an escape sequence and is not an
@@ -192,8 +209,47 @@ mod tests {
         assert_eq!(exact_line("team  plan"), "team  plan");
         assert_ne!(exact_line("team  plan"), exact_line("team plan"));
         assert_eq!(exact_line(" lead "), " lead ");
-        assert_eq!(exact_line("a\nb\tc\u{7}d"), "a\\nb\\tc\\u{7}d");
-        assert_eq!(exact_line("key\u{1b}[31m\u{202e}red"), "keyred");
+        assert_eq!(exact_line("C:\\notes"), "C:\\notes");
+        assert_eq!(exact_line("a\nb\tc\u{7}d"), "a\\nb\\tc\\u{7}d (escaped)");
+        assert_eq!(
+            exact_line("key\u{1b}[31m\u{202e}red"),
+            "key\\u{1b}[31m\\u{202e}red (escaped)"
+        );
+    }
+
+    #[test]
+    fn exact_line_never_shows_two_identifiers_the_same() {
+        let keys = [
+            "a\nb",
+            "a\\nb",
+            "a\\\\nb",
+            "a\\nb (escaped)",
+            "a\u{200b}b",
+            "ab",
+            "a\\u{200b}b",
+            "a\\u{200b}b (escaped)",
+            "ab (escaped)",
+            "ab (escaped) (escaped)",
+            "a\tb",
+            // Both escaped: only the doubled backslash tells them apart.
+            "a\nb\t",
+            "a\\nb\t",
+            "a b",
+            "a  b",
+        ];
+        let mut seen = std::collections::HashMap::new();
+        for key in keys {
+            let shown = exact_line(key);
+            assert!(
+                !shown
+                    .chars()
+                    .any(|c| c.is_control() || is_invisible_format(c)),
+                "{key:?} printed raw controls: {shown:?}"
+            );
+            if let Some(other) = seen.insert(shown.clone(), key) {
+                panic!("{other:?} and {key:?} both print as {shown:?}");
+            }
+        }
     }
 
     #[test]

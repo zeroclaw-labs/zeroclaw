@@ -470,8 +470,8 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
     Ok(())
 }
 
-/// The question asked before deleting `target`: the key exactly as stored, made
-/// terminal-safe, so the operator can tell which entry is about to go.
+/// The question asked before deleting `target`: the key as [`exact_line`] shows it,
+/// so the operator can tell which entry is about to go.
 fn confirm_delete_prompt(target: &str) -> String {
     format!(
         "  {}",
@@ -727,7 +727,21 @@ mod tests {
     }
 
     #[test]
-    fn english_output_names_the_values_with_or_without_fluent() {
+    fn output_names_the_values_in_any_locale() {
+        console::set_colors_enabled(false);
+        let out = format_entry(&hostile_entry());
+        assert!(out.contains("2026-11-11"), "got: {out}");
+        assert!(out.contains("cat"), "got: {out}");
+        assert!(!out.contains("{$"), "unfilled placeholder in: {out}");
+        let prompt = confirm_delete_prompt("team  plan");
+        assert!(prompt.contains("team  plan"), "got: {prompt}");
+        assert!(!prompt.contains("{$"), "unfilled placeholder in: {prompt}");
+    }
+
+    /// The English fallback wording, which only applies without Fluent.
+    #[cfg(not(feature = "agent-runtime"))]
+    #[test]
+    fn english_fallback_fills_its_placeholders() {
         console::set_colors_enabled(false);
         let out = format_entry(&hostile_entry());
         assert!(out.contains("Timestamp: 2026-11-11"), "got: {out}");
@@ -752,6 +766,49 @@ mod tests {
 
         assert!(mem.get("team  plan").await.unwrap().is_none());
         assert!(mem.get("team plan").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_line_break_and_a_literal_backslash_n_are_told_apart() {
+        use zeroclaw_memory::SqliteMemory;
+
+        console::set_colors_enabled(false);
+        let (line_break, literal) = ("a\nb", "a\\nb");
+        let rows = [line_break, literal].map(|k| format_list_row(&entry_with_key(k)));
+        assert!(
+            rows[0].starts_with("- a\\nb (escaped) ["),
+            "got: {}",
+            rows[0]
+        );
+        assert!(rows[1].starts_with("- a\\nb ["), "got: {}", rows[1]);
+        let prompts = [line_break, literal].map(confirm_delete_prompt);
+        assert!(
+            prompts[0].contains("a\\nb (escaped)"),
+            "got: {}",
+            prompts[0]
+        );
+        assert!(!prompts[1].contains("(escaped)"), "got: {}", prompts[1]);
+        assert_ne!(prompts[0], prompts[1]);
+
+        let tmp = TempDir::new().unwrap();
+        let mem = SqliteMemory::new("sqlite", tmp.path()).unwrap();
+        for key in [line_break, literal] {
+            mem.store(key, "notes", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        }
+
+        // The escaped row's text is display only: copied back it matches nothing.
+        handle_clear_key(&mem, "a\\nb (escaped)", true)
+            .await
+            .unwrap();
+        assert!(mem.get(line_break).await.unwrap().is_some());
+        assert!(mem.get(literal).await.unwrap().is_some());
+
+        // The plain row's text, copied back, deletes that row and no other.
+        handle_clear_key(&mem, literal, true).await.unwrap();
+        assert!(mem.get(literal).await.unwrap().is_none());
+        assert!(mem.get(line_break).await.unwrap().is_some());
     }
 
     #[test]
