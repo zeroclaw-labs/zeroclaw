@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { uploadChatImage } from '@/lib/api';
+import { uploadChatImage } from '../../lib/api';
 import { t } from '@/lib/i18n';
 import { useNavAccess } from '@/hooks/useNavAccess';
-import { avatarMime } from '../AgentAvatar';
+import { avatarMime } from '../../lib/avatar';
 
 // Save only a small, static raster. Do not upload the original photograph or
 // its metadata, and never add a chat attachment marker to the draft.

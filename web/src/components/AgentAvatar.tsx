@@ -1,3 +1,4 @@
+import { avatarMime } from '../lib/avatar';
 import { useEffect, useState } from 'react';
 import { Bot } from 'lucide-react';
 import { getProp, readAgentWorkspaceFile } from '@/lib/api';
@@ -5,12 +6,6 @@ import { useOidcSession } from '@/hooks/useNavAccess';
 import { navAccessFor } from '@/lib/navAccess';
 
 const MAX_AVATAR_BYTES = 256 * 1024;
-
-export function avatarMime(bytes: string) {
-  return bytes.startsWith('\x89PNG\r\n\x1a\n') ? 'png'
-    : bytes.startsWith('\xff\xd8\xff') ? 'jpeg'
-    : bytes.startsWith('RIFF') && bytes.slice(8, 12) === 'WEBP' ? 'webp' : null;
-}
 
 // The configured path is never a browser URL. Only render raster bytes from
 // the operator's authenticated, workspace-confined file reader.

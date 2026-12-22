@@ -42,7 +42,6 @@ import {
   Type as TypeIcon,
   X,
 } from "lucide-react";
-import AgentAvatarField from "./AgentAvatarField";
 import DirectoryPicker from "./DirectoryPicker";
 import { SecretField } from "./SecretField";
 import ToolPicker from "@/components/ToolPicker";
@@ -87,6 +86,7 @@ import {
 import { isOptionTypeHint, parseNumberDraft } from "./numberInput.logic";
 import { isLocalModelProviderName, primeModelProviderCatalog } from "../../lib/modelProviders";
 import EntityEnabledToggle from "../EntityEnabledToggle";
+import AgentAvatarField from "./AgentAvatarField";
 
 function entryValue(entry: ListResponseEntry): unknown {
   return entry.populated ? entry.value : undefined;
