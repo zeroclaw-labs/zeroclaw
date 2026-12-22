@@ -13605,8 +13605,8 @@ impl RpcDispatcher {
                 // config, channel maps, commit, both leases) and is
                 // constructed directly into its heap allocation off the 2 MiB
                 // worker's dispatcher frame.
-                let cleanup = crate::live_config_authority::spawn_agent_lifecycle_job(Box::pin(
-                    async move {
+                let cleanup =
+                    crate::live_config_authority::spawn_agent_lifecycle_job(Box::pin(async move {
                         // Save the prepared config and publish it under the
                         // commit's allocated revision; a true pre-commit save
                         // error ends the task with the reservations
@@ -13663,13 +13663,14 @@ impl RpcDispatcher {
                         .await;
                         warnings.extend(owned.warnings);
                         if !warnings.is_empty() {
-                            warnings.push("The config rename has committed. Automatic recovery of an incomplete committed rename is unsupported. Preserve the old state.".into());
+                            warnings.push(crate::i18n::get_required_cli_string(
+                                "cli-alias-rename-recovery-unsupported",
+                            ));
                         }
                         // Both committed leases release only when this future
                         // completes.
                         Ok(warnings)
-                    },
-                ));
+                    }));
 
                 cleanup.await.map_err(|error| {
                     rpc_err(
@@ -42223,6 +42224,9 @@ mod tests {
                     .is_some_and(|warning| warning.contains("memory backend unavailable"))),
             "the failed memory rename must be surfaced: {first:?}"
         );
+        assert!(first["warnings"].as_array().unwrap().contains(&json!(
+            crate::i18n::get_required_cli_string("cli-alias-rename-recovery-unsupported")
+        )));
         assert!(!dispatcher.ctx.config.read().agents.contains_key("alpha"));
         assert!(dispatcher.ctx.config.read().agents.contains_key("beta"));
 

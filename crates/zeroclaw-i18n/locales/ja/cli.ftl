@@ -1315,6 +1315,7 @@ cli-alias-warn-workspace-archive = 警告: ワークスペースのアーカイ�
 cli-alias-owned-cascaded = 所有状態をカスケードしました: memory {$memory} · cron {$cron} · acp {$acp} · sessions {$sessions} → {$archive}
 cli-alias-owned-repointed = 所有状態を再ポイントしました: memory {$memory} · cron {$cron} · acp {$acp} · sessions {$sessions}
 cli-alias-warn-workspace-move = 警告: ワークスペースの移動に失敗しました: {$error}
+cli-alias-rename-recovery-unsupported = 設定上の名前変更は確定済みです。確定済みで未完了の名前変更を自動復旧することはできません。以前の状態を保持してください。
 cli-alias-warn = 警告: {$warning}
 cli-alias-deleted = {$section}.{$alias} を削除しました（{$count} 件の参照を除去しました）
 cli-alias-delete-refused-header = 拒否されました: {$count} 件のハード参照が削除をブロックしています:

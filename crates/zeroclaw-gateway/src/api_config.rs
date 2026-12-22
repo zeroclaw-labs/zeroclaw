@@ -3438,7 +3438,9 @@ async fn rename_agent_cascade(
     }
 
     if !warnings.is_empty() {
-        warnings.push("The config rename has committed. Automatic recovery of an incomplete committed rename is unsupported. Preserve the old state.".into());
+        warnings.push(zeroclaw_runtime::i18n::get_required_cli_string(
+            "cli-alias-rename-recovery-unsupported",
+        ));
     }
 
     // Persisted rename. `warnings` carries any post-persist side-effect that did
@@ -8480,8 +8482,22 @@ mod tests {
         .unwrap();
         assert_eq!(knowledge.count_owner("from").unwrap(), 0);
         assert_eq!(knowledge.count_owner("to").unwrap(), 1);
-        // (MockMemory.rename_agent is unsupported, so the response `warnings`
-        // carries that one known memory line - cron + workspace prove the move.)
+        // MockMemory.rename_agent is unsupported, so the response also carries
+        // the localized recovery warning for the successfully committed rename.
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            result["warnings"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(
+                    zeroclaw_runtime::i18n::get_required_cli_string(
+                        "cli-alias-rename-recovery-unsupported"
+                    )
+                ))
+        );
     }
 
     #[tokio::test]

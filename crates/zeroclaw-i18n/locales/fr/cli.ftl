@@ -1320,6 +1320,7 @@ cli-alias-warn-workspace-archive = avertissement : échec de l'archivage de l'es
 cli-alias-owned-cascaded = état détenu propagé : memory {$memory} · cron {$cron} · acp {$acp} · sessions {$sessions} → {$archive}
 cli-alias-owned-repointed = état détenu redirigé : memory {$memory} · cron {$cron} · acp {$acp} · sessions {$sessions}
 cli-alias-warn-workspace-move = avertissement : échec du déplacement de l'espace de travail : {$error}
+cli-alias-rename-recovery-unsupported = Le renommage a été enregistré dans la configuration. La récupération automatique d'un renommage enregistré mais incomplet n'est pas prise en charge. Conservez l'état précédent.
 cli-alias-warn = avertissement : {$warning}
 cli-alias-deleted = {$section}.{$alias} supprimé ({$count} référence(s) nettoyée(s))
 cli-alias-delete-refused-header = refusé : {$count} référence(s) stricte(s) bloquent la suppression :

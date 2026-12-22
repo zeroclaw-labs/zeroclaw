@@ -1985,6 +1985,46 @@ mod tests {
     }
 
     #[test]
+    fn committed_rename_recovery_warning_is_translated_in_every_locale() {
+        const KEY: &str = "cli-alias-rename-recovery-unsupported";
+        let english_source = include_str!("../locales/en/cli.ftl");
+        assert!(FluentResource::try_new(english_source.to_string()).is_ok());
+        let english = format_ftl_message(english_source, "en", KEY, &[])
+            .expect("committed rename recovery warning should format in en");
+        assert!(!english.trim().is_empty());
+
+        for locale in available_locales()
+            .iter()
+            .filter(|locale| locale.code != "en")
+        {
+            let source = builtin_cli_ftl_source(&locale.code)
+                .unwrap_or_else(|| panic!("missing embedded CLI catalogue for {}", locale.code));
+            assert!(
+                FluentResource::try_new(source.to_string()).is_ok(),
+                "invalid Fluent CLI catalogue for {}",
+                locale.code
+            );
+            let value = format_ftl_message(source, &locale.code, KEY, &[])
+                .unwrap_or_else(|| panic!("{KEY} should format in {}", locale.code));
+            assert!(!value.trim().is_empty());
+            assert_ne!(
+                value, english,
+                "{KEY} should be translated in {}",
+                locale.code
+            );
+            // An incomplete disk catalogue must retain the embedded translation.
+            let loaded = load_cli_strings_from_sources(
+                &locale.code,
+                Some(source),
+                Some("cli-alias-warn = stale disk catalogue"),
+            );
+            assert_eq!(loaded.get(KEY), Some(&value));
+        }
+        let fallback = load_cli_strings_from_sources("de", None, None);
+        assert_eq!(fallback.get(KEY), Some(&english));
+    }
+
+    #[test]
     fn retired_knowledge_alias_refusals_are_translated_in_every_locale() {
         // These refusals tell an operator why an agent alias cannot be
         // recreated yet. A missing key would print the raw `{key}` marker, and

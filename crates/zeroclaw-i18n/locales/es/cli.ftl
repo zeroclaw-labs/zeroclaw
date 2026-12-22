@@ -1317,6 +1317,7 @@ cli-alias-warn-workspace-archive = advertencia: falló el archivado del workspac
 cli-alias-owned-cascaded = estado propio en cascada: memoria {$memory} · cron {$cron} · acp {$acp} · sesiones {$sessions} → {$archive}
 cli-alias-owned-repointed = estado propio reapuntado: memoria {$memory} · cron {$cron} · acp {$acp} · sesiones {$sessions}
 cli-alias-warn-workspace-move = advertencia: falló el movimiento del workspace: {$error}
+cli-alias-rename-recovery-unsupported = El cambio de nombre ya se ha guardado en la configuración. No se admite la recuperación automática de un cambio de nombre guardado e incompleto. Conserva el estado anterior.
 cli-alias-warn = advertencia: {$warning}
 cli-alias-deleted = eliminado {$section}.{$alias} (depuradas {$count} referencia(s))
 cli-alias-delete-refused-header = rechazado: {$count} referencia(s) fuerte(s) bloquean la eliminación:

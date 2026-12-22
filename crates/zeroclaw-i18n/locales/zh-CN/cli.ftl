@@ -1316,6 +1316,7 @@ cli-alias-warn-workspace-archive = 警告：workspace 归档失败：{$error}
 cli-alias-owned-cascaded = 所属状态已级联：memory {$memory} · cron {$cron} · acp {$acp} · sessions {$sessions} → {$archive}
 cli-alias-owned-repointed = 所属状态已重新指向：memory {$memory} · cron {$cron} · acp {$acp} · sessions {$sessions}
 cli-alias-warn-workspace-move = 警告：workspace 移动失败：{$error}
+cli-alias-rename-recovery-unsupported = 配置中的重命名已提交。不支持自动恢复已提交但未完成的重命名。请保留原有状态。
 cli-alias-warn = 警告：{$warning}
 cli-alias-deleted = 已删除 {$section}.{$alias}（已清除 {$count} 个引用）
 cli-alias-delete-refused-header = 已拒绝：{$count} 个硬引用阻止了删除：
