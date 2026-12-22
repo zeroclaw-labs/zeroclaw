@@ -163,9 +163,12 @@ list response with its additional `busy` field.
 
 A missing built-in approval on an existing default risk profile does not need a
 reload if startup would recreate exactly the running list. The write guard still
-compares the stored list. The `for_write` view reports a comparison error for a
-malformed file that the loader cannot recover, while the normal reload view
-returns an empty list. Use `true` or `false`; an invalid boolean is rejected.
+compares the stored list. If that comparison fails (for example, the loader
+cannot recover a malformed file), both `GET /api/config/drift?for_write=true`
+and a PATCH without an explicit drift override return HTTP 409
+`config_changed_externally`. The PATCH stops before applying any operations.
+The normal reload view still returns an empty list on comparison failure.
+Use `true` or `false` for `for_write`; an invalid boolean returns HTTP 400.
 
 ## Atomic batch writes: JSON Patch
 
@@ -226,7 +229,7 @@ Frontends and scripts match against the code; UI matches against the path.
 | `value_type_mismatch` | 400 | The submitted JSON value cannot coerce into the target type. |
 | `op_not_supported` | 400 | JSON Patch op is `move` / `copy` / unknown. |
 | `secret_test_forbidden` | 400 | JSON Patch `test` op targeted a secret path. |
-| `config_changed_externally` | 409 | The on-disk config drifted from the in-memory copy. (See drift detection.) |
+| `config_changed_externally` | 409 | The on-disk config differs from the running copy or could not be compared. |
 | `reload_failed` | 500 | The save succeeded but daemon reload could not pick up the new state; on-disk reverted. |
 | `internal_error` | 500 | Unclassified server-side failure. |
 

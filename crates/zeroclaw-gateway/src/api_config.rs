@@ -3579,9 +3579,10 @@ pub async fn handle_patch(
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     if !override_drift {
-        let drifted = compare_drift(&working, DriftPurpose::ProtectWrite)
-            .await
-            .unwrap_or_default();
+        let drifted = match compare_drift(&working, DriftPurpose::ProtectWrite).await {
+            Ok(entries) => entries,
+            Err(error) => return error_response(error),
+        };
         if !drifted.is_empty() {
             let touched: std::collections::HashSet<String> = ops
                 .iter()
@@ -8382,6 +8383,75 @@ mod tests {
         );
     }
 
+    fn drift_test_router(state: &AppState) -> axum::Router {
+        let auth = Arc::new(
+            crate::principal_gate::GatewayInboundAuth::from_config(
+                &state.config.read(),
+                Arc::clone(&state.pairing),
+            )
+            .unwrap(),
+        );
+        crate::config_admin_router(crate::principal_gate::ConfigRouteAuth::new(
+            &auth,
+            &state.config,
+        ))
+        .with_state(state.clone())
+    }
+
+    #[tokio::test]
+    async fn drift_comparison_error_blocks_patch_and_inspection_but_not_reload_notices() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config = temp_config(&tmp);
+        let path = config.config_path.clone();
+        let state = test_state(config);
+        let router = drift_test_router(&state);
+        let revision = state.config.revision();
+        let raw = "[gateway]\nhost = \"unterminated-sentinel\n";
+        tokio::fs::write(&path, raw).await.unwrap();
+
+        let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+        let reload = router
+            .clone()
+            .oneshot(get("/api/config/drift"))
+            .await
+            .unwrap();
+        let (status, body) = response_json(reload).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["drifted"], serde_json::json!([]));
+        let invalid = router
+            .clone()
+            .oneshot(get("/api/config/drift?for_write=bad"))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            invalid.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain")
+        );
+
+        let patch = Request::patch("/api/config")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"[{"op":"replace","path":"/gateway/port","value":8181}]"#,
+            ))
+            .unwrap();
+        for request in [get("/api/config/drift?for_write=true"), patch] {
+            let (status, body) =
+                response_json(router.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["code"], "config_changed_externally");
+            assert!(body["message"].as_str().unwrap().contains("malformed"));
+            assert!(!body.to_string().contains("unterminated-sentinel"));
+        }
+        assert_eq!(state.config.revision(), revision);
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), raw);
+    }
+
     #[tokio::test]
     async fn drift_reports_effective_defaults_but_patch_protects_external_edits() {
         use tower::ServiceExt;
@@ -8404,18 +8474,7 @@ mod tests {
         assert!(tools.iter().any(|tool| tool == "custom_tool"));
         assert!(tools.iter().any(|tool| tool == "read_image"));
         let state = test_state(config.clone());
-        let auth = Arc::new(
-            crate::principal_gate::GatewayInboundAuth::from_config(
-                &config,
-                Arc::clone(&state.pairing),
-            )
-            .unwrap(),
-        );
-        let router = crate::config_admin_router(crate::principal_gate::ConfigRouteAuth::new(
-            &auth,
-            &state.config,
-        ))
-        .with_state(state.clone());
+        let router = drift_test_router(&state);
         for uri in [
             "/api/config/drift",
             "/api/config/list?prefix=risk_profiles.default",
