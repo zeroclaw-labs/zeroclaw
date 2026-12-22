@@ -46898,6 +46898,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             config,
             Arc::clone(&sessions),
+            None,
             Some(Arc::clone(&chat_backend) as Arc<dyn SessionBackend>),
             None,
         );
@@ -47005,6 +47006,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             config,
             Arc::clone(&sessions),
+            None,
             Some(mock as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
             None,
         );
@@ -47076,6 +47078,7 @@ mod tests {
         let ctx = RpcContext::for_persistence_tests(
             config,
             Arc::clone(&sessions),
+            None,
             Some(mock as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
             None,
         );
