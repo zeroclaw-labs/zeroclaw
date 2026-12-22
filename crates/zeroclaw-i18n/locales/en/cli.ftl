@@ -551,7 +551,9 @@ channel-telegram-unauthorized-allowlist =
 # sender allowlist turns an inbound message away. Unlike Telegram, Matrix
 # sends no public stub to the turned-away sender, so this notice is the only
 # signal about the attempt — there is deliberately no sender-echo guard.
-# Throttled to one notice per (sender, room) pair per 5 minutes.
+# The sender allowlist runs before room and mention filtering.
+# Limited to one notice per (sender, room) pair and one in total per alias
+# every five minutes. Owner changes apply after the listener is rebuilt.
 channel-matrix-unauthorized-owner-notice =
     ⚠️ Unauthorized message turned away.
 

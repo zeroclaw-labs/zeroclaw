@@ -228,10 +228,10 @@ owner_user_id = "@operator:matrix.example.org"
 
 When set, the channel sends the operator a DM naming the sender, the source room, and a bounded single-line preview (160 chars) of the turned-away message, plus an authorization hint. Notes:
 
-- The DM room is created on first use (encrypted, `is_direct`) and reused; switching `owner_user_id` re-targets the notice.
-- Notices are throttled to one per (sender, room) pair per 5 minutes: Matrix has no transport-level flood gate like Telegram's, so without this a spammer could flood the operator's DM.
+- The DM room is created on first use (encrypted, `is_direct`) and reused. Restart or rebuild the Matrix listener after setting, changing, or removing `owner_user_id` to apply the change. Blank values behave as unset.
+- Notices are limited to one per (sender, room) pair and one in total per alias every five minutes. Other attempts within that alias's window are silently suppressed. Homeserver send rate limits still apply.
+- The sender allowlist is checked before room and mention filtering. A turned-away sender's message can trigger a notice even from a room outside `allowed_rooms` or without mentioning the bot. A sender who passes the allowlist and is then rejected by the room or mention filter does not trigger a notice.
 - Unlike Telegram's `owner_chat_id` there is **no sender-echo guard**: Matrix sends no public stub, so the notice is the only signal; an operator testing from an unauthorized MXID still receives it.
-- Blank `owner_user_id` behaves as unset.
 
 ### C. Token and identity
 
