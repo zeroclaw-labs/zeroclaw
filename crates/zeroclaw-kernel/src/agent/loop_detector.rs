@@ -181,7 +181,9 @@ impl LoopDetector {
         let min_window = ping_pong_break_window_calls(config.ping_pong_min_cycles);
         let retained_window_size = config.window_size.max(min_window).max(1);
         Self {
-            window: VecDeque::with_capacity(retained_window_size),
+            // Grow with recorded calls; a large configured threshold must not
+            // allocate its full history before the turn has recorded anything.
+            window: VecDeque::new(),
             retained_window_size,
             config,
         }
@@ -289,7 +291,8 @@ impl LoopDetector {
     /// [`LoopDetectorConfig::ping_pong_min_cycles`]+ full cycles.
     fn detect_ping_pong(&self) -> Option<LoopDetectionResult> {
         let min_cycles = self.config.ping_pong_min_cycles.max(1);
-        let needed = min_cycles * 2; // each cycle = 2 calls
+        // An unrepresentable number of calls cannot occur in this history.
+        let needed = min_cycles.checked_mul(2)?;
 
         if self.window.len() < needed {
             return None;
@@ -543,6 +546,28 @@ mod tests {
                 LoopDetectionResult::Ok,
                 "default min cycles must tolerate 6 ping-pong cycles (call {i})"
             );
+        }
+    }
+
+    #[test]
+    fn ping_pong_extreme_thresholds_do_not_allocate_or_overflow() {
+        let args = json!({});
+        for min_cycles in [usize::MAX / 2, usize::MAX / 2 + 1, usize::MAX] {
+            for enabled in [true, false] {
+                let mut det = LoopDetector::new(LoopDetectorConfig {
+                    enabled,
+                    ping_pong_min_cycles: min_cycles,
+                    ..Default::default()
+                });
+                assert_eq!(det.window.capacity(), 0);
+                for i in 0..4 {
+                    let name = if i % 2 == 0 { "read" } else { "write" };
+                    assert_eq!(
+                        det.record(name, &args, &format!("r{i}")),
+                        LoopDetectionResult::Ok,
+                    );
+                }
+            }
         }
     }
 
