@@ -15118,6 +15118,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "jsonschema",
  "libc",
  "mysql",
  "parking_lot",
