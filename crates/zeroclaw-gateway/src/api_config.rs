@@ -1596,14 +1596,230 @@ struct HttpCredentialMutation {
     name: String,
     operation: CredentialOperation,
     credential: Option<zeroclaw_config::schema::ScopedHttpCredential>,
-    permissions: Option<HttpCredentialGrant>,
+    permissions: Option<HttpCredentialPermissions>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HttpCredentialGrant {
+struct HttpCredentialPermissions {
     expected_revision: Option<String>,
-    http_use_allowed: bool,
+    http_use_allowed: Option<bool>,
+    http_origins: Option<Vec<String>>,
+    browser: Option<BrowserCredentialPermission>,
+    destinations: Option<Vec<zeroclaw_config::schema::SshCredentialDestination>>,
+    ssh_profiles: Option<Vec<zeroclaw_config::ssh_auth_profile::SshAuthProfile>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserCredentialPermission {
+    origin: Option<String>,
+    origins: Option<Vec<String>>,
+}
+
+fn remove_ssh_factor_grants(
+    profiles: &mut Vec<zeroclaw_config::ssh_auth_profile::SshAuthProfile>,
+    removed: &str,
+) {
+    profiles.retain(|profile| match &profile.authentication {
+        zeroclaw_config::ssh_auth_profile::SshAuthentication::Portable {
+            primary_alias,
+            totp_alias,
+            ..
+        } => primary_alias != removed && totp_alias.as_deref() != Some(removed),
+        _ => false,
+    });
+}
+
+#[test]
+fn deleted_factor_alias_cannot_restore_an_existing_ssh_grant_when_recreated() {
+    let record = |factor: &str| {
+        serde_json::json!({
+            "destination": {"host": "ssh.example.test", "port": 22, "username": "fixture"},
+            "authentication": {"mode": "portable", "sequence": "password_then_totp", "primary_alias": "LOGIN", "totp_alias": factor}
+        })
+    };
+    let mut profiles = vec![
+        serde_json::from_value(record("OTP")).unwrap(),
+        serde_json::from_value(record("OTHER_OTP")).unwrap(),
+    ];
+    remove_ssh_factor_grants(&mut profiles, "OTP");
+    assert_eq!(profiles.len(), 1);
+    let saved = serde_json::to_string(&profiles).unwrap();
+    let mut reloaded: Vec<zeroclaw_config::ssh_auth_profile::SshAuthProfile> =
+        serde_json::from_str(&saved).unwrap();
+    remove_ssh_factor_grants(&mut reloaded, "OTP");
+    assert_eq!(reloaded.len(), 1);
+    assert!(!saved.contains("\"OTP\""));
+}
+
+fn validate_ssh_profiles(
+    anchor: &str,
+    profiles: &[zeroclaw_config::ssh_auth_profile::SshAuthProfile],
+    credentials: &std::collections::HashMap<String, String>,
+    store: &zeroclaw_config::secrets::SecretStore,
+) -> anyhow::Result<()> {
+    use zeroclaw_config::{
+        schema::{ScopedHttpAuth, ScopedHttpCredential},
+        ssh_auth_profile::SshAuthentication,
+    };
+
+    anyhow::ensure!(profiles.len() <= 32, "Too many SSH profiles");
+    let mut destinations = std::collections::HashSet::new();
+    for profile in profiles {
+        profile.validate()?;
+        anyhow::ensure!(
+            matches!(&profile.authentication, SshAuthentication::Portable { .. }),
+            "Only portable SSH authentication profiles are supported"
+        );
+        let dest = &profile.destination;
+        anyhow::ensure!(
+            destinations.insert((dest.host.to_ascii_lowercase(), dest.port, &dest.username)),
+            "Duplicate SSH profile destination"
+        );
+        let factors = match &profile.authentication {
+            SshAuthentication::Portable {
+                sequence,
+                primary_alias,
+                totp_alias,
+            } => {
+                anyhow::ensure!(
+                    primary_alias == anchor,
+                    "SSH grant belongs to a different alias"
+                );
+                let load = |name: &str| -> anyhow::Result<ScopedHttpCredential> {
+                    let encrypted = credentials
+                        .get(name)
+                        .filter(|value| value.starts_with("enc2:"))
+                        .ok_or_else(|| anyhow::Error::msg("SSH credential is unavailable"))?;
+                    Ok(serde_json::from_str(&store.decrypt(encrypted)?)?)
+                };
+                let primary = load(primary_alias)?;
+                match &primary.auth {
+                    ScopedHttpAuth::SshKey { .. } if sequence.uses_key() => {}
+                    ScopedHttpAuth::UserPassword { username, .. }
+                        if !sequence.uses_key() && username == &dest.username => {}
+                    _ => anyhow::bail!("SSH credential kind or username does not match"),
+                }
+                if let Some(alias) = totp_alias {
+                    anyhow::ensure!(
+                        matches!(load(alias)?.auth, ScopedHttpAuth::Totp { .. }),
+                        "Invalid SSH TOTP credential"
+                    );
+                }
+                continue;
+            }
+            SshAuthentication::PublicKey { key_alias } => [Some((key_alias, "ssh_key")), None],
+            SshAuthentication::Password { password_alias } => {
+                [Some((password_alias, "user_password")), None]
+            }
+            SshAuthentication::Pam {
+                password_alias,
+                totp_alias,
+                ..
+            } => [
+                password_alias
+                    .as_ref()
+                    .map(|alias| (alias, "user_password")),
+                totp_alias.as_ref().map(|alias| (alias, "totp")),
+            ],
+        };
+        anyhow::ensure!(
+            factors
+                .iter()
+                .flatten()
+                .any(|(alias, _)| alias.as_str() == anchor),
+            "SSH profile must belong to one of its credential aliases"
+        );
+        for (alias, kind) in factors.into_iter().flatten() {
+            let encrypted = credentials
+                .get(alias)
+                .filter(|value| value.starts_with("enc2:"))
+                .ok_or_else(|| anyhow::Error::msg("SSH grant missing"))?;
+            let record: ScopedHttpCredential = serde_json::from_str(&store.decrypt(encrypted)?)?;
+            anyhow::ensure!(
+                scoped_credential_kind(&record.auth) == kind
+                    && record.ssh_grants().is_some_and(|grants| grants
+                        .iter()
+                        .any(|grant| grant.matches(&dest.host, dest.port, &dest.username))),
+                "SSH factor is not authorized for the profile destination"
+            );
+            if let ScopedHttpAuth::UserPassword { username, .. } = &record.auth {
+                anyhow::ensure!(username == &dest.username, "SSH username does not match");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn portable_ssh_grant_binds_primary_username_and_totp_without_second_grant() -> anyhow::Result<()> {
+    use zeroclaw_config::{secrets::SecretStore, ssh_auth_profile::SshAuthProfile};
+    let temp = tempfile::tempdir()?;
+    let store = SecretStore::new(temp.path(), true);
+    let encrypted = |auth: serde_json::Value| {
+        store.encrypt(&serde_json::json!({"origin":"","auth":auth}).to_string())
+    };
+    let mut credentials = std::collections::HashMap::from([
+        (
+            "LOGIN".into(),
+            encrypted(
+                serde_json::json!({"kind":"user_password","username":"fixture","password":"synthetic"}),
+            )?,
+        ),
+        (
+            "OTP".into(),
+            encrypted(serde_json::json!({"kind":"totp","seed":"synthetic"}))?,
+        ),
+    ]);
+    let profile: SshAuthProfile = serde_json::from_value(serde_json::json!({
+        "destination":{"host":"fixture.example.test","port":2222,"username":"fixture"},
+        "authentication":{"mode":"portable","sequence":"password_then_totp","primary_alias":"LOGIN","totp_alias":"OTP"}
+    }))?;
+    validate_ssh_profiles(
+        "LOGIN",
+        std::slice::from_ref(&profile),
+        &credentials,
+        &store,
+    )?;
+    assert!(
+        validate_ssh_profiles("OTP", std::slice::from_ref(&profile), &credentials, &store).is_err()
+    );
+    credentials.insert(
+        "LOGIN".into(),
+        encrypted(
+            serde_json::json!({"kind":"user_password","username":"another","password":"synthetic"}),
+        )?,
+    );
+    assert!(
+        validate_ssh_profiles(
+            "LOGIN",
+            std::slice::from_ref(&profile),
+            &credentials,
+            &store
+        )
+        .is_err()
+    );
+    credentials.insert(
+        "LOGIN".into(),
+        encrypted(
+            serde_json::json!({"kind":"user_password","username":"fixture","password":"synthetic"}),
+        )?,
+    );
+    credentials.remove("OTP");
+    assert!(validate_ssh_profiles("LOGIN", &[profile], &credentials, &store).is_err());
+    Ok(())
+}
+
+fn scoped_credential_kind(auth: &zeroclaw_config::schema::ScopedHttpAuth) -> &'static str {
+    use zeroclaw_config::schema::ScopedHttpAuth;
+    match auth {
+        ScopedHttpAuth::ApiKey { .. } => "api_key",
+        ScopedHttpAuth::UserPassword { .. } => "user_password",
+        ScopedHttpAuth::SshKey { .. } => "ssh_key",
+        ScopedHttpAuth::Totp { .. } => "totp",
+    }
 }
 
 struct ScopedCredentialAudit {
@@ -1733,27 +1949,39 @@ pub async fn list_http_credentials(
                 let Ok(record) = decoded.and_then(|value| {
                     serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
                 }) else {
-                    // Report only the alias: never expose ciphertext or parser errors.
-                    // The operator can delete it without decoding the stored record.
                     unavailable.push(name);
                     continue;
                 };
-                let kind = match &record.auth {
-                    ScopedHttpAuth::ApiKey { .. } => "api_key",
-                    ScopedHttpAuth::UserPassword { .. } => "user_password",
-                };
+                let kind = scoped_credential_kind(&record.auth);
                 let header = match &record.auth {
                     ScopedHttpAuth::ApiKey { header, .. } => Some(header),
-                    ScopedHttpAuth::UserPassword { .. } => None,
+                    _ => None,
                 };
+                let destinations = record.ssh_grants();
+                let http_use_allowed = record.origin.starts_with("https://")
+                    .then_some(record.http_use_allowed);
                 rows.push((
                     name,
                     serde_json::json!({
-                        "name": name, "origin": record.origin, "kind": kind,
-                        "header": header, "http_use_allowed": record.http_use_allowed,
-                        "revision": credential_revision_token(guard.published_revision())
+                        "name": name, "revision": credential_revision_token(guard.published_revision()), "ssh_profiles": record.ssh_profiles, "ssh_username": match &record.auth { ScopedHttpAuth::UserPassword { username, .. } => Some(username), _ => None }, "origin": record.origin, "kind": kind, "source": record.source, "destinations": destinations, "header": header, "http_use_allowed": http_use_allowed, "http_origins": record.http_grants(), "browser_origin": record.browser_origin, "browser_origins": record.browser_grants().collect::<Vec<_>>()
                     }),
                 ));
+            }
+            // Make secondary-factor use visible on the factor alias itself.
+            let mut factor_uses: std::collections::BTreeMap<String, Vec<serde_json::Value>> = std::collections::BTreeMap::new();
+            for (_, row) in &rows {
+                if let Some(profiles) = row["ssh_profiles"].as_array() {
+                    for profile in profiles {
+                        if let Some(alias) = profile["authentication"]["totp_alias"].as_str() {
+                            factor_uses.entry(alias.to_owned()).or_default().push(serde_json::json!({
+                                "credential": row["name"], "destination": profile["destination"]
+                            }));
+                        }
+                    }
+                }
+            }
+            for (name, row) in &mut rows {
+                row["ssh_factor_uses"] = serde_json::json!(factor_uses.remove(*name).unwrap_or_default());
             }
             rows.sort_by_key(|(name, _)| *name);
             unavailable.sort();
@@ -1776,7 +2004,7 @@ pub async fn mutate_http_credential(
     credential_no_store(
         async {
             use zeroclaw_config::{
-                schema::{ScopedHttpAuth, ScopedHttpCredential},
+                schema::{ScopedCredentialSource, ScopedHttpAuth, ScopedHttpCredential},
                 secrets::SecretStore,
             };
             let Ok(guard) = state.begin_config_commit().await else {
@@ -1824,83 +2052,320 @@ pub async fn mutate_http_credential(
             }
             let credentials = &mut config.http_request.scoped_credentials;
             let present = credentials.contains_key(&mutation.name);
-            let edit = match (mutation.operation, present) {
-                (CredentialOperation::Create, false) => (Verb::Create, "create"),
-                (CredentialOperation::Replace, true) => (Verb::Update, "replace"),
-                (CredentialOperation::Delete, true) => (Verb::Delete, "delete"),
+            if let Some(permissions) = mutation.permissions {
+                if mutation.credential.is_some()
+                    || !matches!(mutation.operation, CredentialOperation::Replace)
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                let Some(stored) = credentials.get(&mutation.name) else {
+                    return StatusCode::CONFLICT.into_response();
+                };
+                let store = SecretStore::new(dir, true);
+                let decoded = if stored.starts_with("enc2:") {
+                    store.decrypt(stored)
+                } else {
+                    Ok(stored.clone())
+                };
+                let Ok(mut record) = decoded.and_then(|value| {
+                    serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
+                }) else {
+                    return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                };
+                if permissions.expected_revision.as_deref()
+                    != Some(credential_revision_token(guard.published_revision()).as_str())
+                {
+                    return StatusCode::CONFLICT.into_response();
+                }
+                let grant = serde_json::json!({
+                    "http_use_allowed": permissions.http_use_allowed,
+                    "http_origin_count": permissions.http_origins.as_ref().map(Vec::len),
+                    "browser_grant": permissions.browser.as_ref().map(|value| value.origin.is_some() || value.origins.as_ref().is_some_and(|origins| !origins.is_empty())),
+                    "ssh_destination_count": permissions.destinations.as_ref().map(Vec::len),
+                    "ssh_profile_count": permissions.ssh_profiles.as_ref().map(Vec::len),
+                });
+                if let Some(profiles) = permissions.ssh_profiles {
+                    if permissions.http_origins.is_some()
+                        || permissions.browser.is_some()
+                        || permissions.http_use_allowed.is_some()
+                        || permissions.destinations.is_some()
+                        || validate_ssh_profiles(&mutation.name, &profiles, credentials, &store).is_err()
+                    {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    // A destination moved into a portable authorization must
+                    // not retain an independent legacy grant to the same account.
+                    let remains_legacy = |grant: &zeroclaw_config::schema::SshCredentialDestination| {
+                        !record.ssh_profiles.iter().chain(&profiles).any(|profile| {
+                            matches!(&profile.authentication, zeroclaw_config::ssh_auth_profile::SshAuthentication::Portable { .. })
+                                && profile.destination.matches(&grant.host, grant.port, &grant.username)
+                        })
+                    };
+                    if let ScopedHttpAuth::SshKey { destinations, .. } = &mut record.auth {
+                        destinations.retain(remains_legacy);
+                    } else {
+                        record.ssh_factor_destinations.retain(remains_legacy);
+                    }
+                    record.ssh_profiles = profiles;
+                } else if let Some(requested) = permissions.http_origins {
+                    if permissions.browser.is_some() || permissions.http_use_allowed.is_some()
+                        || permissions.destinations.is_some()
+                        || !matches!(&record.auth, ScopedHttpAuth::UserPassword { .. } | ScopedHttpAuth::ApiKey { .. })
+                        || requested.len() > 32
+                        || requested.iter().any(|origin| !ScopedHttpCredential::is_https_grant_origin(origin))
+                    {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    let mut origins: Vec<_> = requested.iter().filter_map(|origin| ScopedHttpCredential::https_origin(origin)).collect();
+                    origins.sort_unstable();
+                    origins.dedup();
+                    record.http_use_allowed = false;
+                    record.http_origins = Some(origins);
+                } else {
+                match (
+                    permissions.browser,
+                    permissions.http_use_allowed,
+                    permissions.destinations,
+                ) {
+                    (Some(browser), None, None) => {
+                        if !matches!(&record.auth, ScopedHttpAuth::UserPassword { .. } | ScopedHttpAuth::Totp { .. }) {
+                            return StatusCode::BAD_REQUEST.into_response();
+                        }
+                        if browser.origin.is_some() && browser.origins.is_some() {
+                            return StatusCode::BAD_REQUEST.into_response();
+                        }
+                        let requested = browser.origins.unwrap_or_else(|| browser.origin.into_iter().collect());
+                        if requested.len() > 32 || requested.iter().any(|origin| !record.accepts_browser_origin(origin)) {
+                            return StatusCode::BAD_REQUEST.into_response();
+                        }
+                        let mut origins: Vec<_> = requested.iter().filter_map(|origin| ScopedHttpCredential::https_origin(origin)).collect();
+                        origins.sort_unstable();
+                        origins.dedup();
+                        record.browser_origin = origins.first().cloned();
+                        record.browser_origins = origins.into_iter().skip(1).collect();
+                    }
+                    (None, http_use_allowed, destinations) => match (
+                        &mut record.auth,
+                        http_use_allowed,
+                        destinations,
+                    ) {
+                    (ScopedHttpAuth::SshKey { destinations, .. }, None, Some(grants))
+                        if grants.len() <= 32 && grants.iter().all(|grant| grant.is_valid()) =>
+                    {
+                        *destinations = grants
+                    }
+                    (ScopedHttpAuth::UserPassword { username, .. }, None, Some(grants))
+                        if grants.len() <= 32 && grants.iter().all(|grant| {
+                            grant.is_valid() && grant.username.as_str() == username.as_str()
+                        }) =>
+                    {
+                        record.ssh_factor_destinations = grants;
+                    }
+                    (ScopedHttpAuth::Totp { .. }, None, Some(grants))
+                        if grants.len() <= 32 && grants.iter().all(|grant| grant.is_valid()) =>
+                    {
+                        record.ssh_factor_destinations = grants;
+                    }
+                    (
+                        ScopedHttpAuth::UserPassword { .. } | ScopedHttpAuth::ApiKey { .. },
+                        Some(allowed),
+                        None,
+                    ) if ScopedHttpCredential::https_origin(&record.origin).is_some() => {
+                        record.http_use_allowed = allowed;
+                            record.http_origins = None;
+                    }
+                        _ => return StatusCode::BAD_REQUEST.into_response(),
+                    },
+                    _ => return StatusCode::BAD_REQUEST.into_response(),
+                }
+                }
+                if !record.http_grants().is_empty()
+                    && matches!(&record.auth, ScopedHttpAuth::UserPassword { username, .. } if username.contains(':'))
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                let Ok(ciphertext) = serde_json::to_string(&record)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|value| store.encrypt(&value))
+                else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                credentials.insert(mutation.name.clone(), ciphertext);
+                let path = format!("http_request.scoped_credentials.{}", mutation.name);
+                config.mark_dirty(&path);
+                let authorization = match authorize_config_write(
+                    &principal,
+                    ConfigWriteSet::default().with(path, Verb::Update),
+                    &guard,
+                ) {
+                    Ok(authorization) => authorization,
+                    Err(denied) => return denied.into_response(),
+                };
+                let audit = ScopedCredentialAudit {
+                    actor: crate::principal_gate::request_principal_id(&principal)
+                        .map(str::to_owned),
+                    name: mutation.name,
+                    kind: Some(scoped_credential_kind(&record.auth)),
+                    operation: "update_grant",
+                    grant: Some(grant),
+                };
+                let saved = persist_and_swap_retaining(
+                    &state,
+                    authorization,
+                    config,
+                    guard,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(audit),
+                )
+                .await;
+                return match saved {
+                    Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                    Err(error) => error,
+                };
+            }
+            let verb = match (mutation.operation, &mutation.credential, present) {
+                (CredentialOperation::Create, Some(_), false) => Verb::Create,
+                (CredentialOperation::Replace, Some(_), true) => Verb::Update,
+                (CredentialOperation::Delete, None, true) => Verb::Delete,
                 _ => return StatusCode::CONFLICT.into_response(),
             };
-            let store = SecretStore::new(dir, true);
-            let existing = || {
-                let stored = credentials.get(&mutation.name)?;
-                let decoded = if stored.starts_with("enc2:") {
-                    store.decrypt(stored).ok()?
-                } else {
-                    stored.clone()
-                };
-                serde_json::from_str::<ScopedHttpCredential>(&decoded).ok()
+            let operation = match mutation.operation {
+                CredentialOperation::Create => "create",
+                CredentialOperation::Replace => "replace",
+                CredentialOperation::Delete => "delete",
             };
-            let (record, operation, grant) = match (mutation.credential, mutation.permissions) {
-                (None, Some(permissions)) if edit.1 == "replace" => {
-                    let Some(mut record) = existing() else {
-                        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-                    };
-                    if permissions.expected_revision.as_deref()
-                        != Some(credential_revision_token(guard.published_revision()).as_str())
-                    {
-                        return StatusCode::CONFLICT.into_response();
+            let kind;
+            if let Some(mut credential) = mutation.credential {
+                kind = Some(scoped_credential_kind(&credential.auth));
+                credential.http_use_allowed = false;
+                credential.http_origins = None;
+                credential.browser_origin = None;
+                credential.browser_origins.clear();
+                credential.ssh_factor_destinations.clear();
+                credential.ssh_profiles.clear();
+                let destination = match &credential.auth {
+                    ScopedHttpAuth::SshKey { .. } | ScopedHttpAuth::Totp { .. } => {
+                        credential.origin.is_empty().then(String::new)
                     }
-                    record.http_use_allowed = permissions.http_use_allowed;
-                    (
-                        Some(record),
-                        "update_grant",
-                        Some(serde_json::json!(permissions.http_use_allowed)),
-                    )
-                }
-                (Some(mut record), None) if edit.1 != "delete" => {
-                    // Creation always starts denied. Rotation preserves the prior grant.
-                    record.http_use_allowed = if present {
-                        let Some(prior) = existing() else {
-                            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-                        };
-                        ScopedHttpCredential::https_origin(&record.origin).as_deref()
-                            == Some(prior.origin.as_str())
-                            && std::mem::discriminant(&record.auth)
-                                == std::mem::discriminant(&prior.auth)
-                            && prior.http_use_allowed
-                    } else {
-                        false
-                    };
-                    (Some(record), edit.1, None)
-                }
-                (None, None) if edit.1 == "delete" => (None, edit.1, None),
-                _ => return StatusCode::BAD_REQUEST.into_response(),
-            };
-            let prior = if record.is_none() { existing() } else { None };
-            let kind = record
-                .as_ref()
-                .or(prior.as_ref())
-                .map(|record| match &record.auth {
-                    ScopedHttpAuth::ApiKey { .. } => "api_key",
-                    ScopedHttpAuth::UserPassword { .. } => "user_password",
-                });
-            if let Some(mut credential) = record {
-                let Some(origin) =
-                    ScopedHttpCredential::configured_https_origin(&credential.origin)
-                else {
+                    ScopedHttpAuth::UserPassword { .. } => {
+                        ScopedHttpCredential::password_service(&credential.origin)
+                    }
+                    ScopedHttpAuth::ApiKey { .. } => {
+                        ScopedHttpCredential::configured_https_origin(&credential.origin)
+
+                    }
+                };
+                let Some(destination) = destination else {
                     return StatusCode::BAD_REQUEST.into_response();
                 };
-                credential.origin = origin;
+                credential.origin = destination;
+                if let Some(previous) = credentials.get(&mutation.name) {
+                    let store = SecretStore::new(dir, true);
+                    let decoded = if previous.starts_with("enc2:") {
+                        store.decrypt(previous)
+                    } else {
+                        Ok(previous.clone())
+                    };
+                    let Ok(previous) = decoded.and_then(|value| {
+                        serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
+                    }) else {
+                        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                    };
+                    let same_kind = std::mem::discriminant(&previous.auth)
+                        == std::mem::discriminant(&credential.auth);
+                    if !same_kind
+                        && !matches!(
+                            (&previous.auth, &credential.auth),
+                            (ScopedHttpAuth::ApiKey { .. }, ScopedHttpAuth::UserPassword { .. })
+                                | (ScopedHttpAuth::UserPassword { .. }, ScopedHttpAuth::ApiKey { .. })
+                        )
+                    {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    if same_kind && previous.origin == credential.origin {
+                        credential.http_use_allowed = previous.http_use_allowed;
+                        credential.http_origins = previous.http_origins;
+                        credential.browser_origin = previous.browser_origin;
+                        credential.browser_origins = previous.browser_origins;
+                    }
+                    credential.ssh_profiles = previous.ssh_profiles.into_iter().filter(|profile| {
+                        match &credential.auth {
+                            ScopedHttpAuth::UserPassword { username, .. } => profile.destination.username == *username,
+                            _ => true,
+                        }
+                    }).collect();
+
+                    credential.ssh_factor_destinations = match &credential.auth {
+                        ScopedHttpAuth::UserPassword { username, .. } => previous
+                            .ssh_factor_destinations.into_iter()
+                            .filter(|grant| grant.username.as_str() == username.as_str())
+                            .collect(),
+                        ScopedHttpAuth::Totp { .. } => previous.ssh_factor_destinations,
+                        _ => Vec::new(),
+                    };
+                    if let (
+                        ScopedHttpAuth::SshKey {
+                            destinations: current,
+                            ..
+                        },
+                        ScopedHttpAuth::SshKey {
+                            destinations: prior,
+                            ..
+                        },
+                    ) = (&mut credential.auth, previous.auth)
+                    {
+                        *current = prior;
+                    }
+                }
                 let valid = |value: &str| {
                     !value.trim().is_empty()
                         && value.len() <= 4096
                         && !value.chars().any(char::is_control)
                         && reject_masked_secret_value("", true, value).is_ok()
                 };
+                let valid_secret = |value: &str| match credential.source {
+                    ScopedCredentialSource::Local => valid(value),
+                    source => source.command(value).is_some(),
+                };
                 let valid_auth = match &credential.auth {
-                    ScopedHttpAuth::ApiKey { value, .. } => valid(value) && value.is_ascii(),
+                    ScopedHttpAuth::ApiKey { value, .. } => valid_secret(value) && value.is_ascii(),
                     ScopedHttpAuth::UserPassword { username, password } => {
-                        valid(username) && !username.contains(':') && valid(password)
+                        valid(username)
+                            && (!credential.origin.starts_with("https://")
+                                || !username.contains(':'))
+                            && valid_secret(password)
+                    }
+                    ScopedHttpAuth::Totp { seed } => match credential.source {
+                        ScopedCredentialSource::Local => {
+                            (16..=256).contains(&seed.len())
+                                && matches!(seed.len() % 8, 0 | 2 | 4 | 5 | 7)
+                                && seed
+                                    .bytes()
+                                    .all(|byte| matches!(byte, b'A'..=b'Z' | b'2'..=b'7'))
+                        }
+                        source => source.command(seed).is_some(),
+                    },
+                    ScopedHttpAuth::SshKey {
+                        private_key,
+                        destinations,
+                    } => {
+                        let key = private_key.trim();
+                        let valid_key = match credential.source {
+                            ScopedCredentialSource::Local => {
+                                key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+                                    && key.ends_with("-----END OPENSSH PRIVATE KEY-----")
+                            }
+                            ScopedCredentialSource::OpenBao => {
+                                credential.source.command(key).is_some()
+                            }
+                            _ => false,
+                        };
+                        valid_key
+                            && destinations.len() <= 32
+                            && destinations
+                                .iter()
+                                .all(|destination| destination.is_valid())
                     }
                 };
                 if !valid_auth {
@@ -1914,13 +2379,37 @@ pub async fn mutate_http_credential(
                 };
                 credentials.insert(mutation.name.clone(), ciphertext);
             } else {
-                credentials.remove(&mutation.name);
+                kind = credentials.remove(&mutation.name).and_then(|stored| {
+                    let value = if stored.starts_with("enc2:") {
+                        SecretStore::new(dir, true).decrypt(&stored).ok()?
+                    } else {
+                        stored
+                    };
+                    let record: ScopedHttpCredential = serde_json::from_str(&value).ok()?;
+                    Some(scoped_credential_kind(&record.auth))
+                });
+                // Removing a factor revokes every profile that named it. Reusing
+                // the alias later cannot silently restore an old SSH grant.
+                let store = SecretStore::new(dir, true);
+                for stored in credentials.values_mut() {
+                    let decoded = if stored.starts_with("enc2:") {
+                        store.decrypt(stored).ok()
+                    } else { Some(stored.clone()) };
+                    let Some(mut record) = decoded.and_then(|value| serde_json::from_str::<ScopedHttpCredential>(&value).ok()) else { continue; };
+                    let before = record.ssh_profiles.len();
+                    remove_ssh_factor_grants(&mut record.ssh_profiles, &mutation.name);
+                    if record.ssh_profiles.len() != before {
+                        let Ok(encoded) = serde_json::to_string(&record).map_err(anyhow::Error::from).and_then(|value| store.encrypt(&value)) else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
+                        *stored = encoded;
+                    }
+                }
+                config.mark_dirty("http_request.scoped_credentials");
             }
             let path = credential_path;
             config.mark_dirty(&path);
             let authorization = match authorize_config_write(
                 &principal,
-                ConfigWriteSet::default().with(path, edit.0),
+                ConfigWriteSet::default().with(path, verb),
                 &guard,
             ) {
                 Ok(authorization) => authorization,
@@ -1931,9 +2420,9 @@ pub async fn mutate_http_credential(
                 name: mutation.name,
                 kind,
                 operation,
-                grant,
+                grant: None,
             };
-            if let Err(response) = persist_and_swap_retaining(
+            let saved = persist_and_swap_retaining(
                 &state,
                 authorization,
                 config,
@@ -1942,11 +2431,11 @@ pub async fn mutate_http_credential(
                 Vec::new(),
                 Some(audit),
             )
-            .await
-            {
-                return response;
+            .await;
+            match saved {
+                Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                Err(error) => error,
             }
-            StatusCode::NO_CONTENT.into_response()
         }
         .await,
     )

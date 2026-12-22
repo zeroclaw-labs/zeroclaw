@@ -72,7 +72,7 @@ caller. Operator secrets and command fragments cannot be exposed as diagnostics.
 
 ## Migration, upgrade and rollback
 
-This PR replaces the Python runtime helper with this one native executable. Stop
+The native helper replaces the Python runtime helper with one executable. Stop
 accepting new turns, drain existing work, stop the daemon, install the feature-built
 binary and repoint both the helper setting and PATH symlink to it. Restart, run two
 commands to one disposable approved SSH alias, verify transport reuse, then close
@@ -99,9 +99,45 @@ cover separate alias/configuration reuse keys, argument boundaries, latched setu
 failure, bounded safe diagnostics, root/socket validation, fake sockets, real
 TERM-ignoring proxy descendants, abrupt broker death, EOF, idle retirement and
 bounded concurrent cleanup. #12518 tracks final parity/migration acceptance.
-#11869 must land before this native increment. The shared sandbox wrapper and
-turn ownership now live in `zeroclaw-kernel`, beside the existing registrations.
-No new functionality remains in `zeroclaw-runtime`, so #12266 is no longer a
-placement prerequisite. No additional coding-CLI identity injection is introduced.
+#11869 and the native replacement #12438 are merged. Their shared sandbox
+wrapper and turn ownership live in `zeroclaw-kernel`, beside the existing
+registrations.
+Following the kernel extraction, #12266 is no longer a runtime-placement
+prerequisite. No additional coding-CLI identity injection is introduced.
 
-Catalog-backed credentials and vault signing are outside this agent-only slice.
+## Catalog extension (RFC-held)
+
+To enable catalog-backed SSH credentials in the Rust broker:
+
+1. Register an SSH key or OpenBao KV field in **Storage → Secrets** and grant
+   the effective hostname, port and SSH login. Install the expected host key
+   in the service user's configured known-hosts file.
+2. Set `ZEROCLAW_SSH_CREDENTIAL_DIR` to the protected directory containing
+   `config.toml` and its encryption key.
+3. Invoke `ssh --credential ALIAS HOST COMMAND` through the managed wrapper,
+   or set `ZEROCLAW_SSH_DEFAULT_CREDENTIAL` for a default alias. Keep the alias
+   unset when rolling back to an agent-only binary.
+
+
+The Rust broker uses the operator-configured SSH agent and existing OpenSSH
+host aliases. It requires Linux, OpenSSH 8.7 or later, and util-linux setpriv. Configure the
+native executable using the helper path described above.
+
+The Rust broker reads the existing encrypted catalog with ZeroClaw's own
+configuration and secret store. OpenSSH still owns transport and host-key
+validation. Scoped credentials require OpenSSH 8.9 or newer. The signer
+loads the key with a 20-second lifetime and a destination constraint derived
+from the authorized effective user, hostname, port and host-key alias. It
+uses the configured known-hosts files and refuses the scoped connection if
+those files cannot establish the constraint. Use distinct, pinned host keys
+for different servers. The SSH agent binds the constraint to host keys and
+the username, while the catalog separately checks the effective port. The
+broker terminates the signer before leasing the authenticated transport.
+
+For OpenBao, the broker invokes the operator-managed `bao` CLI with discrete
+arguments and a bounded lifetime and output. Its standard error is excluded
+from user-facing diagnostics. Keep the CLI on the trusted service PATH and
+configure service authentication and TLS through the CLI's normal settings.
+Upgrading the CLI alongside OpenBao can accommodate protocol changes without
+changing ZeroClaw, as long as the supported CLI commands and output contract
+remain stable.

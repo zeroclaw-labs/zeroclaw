@@ -1,3 +1,4 @@
+import CredentialPermissions from "@/components/sections/CredentialPermissions";
 import HttpCredentials from "@/components/sections/HttpCredentials";
 import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
 // Schema-driven config editor. Bare /config opens the section navigator, with
@@ -281,6 +282,21 @@ export default function Config() {
               key: "api-key-credentials",
               label: t("http_credentials.api_key"),
               render: () => <HttpCredentials key="api_key" kind="api_key" />,
+            },
+            {
+              key: "ssh-key-credentials",
+              label: t("http_credentials.ssh_keys"),
+              render: () => <HttpCredentials key="ssh_key" kind="ssh_key" />,
+            },
+            {
+              key: "totp-credentials",
+              label: t("http_credentials.totp"),
+              render: () => <HttpCredentials key="totp" kind="totp" />,
+            },
+            {
+              key: "credential-permissions",
+              label: t("http_credentials.permissions"),
+              render: () => <CredentialPermissions />,
             },
           ]}
         />

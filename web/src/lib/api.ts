@@ -1351,17 +1351,23 @@ export interface MapKeyResponse {
   created: boolean;
 }
 
-export type HttpCredentialKind = "user_password" | "api_key";
-export type HttpCredentialRow = {
-  name: string;
-  origin: string;
-  kind: HttpCredentialKind;
-  header?: "bearer" | "x_api_key" | "token" | null;
-  http_use_allowed: boolean;
-  revision: string;
-};
+export type HttpCredentialKind = "user_password" | "api_key" | "ssh_key" | "totp";
+export type HttpCredentialSource = "local" | "open_bao" | "one_password" | "azure" | "aws" | "google";
+export type SshDestination = { host: string; port: number; username: string };
+export type PamChallengeRole = "username" | "password" | "totp" | "password_then_totp";
+export type PamChallenge = { label: string; role: PamChallengeRole };
+export type PortableSshMode = "key" | "key_then_totp" | "password" | "password_then_totp" | "totp_then_password" | "password_and_totp";
+export type SshProfileAuth =
+  | { mode: "portable"; sequence: PortableSshMode; primary_alias: string; totp_alias?: string }
+  | { mode: "public_key"; key_alias: string }
+  | { mode: "password"; password_alias: string }
+  | { mode: "pam"; password_alias?: string; totp_alias?: string; challenges: PamChallenge[] };
+export type SshAuthProfile = { destination: SshDestination; authentication: SshProfileAuth };
+export type HttpCredentialRow = { name: string; revision: string; origin: string; kind: HttpCredentialKind; source: HttpCredentialSource; destinations?: SshDestination[] | null; ssh_profiles?: SshAuthProfile[]; ssh_factor_uses?: { credential: string; destination: SshDestination }[]; ssh_username?: string | null; http_use_allowed?: boolean | null; http_origins?: string[]; browser_origin?: string | null; browser_origins?: string[]; header?: "bearer" | "x_api_key" | "token" | null };
 type HttpCredentialAuth =
+  | { kind: "totp"; seed: string }
   | { kind: "user_password"; username: string; password: string }
+  | { kind: "ssh_key"; private_key: string; destinations: SshDestination[] }
   | { kind: "api_key"; value: string; header: "bearer" | "x_api_key" | "token" };
 
 const httpCredentialsPath = "/api/config/http-credentials";
@@ -1373,8 +1379,8 @@ export function listHttpCredentials() {
 }
 
 export function changeHttpCredential(mutation:
-  | { name: string; operation: "create" | "replace"; credential: { origin: string; auth: HttpCredentialAuth } }
-  | { name: string; operation: "replace"; permissions: { expected_revision: string; http_use_allowed: boolean } }
+  | { name: string; operation: "create" | "replace"; credential: { origin: string; source: HttpCredentialSource; auth: HttpCredentialAuth } }
+  | { name: string; operation: "replace"; permissions: { expected_revision: string } & ({ http_use_allowed: boolean } | { http_origins: string[] } | { destinations: SshDestination[] } | { ssh_profiles: SshAuthProfile[] } | { browser: { origins: string[] } }) }
   | { name: string; operation: "delete" }
 ) {
   return apiFetch<void>(httpCredentialsPath, { method: "POST", body: JSON.stringify(mutation) });

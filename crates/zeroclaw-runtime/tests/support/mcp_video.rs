@@ -80,8 +80,15 @@ pub(crate) fn agent(
 }
 
 pub(crate) fn test_policy(directory: &std::path::Path) -> Arc<SecurityPolicy> {
+    let workspace_dir = directory.canonicalize().unwrap();
+    // Match the canonical spelling and display namespace of media markers.
+    #[cfg(windows)]
+    let workspace_dir = {
+        let path = workspace_dir.to_str().unwrap();
+        std::path::PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path))
+    };
     Arc::new(SecurityPolicy {
-        workspace_dir: directory.canonicalize().unwrap(),
+        workspace_dir,
         forbidden_paths: Vec::new(),
         autonomy: zeroclaw_runtime::security::AutonomyLevel::Full,
         ..Default::default()

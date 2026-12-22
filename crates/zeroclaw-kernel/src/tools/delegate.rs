@@ -19520,7 +19520,7 @@ mod tests {
         let foreground = {
             let turn = turn.clone();
             let provider = Arc::clone(&provider);
-            zeroclaw_spawn::spawn!(async move {
+            zeroclaw_spawn::spawn!(Box::pin(async move {
                 zeroclaw_api::tool::ToolExecutionContext::new(Some(turn))
                     .run(async move {
                         tool.execute_agentic(
@@ -19535,7 +19535,7 @@ mod tests {
                         .await
                     })
                     .await
-            })
+            }))
         };
 
         // Both workers are up, each waiting in its first model call.
