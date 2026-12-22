@@ -236,6 +236,18 @@ impl OpenAiCodexModelProvider {
         self
     }
 
+    fn prompt_cache_key(&self) -> Option<String> {
+        if self.custom_endpoint {
+            return None;
+        }
+        let scope = crate::conversation_affinity::scope()?;
+        crate::conversation_affinity::keyed_token(
+            self.auth.install_secrets(),
+            "zeroclaw.openai_codex.prompt_cache_key.v1",
+            &scope,
+        )
+    }
+
     /// Read-idle bound for this provider's requests:
     /// `max(STREAM_IDLE_TIMEOUT, timeout_secs)`.
     fn stream_idle_bound(&self) -> crate::StreamIdleBound {

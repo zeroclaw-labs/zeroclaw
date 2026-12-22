@@ -22,6 +22,8 @@ const GOOGLE_API_KEY_HEADER: &str = "x-goog-api-key";
 pub struct GeminiModelProvider {
     /// `[providers.models.gemini.<alias>]` config-key alias.
     alias: String,
+    base_url: String,
+    timeout_secs: u64,
     auth: Option<GeminiAuth>,
     oauth_project: Arc<tokio::sync::Mutex<Option<String>>>,
     oauth_project_seed: Option<String>,
@@ -537,6 +539,8 @@ async fn refresh_gemini_cli_token_async(
 #[must_use]
 pub struct GeminiBuilder {
     alias: String,
+    base_url: Option<String>,
+    timeout_secs: Option<u64>,
     api_key: Option<String>,
     auth_service: Option<AuthService>,
     profile_override: Option<String>,
@@ -546,6 +550,20 @@ pub struct GeminiBuilder {
 }
 
 impl GeminiBuilder {
+    pub fn base_url(mut self, url: Option<&str>) -> Self {
+        self.base_url = url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(|url| url.trim_end_matches('/').to_string());
+        self
+    }
+
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        if secs > 0 {
+            self.timeout_secs = Some(secs);
+        }
+        self
+    }
     /// Explicit API key (from `[providers.models.gemini.<alias>] api_key`).
     /// When set (and non-empty after trimming), takes precedence over every
     /// OAuth path.
@@ -643,6 +661,8 @@ impl GeminiBuilder {
 
         GeminiModelProvider {
             alias: self.alias,
+            base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
+            timeout_secs: self.timeout_secs.unwrap_or(120),
             auth,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: self.oauth_project_seed,
@@ -670,6 +690,8 @@ impl GeminiModelProvider {
     pub fn builder(alias: &str) -> GeminiBuilder {
         GeminiBuilder {
             alias: alias.to_string(),
+            base_url: None,
+            timeout_secs: None,
             api_key: None,
             auth_service: None,
             profile_override: None,
@@ -921,10 +943,22 @@ impl GeminiModelProvider {
         }
     }
 
+    fn build_generate_content_url_with_base(&self, model: &str, auth: &GeminiAuth) -> String {
+        match auth {
+            GeminiAuth::OAuthToken(_) | GeminiAuth::ManagedOAuth => {
+                format!("{CLOUDCODE_PA_ENDPOINT}:generateContent")
+            }
+            _ => {
+                let model_name = Self::format_model_name(model);
+                format!("{}/{model_name}:generateContent", self.base_url)
+            }
+        }
+    }
+
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.gemini",
-            120,
+            self.timeout_secs,
             10,
         )
     }
@@ -1057,7 +1091,7 @@ impl GeminiModelProvider {
     fn build_api_key_probe_request(&self, key: &str) -> anyhow::Result<reqwest::RequestBuilder> {
         Ok(self
             .http_client()
-            .get(format!("{BASE_URL}/models"))
+            .get(format!("{}/models", self.base_url))
             .header(GOOGLE_API_KEY_HEADER, Self::sensitive_api_key_header(key)?))
     }
 
@@ -1264,7 +1298,7 @@ impl GeminiModelProvider {
             },
         };
 
-        let url = Self::build_generate_content_url(model, auth);
+        let url = self.build_generate_content_url_with_base(model, auth);
 
         let mut response = self
             .build_generate_content_request(
@@ -1506,7 +1540,7 @@ pub(crate) async fn decode_generate_content_response(
 impl ModelProvider for GeminiModelProvider {
     // ── ModelProvider-family defaults ──
     fn default_base_url(&self) -> Option<&str> {
-        Some(BASE_URL)
+        Some(&self.base_url)
     }
 
     fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {

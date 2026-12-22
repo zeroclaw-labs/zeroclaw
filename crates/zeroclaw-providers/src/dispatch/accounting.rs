@@ -396,7 +396,7 @@ impl Drop for RouteFrame {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DispatchNodeId(usize);
 
 #[derive(Debug)]

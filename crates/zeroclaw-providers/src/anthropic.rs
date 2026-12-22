@@ -19,6 +19,11 @@ use zeroclaw_config::schema::CacheTtl;
 const TEMPERATURE_DEFAULT: f64 = 1.0;
 /// Anthropic's public API endpoint. Overrideable via `model_providers.<name>.base_url`.
 pub(crate) const BASE_URL: &str = "https://api.anthropic.com";
+
+/// Whether `base_url` points at Anthropic's first-party Messages endpoint.
+pub(crate) fn is_first_party_endpoint(base_url: &str) -> bool {
+    base_url.trim_end_matches('/') == BASE_URL
+}
 /// Per-image ceiling for base64-encoded payloads, shared with the multimodal
 /// structural check so this adapter and the pre-dispatch resolvability count
 /// cannot drift apart on what an image may weigh (see

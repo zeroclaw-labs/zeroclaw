@@ -25,6 +25,7 @@ pub struct AzureOpenAiModelProvider {
     /// Sent only to models that accept it (GPT-5.x / o-series).
     reasoning_effort: Option<String>,
     max_tokens: Option<u32>,
+    timeout_secs: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -216,6 +217,7 @@ pub struct AzureOpenAiBuilder {
     api_version: Option<String>,
     reasoning_effort: Option<String>,
     max_tokens: Option<u32>,
+    timeout_secs: Option<u64>,
 }
 
 impl AzureOpenAiBuilder {
@@ -244,6 +246,14 @@ impl AzureOpenAiBuilder {
         self
     }
 
+    pub(crate) fn identity_auth(
+        self,
+        _method: zeroclaw_config::schema::AzureOpenAiAuthMethod,
+        _managed_client_id: Option<&str>,
+    ) -> Self {
+        self
+    }
+
     /// Override the Azure OpenAI `api-version` query string. Defaults to
     /// `DEFAULT_API_VERSION` when unset.
     pub fn api_version(mut self, version: Option<&str>) -> Self {
@@ -260,6 +270,13 @@ impl AzureOpenAiBuilder {
     /// Optional cap on generated tokens for this deployment.
     pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
         self.max_tokens = max_tokens;
+        self
+    }
+
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        if secs > 0 {
+            self.timeout_secs = Some(secs);
+        }
         self
     }
 
@@ -288,6 +305,7 @@ impl AzureOpenAiBuilder {
             base_url,
             reasoning_effort: self.reasoning_effort,
             max_tokens: self.max_tokens,
+            timeout_secs: self.timeout_secs.unwrap_or(120),
         }
     }
 }
@@ -305,6 +323,7 @@ impl AzureOpenAiModelProvider {
             api_version: None,
             reasoning_effort: None,
             max_tokens: None,
+            timeout_secs: None,
         }
     }
     fn chat_completions_url(&self) -> String {
@@ -520,7 +539,7 @@ impl AzureOpenAiModelProvider {
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.azure_openai",
-            120,
+            self.timeout_secs,
             10,
         )
     }

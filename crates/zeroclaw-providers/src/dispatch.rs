@@ -1004,6 +1004,7 @@ impl ProviderDispatch {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     model,
                     temperature,
@@ -1063,6 +1064,7 @@ impl ProviderDispatch {
                         messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     model,
                     temperature,
@@ -1118,6 +1120,7 @@ impl ProviderDispatch {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     model,
                     temperature,
@@ -1170,6 +1173,7 @@ impl ProviderDispatch {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     model,
                     temperature,
@@ -1220,6 +1224,7 @@ impl ProviderDispatch {
                         messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     model,
                     temperature,
@@ -1395,13 +1400,19 @@ impl<'a> ProviderDispatchRef<'a> {
     ) -> anyhow::Result<ChatResponse> {
         use zeroclaw_log::Instrument;
         let span = zeroclaw_log::attribution_span!(&*self.inner);
-        accounted_chat_call(&*self.inner, model, true, async move {
+        let mut intent = capture::intent(
+            self.inner,
+            model,
+            request.messages,
+            request.tools.map(serde_json::to_value).transpose()?,
+            temperature,
+            request.thinking,
+        );
+        intent.tool_round_policy = policy;
+        accounted_chat_call(self.inner, model, intent, async move {
             let result = zeroclaw_log::scope!(
                 model: model,
-                => self
-                    .inner
-                    .call_target()
-                    .chat_with_attempt_budget(request, model, temperature, policy, budget)
+                => self.inner.chat_with_attempt_budget(request, model, temperature, policy, budget)
             )
             .await;
             if let Err(error) = &result
@@ -1600,6 +1611,7 @@ impl<'a> ProviderDispatchRef<'a> {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     model,
                     temperature,
@@ -1659,6 +1671,7 @@ impl<'a> ProviderDispatchRef<'a> {
                         messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     model,
                     temperature,
@@ -1718,6 +1731,7 @@ impl<'a> ProviderDispatchRef<'a> {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     model,
                     temperature,
@@ -1770,6 +1784,7 @@ impl<'a> ProviderDispatchRef<'a> {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     model,
                     temperature,
@@ -1820,6 +1835,7 @@ impl<'a> ProviderDispatchRef<'a> {
                         messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     model,
                     temperature,
@@ -2117,6 +2133,7 @@ mod tests {
                             messages: &messages,
                             tools: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "served-model",
                         None,
@@ -2205,6 +2222,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "model",
                     None,
@@ -2233,6 +2251,7 @@ mod tests {
             messages: &[ChatMessage::user("hello")],
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
 
         let result = scope.scope(dispatch.chat(request, "model", None)).await;
@@ -2261,6 +2280,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "model",
                     None,
@@ -2291,6 +2311,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                    thinking_level: None,
                     },
                     "model",
                     None,
@@ -2322,6 +2343,7 @@ mod tests {
             messages: &[],
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let _ = dispatch.chat(request, "claude-sonnet-4-6", None).await;
 
@@ -2606,6 +2628,7 @@ mod tests {
                             messages: &messages,
                             tools: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "served-model",
                         None,
@@ -2649,6 +2672,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "served-model",
                     None,
@@ -2703,6 +2727,7 @@ mod tests {
             messages: &[],
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let mut stream = if borrowed {
             ProviderDispatch::from_ref(fake.as_ref()).stream_chat_with_tool_round_policy(
@@ -2786,6 +2811,7 @@ mod tests {
             messages: &[],
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let _ = dispatch.chat(request, "claude-sonnet-4-6", None).await;
 

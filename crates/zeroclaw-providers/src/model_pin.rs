@@ -1,4 +1,5 @@
 use super::ModelProvider;
+use super::dispatch::accounting::{CapRouteOwner, cap_forward, with_cap_recovery};
 use super::dispatch::{
     ProviderDispatch, mark_current_dispatch_composite, stream_as_dispatch_composite,
 };
@@ -12,6 +13,7 @@ pub struct ModelPinnedProvider {
     alias: String,
     pinned_model: String,
     inner: Box<dyn ModelProvider>,
+    cap_route_owner: CapRouteOwner,
 }
 
 /// Typed builder for [`ModelPinnedProvider`].
@@ -54,6 +56,7 @@ impl ModelPinnedProviderBuilder {
             inner: self
                 .inner
                 .expect("ModelPinnedProviderBuilder: inner() is required"),
+            cap_route_owner: CapRouteOwner::default(),
         }
     }
 }

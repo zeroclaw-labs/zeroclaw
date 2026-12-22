@@ -1751,6 +1751,37 @@ pub(crate) fn terminal_error_usage(error: &anyhow::Error) -> Option<TokenUsage> 
     crate::rejected_attempt_usage_from_error(error).cloned()
 }
 
+pub(crate) fn rejected_usage_aggregate(
+    error: &anyhow::Error,
+) -> Option<&ReliableRejectedCompletionUsage> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ReliableRejectedCompletionUsage>())
+}
+
+pub(crate) fn merge_reported_usage_carriers(target: &mut TokenUsage, source: &TokenUsage) {
+    target.reasoning_tokens =
+        sum_unanimous_reported_u64(target.reasoning_tokens, source.reasoning_tokens);
+    target.provider_total_tokens =
+        sum_unanimous_reported_u64(target.provider_total_tokens, source.provider_total_tokens);
+    target.provider_cost_usd =
+        sum_unanimous_reported_f64(target.provider_cost_usd, source.provider_cost_usd);
+}
+
+fn sum_unanimous_reported_u64(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(a), Some(b)) => a.checked_add(b),
+        _ => None,
+    }
+}
+
+fn sum_unanimous_reported_f64(left: Option<f64>, right: Option<f64>) -> Option<f64> {
+    match (left, right) {
+        (Some(a), Some(b)) => (a + b).is_finite().then_some(a + b),
+        _ => None,
+    }
+}
+
 /// A Reliable chat request exhausted its candidates after receiving rejected
 /// semantic completions. The provider-reported usage is retained so the turn
 /// loop can account for work that was billed even though no response was
@@ -3739,6 +3770,7 @@ impl ModelProvider for ReliableModelProvider {
                         messages: &effective_messages,
                         tools: request.tools,
                         thinking: request.thinking,
+                        thinking_level: None,
                     };
                     match with_exact_dispatch_route(
                         entry.cooldown_key.clone(),
@@ -4127,6 +4159,7 @@ impl ModelProvider for ReliableModelProvider {
                 messages: request.messages,
                 tools: request.tools,
                 thinking: request.thinking,
+                thinking_level: None,
             };
             let stream = stream_with_exact_dispatch_route(
                 entry.cooldown_key.clone(),
@@ -4567,6 +4600,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "local-model",
                 None,
@@ -4580,6 +4614,7 @@ mod tests {
                             messages: &messages,
                             tools: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "local-model",
                         None,
@@ -4895,6 +4930,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "claude-primary",
                 Some(0.0),
@@ -5517,6 +5553,7 @@ mod tests {
             messages: &messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let err = model_provider
             .chat(request, "deepseek-v4-flash", Some(0.0))
@@ -6218,6 +6255,7 @@ mod tests {
             messages: &messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let result = model_provider
             .chat(request, "test", Some(0.0))
@@ -6249,6 +6287,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -6283,6 +6322,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -6358,6 +6398,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "requested-model",
                 Some(0.0),
@@ -6415,6 +6456,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "requested-model",
                 Some(0.0),
@@ -6483,6 +6525,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "requested-model",
                 Some(0.0),
@@ -6539,6 +6582,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "model",
                 Some(0.0),
@@ -6597,6 +6641,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "requested-first",
                 Some(0.0),
@@ -6606,6 +6651,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "requested-second",
                 Some(0.0),
@@ -6663,6 +6709,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -6697,6 +6744,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "served-model",
                 Some(0.0),
@@ -6742,6 +6790,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "served-model",
                 Some(0.0),
@@ -6798,6 +6847,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "hint:fast",
                 None,
@@ -6862,6 +6912,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "hint:fast",
                 None,
@@ -6920,6 +6971,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "hint:fast",
                 None,
@@ -6976,6 +7028,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "hint:fast",
                 None,
@@ -7040,6 +7093,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -7082,6 +7136,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -7120,6 +7175,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -7395,6 +7451,7 @@ mod tests {
             messages: &messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let err = model_provider
             .chat(request, "test", Some(0.0))
@@ -7421,6 +7478,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -7485,6 +7543,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -7565,6 +7624,7 @@ mod tests {
                 messages: &messages,
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             },
             "test",
             Some(0.0),
@@ -7645,6 +7705,7 @@ mod tests {
             messages: &messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let result = model_provider
             .chat(request, "test", Some(0.0))
@@ -7678,6 +7739,7 @@ mod tests {
             messages: &messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let result = model_provider
             .chat(request, "test", Some(0.0))
@@ -7990,6 +8052,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 None,
@@ -8108,6 +8171,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 None,
@@ -8149,6 +8213,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 None,
@@ -9785,6 +9850,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "served-model",
                 None,
@@ -9991,6 +10057,7 @@ mod tests {
             messages: &messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let result = model_provider
             .chat(request, "test-model", Some(0.0))
@@ -10033,6 +10100,7 @@ mod tests {
             messages: &messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let result = model_provider
             .chat(request, "test-model", Some(0.0))
@@ -10224,6 +10292,7 @@ mod tests {
             messages: &messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let err = model_provider
             .chat(request, "test", Some(0.0))
@@ -10327,6 +10396,7 @@ mod tests {
             messages: &messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let result = model_provider
             .chat(request, "claude-opus", Some(0.0))
@@ -10378,6 +10448,7 @@ mod tests {
             messages: &messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let result = model_provider
             .chat(request, "test", Some(0.0))
@@ -10719,6 +10790,7 @@ mod tests {
             messages: &messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
 
         let response = model_provider
@@ -10940,6 +11012,7 @@ mod tests {
             messages: &messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let err = all_non_stream_context_overflow_provider(Arc::clone(&chat_calls))
             .chat(request, "local-model", Some(0.0))
@@ -11959,6 +12032,7 @@ mod tests {
                 messages: &messages,
                 tools: Some(&tools),
                 thinking: None,
+                thinking_level: None,
             },
             "model",
             Some(0.0),
@@ -11994,6 +12068,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "model-requested",
                 Some(0.0),
@@ -12042,6 +12117,7 @@ mod tests {
                 messages: &messages,
                 tools: Some(&tools),
                 thinking: None,
+                thinking_level: None,
             },
             "model",
             Some(0.0),
@@ -12075,6 +12151,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "model-requested",
                 Some(0.0),
@@ -12112,6 +12189,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "model-requested",
                 Some(0.0),
@@ -12154,6 +12232,7 @@ mod tests {
                 messages: &messages,
                 tools: None,
                 thinking: None,
+                thinking_level: None,
             },
             "model-requested",
             Some(0.0),
@@ -12218,6 +12297,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -12230,6 +12310,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "test",
                     Some(0.0),
@@ -12284,6 +12365,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -12299,6 +12381,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "test",
                     Some(0.0),
@@ -12355,6 +12438,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -12370,6 +12454,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "test",
                     Some(0.0),
@@ -12424,6 +12509,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -12439,6 +12525,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "test",
                     Some(0.0),
@@ -12495,6 +12582,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -12510,6 +12598,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "test",
                     Some(0.0),
@@ -12554,6 +12643,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "served-model",
                     None,
@@ -12567,6 +12657,7 @@ mod tests {
                                 messages: &messages,
                                 tools: None,
                                 thinking: None,
+                                thinking_level: None,
                             },
                             "served-model",
                             None,
@@ -12617,6 +12708,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "served-model",
                     None,
@@ -12629,6 +12721,7 @@ mod tests {
                             messages: &messages,
                             tools: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "served-model",
                         None,
@@ -12758,6 +12851,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "served-model",
                     None,
@@ -12770,6 +12864,7 @@ mod tests {
                             messages: &messages,
                             tools: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "served-model",
                         None,
@@ -12820,6 +12915,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "served-model",
                     None,
@@ -12832,6 +12928,7 @@ mod tests {
                             messages: &messages,
                             tools: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "served-model",
                         None,
@@ -12885,6 +12982,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "served-model",
                     None,
@@ -12897,6 +12995,7 @@ mod tests {
                             messages: &messages,
                             tools: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "served-model",
                         None,
@@ -12935,6 +13034,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "served-model",
                     None,
@@ -12947,6 +13047,7 @@ mod tests {
                             messages: &messages,
                             tools: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "served-model",
                         None,
@@ -13011,6 +13112,7 @@ mod tests {
                             messages: &messages,
                             tools: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "requested-model",
                         None,
@@ -13032,6 +13134,7 @@ mod tests {
                                 messages: &messages,
                                 tools: None,
                                 thinking: None,
+                                thinking_level: None,
                             },
                             "requested-model",
                             None,
@@ -13104,6 +13207,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "requested-model",
                     None,
@@ -13122,6 +13226,7 @@ mod tests {
                             messages: &messages,
                             tools: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "requested-model",
                         None,
@@ -13181,6 +13286,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "served-model",
                 Some(0.0),
@@ -13221,6 +13327,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "served-model",
                     Some(0.0),
@@ -13264,6 +13371,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "served-model",
                     None,
@@ -13428,6 +13536,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -13450,6 +13559,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "test",
                     Some(0.0),
@@ -13494,6 +13604,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "test",
                     Some(0.0),
@@ -13511,6 +13622,7 @@ mod tests {
                             messages: &messages,
                             tools: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         "test",
                         Some(0.0),
@@ -13562,6 +13674,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -13579,6 +13692,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "test",
                     Some(0.0),
@@ -13655,6 +13769,7 @@ mod tests {
                     messages: &messages,
                     tools: None,
                     thinking: None,
+                    thinking_level: None,
                 },
                 "hint:route",
                 Some(0.0),
@@ -13667,6 +13782,7 @@ mod tests {
                         messages: &messages,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     "hint:route",
                     Some(0.0),
@@ -13728,6 +13844,7 @@ mod tests {
                     messages: &messages,
                     tools: Some(&tools),
                     thinking: None,
+                    thinking_level: None,
                 },
                 "test",
                 Some(0.0),
@@ -13740,6 +13857,7 @@ mod tests {
                         messages: &messages,
                         tools: Some(&tools),
                         thinking: None,
+                        thinking_level: None,
                     },
                     "test",
                     Some(0.0),
@@ -14725,6 +14843,7 @@ mod tests {
             messages: &[],
             tools: None,
             thinking: None,
+            thinking_level: None,
         };
         let _ = dispatch.chat(req, "m", None).await;
 

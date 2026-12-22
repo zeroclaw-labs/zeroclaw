@@ -158,6 +158,8 @@ struct ApiChatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<NativeToolSpec<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<String>,
@@ -216,6 +218,8 @@ pub struct CopilotModelProvider {
     /// `[providers.models.<family>.<alias>]` config-key alias.
     alias: String,
     github_token: Option<String>,
+    max_tokens: Option<u32>,
+    timeout_secs: u64,
     /// Mutex ensures only one caller refreshes tokens at a time,
     /// preventing duplicate device flow prompts or redundant API calls.
     refresh_lock: Arc<Mutex<Option<CachedApiKey>>>,
@@ -231,6 +235,8 @@ pub struct CopilotModelProvider {
 pub struct CopilotBuilder {
     alias: String,
     github_token: Option<String>,
+    max_tokens: Option<u32>,
+    timeout_secs: Option<u64>,
 }
 
 impl CopilotBuilder {
@@ -241,8 +247,30 @@ impl CopilotBuilder {
         self
     }
 
+    pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.max_tokens = max_tokens.filter(|limit| *limit > 0);
+        self
+    }
+
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        if secs > 0 {
+            self.timeout_secs = Some(secs);
+        }
+        self
+    }
+
     pub fn build(self) -> CopilotModelProvider {
-        CopilotModelProvider::new_impl(self.alias, self.github_token)
+        CopilotModelProvider {
+            alias: self.alias,
+            github_token: self.github_token,
+            max_tokens: self.max_tokens,
+            timeout_secs: self.timeout_secs.unwrap_or(120),
+            refresh_lock: Arc::new(Mutex::new(None)),
+            token_dir: cache_result_or_warn(
+                CACHE_OPERATION_ADMIT_DIRECTORY,
+                cache_dir_from_location(project_cache_dir()),
+            ),
+        }
     }
 }
 
@@ -253,26 +281,15 @@ impl CopilotModelProvider {
         CopilotBuilder {
             alias: alias.to_string(),
             github_token: None,
+            max_tokens: None,
+            timeout_secs: None,
         }
     }
 
-    fn new_impl(alias: String, github_token: Option<String>) -> Self {
-        let token_dir = cache_result_or_warn(
-            CACHE_OPERATION_ADMIT_DIRECTORY,
-            cache_dir_from_location(project_cache_dir()),
-        );
-
-        Self {
-            alias,
-            github_token,
-            refresh_lock: Arc::new(Mutex::new(None)),
-            token_dir,
-        }
-    }
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.copilot",
-            120,
+            self.timeout_secs,
             10,
         )
     }
@@ -418,6 +435,7 @@ impl CopilotModelProvider {
             model: model.to_string(),
             messages,
             temperature,
+            max_tokens: self.max_tokens,
             // Omit tool_choice when the tool list is empty — spec-compliant
             // validators reject tool_choice without a non-empty tools field.
             tool_choice: native_tools
