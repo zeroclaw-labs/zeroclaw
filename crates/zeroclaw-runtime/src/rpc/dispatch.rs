@@ -31675,9 +31675,13 @@ mod tests {
         )
         .await
         .expect_err("a stdio grant is refused while the stop refuses work");
+        let named = crate::i18n::get_required_cli_string_with_args(
+            "cli-estop-session-refused",
+            &[("agent", "test-agent")],
+        );
         assert!(
-            refused.message.contains("emergency stop"),
-            "the refusal is named: {}",
+            refused.message.contains(&named),
+            "the refusal is named, in the language in use: {}",
             refused.message
         );
         assert!(

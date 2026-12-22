@@ -776,7 +776,7 @@ pub fn refuse_mcp_assembly_during_stop(config: &Config, agent_alias: &str) -> an
     zeroclaw_api::dispatch_gate::check_work("MCP session assembly")
         .map_err(anyhow::Error::new)
         .with_context(|| {
-            zeroclaw_i18n::get_required_cli_string_with_args(
+            crate::i18n::get_required_cli_string_with_args(
                 "cli-estop-session-refused",
                 &[("agent", agent_alias)],
             )

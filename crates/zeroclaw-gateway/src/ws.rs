@@ -1549,10 +1549,10 @@ async fn handle_socket(
     // carries. The emergency stop refuses to start a stdio server, so a connection
     // opened now would stay without those tools after `resume`: refuse it, and the
     // client can reconnect once the stop is lifted.
-    // The agent below is built from the live config, so the check reads it too.
-    let live_config = state.config.read().clone();
+    // This reads the snapshot taken above, the generation the agent is about to
+    // read. A config change that lands between this check and the build is not seen.
     if let Err(e) =
-        zeroclaw_runtime::tools::scoped::refuse_mcp_assembly_during_stop(&live_config, &agent_alias)
+        zeroclaw_runtime::tools::scoped::refuse_mcp_assembly_during_stop(&config, &agent_alias)
     {
         ::zeroclaw_log::record!(
             WARN,
