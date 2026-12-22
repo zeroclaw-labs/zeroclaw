@@ -12,8 +12,9 @@ use crate::{
     contains_tool_call_opener, contains_tool_protocol_tag_call,
     embedded_tool_protocol_envelope_mentions_known_tool, has_reply_example_context,
     looks_like_malformed_tool_protocol_envelope_for_known_tools, looks_like_tool_protocol_envelope,
-    looks_like_tool_protocol_example, names_known_tool, strip_trailing_terminal_markers,
-    tool_protocol_envelope_mentions_known_tool, unframed_embedded_protocol_mentions_known_tool,
+    looks_like_tool_protocol_example, names_known_tool, opener_starts_value,
+    strip_trailing_terminal_markers, tool_protocol_envelope_mentions_known_tool,
+    unframed_embedded_protocol_mentions_known_tool,
 };
 use std::collections::HashSet;
 
@@ -463,9 +464,9 @@ fn quoted_result_fence_end(candidate: &str, finalizing: bool) -> Option<(usize, 
 
 /// Position within JSON structure after scanning some text: the nesting
 /// depth of values left open, and whether a string literal is open.
-/// Mirrors the parser's unclosed-value scan: an object opener counts when
-/// a quoted key follows it, an array opener when a value follows, closers
-/// inside string literals do not count, and a line break ends a string.
+/// Mirrors the parser's unclosed-value scan: the same [`opener_starts_value`]
+/// decides which openers count, closers inside string literals do not count,
+/// and a line break ends a string.
 /// Only the depth decides whether a value is open: a lone quote in prose
 /// (an inch mark, an unpaired quotation) opens no value, exactly as the
 /// completed check reads it, so it cannot cost a real example its framing.
@@ -507,17 +508,11 @@ fn scan_json_value_state(
             match ch {
                 '"' => state.in_string = true,
                 '{' | '[' => {
-                    let next = bytes[offset + 1..]
+                    let following = bytes[offset + 1..]
                         .iter()
                         .chain(lookahead.as_bytes())
-                        .copied()
-                        .find(|b| !b.is_ascii_whitespace());
-                    let opens_value = match (ch, next) {
-                        (_, None) => true,
-                        ('{', Some(b)) => b == b'"',
-                        (_, Some(b)) => matches!(b, b'"' | b'{' | b'['),
-                    };
-                    if opens_value {
+                        .copied();
+                    if opener_starts_value(ch, following).unwrap_or(true) {
                         state.depth += 1;
                     }
                 }
@@ -1602,6 +1597,19 @@ mod embedded_protocol_stream_tests {
             let (suppressed, forwarded) = stream(&framed);
             assert!(!suppressed, "{forwarded:?}");
             assert_eq!(forwarded, framed);
+        }
+
+        // Neither do quoted words outside a record, or a record still open
+        // around the envelope.
+        for text in [
+            format!(r#"Data: [1, "for example", undefined, {envelope}]"#),
+            format!("Record: {{note: Done. For example this, bad: x, call: {envelope}}}"),
+            format!(r#"The note says "for example" Now run: {envelope}"#),
+            format!("<note>for example</note> Now run: {envelope}"),
+        ] {
+            let (suppressed, forwarded) = stream(&text);
+            assert!(suppressed, "{text:?}");
+            assert!(!forwarded.contains("tool_calls"), "{forwarded:?}");
         }
 
         // The plural wrapper is a documented example, and covers only itself.

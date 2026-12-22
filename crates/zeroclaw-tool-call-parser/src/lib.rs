@@ -622,9 +622,9 @@ pub fn example_framing_precedes(prose_before: &str) -> bool {
     // Prose that still has a JSON value open at the object is the inside of
     // quoted data that never closed, so never parsed, so was never skipped
     // as data: its strings cannot frame the object, whatever clause
-    // terminators they carry. Balanced brackets in a sentence (inline code,
-    // a mention of `[]`) do not count, and nor does a brace that opens no
-    // value.
+    // terminators they carry. That holds in looser notation too (`{note: `).
+    // Balanced brackets in a sentence (inline code, a mention of `[]`) do not
+    // count, and nor does a brace that opens no value.
     if open_json_value_start(prose_before).is_some() {
         return false;
     }
@@ -676,17 +676,19 @@ pub fn example_framing_precedes(prose_before: &str) -> bool {
         .rev()
         .find(|(_, c)| is_clause_terminator(*c))
         .map_or(0, |(idx, c)| idx + c.len_utf8());
-    has_explicit_example_phrase(&window[clause_start..clause.len()])
+    plain_words_frame(&window[clause_start..clause.len()])
 }
 
 /// Where the outermost JSON value that `prose` leaves open at its end starts,
-/// if it leaves one open: an object opener followed by a quoted key, or an
-/// array opener followed by a value, that no closer has matched. Openers and
-/// closers inside string literals do not count; a JSON string cannot span a
-/// line, so a quote left open in prose stops mattering at the next line break.
+/// if it leaves one open: an opener that [`opener_starts_value`] accepts and
+/// no closer has matched. Openers and closers inside string literals do not
+/// count; a JSON string cannot span a line, so a quote left open in prose
+/// stops mattering at the next line break.
 fn open_json_value_start(prose: &str) -> Option<usize> {
     let bytes = prose.as_bytes();
-    let mut open: Vec<usize> = Vec::new();
+    // Every opener, and whether it starts a value: a closer must take its own
+    // opener off, not one further out.
+    let mut open: Vec<(usize, bool)> = Vec::new();
     let mut in_string = false;
     let mut escaped = false;
     for (offset, ch) in prose.char_indices() {
@@ -703,17 +705,9 @@ fn open_json_value_start(prose: &str) -> Option<usize> {
         match ch {
             '"' => in_string = true,
             '{' | '[' => {
-                let next = bytes[offset + 1..]
-                    .iter()
-                    .copied()
-                    .find(|b| !b.is_ascii_whitespace());
-                let opens_value = match ch {
-                    '{' => next == Some(b'"'),
-                    _ => matches!(next, Some(b'"' | b'{' | b'[')),
-                };
-                if opens_value {
-                    open.push(offset);
-                }
+                let following = bytes[offset + 1..].iter().copied();
+                let starts_value = opener_starts_value(ch, following).unwrap_or(false);
+                open.push((offset, starts_value));
             }
             '}' | ']' => {
                 open.pop();
@@ -721,27 +715,112 @@ fn open_json_value_start(prose: &str) -> Option<usize> {
             _ => {}
         }
     }
-    open.first().copied()
+    open.iter()
+        .find(|(_, starts_value)| *starts_value)
+        .map(|&(offset, _)| offset)
+}
+
+/// Whether the bracket `opener` starts a JSON-like value, judged by the bytes
+/// `following` it: an object when a key follows, in quotes or bare as in
+/// `{note: ...`, and an array when a string or another opener follows. A
+/// bracket in prose (`{id}`, `[0, 10)`) does neither. `None` when the text
+/// ends before that shows.
+pub(crate) fn opener_starts_value(
+    opener: char,
+    following: impl Iterator<Item = u8>,
+) -> Option<bool> {
+    let mut following = following.skip_while(u8::is_ascii_whitespace);
+    let first = following.next()?;
+    if opener == '[' {
+        return Some(matches!(first, b'"' | b'{' | b'['));
+    }
+    if matches!(first, b'"' | b'\'') {
+        return Some(true);
+    }
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return Some(false);
+    }
+    following
+        .find(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' ')))
+        .map(|b| b == b':')
+}
+
+/// Whether a clause introduces an example in plain words. What can be data is
+/// open-ended, so this asks what an introduction looks like instead: a clause
+/// with a quote mark or markup in it may be quoting its phrase and never
+/// counts, and neither does a phrase inside brackets. Refusing a genuine
+/// introduction costs a retry; accepting quoted words shows a leaked call.
+fn plain_words_frame(clause: &str) -> bool {
+    if quote_marks(clause).next().is_some() || contains_markup_tag(clause) {
+        return false;
+    }
+    let mut plain = String::with_capacity(clause.len());
+    let mut depth = 0usize;
+    for ch in clause.chars() {
+        match ch {
+            '{' | '[' => depth += 1,
+            // A closer with no opener ends something that began before the
+            // clause, so the text up to it was inside.
+            '}' | ']' if depth == 0 => plain.clear(),
+            '}' | ']' => depth -= 1,
+            _ if depth == 0 => plain.push(ch),
+            _ => {}
+        }
+    }
+    has_explicit_example_phrase(&plain)
+}
+
+/// The byte offset and length of every quote mark in `text`, in any of the
+/// scripts the framing phrases cover. An apostrophe inside a word is not one.
+fn quote_marks(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut previous: Option<char> = None;
+    let mut chars = text.char_indices().peekable();
+    std::iter::from_fn(move || {
+        while let Some((offset, ch)) = chars.next() {
+            let within_word = previous.is_some_and(char::is_alphanumeric)
+                && chars.peek().is_some_and(|(_, next)| next.is_alphanumeric());
+            previous = Some(ch);
+            let is_quote = match ch {
+                '"' | '“' | '”' | '„' | '‟' | '«' | '»' | '‹' | '›' | '「' | '」' | '『' | '』'
+                | '‘' | '‚' => true,
+                '\'' | '’' => !within_word,
+                _ => false,
+            };
+            if is_quote {
+                return Some((offset, ch.len_utf8()));
+            }
+        }
+        None
+    })
+}
+
+/// Whether `text` contains something shaped like a markup tag: `<` followed
+/// by a name or a slash. A comparison (`x < 3`) is not one.
+fn contains_markup_tag(text: &str) -> bool {
+    text.match_indices('<').any(|(offset, _)| {
+        text[offset + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/')
+    })
 }
 
 /// The bracketed regions of `text` that hold data, whether or not they parse:
-/// a brace or bracket pair with a quote mark inside it, or a brace pair with
-/// a colon inside it (`{note: for example}`). An apostrophe inside a word is
-/// not a quote mark, and brackets with neither (`[]`, `{id}`, a markdown
-/// link, `[0, 10)`) are prose.
+/// brace or bracket pairs with a quote mark inside, and brace pairs with a
+/// colon inside (`{note: for example}`). Brackets with neither (`[]`, `{id}`,
+/// a markdown link, `[0, 10)`) are prose.
 ///
 /// Brackets inside strings are counted like any other, because in text that
 /// does not parse there is no telling which quotes pair up. A closer with no
-/// opener left closes a region that began before `text`, so the last closer
-/// of a record ends a region however its strings are bracketed.
+/// opener left closes data that began before `text`, so the last closer of a
+/// record ends a region however its strings are bracketed.
 fn bracketed_data_regions(text: &str) -> Vec<(usize, usize)> {
-    let mut openers: Vec<usize> = Vec::new();
+    let mut quotes = quote_marks(text).map(|(offset, _)| offset).peekable();
     let mut last_quote: Option<usize> = None;
     let mut last_colon: Option<usize> = None;
+    let mut openers: Vec<usize> = Vec::new();
     let mut regions = Vec::new();
-    let mut previous: Option<char> = None;
-    let mut chars = text.char_indices().peekable();
-    while let Some((offset, ch)) = chars.next() {
+    for (offset, ch) in text.char_indices() {
+        if quotes.next_if_eq(&offset).is_some() {
+            last_quote = Some(offset);
+        }
         match ch {
             '{' | '[' => openers.push(offset),
             '}' | ']' => {
@@ -752,40 +831,55 @@ fn bracketed_data_regions(text: &str) -> Vec<(usize, usize)> {
                 }
             }
             ':' => last_colon = Some(offset),
-            '"' | '“' | '”' | '‘' => last_quote = Some(offset),
-            '\'' => {
-                let within_word = previous.is_some_and(char::is_alphanumeric)
-                    && chars.peek().is_some_and(|(_, next)| next.is_alphanumeric());
-                if !within_word {
-                    last_quote = Some(offset);
-                }
-            }
             _ => {}
         }
-        previous = Some(ch);
     }
     regions
 }
 
 /// Whether the text after a leading ```json fence explains that fence as an
-/// example. Only its prose counts: bracketed data in it, closed or cut off,
-/// cannot turn the fence into documentation.
+/// example. Only its prose counts: data in it, closed or cut off, cannot turn
+/// the fence into documentation, and neither can quoted words or a line with
+/// markup in it. A quoted word beside the phrase is fine here ("an example of
+/// the "shell" call"), because the text is an explanation, not a lead-in.
 fn trailing_prose_frames_fence(visible_text: &str) -> bool {
     let end = open_json_value_start(visible_text).unwrap_or(visible_text.len());
-    let visible_text = &visible_text[..end];
-    let mut regions = bracketed_data_regions(visible_text);
+    let mut regions = bracketed_data_regions(&visible_text[..end]);
     regions.sort_unstable();
-    let mut prose = String::with_capacity(visible_text.len());
+    let mut prose = String::with_capacity(end);
     let mut from = 0usize;
-    for (start, end) in regions {
+    for (start, region_end) in regions {
         if start > from {
             prose.push_str(&visible_text[from..start]);
             prose.push('\n');
         }
-        from = from.max(end);
+        from = from.max(region_end);
     }
-    prose.push_str(&visible_text[from..]);
-    has_explicit_example_phrase(&prose)
+    if from < end {
+        prose.push_str(&visible_text[from..end]);
+    }
+    prose
+        .lines()
+        .filter(|line| !contains_markup_tag(line))
+        .any(|line| has_explicit_example_phrase(&without_quoted_words(line)))
+}
+
+/// `line` without the text between its quote marks, taken in pairs. A mark
+/// left without a partner quotes the rest of the line.
+fn without_quoted_words(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut from = 0usize;
+    let mut marks = quote_marks(line);
+    while let Some((open, _)) = marks.next() {
+        plain.push_str(&line[from..open]);
+        plain.push(' ');
+        let Some((close, len)) = marks.next() else {
+            return plain;
+        };
+        from = close + len;
+    }
+    plain.push_str(&line[from..]);
+    plain
 }
 
 /// Characters that end a clause for example framing: ASCII sentence
@@ -4925,6 +5019,60 @@ Done!"#,
             "For example, for the path /users/{id} a call is: ",
         ] {
             assert!(example_framing_precedes(prose), "{prose:?}");
+        }
+    }
+
+    #[test]
+    fn only_plain_words_can_introduce_an_example() {
+        let known = shell_is_known();
+        for text in [
+            // The envelope sits inside a record that does not parse.
+            format!(r#"Data: [1, "for example", undefined, {ENVELOPE}]"#),
+            format!(r#"Record: {{note: "for example", bad: undefined, call: {ENVELOPE}}}"#),
+            format!("Record: {{'note': 'for example', Now run: {ENVELOPE}"),
+            format!("Record: {{note: Done. For example this, bad: x, call: {ENVELOPE}}}"),
+            format!("Record: {{note: For {{id}}. For example this, call: {ENVELOPE}}}"),
+            // Quoted words with no bracket around them, or another kind.
+            format!(r#"The note says "for example" Now run: {ENVELOPE}"#),
+            format!(r#"The note says "Done. For example" Now run: {ENVELOPE}"#),
+            format!(r#"Row: ("note", "for example") Now run: {ENVELOPE}"#),
+            format!("Record: [«for example», undefined] Now run: {ENVELOPE}"),
+            format!("Record: [for example, undefined] Now run: {ENVELOPE}"),
+            format!("记录：「例如」现在运行：{ENVELOPE}"),
+            format!("<note>for example</note> Now run: {ENVELOPE}"),
+        ] {
+            assert_detected_never_executed(&text);
+            assert!(
+                unframed_embedded_protocol_mentions_known_tool("", &text, &known),
+                "{text:?}"
+            );
+        }
+        for prose in [
+            "For example, to call the `shell` tool you write: ",
+            "You can call a tool (for example, like this): ",
+            "If x < 3, for example, the call looks like this: ",
+            "Par exemple, l'appel de l'outil : ",
+            "Here's an example of the assistant's call: ",
+            // The sentence before may quote anything.
+            r#"The tool is named "shell". For example, a call looks like this: "#,
+        ] {
+            assert!(example_framing_precedes(prose), "{prose:?}");
+        }
+        // After a fence the text explains it, so it may quote a tool's name,
+        // but quoted words and markup still explain nothing.
+        for (explanation, explains) in [
+            (r#"That is an example of the "shell" call."#, true),
+            (r#"The note says "for example" here."#, false),
+            (r#"Row: ("note", "for example")"#, false),
+            (r#"Record: {note: "for example", bad:"#, false),
+            ("<note>for example</note>", false),
+        ] {
+            let text = format!("```json\n{ENVELOPE}\n```\n{explanation}");
+            assert_eq!(
+                looks_like_tool_protocol_example(&text),
+                explains,
+                "{explanation:?}"
+            );
         }
     }
 
