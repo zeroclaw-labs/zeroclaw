@@ -14640,7 +14640,37 @@ fn default_fts_early_return_score() -> f64 {
     0.85
 }
 
-fn validate_postgres_vector_config(memory: &MemoryConfig, storage: &StorageConfig) -> Result<()> {
+fn effective_embedding_dimensions(
+    memory: &MemoryConfig,
+    embedding_routes: &[EmbeddingRouteConfig],
+) -> usize {
+    let Some(hint) = memory
+        .embedding_model
+        .strip_prefix("hint:")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return memory.embedding_dimensions;
+    };
+    let Some(route) = embedding_routes
+        .iter()
+        .find(|route| route.hint.trim() == hint)
+    else {
+        return memory.embedding_dimensions;
+    };
+    let dimensions = route.dimensions.unwrap_or(memory.embedding_dimensions);
+    if route.model_provider.trim().is_empty() || route.model.trim().is_empty() || dimensions == 0 {
+        return memory.embedding_dimensions;
+    }
+    dimensions
+}
+
+fn validate_postgres_vector_config(
+    memory: &MemoryConfig,
+    storage: &StorageConfig,
+    embedding_routes: &[EmbeddingRouteConfig],
+) -> Result<()> {
+    let effective_dimensions = effective_embedding_dimensions(memory, embedding_routes);
     let mut aliases: Vec<_> = storage.postgres.iter().collect();
     aliases.sort_unstable_by(|left, right| left.0.cmp(right.0));
     for (alias, pg) in aliases {
@@ -14655,14 +14685,13 @@ fn validate_postgres_vector_config(memory: &MemoryConfig, storage: &StorageConfi
                 "{path} must be greater than 0 when vector_enabled = true"
             );
         }
-        if pg.vector_dimensions != memory.embedding_dimensions {
+        if pg.vector_dimensions != effective_dimensions {
             let path = format!("storage.postgres.{alias}.vector_dimensions");
             validation_bail!(
                 InvalidFormat,
                 path,
-                "storage.postgres.{alias}.vector_dimensions = {} does not match memory.embedding_dimensions = {}; the embedder dimensions are canonical for pgvector, so set both to the same value",
-                pg.vector_dimensions,
-                memory.embedding_dimensions
+                "storage.postgres.{alias}.vector_dimensions = {} does not match memory.embedding_dimensions / effective embedder dimensions = {effective_dimensions}; the embedder dimensions are canonical for pgvector, so set both to the same value",
+                pg.vector_dimensions
             );
         }
     }
@@ -27705,7 +27734,7 @@ impl Config {
     /// obviously invalid values early instead of failing at arbitrary runtime points.
     pub fn validate(&self) -> Result<()> {
         validate_memory_rerank_config(&self.memory)?;
-        validate_postgres_vector_config(&self.memory, &self.storage)?;
+        validate_postgres_vector_config(&self.memory, &self.storage, &self.embedding_routes)?;
         self.cost.rates.validate()?;
 
         if self.channels.session_prompts_enabled && self.channels.session_backend != "sqlite" {
@@ -63655,6 +63684,57 @@ group_policy = "all"
         let message = error.to_string();
         assert!(message.contains("storage.postgres.default.vector_dimensions"));
         assert!(message.contains("memory.embedding_dimensions"));
+    }
+
+    #[test]
+    async fn validate_postgres_vector_dimensions_follows_hint_route_override() {
+        let mut config = Config::default();
+        config.memory.backend = "postgres.default".to_string();
+        config.memory.embedding_provider = "openai".to_string();
+        config.memory.embedding_model = "hint:small".to_string();
+        config.providers.models.openai.insert(
+            "default".to_string(),
+            OpenAIModelProviderConfig {
+                base: ModelProviderConfig {
+                    api_key: Some("k".to_string()),
+                    model: Some("gpt-4o".to_string()),
+                    ..Default::default()
+                },
+            },
+        );
+        config.embedding_routes.push(EmbeddingRouteConfig {
+            hint: "small".to_string(),
+            model_provider: "openai.default".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: Some(768),
+            api_key: None,
+        });
+        config.storage.postgres.insert(
+            "default".to_string(),
+            PostgresStorageConfig {
+                vector_enabled: true,
+                vector_dimensions: 768,
+                ..PostgresStorageConfig::default()
+            },
+        );
+        config
+            .validate()
+            .expect("route override dimensions are the effective embedder dimensions");
+
+        config
+            .storage
+            .postgres
+            .get_mut("default")
+            .unwrap()
+            .vector_dimensions = 1536;
+        let error = config
+            .validate()
+            .expect_err("non-matching vector dimensions must still fail");
+        assert!(
+            error
+                .to_string()
+                .contains("storage.postgres.default.vector_dimensions")
+        );
     }
 
     #[test]

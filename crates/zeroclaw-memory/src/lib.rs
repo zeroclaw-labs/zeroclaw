@@ -89,7 +89,9 @@ fn build_postgres_memory(
     config: &MemoryConfig,
     resolved_embedding: Option<&ResolvedEmbeddingConfig>,
 ) -> anyhow::Result<postgres::PostgresMemory> {
-    use postgres::{PostgresMemory, PostgresVectorOptions};
+    use postgres::{
+        PostgresMemory, PostgresRecallSettings, PostgresVectorOptions, static_recall_settings,
+    };
     let db_url = storage
         .db_url
         .as_deref()
@@ -121,10 +123,9 @@ fn build_postgres_memory(
         PostgresVectorOptions {
             enabled: storage.vector_enabled,
             dimensions: storage.vector_dimensions,
-            search_mode: config.search_mode.clone(),
-            vector_weight: config.vector_weight as f32,
-            keyword_weight: config.keyword_weight as f32,
-            query_prefix: config.embedding_query_prefix.clone(),
+            recall_settings: static_recall_settings(PostgresRecallSettings::from_memory_config(
+                config,
+            )),
             embedder,
             identity,
         },

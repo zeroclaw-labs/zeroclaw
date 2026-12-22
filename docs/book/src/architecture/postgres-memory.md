@@ -64,21 +64,28 @@ queries) before taking the database lock. If embedding fails, the row is still
 stored and its `embedding` becomes `NULL`, clearing any vector from older content.
 `search_mode = bm25` ignores vectors even when vectors are stored.
 
-Embedding identity (`provider/model/dimensions`) is recorded in `memory_meta`.
-When the identity changes at startup or after `refresh_embedder()`, existing
-vectors are cleared and a warning asks the operator to run:
+Embedding identity (`provider/model/dimensions`) is recorded in `memory_meta`,
+scoped to the configured memory table so multiple tables in one schema keep
+independent identities. Vector writes and identity changes are serialized through
+a table-scoped guard in PostgreSQL, and recall skips the vector stage if the
+stored identity does not match the handle. When the identity changes at startup or
+after `refresh_embedder()`, existing vectors are cleared and a warning asks the
+operator to run:
 
 ```sh
 zeroclaw memory reindex
 ```
 
-Reindex backfills rows with `embedding IS NULL`, returns the number filled, and
-uses a conditional update (`id`, unchanged `content`, and still `NULL`) so a
-concurrent `store` wins. It does not rebuild FTS GIN indexes or run a blocking
-`REINDEX TABLE`; use `REINDEX ... CONCURRENTLY` as a separate maintenance step if
-needed. Changing `N` of an existing `vector(N)` column is not automatic: migrate
-the column offline (drop and re-add it with the new dimension, clearing old
-vectors), update `vector_dimensions`, then run `zeroclaw memory reindex`.
+When vector recall is disabled and later re-enabled, startup marks existing vectors
+stale without touching the `embedding` column while disabled; the next vector
+startup clears them and requires a reindex. Reindex backfills rows with
+`embedding IS NULL`, returns the number filled, and uses a conditional update
+(`id`, unchanged `content`, and still `NULL`) so a concurrent `store` wins. It
+does not rebuild FTS GIN indexes or run a blocking `REINDEX TABLE`; use
+`REINDEX ... CONCURRENTLY` as a separate maintenance step if needed. Changing `N`
+of an existing `vector(N)` column is not automatic: migrate the column offline
+(drop and re-add it with the new dimension, clearing old vectors), update
+`vector_dimensions`, then run `zeroclaw memory reindex`.
 
 ## Cost, limits, and security
 
