@@ -1644,6 +1644,8 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
         let auth_service = crate::auth::AuthService::new(&state_dir, opts.secrets_encrypt);
         let mut b = crate::gemini::GeminiModelProvider::builder(alias)
             .base_url(api_url)
+            .api_mode(self.api_mode)
+            .oauth_mode(self.oauth_mode)
             .api_key(key)
             .max_tokens(opts.provider_max_tokens)
             .extra_headers(opts.extra_headers.clone())
