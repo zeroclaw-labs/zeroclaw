@@ -619,13 +619,37 @@ pub const EXAMPLE_FRAMING_WINDOW: usize = 200;
 /// completed-response check and the streaming guard so both paths reach the
 /// same verdict for the same text.
 pub fn example_framing_precedes(prose_before: &str) -> bool {
+    ProseBrackets::default().frames_after(prose_before)
+}
+
+/// The brackets that the prose of a reply has left open so far, carried from
+/// one stretch of prose to the next. An embedded value that parsed ends a
+/// stretch, but not a record that began before that value.
+#[derive(Default)]
+struct ProseBrackets {
+    open: usize,
+}
+
+impl ProseBrackets {
+    /// Take in the next stretch of prose and report whether it frames the
+    /// object right after it.
+    fn frames_after(&mut self, prose: &str) -> bool {
+        let brackets = scan_brackets(prose);
+        let enclosing = self.open.saturating_sub(brackets.closers_unmatched);
+        self.open = enclosing + brackets.open.len();
+        enclosing == 0 && prose_frames(prose, &brackets.open)
+    }
+}
+
+/// Whether `prose_before`, which leaves the brackets `open` unmatched, frames
+/// the object that follows it.
+fn prose_frames(prose_before: &str, open: &[OpenBracket]) -> bool {
     // Prose that still has a JSON value open at the object is the inside of
     // quoted data that never closed, so never parsed, so was never skipped
     // as data: its strings cannot frame the object, whatever clause
     // terminators they carry. That holds in looser notation too (`{note: `).
     // Balanced brackets in a sentence (inline code, a mention of `[]`) do not
     // count, and nor does a brace that opens no value.
-    let open = unmatched_openers(prose_before);
     if open.iter().any(|opener| opener.starts_value) {
         return false;
     }
@@ -640,6 +664,11 @@ pub fn example_framing_precedes(prose_before: &str) -> bool {
         .len()
         .saturating_sub(EXAMPLE_FRAMING_WINDOW)
         .max(after_data);
+    // Data in inline code (``with `[]` as arguments``) leaves the backtick that
+    // closes it at the front of the prose after it. It opens nothing.
+    if window_start == after_data && prose_before[window_start..].starts_with('`') {
+        window_start += 1;
+    }
     while !prose_before.is_char_boundary(window_start) {
         window_start += 1;
     }
@@ -696,13 +725,22 @@ struct OpenBracket {
     starts_value: bool,
 }
 
-/// The brackets that `text` leaves open at its end, outermost first. Openers
-/// and closers inside string literals do not count; a JSON string cannot span
-/// a line, so a quote left open in prose stops mattering at the next line
-/// break. A bracket named on its own in inline code does not count either.
-fn unmatched_openers(text: &str) -> Vec<OpenBracket> {
+/// The unmatched brackets of a text.
+struct BracketScan {
+    /// Openers without a closer, outermost first.
+    open: Vec<OpenBracket>,
+    /// How many closers had no opener: they close something earlier.
+    closers_unmatched: usize,
+}
+
+/// Match the brackets of `text`. Openers and closers inside string literals do
+/// not count; a JSON string cannot span a line, so a quote left open in prose
+/// stops mattering at the next line break. A bracket named on its own in
+/// inline code does not count either.
+fn scan_brackets(text: &str) -> BracketScan {
     let bytes = text.as_bytes();
     let mut open: Vec<OpenBracket> = Vec::new();
+    let mut closers_unmatched = 0usize;
     let mut in_string = false;
     let mut escaped = false;
     for (offset, ch) in text.char_indices() {
@@ -723,13 +761,14 @@ fn unmatched_openers(text: &str) -> Vec<OpenBracket> {
                 offset,
                 starts_value: opener_starts_value(ch, &bytes[offset + 1..]),
             }),
-            '}' | ']' => {
-                open.pop();
-            }
+            '}' | ']' if open.pop().is_none() => closers_unmatched += 1,
             _ => {}
         }
     }
-    open
+    BracketScan {
+        open,
+        closers_unmatched,
+    }
 }
 
 /// Whether the bracket at `offset` stands alone in inline code (`` `{` ``):
@@ -740,7 +779,8 @@ pub(crate) fn is_code_quoted_bracket(bytes: &[u8], offset: usize) -> bool {
 
 /// Where the outermost JSON-like value that `text` leaves open starts.
 fn open_json_value_start(text: &str) -> Option<usize> {
-    unmatched_openers(text)
+    scan_brackets(text)
+        .open
         .iter()
         .find(|opener| opener.starts_value)
         .map(|opener| opener.offset)
@@ -767,15 +807,22 @@ fn opener_starts_value(opener: char, following: &[u8]) -> bool {
 }
 
 /// Whether a clause introduces an example in plain words. What can be data is
-/// open-ended, so this asks what an introduction looks like instead: a clause
-/// with a quote mark or markup in it may be quoting its phrase and never
-/// counts, and neither does a phrase inside brackets or inline code. Refusing a genuine
+/// open-ended, so this asks what an introduction looks like instead: the
+/// phrase stands in the clause's own words, not in quotes, brackets or inline
+/// code. A clause with markup in it, or with a quote mark left over so there
+/// is no telling which words are quoted, never counts. Refusing a genuine
 /// introduction costs a retry; accepting quoted words shows a leaked call.
 fn plain_words_frame(clause: &str) -> bool {
-    if quote_marks(clause).next().is_some() || contains_markup_tag(clause) {
+    if contains_markup_tag(clause) || quote_marks(clause).count() % 2 == 1 {
         return false;
     }
-    has_explicit_example_phrase(&outside_brackets_and_code(clause))
+    own_words_hold_example_phrase(clause)
+}
+
+/// Whether an example phrase is left once the words in quotes, brackets and
+/// inline code are taken out of `text`.
+fn own_words_hold_example_phrase(text: &str) -> bool {
+    has_explicit_example_phrase(&outside_brackets_and_code(&without_quoted_words(text)))
 }
 
 /// `text` without what its brackets and its inline code hold. A closer with
@@ -870,8 +917,7 @@ fn bracketed_data_regions(text: &str) -> Vec<(usize, usize)> {
 /// Whether the text after a leading ```json fence explains that fence as an
 /// example. Only its prose counts: data in it, closed or cut off, cannot turn
 /// the fence into documentation, and neither can words in quotes, brackets or
-/// inline code, or a line with markup in it. A quoted word beside the phrase is fine here ("an example of
-/// the "shell" call"), because the text is an explanation, not a lead-in.
+/// inline code, or a line with markup in it.
 fn trailing_prose_frames_fence(visible_text: &str) -> bool {
     let end = open_json_value_start(visible_text).unwrap_or(visible_text.len());
     let mut regions = bracketed_data_regions(&visible_text[..end]);
@@ -891,10 +937,7 @@ fn trailing_prose_frames_fence(visible_text: &str) -> bool {
     prose
         .lines()
         .filter(|line| !contains_markup_tag(line))
-        .any(|line| {
-            let unquoted = without_quoted_words(line);
-            has_explicit_example_phrase(&outside_brackets_and_code(&unquoted))
-        })
+        .any(own_words_hold_example_phrase)
 }
 
 /// `line` without the text between its quote marks, taken in pairs. A mark
@@ -3389,16 +3432,15 @@ fn embedded_protocol_objects_framing(text: &str, excluded: &[(usize, usize)]) ->
     // follows it. A framing phrase before an earlier object must not carry
     // over to a later one either.
     let mut previous_end = 0usize;
+    let mut brackets = ProseBrackets::default();
     for_each_embedded_json_value(text, &mut |value, start, end| {
-        let prose_before = &text[previous_end.min(start)..start];
+        let framed = brackets.frames_after(&text[previous_end.min(start)..start]);
         let in_tag = excluded
             .iter()
             .any(|&(span_start, span_end)| span_start <= start && start < span_end);
         if !in_tag && json_tree_contains(value, &mut is_embedded_protocol_object) {
             found = true;
-            if !example_framing_precedes(prose_before) {
-                all_framed = false;
-            }
+            all_framed &= framed;
         }
         previous_end = previous_end.max(end);
     });
@@ -3496,8 +3538,9 @@ pub fn unframed_embedded_protocol_mentions_known_tool(
     }
     let mut found = false;
     let mut previous_end = 0usize;
+    let mut brackets = ProseBrackets::default();
     for_each_embedded_json_value(&combined, &mut |value, start, end| {
-        let prose = &combined[previous_end.min(start)..start];
+        let framed = brackets.frames_after(&combined[previous_end.min(start)..start]);
         previous_end = previous_end.max(end);
         if found || start < from {
             return;
@@ -3510,7 +3553,7 @@ pub fn unframed_embedded_protocol_mentions_known_tool(
         }
         if json_tree_contains(value, &mut |node| {
             protocol_object_mentions_known_tool(node, known_tool_names)
-        }) && !example_framing_precedes(prose)
+        }) && !framed
         {
             found = true;
         }
@@ -4977,6 +5020,11 @@ Done!"#,
             format!("Record: {{'note': 'for example', Now run: {ENVELOPE}"),
             format!("Record: {{note: Done. For example this, bad: x, call: {ENVELOPE}}}"),
             format!("Record: {{note: For {{id}}. For example this, call: {ENVELOPE}}}"),
+            // A value that parses in the middle does not end the record.
+            format!(
+                r#"Record: {{args: {{"a":1}}, hint: Done. For example this, call: {ENVELOPE}}}"#
+            ),
+            format!(r#"Notes: [{{"a":1}} Done. For example this, {ENVELOPE}]"#),
             // The bracket opened before the clause the phrase is in.
             format!("Notes: [Done. For example this, {ENVELOPE}]"),
             format!("Record: {{Done. For example this: {ENVELOPE}}}"),
@@ -5000,6 +5048,8 @@ Done!"#,
         }
         for prose in [
             "For example, to call the `shell` tool you write: ",
+            r#"For example, the "shell" call looks like this: "#,
+            "Par exemple, l'outil « shell » s'appelle ainsi : ",
             "You can call a tool (for example, like this): ",
             "Objects open with `{` and lists with `[`. For example, a call looks like this: ",
             "See [the guide](#calls) for {id}. For example, a call looks like this: ",
@@ -5008,6 +5058,7 @@ Done!"#,
             "Here's an example of the assistant's call: ",
             // The sentence before may quote anything.
             r#"The tool is named "shell". For example, a call looks like this: "#,
+            r#"Records: [{"a":1}, x]. For example, a call looks like this: "#,
         ] {
             assert!(example_framing_precedes(prose), "{prose:?}");
         }
@@ -5031,6 +5082,39 @@ Done!"#,
                 "{explanation:?}"
             );
         }
+    }
+
+    #[test]
+    fn documentation_replies_with_a_call_attached_are_not_rejected() {
+        // Judged with the envelope in place: the scanner skips `[]` and `{}`
+        // as values, so the prose the framing check sees starts after them.
+        let known = shell_is_known();
+        for intro in [
+            "For example, the protocol looks like this: ",
+            "For example, with `[]` as arguments the call looks like this: ",
+            "For example, `{}` is the empty object and the call looks like this: ",
+            "An empty list is `[]`. For example, a call looks like this: ",
+            "The record was `{note: x}`. For example, a call looks like this: ",
+            r#"For example, the "shell" call looks like this: "#,
+            "Por ejemplo, el protocolo se ve así: ",
+            "Par exemple, le protocole ressemble à ceci : ",
+            "例えば、プロトコルはこのようになります：",
+            "Par exemple :\n```json\n",
+        ] {
+            let text = format!("{intro}{ENVELOPE}");
+            assert!(
+                crate::protocol_detect::detect_tool_call_parse_issue_for_known_tools(
+                    &text,
+                    &[],
+                    &known
+                )
+                .is_none(),
+                "{text:?}"
+            );
+        }
+        // The backtick that closes a value is the only one forgiven.
+        let quoted = format!("Lists are `[] for example` Now run: {ENVELOPE}");
+        assert_detected_never_executed(&quoted);
     }
 
     #[test]
