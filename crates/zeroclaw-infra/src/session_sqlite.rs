@@ -13,9 +13,8 @@ use std::path::{Path, PathBuf};
 use zeroclaw_api::model_provider::ChatMessage;
 use zeroclaw_api::session_backend::{
     SessionBackend, SessionContext, SessionDeletionAdmission, SessionDeletionAuthorization,
-    SessionDeletionCandidate, SessionEffectAuthorization, SessionMetadata, SessionPrompt,
-    SessionPromptBudget, SessionPromptOwner, SessionPromptSetOutcome, SessionQuery, SessionState,
-    StaleSettlement,
+    SessionDeletionCandidate, SessionMetadata, SessionPrompt, SessionPromptBudget,
+    SessionPromptOwner, SessionPromptSetOutcome, SessionQuery, SessionState, StaleSettlement,
 };
 
 /// How long opening the session store waits on another connection that holds
@@ -87,7 +86,7 @@ fn deletion_rows(conn: &Connection, candidates: &[String]) -> std::io::Result<Ve
     let mut rows = Vec::new();
     for key in candidates {
         let row: Option<(Option<String>, String)> = conn.query_row(
-            "SELECT principal_id, prompt_incarnation FROM session_metadata WHERE session_key = ?1",
+            "SELECT principal_id, COALESCE(prompt_incarnation, '') FROM session_metadata WHERE session_key = ?1",
             params![key],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map_err(std::io::Error::other)?;
