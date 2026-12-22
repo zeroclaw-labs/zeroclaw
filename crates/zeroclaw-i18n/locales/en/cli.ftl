@@ -2056,7 +2056,10 @@ turn-repeated-failure-retry-skipped = Skipped an additional identical call in th
 
 rpc-scoped-credentials-managed = Use the operator credential-management API to change credential records; no RPC configuration change was saved.
 
+# Task-owned SSH sandbox compatibility
 tool-shell-ssh-broker-sandbox-unsupported = OS-sandboxed commands are unavailable in a runtime configured for host task SSH. Use a separate isolated runtime without host-broker access.
+
+# Codex subscription usage
 cli-auth-usage-heading = Codex subscription usage (times in UTC)
 cli-auth-usage-window-five-hour = 5-hour
 cli-auth-usage-window-weekly = Weekly
