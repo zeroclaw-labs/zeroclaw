@@ -83,7 +83,7 @@ impl AttemptUsageOutcome {
 pub enum AttemptChargeability {
     /// Apply the ordinary rate sheet to this attempt.
     Billable,
-    /// The provider reports that the attempt is not billed.
+    /// Provider evidence establishes that the attempt is not billed.
     NotBilled,
     /// The available provider evidence does not establish chargeability.
     Unknown,

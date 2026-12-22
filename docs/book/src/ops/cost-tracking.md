@@ -167,8 +167,8 @@ under that name, unless it identifies an actual model with that literal name.
 An attributed Anthropic server-side fallback refusal known not to be billed
 retains its reported tokens with known zero cost. If its chargeability cannot
 be determined, its tokens are retained as unpriced and its recorded cost is a
-lower bound. An unattributed attempt remains unpriced even when the provider
-reports that it was not billed.
+lower bound. An unattributed attempt remains unpriced even when provider
+evidence establishes that it was not billed.
 
 Ledger rows written before these fields existed deserialize with
 `pricing_available = true` and `unpriced_tokens = 0`. Zero spend on a legacy

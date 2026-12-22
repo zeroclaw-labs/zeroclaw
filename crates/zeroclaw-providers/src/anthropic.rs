@@ -11065,6 +11065,20 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[test]
+    fn fallback_output_before_handoff_is_billable_despite_zero_counter() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["content"].as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({"type": "text", "text": "partial output"}),
+        );
+        assert_eq!(
+            fixture_chain(body, "model-a").prior[0].chargeability,
+            AttemptChargeability::Billable
+        );
+    }
+
+    #[test]
     fn fallback_terminal_refusal_distinguishes_absent_and_null_category() {
         let mut body =
             refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
