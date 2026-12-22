@@ -1,16 +1,20 @@
 //! PostgreSQL-backed memory implementation.
 
 use super::traits::{Memory, MemoryCategory, MemoryEntry, normalize_recent_recall_query};
+use super::vector;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use postgres::types::ToSql;
 use postgres::{Client, NoTls, Row};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use uuid::Uuid;
+use zeroclaw_api::embedding::{EmbeddingIdentity, EmbeddingProvider};
 use zeroclaw_api::session_keys::sanitize_session_key;
+use zeroclaw_config::schema::SearchMode;
 
 /// Maximum allowed connect timeout (seconds) to avoid unreasonable waits.
 const POSTGRES_CONNECT_TIMEOUT_CAP_SECS: u64 = 300;
@@ -52,11 +56,76 @@ impl<T: Send + 'static> Drop for DropOnThread<T> {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct PostgresVectorOptions {
+    pub enabled: bool,
+    pub dimensions: usize,
+    pub search_mode: SearchMode,
+    pub vector_weight: f32,
+    pub keyword_weight: f32,
+    pub query_prefix: Option<String>,
+    pub embedder: Arc<dyn EmbeddingProvider>,
+    pub identity: Option<EmbeddingIdentity>,
+}
+
+impl Default for PostgresVectorOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dimensions: 1536,
+            search_mode: SearchMode::default(),
+            vector_weight: 0.7,
+            keyword_weight: 0.3,
+            query_prefix: None,
+            embedder: Arc::new(zeroclaw_providers::embedding::NoopEmbedding),
+            identity: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct VectorRuntime {
+    embedder: Arc<dyn EmbeddingProvider>,
+    identity: Option<EmbeddingIdentity>,
+    ready: bool,
+    column_dimensions: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EmbeddingColumnState {
+    Missing,
+    Vector(usize),
+    Unsupported(String),
+}
+
+impl EmbeddingColumnState {
+    fn is_vector(&self) -> bool {
+        matches!(self, Self::Vector(_))
+    }
+
+    fn dimensions(&self) -> Option<usize> {
+        match self {
+            Self::Vector(dimensions) => Some(*dimensions),
+            Self::Missing | Self::Unsupported(_) => None,
+        }
+    }
+}
+
 pub struct PostgresMemory {
     alias: String,
     client: DropOnThread<Arc<Mutex<Client>>>,
     qualified_table: String,
     qualified_agents: String,
+    qualified_meta: String,
+    schema: String,
+    table: String,
+    vector_enabled: bool,
+    configured_vector_dimensions: usize,
+    search_mode: SearchMode,
+    vector_weight: f32,
+    keyword_weight: f32,
+    query_prefix: Option<String>,
+    vector: Arc<RwLock<VectorRuntime>>,
 }
 
 impl PostgresMemory {
@@ -69,6 +138,22 @@ impl PostgresMemory {
         pgvector_enabled: Option<bool>,
         pgvector_dimensions: Option<usize>,
     ) -> Result<Self> {
+        let options = PostgresVectorOptions {
+            enabled: pgvector_enabled.unwrap_or(false),
+            dimensions: pgvector_dimensions.unwrap_or(1536),
+            ..PostgresVectorOptions::default()
+        };
+        Self::new_with_options(alias, db_url, schema, table, connect_timeout_secs, options)
+    }
+
+    pub(crate) fn new_with_options(
+        alias: &str,
+        db_url: &str,
+        schema: &str,
+        table: &str,
+        connect_timeout_secs: Option<u64>,
+        options: PostgresVectorOptions,
+    ) -> Result<Self> {
         validate_identifier(schema, "storage schema")?;
         validate_identifier(table, "storage table")?;
 
@@ -76,48 +161,69 @@ impl PostgresMemory {
         let table_ident = quote_identifier(table);
         let qualified_table = format!("{schema_ident}.{table_ident}");
         let qualified_agents = format!("{schema_ident}.agents");
+        let qualified_meta = format!("{schema_ident}.memory_meta");
 
-        let pgvector = if pgvector_enabled.unwrap_or(false) {
-            Some(pgvector_dimensions.unwrap_or(1536))
-        } else {
-            None
-        };
-
-        let (client, pgvector_ok) = Self::initialize_client(
-            db_url.to_string(),
-            connect_timeout_secs,
-            schema_ident.clone(),
-            qualified_table.clone(),
-            pgvector,
-        )?;
-
-        if !pgvector_ok {
+        if !options.enabled && !matches!(options.search_mode, SearchMode::Bm25) {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                "pgvector extension not available; falling back to keyword-only recall"
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "search_mode": format!("{:?}", options.search_mode),
+                    })),
+                "storage.postgres vector_enabled=false; semantic recall is disabled and the backend stays keyword-only. Set [storage.postgres.<alias>].vector_enabled = true and configure an embedding provider to enable vector recall"
             );
         }
+
+        let embedder_dimensions = options.embedder.dimensions();
+        let context = VectorInitContext {
+            schema: schema.to_string(),
+            table: table.to_string(),
+            schema_ident,
+            qualified_table: qualified_table.clone(),
+            qualified_meta: qualified_meta.clone(),
+            vector_enabled: options.enabled,
+            configured_dimensions: options.dimensions,
+            embedder_dimensions,
+            identity: options.identity.clone(),
+        };
+        let (client, vector_init) =
+            Self::initialize_client(db_url.to_string(), connect_timeout_secs, context)?;
+
+        let identity = options.identity;
+        let vector = VectorRuntime {
+            embedder: options.embedder,
+            identity,
+            ready: vector_init.ready,
+            column_dimensions: vector_init.column_dimensions,
+        };
 
         Ok(Self {
             alias: alias.to_string(),
             client: DropOnThread::new(Arc::new(Mutex::new(client))),
             qualified_table,
             qualified_agents,
+            qualified_meta,
+            schema: schema.to_string(),
+            table: table.to_string(),
+            vector_enabled: options.enabled,
+            configured_vector_dimensions: options.dimensions,
+            search_mode: options.search_mode,
+            vector_weight: options.vector_weight,
+            keyword_weight: options.keyword_weight,
+            query_prefix: options.query_prefix.filter(|prefix| !prefix.is_empty()),
+            vector: Arc::new(RwLock::new(vector)),
         })
     }
 
     fn initialize_client(
         db_url: String,
         connect_timeout_secs: Option<u64>,
-        schema_ident: String,
-        qualified_table: String,
-        pgvector: Option<usize>,
-    ) -> Result<(Client, bool)> {
+        context: VectorInitContext,
+    ) -> Result<(Client, VectorInitResult)> {
         let init_handle = std::thread::Builder::new()
             .name("postgres-memory-init".to_string())
-            .spawn(move || -> Result<(Client, bool)> {
+            .spawn(move || -> Result<(Client, VectorInitResult)> {
                 let mut config: postgres::Config = db_url
                     .parse()
                     .context("invalid PostgreSQL connection URL")?;
@@ -131,22 +237,24 @@ impl PostgresMemory {
                     .connect(NoTls)
                     .context("failed to connect to PostgreSQL memory backend")?;
 
-                Self::init_schema(&mut client, &schema_ident, &qualified_table)?;
+                Self::init_schema(&mut client, &context.schema_ident, &context.qualified_table)?;
                 zeroclaw_config::schema::v2::migrate_postgres_memory_to_v3(
                     &mut client,
-                    &schema_ident,
-                    &qualified_table,
+                    &context.schema_ident,
+                    &context.qualified_table,
                 )?;
                 // The synchronous postgres client uses block_on internally,
                 // so pgvector setup must also stay on this plain OS thread —
                 // calling it from a Tokio runtime thread panics.
-                let pgvector_ok = match pgvector {
-                    Some(dimensions) => {
-                        Self::try_enable_pgvector(&mut client, &qualified_table, dimensions).is_ok()
+                let init_result = if context.vector_enabled {
+                    Self::initialize_vector_state(&mut client, &context)
+                } else {
+                    VectorInitResult {
+                        ready: false,
+                        column_dimensions: None,
                     }
-                    None => true,
                 };
-                Ok((client, pgvector_ok))
+                Ok((client, init_result))
             })
             .context("failed to spawn PostgreSQL initializer thread")?;
 
@@ -159,6 +267,563 @@ impl PostgresMemory {
             );
             anyhow::Error::msg("PostgreSQL initializer thread panicked")
         })?
+    }
+
+    fn initialize_vector_state(
+        client: &mut Client,
+        context: &VectorInitContext,
+    ) -> VectorInitResult {
+        let schema = context.schema.as_str();
+        let table = context.table.as_str();
+        let qualified_table = context.qualified_table.as_str();
+        let qualified_meta = context.qualified_meta.as_str();
+        let configured_dimensions = context.configured_dimensions;
+        let embedder_dimensions = context.embedder_dimensions;
+        let identity = context.identity.as_ref();
+        let extension_ok = match client.batch_execute("CREATE EXTENSION IF NOT EXISTS vector") {
+            Ok(()) => true,
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                    "storage.postgres vector_enabled=true but the pgvector extension is unavailable or cannot be installed; vector recall disabled (keyword-only). Install pgvector and grant CREATE EXTENSION, or set vector_enabled=false"
+                );
+                false
+            }
+        };
+
+        if extension_ok {
+            // Preserve the legacy additive metadata columns alongside the
+            // vector column. Failures are logged and the column is verified
+            // from the catalog below instead of being assumed present.
+            for (column, statement) in [
+                (
+                    "namespace",
+                    format!(
+                        "ALTER TABLE {qualified_table} ADD COLUMN IF NOT EXISTS namespace TEXT DEFAULT 'default'"
+                    ),
+                ),
+                (
+                    "importance",
+                    format!(
+                        "ALTER TABLE {qualified_table} ADD COLUMN IF NOT EXISTS importance REAL"
+                    ),
+                ),
+                (
+                    "embedding",
+                    format!(
+                        "ALTER TABLE {qualified_table} ADD COLUMN IF NOT EXISTS embedding vector({configured_dimensions})"
+                    ),
+                ),
+            ] {
+                if let Err(error) = client.batch_execute(&statement) {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "column": column,
+                                "error": format!("{error}"),
+                            })),
+                        "storage.postgres vector setup: additive DDL statement failed; column availability will be verified from the catalog"
+                    );
+                }
+            }
+            if let Err(error) = client.batch_execute(&format!(
+                "CREATE INDEX IF NOT EXISTS idx_memories_namespace ON {qualified_table}(namespace)"
+            )) {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                    "storage.postgres vector setup: namespace index DDL failed"
+                );
+            }
+        }
+
+        let meta_ok = match client.batch_execute(&format!(
+            "CREATE TABLE IF NOT EXISTS {qualified_meta} (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )"
+        )) {
+            Ok(()) => true,
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                    "storage.postgres vector setup: could not create embedding metadata table; vector recall disabled (keyword-only)"
+                );
+                false
+            }
+        };
+
+        let column_state = if extension_ok {
+            match Self::inspect_embedding_column(client, schema, table) {
+                Ok(state) => state,
+                Err(error) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                        "storage.postgres vector setup: could not inspect embedding column; vector recall disabled (keyword-only)"
+                    );
+                    EmbeddingColumnState::Missing
+                }
+            }
+        } else {
+            EmbeddingColumnState::Missing
+        };
+
+        let identity_ok = match identity {
+            Some(identity) if meta_ok => {
+                match Self::reconcile_identity_on_client(
+                    client,
+                    qualified_meta,
+                    qualified_table,
+                    column_state.is_vector(),
+                    identity,
+                ) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                            "storage.postgres vector setup: embedding identity reconciliation failed; vector recall disabled (keyword-only)"
+                        );
+                        false
+                    }
+                }
+            }
+            Some(_) => false,
+            None => true,
+        };
+
+        let ready = if extension_ok {
+            Self::evaluate_vector_ready(
+                configured_dimensions,
+                embedder_dimensions,
+                &column_state,
+                meta_ok,
+                identity_ok,
+            )
+        } else {
+            false
+        };
+
+        VectorInitResult {
+            ready,
+            column_dimensions: column_state.dimensions(),
+        }
+    }
+
+    fn evaluate_vector_ready(
+        configured_dimensions: usize,
+        embedder_dimensions: usize,
+        column_state: &EmbeddingColumnState,
+        meta_ok: bool,
+        identity_ok: bool,
+    ) -> bool {
+        if embedder_dimensions == 0 {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                "storage.postgres vector_enabled=true but no effective embedding provider is configured; vector recall disabled (keyword-only). Configure [memory] embedding_provider/embedding_model or set vector_enabled=false"
+            );
+            return false;
+        }
+        if configured_dimensions == 0 || configured_dimensions != embedder_dimensions {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "configured_vector_dimensions": configured_dimensions,
+                        "embedder_dimensions": embedder_dimensions,
+                    })),
+                "storage.postgres vector_dimensions does not match the embedder dimensions; vector recall disabled (keyword-only). Set storage.postgres.<alias>.vector_dimensions = memory.embedding_dimensions (or update the embedding route dimensions) and retry"
+            );
+            return false;
+        }
+        match column_state {
+            EmbeddingColumnState::Missing => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                    "storage.postgres vector_enabled=true but the embedding column is missing; vector recall disabled (keyword-only). Install pgvector and ensure the backend can ALTER TABLE, then restart"
+                );
+                return false;
+            }
+            EmbeddingColumnState::Unsupported(declared) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "actual_type": declared,
+                            "expected_dimensions": embedder_dimensions,
+                        })),
+                    "storage.postgres embedding column is not a typed pgvector column; vector recall disabled (keyword-only). Recreate it as vector(N) offline and run `zeroclaw memory reindex`"
+                );
+                return false;
+            }
+            EmbeddingColumnState::Vector(actual_dimensions)
+                if *actual_dimensions != embedder_dimensions =>
+            {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "actual_dimensions": actual_dimensions,
+                            "expected_dimensions": embedder_dimensions,
+                        })),
+                    "storage.postgres embedding column dimensions do not match the embedder; vector recall disabled (keyword-only). Migrate the column offline (drop and re-add `embedding vector(N)` with the expected dimension, then run `zeroclaw memory reindex`) or restore the matching embedding model"
+                );
+                return false;
+            }
+            EmbeddingColumnState::Vector(_) => {}
+        }
+        if !meta_ok || !identity_ok {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                "storage.postgres embedding identity metadata could not be reconciled; vector recall disabled (keyword-only). Check permissions on the memory_meta table and retry"
+            );
+            return false;
+        }
+        true
+    }
+
+    fn inspect_embedding_column(
+        client: &mut Client,
+        schema: &str,
+        table: &str,
+    ) -> Result<EmbeddingColumnState> {
+        let row = client.query_opt(
+            "
+            SELECT format_type(a.atttypid, a.atttypmod)
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1
+              AND c.relname = $2
+              AND a.attname = 'embedding'
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+            ",
+            &[&schema, &table],
+        )?;
+        Ok(match row {
+            Some(row) => parse_embedding_column_type(&row.get::<_, String>(0)),
+            None => EmbeddingColumnState::Missing,
+        })
+    }
+
+    fn reconcile_identity_on_client(
+        client: &mut Client,
+        qualified_meta: &str,
+        qualified_table: &str,
+        column_exists: bool,
+        identity: &EmbeddingIdentity,
+    ) -> Result<()> {
+        let stored = Self::stored_embedding_identity_on_client(client, qualified_meta)?;
+        match stored {
+            None => {
+                let mut tx = client.transaction()?;
+                Self::write_identity_rows_tx(&mut tx, qualified_meta, identity)?;
+                tx.commit()?;
+                Ok(())
+            }
+            Some(stored) if stored == *identity => Ok(()),
+            Some(stored) => {
+                let mut tx = client.transaction()?;
+                let cleared = if column_exists {
+                    usize::try_from(tx.execute(
+                        &format!("UPDATE {qualified_table} SET embedding = NULL WHERE embedding IS NOT NULL"),
+                        &[],
+                    )?)
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                Self::write_identity_rows_tx(&mut tx, qualified_meta, identity)?;
+                tx.commit()?;
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "stored_identity": stored.to_string(),
+                            "current_identity": identity.to_string(),
+                            "vectors_cleared": cleared,
+                        })),
+                    "storage.postgres embedding identity changed; stored vectors cleared (content retained). Run `zeroclaw memory reindex` to rebuild vectors"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn stored_embedding_identity_on_client(
+        client: &mut Client,
+        qualified_meta: &str,
+    ) -> Result<Option<EmbeddingIdentity>> {
+        let rows = client.query(
+            &format!(
+                "SELECT key, value FROM {qualified_meta} WHERE key IN \
+                 ('embedding_provider', 'embedding_model', 'embedding_dimensions')"
+            ),
+            &[],
+        )?;
+        let mut provider = None;
+        let mut model = None;
+        let mut dimensions = None;
+        for row in rows {
+            let key: String = row.get(0);
+            let value: String = row.get(1);
+            match key.as_str() {
+                "embedding_provider" => provider = Some(value),
+                "embedding_model" => model = Some(value),
+                "embedding_dimensions" => dimensions = value.parse::<usize>().ok(),
+                _ => {}
+            }
+        }
+        Ok(match (provider, model, dimensions) {
+            (Some(provider), Some(model), Some(dimensions)) => Some(EmbeddingIdentity {
+                provider,
+                model,
+                dimensions,
+            }),
+            _ => None,
+        })
+    }
+
+    fn write_identity_rows_tx(
+        tx: &mut postgres::Transaction<'_>,
+        qualified_meta: &str,
+        identity: &EmbeddingIdentity,
+    ) -> Result<()> {
+        let stmt = format!(
+            "INSERT INTO {qualified_meta} (key, value) VALUES ($1, $2) \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        );
+        for (key, value) in [
+            ("embedding_provider", identity.provider.clone()),
+            ("embedding_model", identity.model.clone()),
+            ("embedding_dimensions", identity.dimensions.to_string()),
+        ] {
+            tx.execute(&stmt, &[&key, &value])?;
+        }
+        Ok(())
+    }
+
+    pub fn stored_embedding_identity(&self) -> Result<Option<EmbeddingIdentity>> {
+        if !self.vector_enabled {
+            return Ok(None);
+        }
+        let client = self.client.get().clone();
+        let qualified_meta = self.qualified_meta.clone();
+        run_sync_on_os_thread(move || {
+            let mut client = client.lock();
+            Self::stored_embedding_identity_on_client(&mut client, &qualified_meta)
+        })
+    }
+
+    pub fn record_embedding_identity(&self, identity: &EmbeddingIdentity) -> Result<()> {
+        if !self.vector_enabled {
+            return Ok(());
+        }
+        let client = self.client.get().clone();
+        let qualified_meta = self.qualified_meta.clone();
+        let identity = identity.clone();
+        run_sync_on_os_thread(move || {
+            let mut client = client.lock();
+            let mut tx = client.transaction()?;
+            Self::write_identity_rows_tx(&mut tx, &qualified_meta, &identity)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn invalidate_embeddings_for_identity_change(
+        &self,
+        new_identity: &EmbeddingIdentity,
+    ) -> Result<usize> {
+        if !self.vector_enabled {
+            return Ok(0);
+        }
+        let client = self.client.get().clone();
+        let qualified_meta = self.qualified_meta.clone();
+        let qualified_table = self.qualified_table.clone();
+        let schema = self.schema.clone();
+        let table = self.table.clone();
+        let new_identity = new_identity.clone();
+        run_sync_on_os_thread(move || {
+            let mut client = client.lock();
+            let column_state = Self::inspect_embedding_column(&mut client, &schema, &table)?;
+            let mut tx = client.transaction()?;
+            let cleared = if column_state.is_vector() {
+                usize::try_from(tx.execute(
+                    &format!(
+                        "UPDATE {qualified_table} SET embedding = NULL WHERE embedding IS NOT NULL"
+                    ),
+                    &[],
+                )?)
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            Self::write_identity_rows_tx(&mut tx, &qualified_meta, &new_identity)?;
+            tx.commit()?;
+            Ok(cleared)
+        })
+    }
+
+    pub fn vector_ready(&self) -> bool {
+        self.vector.read().ready
+    }
+
+    pub fn embedder_dimensions(&self) -> usize {
+        self.vector.read().embedder.dimensions()
+    }
+
+    /// Swap the live embedder and revalidate column dimensions and embedding
+    /// identity against the database. Keeps the backend usable (keyword-only)
+    /// when the new configuration cannot use the existing vector column.
+    pub fn swap_embedder(
+        &self,
+        embedder: Arc<dyn EmbeddingProvider>,
+        identity: Option<EmbeddingIdentity>,
+    ) {
+        let embedder_dimensions = embedder.dimensions();
+        let mut next_column_dimensions = None;
+        let ready = if self.vector_enabled {
+            let client = self.client.get().clone();
+            let schema = self.schema.clone();
+            let table = self.table.clone();
+            let qualified_table = self.qualified_table.clone();
+            let qualified_meta = self.qualified_meta.clone();
+            let configured_dimensions = self.configured_vector_dimensions;
+            let identity_for_check = identity.clone();
+            match run_sync_on_os_thread(move || -> Result<(bool, Option<usize>)> {
+                let mut client = client.lock();
+                let column_state = match Self::inspect_embedding_column(
+                    &mut client,
+                    &schema,
+                    &table,
+                ) {
+                    Ok(state) => state,
+                    Err(error) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                            "storage.postgres embedder refresh: could not inspect embedding column; vector recall disabled (keyword-only)"
+                        );
+                        return Ok((false, None));
+                    }
+                };
+                let meta_ok = match client.batch_execute(&format!(
+                    "CREATE TABLE IF NOT EXISTS {qualified_meta} (
+                        key   TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    )"
+                )) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                            "storage.postgres embedder refresh: could not ensure embedding metadata table"
+                        );
+                        false
+                    }
+                };
+                let identity_ok = match identity_for_check.as_ref() {
+                    Some(identity) if meta_ok => {
+                        match Self::reconcile_identity_on_client(
+                            &mut client,
+                            &qualified_meta,
+                            &qualified_table,
+                            column_state.is_vector(),
+                            identity,
+                        ) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(
+                                        module_path!(),
+                                        ::zeroclaw_log::Action::Note
+                                    )
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                    .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                                    "storage.postgres embedder refresh: embedding identity reconciliation failed; vector recall disabled (keyword-only)"
+                                );
+                                false
+                            }
+                        }
+                    }
+                    Some(_) => false,
+                    None => true,
+                };
+                let ready = Self::evaluate_vector_ready(
+                    configured_dimensions,
+                    embedder_dimensions,
+                    &column_state,
+                    meta_ok,
+                    identity_ok,
+                );
+                Ok((ready, column_state.dimensions()))
+            }) {
+                Ok((ready, column_dimensions)) => {
+                    next_column_dimensions = column_dimensions;
+                    ready
+                }
+                Err(error) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                        "storage.postgres embedder refresh failed; vector recall disabled (keyword-only)"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        let mut state = self.vector.write();
+        state.embedder = embedder;
+        state.identity = identity;
+        state.ready = ready;
+        state.column_dimensions = next_column_dimensions;
     }
 
     fn init_schema(client: &mut Client, schema_ident: &str, qualified_table: &str) -> Result<()> {
@@ -255,27 +920,6 @@ impl PostgresMemory {
         }
     }
 
-    fn try_enable_pgvector(
-        client: &mut Client,
-        qualified_table: &str,
-        dimensions: usize,
-    ) -> Result<()> {
-        client.batch_execute("CREATE EXTENSION IF NOT EXISTS vector")?;
-        client.batch_execute(&format!(
-            r#"
-            DO $$ BEGIN
-                ALTER TABLE {qualified_table} ADD COLUMN IF NOT EXISTS namespace TEXT DEFAULT 'default';
-                ALTER TABLE {qualified_table} ADD COLUMN IF NOT EXISTS importance REAL;
-                ALTER TABLE {qualified_table} ADD COLUMN IF NOT EXISTS embedding vector({dimensions});
-            EXCEPTION WHEN OTHERS THEN
-                RAISE NOTICE 'pgvector columns could not be added: %', SQLERRM;
-            END $$;
-            CREATE INDEX IF NOT EXISTS idx_memories_namespace ON {qualified_table}(namespace);
-            "#
-        ))?;
-        Ok(())
-    }
-
     fn row_to_entry(row: &Row) -> Result<MemoryEntry> {
         // Named access is used throughout so row_to_entry is immune to SELECT
         // column reordering and does not depend on matching the DDL ordering.
@@ -302,6 +946,385 @@ impl PostgresMemory {
             agent_id: row.try_get("agent_id").ok(),
         })
     }
+
+    fn embedding_literal_for_dimensions(
+        embedding: &[f32],
+        expected_dimensions: usize,
+    ) -> Result<String> {
+        if embedding.len() != expected_dimensions {
+            anyhow::bail!(
+                "embedding provider returned {} dimensions, expected {expected_dimensions}",
+                embedding.len()
+            );
+        }
+        vector::pgvector_literal(embedding)
+            .ok_or_else(|| anyhow::Error::msg("embedding contains non-finite values or is empty"))
+    }
+
+    fn build_keyword_recall_sql(
+        qualified_table: &str,
+        qualified_agents: &str,
+        scope_clause: &str,
+    ) -> String {
+        format!(
+            "
+            SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, a.alias AS agent_alias, m.agent_id,
+                   (
+                     CASE WHEN to_tsvector('simple', m.key) @@ plainto_tsquery('simple', $1)
+                       THEN ts_rank_cd(to_tsvector('simple', m.key), plainto_tsquery('simple', $1)) * 2.0
+                       ELSE 0.0 END +
+                     CASE WHEN to_tsvector('simple', m.content) @@ plainto_tsquery('simple', $1)
+                       THEN ts_rank_cd(to_tsvector('simple', m.content), plainto_tsquery('simple', $1))
+                       ELSE 0.0 END
+                   ) AS score
+            FROM {qualified_table} m
+            LEFT JOIN {qualified_agents} a ON a.id = m.agent_id
+            WHERE ($1 = '' OR to_tsvector('simple', m.key || ' ' || m.content) @@ plainto_tsquery('simple', $1))
+              {scope_clause}
+            ORDER BY score DESC, m.updated_at DESC
+            LIMIT $3
+            "
+        )
+    }
+
+    fn build_vector_recall_sql(
+        qualified_table: &str,
+        qualified_agents: &str,
+        scope_clause: &str,
+    ) -> String {
+        format!(
+            "
+            SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, a.alias AS agent_alias, m.agent_id,
+                   GREATEST(0.0, LEAST(1.0, 1.0 - (m.embedding <=> $1::TEXT::VECTOR)))::FLOAT8 AS score
+            FROM {qualified_table} m
+            LEFT JOIN {qualified_agents} a ON a.id = m.agent_id
+            WHERE m.embedding IS NOT NULL
+              {scope_clause}
+            ORDER BY m.embedding <=> $1::TEXT::VECTOR ASC, m.updated_at DESC
+            LIMIT $3
+            "
+        )
+    }
+
+    async fn recall_impl(
+        &self,
+        query: &str,
+        limit: usize,
+        session_id: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+        allowed_agent_ids: Option<Vec<String>>,
+        category: Option<&str>,
+    ) -> Result<Vec<MemoryEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let query = normalize_recent_recall_query(query).trim().to_string();
+        let recent_only = query.is_empty();
+        let mode = self.search_mode.clone();
+        let snapshot = self.vector.read().clone();
+        let vector_live = !recent_only
+            && self.vector_enabled
+            && !matches!(mode, SearchMode::Bm25)
+            && snapshot.ready
+            && snapshot.embedder.dimensions() > 0;
+
+        let mut query_literal: Option<String> = None;
+        if vector_live {
+            let embedding_text =
+                crate::embeddings::query_embedding_text(self.query_prefix.as_deref(), &query);
+            match mode {
+                SearchMode::Embedding => {
+                    let embedding = snapshot.embedder.embed_one(&embedding_text).await?;
+                    let literal = Self::embedding_literal_for_dimensions(
+                        &embedding,
+                        snapshot.embedder.dimensions(),
+                    )?;
+                    let still_current = {
+                        let current = self.vector.read();
+                        current.ready
+                            && current.identity == snapshot.identity
+                            && current.column_dimensions == snapshot.column_dimensions
+                    };
+                    if !still_current {
+                        anyhow::bail!(
+                            "embedding configuration changed while recall was in flight; retry the query"
+                        );
+                    }
+                    query_literal = Some(literal);
+                }
+                SearchMode::Hybrid => match snapshot.embedder.embed_one(&embedding_text).await {
+                    Ok(embedding) => {
+                        match Self::embedding_literal_for_dimensions(
+                            &embedding,
+                            snapshot.embedder.dimensions(),
+                        ) {
+                            Ok(literal) => {
+                                let still_current = {
+                                    let current = self.vector.read();
+                                    current.ready
+                                        && current.identity == snapshot.identity
+                                        && current.column_dimensions == snapshot.column_dimensions
+                                };
+                                if still_current {
+                                    query_literal = Some(literal);
+                                } else {
+                                    ::zeroclaw_log::record!(
+                                        WARN,
+                                        ::zeroclaw_log::Event::new(
+                                            module_path!(),
+                                            ::zeroclaw_log::Action::Note
+                                        )
+                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                                        "memory recall: embedding configuration changed during query embedding; using keyword results only"
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(
+                                        module_path!(),
+                                        ::zeroclaw_log::Action::Note
+                                    )
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                                    "memory recall: query embedding is invalid; using keyword results only"
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                            "memory recall: query embedding failed; using keyword results only"
+                        );
+                    }
+                },
+                SearchMode::Bm25 => {}
+            }
+        }
+
+        let need_vector = vector_live && query_literal.is_some();
+        let need_keyword = !(matches!(mode, SearchMode::Embedding) && vector_live);
+        let candidate_limit = if need_keyword && need_vector {
+            limit.saturating_mul(2)
+        } else {
+            limit
+        };
+        let mode_for_thread = mode.clone();
+        let vector_literal = query_literal;
+        let client = self.client.get().clone();
+        let qualified_table = self.qualified_table.clone();
+        let qualified_agents = self.qualified_agents.clone();
+        let sid = session_id.map(str::to_string);
+        let since_owned = since.map(str::to_string);
+        let until_owned = until.map(str::to_string);
+        let allowed = allowed_agent_ids.unwrap_or_default();
+        let category = category.map(str::to_string);
+        let vector_weight = self.vector_weight;
+        let keyword_weight = self.keyword_weight;
+
+        run_on_os_thread(move || -> Result<Vec<MemoryEntry>> {
+            let mut client = client.lock();
+            let has_agent = !allowed.is_empty();
+            let has_category = category.is_some();
+            let mut next_placeholder = 4usize;
+            let agent_placeholder = if has_agent {
+                let placeholder = next_placeholder;
+                next_placeholder += 1;
+                Some(placeholder)
+            } else {
+                None
+            };
+            let category_placeholder = if has_category {
+                let placeholder = next_placeholder;
+                next_placeholder += 1;
+                Some(placeholder)
+            } else {
+                None
+            };
+            let time_filter = recall_time_filter(
+                since_owned.is_some(),
+                until_owned.is_some(),
+                next_placeholder,
+            );
+            let scope_clause =
+                recall_scope_clause(agent_placeholder, category_placeholder, &time_filter);
+            let limit_i64 = candidate_limit as i64;
+
+            let keyword_entries = if need_keyword {
+                let sql = Self::build_keyword_recall_sql(
+                    &qualified_table,
+                    &qualified_agents,
+                    &scope_clause,
+                );
+                let mut params: Vec<&(dyn ToSql + Sync)> = vec![&query, &sid, &limit_i64];
+                if has_agent {
+                    params.push(&allowed);
+                }
+                if has_category {
+                    params.push(&category);
+                }
+                if since_owned.is_some() {
+                    params.push(&since_owned);
+                }
+                if until_owned.is_some() {
+                    params.push(&until_owned);
+                }
+                let rows = client.query(&sql, &params)?;
+                rows.iter()
+                    .map(Self::row_to_entry)
+                    .collect::<Result<Vec<MemoryEntry>>>()?
+            } else {
+                Vec::new()
+            };
+
+            let vector_entries = if need_vector {
+                match vector_literal.as_deref() {
+                    Some(literal) => {
+                        let sql = Self::build_vector_recall_sql(
+                            &qualified_table,
+                            &qualified_agents,
+                            &scope_clause,
+                        );
+                        let mut params: Vec<&(dyn ToSql + Sync)> = vec![&literal, &sid, &limit_i64];
+                        if has_agent {
+                            params.push(&allowed);
+                        }
+                        if has_category {
+                            params.push(&category);
+                        }
+                        if since_owned.is_some() {
+                            params.push(&since_owned);
+                        }
+                        if until_owned.is_some() {
+                            params.push(&until_owned);
+                        }
+                        match client.query(&sql, &params) {
+                            Ok(rows) => rows
+                                .iter()
+                                .map(Self::row_to_entry)
+                                .collect::<Result<Vec<MemoryEntry>>>()?,
+                            Err(error) => {
+                                if matches!(mode_for_thread, SearchMode::Embedding) {
+                                    return Err(anyhow::Error::from(error)
+                                        .context("PostgreSQL vector recall query failed"));
+                                }
+                                ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(
+                                        module_path!(),
+                                        ::zeroclaw_log::Action::Note
+                                    )
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                                    "memory recall: vector stage failed; using keyword results only"
+                                );
+                                Vec::new()
+                            }
+                        }
+                    }
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+
+            if matches!(mode_for_thread, SearchMode::Embedding) && need_vector && !need_keyword {
+                let mut entries = vector_entries;
+                entries.truncate(limit);
+                return Ok(entries);
+            }
+
+            if !need_vector || vector_entries.is_empty() {
+                let mut entries = keyword_entries;
+                entries.truncate(limit);
+                return Ok(entries);
+            }
+
+            if !need_keyword || keyword_entries.is_empty() {
+                let mut entries = vector_entries;
+                entries.truncate(limit);
+                return Ok(entries);
+            }
+
+            let vector_pairs: Vec<(String, f32)> = vector_entries
+                .iter()
+                .map(|entry| (entry.id.clone(), entry.score.unwrap_or(0.0) as f32))
+                .collect();
+            let keyword_pairs: Vec<(String, f32)> = keyword_entries
+                .iter()
+                .map(|entry| (entry.id.clone(), entry.score.unwrap_or(0.0) as f32))
+                .collect();
+            let merged = vector::hybrid_merge(
+                &vector_pairs,
+                &keyword_pairs,
+                vector_weight,
+                keyword_weight,
+                limit,
+            );
+            let mut entries_by_id = std::collections::HashMap::new();
+            for entry in keyword_entries.into_iter().chain(vector_entries) {
+                entries_by_id.entry(entry.id.clone()).or_insert(entry);
+            }
+            let mut results = Vec::with_capacity(merged.len());
+            for scored in merged {
+                if let Some(mut entry) = entries_by_id.remove(&scored.id) {
+                    entry.score = Some(f64::from(scored.final_score));
+                    results.push(entry);
+                }
+            }
+            Ok(results)
+        })
+        .await
+    }
+}
+
+struct VectorInitContext {
+    schema: String,
+    table: String,
+    schema_ident: String,
+    qualified_table: String,
+    qualified_meta: String,
+    vector_enabled: bool,
+    configured_dimensions: usize,
+    embedder_dimensions: usize,
+    identity: Option<EmbeddingIdentity>,
+}
+
+#[derive(Clone)]
+struct VectorInitResult {
+    ready: bool,
+    column_dimensions: Option<usize>,
+}
+
+fn parse_embedding_column_type(declared_type: &str) -> EmbeddingColumnState {
+    let trimmed = declared_type.trim();
+    let unqualified = trimmed.rsplit('.').next().unwrap_or(trimmed).trim();
+    let Some(rest) = unqualified.strip_prefix("vector") else {
+        return EmbeddingColumnState::Unsupported(trimmed.to_string());
+    };
+    if rest.is_empty() {
+        return EmbeddingColumnState::Unsupported(trimmed.to_string());
+    }
+    let Some(inner) = rest
+        .strip_prefix('(')
+        .and_then(|value| value.strip_suffix(')'))
+    else {
+        return EmbeddingColumnState::Unsupported(trimmed.to_string());
+    };
+    match inner.trim().parse::<usize>() {
+        Ok(dimensions) if dimensions > 0 => EmbeddingColumnState::Vector(dimensions),
+        _ => EmbeddingColumnState::Unsupported(trimmed.to_string()),
+    }
 }
 
 async fn run_on_os_thread<F, T>(f: F) -> Result<T>
@@ -327,6 +1350,26 @@ where
             "PostgreSQL operation thread terminated unexpectedly"
         );
         anyhow::Error::msg("PostgreSQL operation thread terminated unexpectedly")
+    })?
+}
+
+fn run_sync_on_os_thread<F, T>(f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = std::thread::Builder::new()
+        .name("postgres-memory-sync".to_string())
+        .spawn(f)
+        .context("failed to spawn PostgreSQL operation thread")?;
+    handle.join().map_err(|_| {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+            "PostgreSQL operation thread panicked"
+        );
+        anyhow::Error::msg("PostgreSQL operation thread panicked")
     })?
 }
 
@@ -374,6 +1417,22 @@ fn recall_time_filter(since: bool, until: bool, first_placeholder: usize) -> Str
     }
 }
 
+fn recall_scope_clause(
+    agent_placeholder: Option<usize>,
+    category_placeholder: Option<usize>,
+    time_filter: &str,
+) -> String {
+    let mut clause = String::from(" AND ($2::TEXT IS NULL OR m.session_id = $2)");
+    if let Some(placeholder) = agent_placeholder {
+        clause.push_str(&format!(" AND m.agent_id = ANY(${placeholder})"));
+    }
+    if let Some(placeholder) = category_placeholder {
+        clause.push_str(&format!(" AND m.category = ${placeholder}"));
+    }
+    clause.push_str(time_filter);
+    clause
+}
+
 #[async_trait]
 impl Memory for PostgresMemory {
     fn name(&self) -> &str {
@@ -382,6 +1441,28 @@ impl Memory for PostgresMemory {
 
     fn upserts_by_owner_and_key(&self) -> bool {
         true
+    }
+
+    fn refresh_embedder(
+        &self,
+        model_provider: &str,
+        api_key: Option<&str>,
+        model: &str,
+        dimensions: usize,
+    ) {
+        let embedder: Arc<dyn EmbeddingProvider> =
+            Arc::from(zeroclaw_providers::embedding::create_embedding_provider(
+                model_provider,
+                api_key,
+                model,
+                dimensions,
+            ));
+        let identity = (embedder.dimensions() > 0).then(|| EmbeddingIdentity {
+            provider: model_provider.to_string(),
+            model: model.to_string(),
+            dimensions: embedder.dimensions(),
+        });
+        self.swap_embedder(embedder, identity);
     }
 
     async fn store(
@@ -403,55 +1484,8 @@ impl Memory for PostgresMemory {
         since: Option<&str>,
         until: Option<&str>,
     ) -> Result<Vec<MemoryEntry>> {
-        let client = self.client.get().clone();
-        let qualified_table = self.qualified_table.clone();
-        let qualified_agents = self.qualified_agents.clone();
-        let query = normalize_recent_recall_query(query).trim().to_string();
-        let sid = session_id.map(str::to_string);
-        let since_owned = since.map(str::to_string);
-        let until_owned = until.map(str::to_string);
-
-        run_on_os_thread(move || -> Result<Vec<MemoryEntry>> {
-            let mut client = client.lock();
-            let since_ref = since_owned.as_deref();
-            let until_ref = until_owned.as_deref();
-
-            let time_filter = recall_time_filter(since_ref.is_some(), until_ref.is_some(), 4);
-
-            let stmt = format!(
-                "
-                SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, a.alias AS agent_alias, m.agent_id,
-                       (
-                         CASE WHEN to_tsvector('simple', m.key) @@ plainto_tsquery('simple', $1)
-                           THEN ts_rank_cd(to_tsvector('simple', m.key), plainto_tsquery('simple', $1)) * 2.0
-                           ELSE 0.0 END +
-                         CASE WHEN to_tsvector('simple', m.content) @@ plainto_tsquery('simple', $1)
-                           THEN ts_rank_cd(to_tsvector('simple', m.content), plainto_tsquery('simple', $1))
-                           ELSE 0.0 END
-                       ) AS score
-                FROM {qualified_table} m
-                LEFT JOIN {qualified_agents} a ON a.id = m.agent_id
-                WHERE ($2::TEXT IS NULL OR m.session_id = $2)
-                  AND ($1 = '' OR to_tsvector('simple', m.key || ' ' || m.content) @@ plainto_tsquery('simple', $1))
-                  {time_filter}
-                ORDER BY score DESC, m.updated_at DESC
-                LIMIT $3
-                ",
-            );
-
-            let limit_i64 = limit as i64;
-
-            let rows = match (since_ref, until_ref) {
-                (Some(s), Some(u)) => client.query(&stmt, &[&query, &sid, &limit_i64, &s, &u])?,
-                (Some(s), None) => client.query(&stmt, &[&query, &sid, &limit_i64, &s])?,
-                (None, Some(u)) => client.query(&stmt, &[&query, &sid, &limit_i64, &u])?,
-                (None, None) => client.query(&stmt, &[&query, &sid, &limit_i64])?,
-            };
-            rows.iter()
-                .map(Self::row_to_entry)
-                .collect::<Result<Vec<MemoryEntry>>>()
-        })
-        .await
+        self.recall_impl(query, limit, session_id, since, until, None, None)
+            .await
     }
 
     async fn get(&self, key: &str) -> Result<Option<MemoryEntry>> {
@@ -711,6 +1745,69 @@ impl Memory for PostgresMemory {
         _importance: Option<f64>,
         agent_id: Option<&str>,
     ) -> Result<()> {
+        // Compute the embedding before taking the client mutex so a slow
+        // provider does not block other PostgreSQL operations.
+        let snapshot = self.vector.read().clone();
+        let computed_embedding = if snapshot.ready
+            && snapshot.column_dimensions == Some(snapshot.embedder.dimensions())
+        {
+            match snapshot.embedder.embed_one(content).await {
+                Ok(embedding) => Some(embedding),
+                Err(error) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "key": key,
+                                "error": format!("{error}"),
+                            })),
+                        "memory store: embedding failed; persisting row without a vector (run `zeroclaw memory reindex` to backfill once the embedder recovers)"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let current = self.vector.read().clone();
+        let include_embedding_column = self.vector_enabled && current.column_dimensions.is_some();
+        let mut embedding_literal: Option<String> = None;
+        if include_embedding_column && let Some(embedding) = computed_embedding {
+            let still_compatible = current.ready
+                && current.identity == snapshot.identity
+                && current.column_dimensions == Some(embedding.len());
+            if still_compatible {
+                match Self::embedding_literal_for_dimensions(&embedding, embedding.len()) {
+                    Ok(literal) => embedding_literal = Some(literal),
+                    Err(error) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "key": key,
+                                "error": format!("{error}"),
+                            })),
+                            "memory store: embedding is invalid; persisting row without a vector"
+                        );
+                    }
+                }
+            } else {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"key": key})),
+                    "memory store: vector configuration changed while embedding; persisting row without a vector to avoid a stale embedding"
+                );
+            }
+        }
+
         let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
         let qualified_agents = self.qualified_agents.clone();
@@ -723,26 +1820,58 @@ impl Memory for PostgresMemory {
         run_on_os_thread(move || -> Result<()> {
             let now = Utc::now();
             let mut client = client.lock();
-            let stmt = format!(
-                "
-                INSERT INTO {qualified_table}
-                    (id, key, content, category, created_at, updated_at, session_id, agent_id)
-                VALUES
-                    ($1, $2, $3, $4, $5, $6, $7,
-                     COALESCE($8, (SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1)))
-                ON CONFLICT (agent_id, key) DO UPDATE SET
-                    content = EXCLUDED.content,
-                    category = EXCLUDED.category,
-                    updated_at = EXCLUDED.updated_at,
-                    session_id = EXCLUDED.session_id
-                "
-            );
-
             let id = Uuid::new_v4().to_string();
-            client.execute(
-                &stmt,
-                &[&id, &key, &content, &category, &now, &now, &sid, &aid],
-            )?;
+            if include_embedding_column {
+                let stmt = format!(
+                    "
+                    INSERT INTO {qualified_table}
+                        (id, key, content, category, created_at, updated_at, session_id, agent_id, embedding)
+                    VALUES
+                        ($1, $2, $3, $4, $5, $6, $7,
+                         COALESCE($8, (SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1)),
+                         $9::TEXT::VECTOR)
+                    ON CONFLICT (agent_id, key) DO UPDATE SET
+                        content = EXCLUDED.content,
+                        category = EXCLUDED.category,
+                        updated_at = EXCLUDED.updated_at,
+                        session_id = EXCLUDED.session_id,
+                        embedding = EXCLUDED.embedding
+                    "
+                );
+                client.execute(
+                    &stmt,
+                    &[
+                        &id,
+                        &key,
+                        &content,
+                        &category,
+                        &now,
+                        &now,
+                        &sid,
+                        &aid,
+                        &embedding_literal,
+                    ],
+                )?;
+            } else {
+                let stmt = format!(
+                    "
+                    INSERT INTO {qualified_table}
+                        (id, key, content, category, created_at, updated_at, session_id, agent_id)
+                    VALUES
+                        ($1, $2, $3, $4, $5, $6, $7,
+                         COALESCE($8, (SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1)))
+                    ON CONFLICT (agent_id, key) DO UPDATE SET
+                        content = EXCLUDED.content,
+                        category = EXCLUDED.category,
+                        updated_at = EXCLUDED.updated_at,
+                        session_id = EXCLUDED.session_id
+                    "
+                );
+                client.execute(
+                    &stmt,
+                    &[&id, &key, &content, &category, &now, &now, &sid, &aid],
+                )?;
+            }
             Ok(())
         })
         .await
@@ -764,59 +1893,9 @@ impl Memory for PostgresMemory {
             return self.recall(query, limit, session_id, since, until).await;
         }
 
-        let client = self.client.get().clone();
-        let qualified_table = self.qualified_table.clone();
-        let qualified_agents = self.qualified_agents.clone();
-        let q = normalize_recent_recall_query(query).trim().to_string();
-        let sid = session_id.map(str::to_string);
-        let since_owned = since.map(str::to_string);
-        let until_owned = until.map(str::to_string);
         let allowed: Vec<String> = allowed_agent_ids.iter().map(|s| (*s).to_string()).collect();
-
-        run_on_os_thread(move || -> Result<Vec<MemoryEntry>> {
-            let mut client = client.lock();
-            let since_ref = since_owned.as_deref();
-            let until_ref = until_owned.as_deref();
-
-            let time_filter = recall_time_filter(since_ref.is_some(), until_ref.is_some(), 5);
-
-            let stmt = format!(
-                "
-                SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, a.alias AS agent_alias, m.agent_id,
-                       (
-                         CASE WHEN to_tsvector('simple', m.key) @@ plainto_tsquery('simple', $1)
-                           THEN ts_rank_cd(to_tsvector('simple', m.key), plainto_tsquery('simple', $1)) * 2.0
-                           ELSE 0.0 END +
-                         CASE WHEN to_tsvector('simple', m.content) @@ plainto_tsquery('simple', $1)
-                           THEN ts_rank_cd(to_tsvector('simple', m.content), plainto_tsquery('simple', $1))
-                           ELSE 0.0 END
-                       ) AS score
-                FROM {qualified_table} m
-                LEFT JOIN {qualified_agents} a ON a.id = m.agent_id
-                WHERE ($2::TEXT IS NULL OR m.session_id = $2)
-                  AND ($1 = '' OR to_tsvector('simple', m.key || ' ' || m.content) @@ plainto_tsquery('simple', $1))
-                  AND m.agent_id = ANY($4)
-                  {time_filter}
-                ORDER BY score DESC, m.updated_at DESC
-                LIMIT $3
-                ",
-            );
-
-            let limit_i64 = limit as i64;
-
-            let rows = match (since_ref, until_ref) {
-                (Some(s), Some(u)) => {
-                    client.query(&stmt, &[&q, &sid, &limit_i64, &allowed, &s, &u])?
-                }
-                (Some(s), None) => client.query(&stmt, &[&q, &sid, &limit_i64, &allowed, &s])?,
-                (None, Some(u)) => client.query(&stmt, &[&q, &sid, &limit_i64, &allowed, &u])?,
-                (None, None) => client.query(&stmt, &[&q, &sid, &limit_i64, &allowed])?,
-            };
-            rows.iter()
-                .map(Self::row_to_entry)
-                .collect::<Result<Vec<MemoryEntry>>>()
-        })
-        .await
+        self.recall_impl(query, limit, session_id, since, until, Some(allowed), None)
+            .await
     }
 
     async fn ensure_agent_uuid(&self, alias: &str) -> Result<String> {
@@ -843,6 +1922,102 @@ impl Memory for PostgresMemory {
             Ok(row)
         })
         .await
+    }
+
+    async fn reindex(&self) -> Result<usize> {
+        let initial = self.vector.read().clone();
+        if !self.vector_enabled || !initial.ready || initial.embedder.dimensions() == 0 {
+            return Ok(0);
+        }
+
+        let client = self.client.get().clone();
+        let qualified_table = self.qualified_table.clone();
+        let entries: Vec<(String, String)> =
+            run_on_os_thread(move || -> Result<Vec<(String, String)>> {
+                let mut client = client.lock();
+                let stmt =
+                    format!("SELECT id, content FROM {qualified_table} WHERE embedding IS NULL");
+                let rows = client.query(&stmt, &[])?;
+                Ok(rows
+                    .iter()
+                    .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+                    .collect())
+            })
+            .await?;
+
+        let mut count = 0usize;
+        for (id, content) in entries {
+            let before = self.vector.read().clone();
+            if !before.ready || before.embedder.dimensions() == 0 {
+                break;
+            }
+            let expected_dimensions = before.embedder.dimensions();
+            let embedding = match before.embedder.embed_one(&content).await {
+                Ok(embedding) => embedding,
+                Err(_) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "error_key": "memory.reindex_embedding_failed",
+                                "memory_id": id,
+                            })),
+                        "memory reindex: embedding failed; leaving row without a vector for retry"
+                    );
+                    continue;
+                }
+            };
+            let literal = match Self::embedding_literal_for_dimensions(
+                &embedding,
+                expected_dimensions,
+            ) {
+                Ok(literal) => literal,
+                Err(error) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "error_key": "memory.reindex_embedding_failed",
+                                "memory_id": id,
+                                "error": format!("{error}"),
+                            })),
+                        "memory reindex: embedding is invalid; leaving row without a vector for retry"
+                    );
+                    continue;
+                }
+            };
+            let after = self.vector.read().clone();
+            if !after.ready
+                || after.identity != before.identity
+                || after.embedder.dimensions() != expected_dimensions
+            {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                    "memory reindex: embedding configuration changed during backfill; stopping"
+                );
+                break;
+            }
+            let client = self.client.get().clone();
+            let qualified_table = self.qualified_table.clone();
+            let id_for_update = id.clone();
+            let updated = run_on_os_thread(move || -> Result<u64> {
+                let mut client = client.lock();
+                // Conditional update keeps the backfill race-safe: a concurrent
+                // store that changed content or filled the vector wins.
+                let stmt = format!(
+                    "UPDATE {qualified_table} SET embedding = $1::TEXT::VECTOR
+                     WHERE id = $2 AND content = $3 AND embedding IS NULL"
+                );
+                Ok(client.execute(&stmt, &[&literal, &id_for_update, &content])?)
+            })
+            .await?;
+            count += usize::try_from(updated).unwrap_or(0);
+        }
+        Ok(count)
     }
 }
 
@@ -1334,5 +2509,966 @@ mod tests {
             second.is_empty(),
             "re-running the plan over the rewritten value yields no further rewrite"
         );
+    }
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    type TestHook = Box<dyn Fn() + Send + Sync>;
+
+    #[derive(Clone)]
+    struct TestEmbedding {
+        dims: usize,
+        calls: Arc<AtomicUsize>,
+        fail: Arc<AtomicBool>,
+        hook: Arc<parking_lot::Mutex<Option<TestHook>>>,
+    }
+
+    impl TestEmbedding {
+        fn new(dims: usize) -> Self {
+            Self {
+                dims,
+                calls: Arc::new(AtomicUsize::new(0)),
+                fail: Arc::new(AtomicBool::new(false)),
+                hook: Arc::new(parking_lot::Mutex::new(None)),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn set_failing(&self, failing: bool) {
+            self.fail.store(failing, Ordering::SeqCst);
+        }
+
+        fn set_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+            *self.hook.lock() = Some(Box::new(hook));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for TestEmbedding {
+        fn name(&self) -> &str {
+            "test"
+        }
+
+        fn dimensions(&self) -> usize {
+            self.dims
+        }
+
+        async fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = self.hook.lock().as_ref() {
+                hook();
+            }
+            if self.fail.load(Ordering::SeqCst) {
+                anyhow::bail!("test embedding provider unavailable");
+            }
+            Ok(texts
+                .iter()
+                .map(|text| concept_vector(text, self.dims))
+                .collect())
+        }
+    }
+
+    fn concept_vector(text: &str, dims: usize) -> Vec<f32> {
+        let text = text.to_lowercase();
+        let axis = if text.contains("favourite color")
+            || text.contains("favourite colour")
+            || text.contains("favorite color")
+            || text.contains("teal")
+        {
+            0
+        } else if text.contains("facts") || text.contains("needle") {
+            2
+        } else if text.contains("whale") || text.contains("banana") {
+            1
+        } else {
+            3
+        };
+        let len = dims.max(1);
+        let mut vector = vec![0.0_f32; len];
+        vector[axis % len] = 1.0;
+        vector
+    }
+
+    fn test_identity(model: &str, dimensions: usize) -> EmbeddingIdentity {
+        EmbeddingIdentity {
+            provider: "test".to_string(),
+            model: model.to_string(),
+            dimensions,
+        }
+    }
+
+    fn new_vector_memory(
+        database_url: &str,
+        schema: &TestSchema,
+        dimensions: usize,
+        search_mode: SearchMode,
+        embedder: Arc<dyn EmbeddingProvider>,
+        identity: Option<EmbeddingIdentity>,
+        vector_enabled: bool,
+    ) -> PostgresMemory {
+        PostgresMemory::new_with_options(
+            "ci",
+            database_url,
+            &schema.name,
+            "memories",
+            Some(5),
+            PostgresVectorOptions {
+                enabled: vector_enabled,
+                dimensions,
+                search_mode,
+                vector_weight: 0.7,
+                keyword_weight: 0.3,
+                query_prefix: None,
+                embedder,
+                identity,
+            },
+        )
+        .expect("open PostgreSQL memory backend")
+    }
+
+    fn vector_test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn embedding_is_null(schema: &mut TestSchema, qualified_table: &str, key: &str) -> bool {
+        schema
+            .admin
+            .query_one(
+                &format!("SELECT embedding IS NULL FROM {qualified_table} WHERE key = $1"),
+                &[&key],
+            )
+            .unwrap()
+            .get(0)
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_vector_only_recall_uses_pgvector_cosine_similarity() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "vec_only");
+        let runtime = vector_test_runtime();
+        let embedder = TestEmbedding::new(4);
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(embedder.clone()),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+
+        assert!(
+            memory.vector_ready(),
+            "pgvector must be usable in the PostgreSQL CI image"
+        );
+        let extension_installed: bool = schema
+            .admin
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector')",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert!(
+            extension_installed,
+            "vector acceptance tests require a pgvector-capable PostgreSQL image"
+        );
+
+        runtime.block_on(async {
+            memory
+                .store("teal_key", "teal paint", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let hits = memory
+                .recall("favourite color", 10, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                hits.first().map(|entry| entry.key.as_str()),
+                Some("teal_key"),
+                "a vector-only match whose keywords do not overlap must be recalled"
+            );
+            assert!(hits[0].score.unwrap() > 0.99);
+        });
+        assert!(!embedding_is_null(
+            &mut schema,
+            &memory.qualified_table,
+            "teal_key"
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_hybrid_recall_handles_keyword_vector_and_both_matches() {
+        let database_url = postgres_test_url();
+        let schema = TestSchema::create(&database_url, "hybrid_modes");
+        let runtime = vector_test_runtime();
+        let embedder = TestEmbedding::new(4);
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(embedder),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+
+        runtime.block_on(async {
+            memory
+                .store("kw", "blue whale", MemoryCategory::Core, Some("kw"))
+                .await
+                .unwrap();
+            memory
+                .store("vec", "teal paint", MemoryCategory::Core, Some("vec"))
+                .await
+                .unwrap();
+            memory
+                .store("both", "teal zebra", MemoryCategory::Core, Some("both"))
+                .await
+                .unwrap();
+
+            // Keyword matches "blue whale"; the query embedding is orthogonal.
+            let kw_hits = memory
+                .recall("blue whale facts", 10, Some("kw"), None, None)
+                .await
+                .unwrap();
+            assert_eq!(kw_hits.first().map(|entry| entry.key.as_str()), Some("kw"));
+
+            // Only the vector stage matches "teal paint"; the keyword stage is empty.
+            let vec_hits = memory
+                .recall("favourite color", 10, Some("vec"), None, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                vec_hits.first().map(|entry| entry.key.as_str()),
+                Some("vec")
+            );
+
+            // Both stages match "teal zebra".
+            let both_hits = memory
+                .recall("favourite color zebra", 10, Some("both"), None, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                both_hits.first().map(|entry| entry.key.as_str()),
+                Some("both")
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_empty_query_skips_embedding_and_returns_recent_entries() {
+        let database_url = postgres_test_url();
+        let schema = TestSchema::create(&database_url, "recent_skip");
+        let runtime = vector_test_runtime();
+        let embedder = TestEmbedding::new(4);
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(embedder.clone()),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+
+        runtime.block_on(async {
+            memory
+                .store("recent", "teal paint", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let calls_after_store = embedder.calls();
+            let empty = memory.recall("", 5, None, None, None).await.unwrap();
+            let wildcard = memory.recall("*", 5, None, None, None).await.unwrap();
+            assert_eq!(empty.len(), 1);
+            assert_eq!(wildcard.len(), 1);
+            assert_eq!(
+                embedder.calls(),
+                calls_after_store,
+                "empty and `*` recall must not call the embedding provider"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_embedding_mode_does_not_return_keyword_only_rows() {
+        let database_url = postgres_test_url();
+        let schema = TestSchema::create(&database_url, "embedding_mode");
+        let runtime = vector_test_runtime();
+        let embedder = TestEmbedding::new(4);
+        let identity = Some(test_identity("model-a", 4));
+        let hybrid = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(embedder.clone()),
+            identity.clone(),
+            true,
+        );
+        runtime.block_on(async {
+            embedder.set_failing(true);
+            hybrid
+                .store(
+                    "null_vector",
+                    "needle in haystack",
+                    MemoryCategory::Core,
+                    None,
+                )
+                .await
+                .unwrap();
+            embedder.set_failing(false);
+            hybrid
+                .store("with_vector", "teal paint", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let hits = hybrid.recall("needle", 10, None, None, None).await.unwrap();
+            assert!(
+                hits.iter().any(|entry| entry.key == "null_vector"),
+                "hybrid keyword-only matches must still work"
+            );
+        });
+        drop(hybrid);
+
+        let embedding_only = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Embedding,
+            Arc::new(embedder),
+            identity,
+            true,
+        );
+        runtime.block_on(async {
+            let hits = embedding_only
+                .recall("needle", 10, None, None, None)
+                .await
+                .unwrap();
+            assert!(
+                hits.iter().all(|entry| entry.key != "null_vector"),
+                "embedding mode must not return rows without vectors via keyword fallback: {hits:?}"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_store_and_recall_handle_embedding_failures() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "embed_fail");
+        let runtime = vector_test_runtime();
+        let embedder = TestEmbedding::new(4);
+        let identity = Some(test_identity("model-a", 4));
+        let hybrid = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(embedder.clone()),
+            identity.clone(),
+            true,
+        );
+
+        runtime.block_on(async {
+            hybrid
+                .store("k", "teal old content", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        });
+        assert!(!embedding_is_null(
+            &mut schema,
+            &hybrid.qualified_table,
+            "k"
+        ));
+
+        embedder.set_failing(true);
+        runtime.block_on(async {
+            hybrid
+                .store("k", "updated content", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        });
+        assert!(
+            embedding_is_null(&mut schema, &hybrid.qualified_table, "k"),
+            "a failed re-embed must clear the stale vector while storing the row"
+        );
+        runtime.block_on(async {
+            let keyword_hits = hybrid.recall("updated", 5, None, None, None).await.unwrap();
+            assert_eq!(keyword_hits.len(), 1);
+            assert_eq!(keyword_hits[0].key, "k");
+        });
+        drop(hybrid);
+
+        let embedding_only = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Embedding,
+            Arc::new(embedder),
+            identity,
+            true,
+        );
+        runtime.block_on(async {
+            let error = embedding_only
+                .recall("updated", 5, None, None, None)
+                .await
+                .expect_err("embedding mode must propagate provider failures");
+            assert!(
+                error
+                    .to_string()
+                    .contains("test embedding provider unavailable")
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_vector_enabled_false_leaves_schema_and_keyword_recall_unchanged() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "vec_disabled");
+        let runtime = vector_test_runtime();
+        let embedder = TestEmbedding::new(4);
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(embedder.clone()),
+            None,
+            false,
+        );
+
+        runtime.block_on(async {
+            memory
+                .store("k", "keyword value", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let hits = memory.recall("keyword", 5, None, None, None).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                embedder.calls(),
+                0,
+                "vector_enabled=false must not call the embedding provider"
+            );
+        });
+
+        let embedding_column_exists: bool = schema
+            .admin
+            .query_one(
+                "SELECT EXISTS(
+                    SELECT 1 FROM pg_attribute a
+                    JOIN pg_class c ON c.oid = a.attrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = $1 AND c.relname = 'memories' AND a.attname = 'embedding'
+                )",
+                &[&schema.name],
+            )
+            .unwrap()
+            .get(0);
+        assert!(!embedding_column_exists);
+        let meta_table_exists: bool = schema
+            .admin
+            .query_one(
+                "SELECT to_regclass($1) IS NOT NULL",
+                &[&format!("{}.memory_meta", schema.name)],
+            )
+            .unwrap()
+            .get(0);
+        assert!(!meta_table_exists);
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_vector_column_dimension_mismatch_falls_back_to_keyword_only() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "vec_mismatch");
+        schema
+            .admin
+            .batch_execute("CREATE EXTENSION IF NOT EXISTS vector")
+            .unwrap();
+        schema
+            .admin
+            .batch_execute(&format!(
+                "CREATE TABLE {}.memories (
+                    id TEXT PRIMARY KEY,
+                    key TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL,
+                    session_id TEXT,
+                    embedding vector(2)
+                )",
+                quote_identifier(&schema.name)
+            ))
+            .unwrap();
+        let runtime = vector_test_runtime();
+        let embedder = TestEmbedding::new(4);
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(embedder),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+
+        assert!(
+            !memory.vector_ready(),
+            "mismatched embedding column dimensions must disable the vector stage"
+        );
+        runtime.block_on(async {
+            memory
+                .store("k", "fallback keyword", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let hits = memory
+                .recall("fallback", 5, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].key, "k");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_vector_scoping_preserves_session_agent_category_and_time_filters() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "vec_scope");
+        let runtime = vector_test_runtime();
+        let embedder = TestEmbedding::new(4);
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Embedding,
+            Arc::new(embedder),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+
+        let (default_id, sibling_id) = runtime.block_on(async {
+            let default_id = memory.ensure_agent_uuid("default").await.unwrap();
+            let sibling_id = memory.ensure_agent_uuid("sibling").await.unwrap();
+            memory
+                .store("a", "teal one", MemoryCategory::Core, Some("s1"))
+                .await
+                .unwrap();
+            memory
+                .store("b", "teal two", MemoryCategory::Core, Some("s2"))
+                .await
+                .unwrap();
+            memory
+                .store("c", "teal three", MemoryCategory::Daily, Some("s1"))
+                .await
+                .unwrap();
+            memory
+                .store_with_agent(
+                    "d",
+                    "teal four",
+                    MemoryCategory::Core,
+                    Some("s1"),
+                    None,
+                    None,
+                    Some(&sibling_id),
+                )
+                .await
+                .unwrap();
+            (default_id, sibling_id)
+        });
+        let _ = sibling_id;
+        for (key, day) in [("a", 1), ("b", 1), ("c", 1), ("d", 2)] {
+            let stamp = Utc.with_ymd_and_hms(2026, 1, day, 12, 0, 0).unwrap();
+            schema
+                .admin
+                .execute(
+                    &format!(
+                        "UPDATE {} SET created_at = $2, updated_at = $2 WHERE key = $1",
+                        memory.qualified_table
+                    ),
+                    &[&key, &stamp],
+                )
+                .unwrap();
+        }
+
+        runtime.block_on(async {
+            let session_hits = memory
+                .recall("favourite color", 10, Some("s1"), None, None)
+                .await
+                .unwrap();
+            let mut session_keys: Vec<_> =
+                session_hits.into_iter().map(|entry| entry.key).collect();
+            session_keys.sort();
+            assert_eq!(session_keys, vec!["a", "c", "d"]);
+
+            let agent_hits = memory
+                .recall_for_agents(
+                    &[default_id.as_str()],
+                    "favourite color",
+                    10,
+                    Some("s1"),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut agent_keys: Vec<_> = agent_hits.into_iter().map(|entry| entry.key).collect();
+            agent_keys.sort();
+            assert_eq!(agent_keys, vec!["a", "c"]);
+
+            let category_hits = memory
+                .recall_impl(
+                    "favourite color",
+                    10,
+                    Some("s1"),
+                    None,
+                    None,
+                    None,
+                    Some("core"),
+                )
+                .await
+                .unwrap();
+            let mut category_keys: Vec<_> =
+                category_hits.into_iter().map(|entry| entry.key).collect();
+            category_keys.sort();
+            assert_eq!(category_keys, vec!["a", "d"]);
+
+            let time_hits = memory
+                .recall(
+                    "favourite color",
+                    10,
+                    Some("s1"),
+                    None,
+                    Some("2026-01-01T23:59:59Z"),
+                )
+                .await
+                .unwrap();
+            let mut time_keys: Vec<_> = time_hits.into_iter().map(|entry| entry.key).collect();
+            time_keys.sort();
+            assert_eq!(time_keys, vec!["a", "c"]);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_identity_guard_and_embedder_refresh_revalidate_dimensions() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "identity_guard");
+        let runtime = vector_test_runtime();
+        let embedder_a = TestEmbedding::new(4);
+        let memory_a = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(embedder_a),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+        runtime.block_on(async {
+            memory_a
+                .store("k", "teal paint", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            memory_a.stored_embedding_identity().unwrap(),
+            Some(test_identity("model-a", 4))
+        );
+        assert!(!embedding_is_null(
+            &mut schema,
+            &memory_a.qualified_table,
+            "k"
+        ));
+        drop(memory_a);
+
+        let embedder_b = TestEmbedding::new(4);
+        let memory_b = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(embedder_b),
+            Some(test_identity("model-b", 4)),
+            true,
+        );
+        assert!(memory_b.vector_ready());
+        assert_eq!(
+            memory_b.stored_embedding_identity().unwrap(),
+            Some(test_identity("model-b", 4))
+        );
+        assert!(
+            embedding_is_null(&mut schema, &memory_b.qualified_table, "k"),
+            "changing the embedding identity must clear stored vectors"
+        );
+
+        runtime.block_on(async {
+            memory_b
+                .store("k2", "teal newer", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        });
+        assert!(!embedding_is_null(
+            &mut schema,
+            &memory_b.qualified_table,
+            "k2"
+        ));
+        memory_b.refresh_embedder("custom:http://127.0.0.1:1", None, "model-c", 8);
+        assert_eq!(
+            memory_b.stored_embedding_identity().unwrap(),
+            Some(EmbeddingIdentity {
+                provider: "custom:http://127.0.0.1:1".to_string(),
+                model: "model-c".to_string(),
+                dimensions: 8,
+            })
+        );
+        assert!(
+            !memory_b.vector_ready(),
+            "a refreshed embedder with mismatched dimensions must disable vector recall"
+        );
+        assert!(embedding_is_null(
+            &mut schema,
+            &memory_b.qualified_table,
+            "k2"
+        ));
+        runtime.block_on(async {
+            memory_b
+                .store("k3", "keyword still works", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let hits = memory_b
+                .recall("keyword", 5, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_reindex_backfills_nulls_and_is_race_safe() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "reindex_vec");
+        let runtime = vector_test_runtime();
+        let embedder = TestEmbedding::new(4);
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(embedder.clone()),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+        embedder.set_failing(true);
+        runtime.block_on(async {
+            memory
+                .store("null_a", "teal alpha", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            memory
+                .store("null_b", "banana beta", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        });
+        assert!(embedding_is_null(
+            &mut schema,
+            &memory.qualified_table,
+            "null_a"
+        ));
+        embedder.set_failing(false);
+        let filled = runtime.block_on(async { memory.reindex().await.unwrap() });
+        assert_eq!(filled, 2);
+        assert!(!embedding_is_null(
+            &mut schema,
+            &memory.qualified_table,
+            "null_a"
+        ));
+        assert!(!embedding_is_null(
+            &mut schema,
+            &memory.qualified_table,
+            "null_b"
+        ));
+
+        embedder.set_failing(true);
+        runtime.block_on(async {
+            memory
+                .store("race_row", "teal old", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        });
+        embedder.set_failing(false);
+        let raced = Arc::new(AtomicBool::new(false));
+        let raced_for_hook = raced.clone();
+        let database_url_for_hook = database_url.clone();
+        let table_for_hook = memory.qualified_table.clone();
+        embedder.set_hook(move || {
+            if raced_for_hook.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            // The async embedder runs on a Tokio runtime thread; the
+            // synchronous PostgreSQL client must connect from a plain OS thread.
+            let database_url = database_url_for_hook.clone();
+            let table = table_for_hook.clone();
+            std::thread::spawn(move || {
+                let mut client = Client::connect(&database_url, NoTls).unwrap();
+                client
+                    .execute(
+                        &format!(
+                            "UPDATE {table}
+                             SET content = 'concurrent new', embedding = '[1,0,0,0]'::VECTOR
+                             WHERE key = 'race_row'"
+                        ),
+                        &[],
+                    )
+                    .unwrap();
+            })
+            .join()
+            .unwrap();
+        });
+        let filled = runtime.block_on(async { memory.reindex().await.unwrap() });
+        assert_eq!(
+            filled, 0,
+            "stale backfill must not overwrite a concurrent write"
+        );
+        let row = schema
+            .admin
+            .query_one(
+                &format!(
+                    "SELECT content, embedding::TEXT FROM {} WHERE key = 'race_row'",
+                    memory.qualified_table
+                ),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "concurrent new");
+        assert_eq!(row.get::<_, String>(1), "[1,0,0,0]");
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_forget_purge_and_rename_keep_vectors_with_rows() {
+        let database_url = postgres_test_url();
+        let schema = TestSchema::create(&database_url, "vector_forget");
+        let runtime = vector_test_runtime();
+        let embedder = TestEmbedding::new(4);
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(embedder),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+        runtime.block_on(async {
+            let default_id = memory.ensure_agent_uuid("default").await.unwrap();
+            let sibling_id = memory.ensure_agent_uuid("sibling").await.unwrap();
+            memory
+                .store("forget_me", "teal one", MemoryCategory::Core, Some("s1"))
+                .await
+                .unwrap();
+            assert!(memory.forget("forget_me").await.unwrap());
+            assert_eq!(memory.count().await.unwrap(), 0);
+
+            memory
+                .store("purge_me", "teal two", MemoryCategory::Core, Some("s2"))
+                .await
+                .unwrap();
+            assert_eq!(
+                memory
+                    .purge_session_for_agent("s2", &default_id)
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(memory.count().await.unwrap(), 0);
+
+            memory
+                .store_with_agent(
+                    "rename_me",
+                    "teal three",
+                    MemoryCategory::Core,
+                    Some("s3"),
+                    None,
+                    None,
+                    Some(&sibling_id),
+                )
+                .await
+                .unwrap();
+            assert_eq!(memory.rename_agent("sibling", "renamed").await.unwrap(), 1);
+            let stored = memory
+                .get_for_agent("rename_me", &sibling_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.content, "teal three");
+            let hits = memory.recall("teal", 5, None, None, None).await.unwrap();
+            assert_eq!(hits.len(), 1);
+        });
+    }
+
+    #[test]
+    fn parse_embedding_column_type_accepts_typed_vector_and_rejects_others() {
+        assert_eq!(
+            parse_embedding_column_type("vector(4)"),
+            EmbeddingColumnState::Vector(4)
+        );
+        assert_eq!(
+            parse_embedding_column_type("public.vector(1536)"),
+            EmbeddingColumnState::Vector(1536)
+        );
+        assert_eq!(
+            parse_embedding_column_type("vector"),
+            EmbeddingColumnState::Unsupported("vector".to_string())
+        );
+        assert_eq!(
+            parse_embedding_column_type("text"),
+            EmbeddingColumnState::Unsupported("text".to_string())
+        );
+        assert_eq!(
+            parse_embedding_column_type("vector(0)"),
+            EmbeddingColumnState::Unsupported("vector(0)".to_string())
+        );
+    }
+
+    #[test]
+    fn vector_scope_clause_applies_session_agent_category_and_time_filters() {
+        let time_filter = recall_time_filter(true, true, 6);
+        let scope = recall_scope_clause(Some(4), Some(5), &time_filter);
+        assert!(scope.contains("($2::TEXT IS NULL OR m.session_id = $2)"));
+        assert!(scope.contains("m.agent_id = ANY($4)"));
+        assert!(scope.contains("m.category = $5"));
+        assert!(scope.contains("m.created_at >= $6::TEXT::TIMESTAMPTZ"));
+        assert!(scope.contains("m.created_at <= $7::TEXT::TIMESTAMPTZ"));
+
+        let vector_sql =
+            PostgresMemory::build_vector_recall_sql("public.memories", "public.agents", &scope);
+        assert!(vector_sql.contains("m.embedding <=> $1::TEXT::VECTOR"));
+        assert!(vector_sql.contains("m.embedding IS NOT NULL"));
+        assert!(vector_sql.contains("m.agent_id = ANY($4)"));
+        assert!(vector_sql.contains("m.category = $5"));
+        assert!(vector_sql.contains("LIMIT $3"));
+        assert!(vector_sql.contains("LEAST(1.0"));
+        assert!(vector_sql.contains("GREATEST(0.0"));
+
+        let keyword_sql =
+            PostgresMemory::build_keyword_recall_sql("public.memories", "public.agents", &scope);
+        assert!(keyword_sql.contains("to_tsvector('simple', m.key || ' ' || m.content)"));
+        assert!(keyword_sql.contains("m.session_id = $2"));
+        assert!(keyword_sql.contains("LIMIT $3"));
     }
 }
