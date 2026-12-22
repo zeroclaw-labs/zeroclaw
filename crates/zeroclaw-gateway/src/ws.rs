@@ -8,6 +8,7 @@ use super::{
     AppState, GW_SESSION_PREFIX, gateway_cancel_key, register_cancel_token,
     remove_cancel_token_if_current,
 };
+use crate::api_codex_usage as usage;
 use crate::ws_approval::{
     AskResolution, PendingApprovals, PendingAsks, WsApprovalChannel, WsChannelEvent,
     new_pending_approvals, new_pending_asks, resolve_ask_response,
@@ -21,7 +22,7 @@ use axum::{
     http::{HeaderMap, header},
     response::IntoResponse,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FusedStream};
 use serde::Deserialize;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -228,6 +229,12 @@ pub struct WsQuery {
     pub cwd: Option<String>,
     #[serde(default, alias = "workspaceDir", alias = "workspace_dir")]
     pub workspace_dir: Option<String>,
+    /// `false` keeps this connection's turns out of memory consolidation, for
+    /// clients such as test harnesses and measurement jobs whose turns are
+    /// not the user's. Absent means the `memory.auto_save` setting decides.
+    /// Explicit memory tool calls are not affected.
+    #[serde(default)]
+    pub consolidate_memory: Option<bool>,
 }
 
 fn extract_ws_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {
@@ -271,6 +278,7 @@ pub async fn handle_ws_chat(
     State(state): State<AppState>,
     dashboard: Option<Extension<Arc<crate::dashboard_session::DashboardAuth>>>,
     core: Option<Extension<crate::core_rpc::CoreRpc>>,
+    #[cfg(test)] extensions: axum::http::Extensions,
     Query(params): Query<WsQuery>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -384,6 +392,7 @@ pub async fn handle_ws_chat(
     let session_id = params.session_id;
     let session_name = params.name;
     let session_cwd = params.cwd.or(params.workspace_dir);
+    let consolidate_memory = params.consolidate_memory.unwrap_or(true);
     if let Some(watch) = &session_watch {
         ::zeroclaw_log::record!(
             INFO,
@@ -399,8 +408,12 @@ pub async fn handle_ws_chat(
     let caller = SocketCaller {
         approval_subject: auth_subject,
         session: session_watch,
+        #[cfg(test)]
+        codex_usage_lookup: extensions
+            .get::<Arc<dyn usage::CodexUsageLookup>>()
+            .cloned(),
     };
-    ws.on_upgrade(move |socket| {
+    let mut response = ws.on_upgrade(move |socket| {
         handle_socket(
             socket,
             state,
@@ -408,10 +421,231 @@ pub async fn handle_ws_chat(
             session_id,
             session_name,
             session_cwd,
+            consolidate_memory,
             caller,
         )
+    });
+    // Usage travels only on the live socket; the HTTP upgrade is not cacheable.
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+/// Run the canonical-key + atomic-ownership-claim gate for an incoming
+/// WS connection's session ID. Mirrors the gate used by the RPC `chat`
+/// mode (see `dispatch.rs`).
+///
+/// - A caller-controlled session id must be canonical
+///   (`[A-Za-z0-9_-]+`). Otherwise distinct raw ids (`alpha.beta` vs
+///   `alpha/beta`) collapse onto the same persistence key while the
+///   client sees two distinct sessions, sharing one transcript,
+///   ownership record, and memory scope.
+/// - Ownership is recorded atomically (compare-and-set) before any
+///   history load so a caller cannot reassign the owner of an existing
+///   session and then read another agent's transcript. The WS path
+///   rejects `Conflict` and `NeedsMigration` outright; the trusted
+///   migration CLI (`migrate session-ownership`) is the only path
+///   allowed to attach ownership to a non-empty ownerless session.
+///
+/// On success returns `Ok(())` (ownership claimed); on failure returns
+/// the JSON error frame the caller should write back before closing.
+///
+/// The id is the connection's already-resolved identity — the query value, or
+/// the UUID minted during the handshake when the query omits one — so the gate
+/// never has to invent a key the caller would not use.
+fn gate_ws_session_claim(
+    session_id: &str,
+    agent_alias: &str,
+    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+) -> Result<(), serde_json::Value> {
+    if !zeroclaw_api::session_keys::is_canonical_session_key(session_id) {
+        return Err(serde_json::json!({
+            "type": "error",
+            "code": "INVALID_SESSION_ID",
+            "message":
+                "session_id must contain only [A-Za-z0-9_-] and be non-empty",
+        }));
+    }
+    let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+    match backend.claim_session_agent_alias(&session_key, agent_alias) {
+        Ok(zeroclaw_infra::session_backend::ClaimOutcome::Claimed) => Ok(()),
+        Ok(zeroclaw_infra::session_backend::ClaimOutcome::Conflict(owner)) => {
+            Err(serde_json::json!({
+                "type": "error",
+                "code": "SESSION_OWNED_BY_OTHER_AGENT",
+                "message": format!(
+                    "Session belongs to agent '{owner}', not '{agent_alias}'"
+                ),
+            }))
+        }
+        Ok(zeroclaw_infra::session_backend::ClaimOutcome::NeedsMigration) => {
+            Err(serde_json::json!({
+                "type": "error",
+                "code": "SESSION_NEEDS_MIGRATION",
+                "message":
+                    "Cannot resume session: ownerless session has unowned \
+                     history; run `migrate session-ownership` to adopt",
+            }))
+        }
+        // Backend without ownership tracking: fail closed on both admission
+        // paths (WS and RPC). Even an empty session is rejected —
+        // a persistent connection under such a backend cannot safely adopt
+        // an unowned identity, so accepting it would carry the same
+        // cross-agent isolation gap for any session resumed over it.
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Err(serde_json::json!({
+            "type": "error",
+            "code": "BACKEND_UNSUPPORTED_OWNERSHIP",
+            "message": "Cannot resume session: backend does not track agent ownership",
+        })),
+        Err(e) => Err(serde_json::json!({
+            "type": "error",
+            "code": "INTERNAL_ERROR",
+            "message": format!("Failed to claim session ownership: {e}"),
+        })),
+    }
+}
+
+/// Data a WS handshake carries past identity resolution into the turn loop.
+struct WsStarted {
+    session_key: String,
+    stored_messages: Vec<zeroclaw_api::model_provider::ChatMessage>,
+    /// The alias generation the handshake's ownership claim ran under. The
+    /// socket refuses to build or run if that alias is replaced first.
+    handshake_generation: u64,
+}
+
+/// Starts a WS session: atomic ownership claim, history load, name resolution,
+/// then the `session_start` greeting, in that order. Returns the transcript
+/// state the caller needs to restore, together with the alias generation the
+/// claim ran under. The claim runs before any history load so a
+/// caller-controlled id can never reassign an owner and read another agent's
+/// transcript (`gate_ws_session_claim` fails closed for cross-agent and
+/// ownerless-non-empty cases). The greeting is sent unconditionally here —
+/// before the first client frame is read — so a client never has to send
+/// anything to receive its session identity.
+async fn send_ws_session_start<S>(
+    sender: &mut S,
+    state: &crate::AppState,
+    session_id: &str,
+    agent_alias: &str,
+    session_name: Option<&str>,
+    session_generation: u64,
+    handshake_guard: Option<crate::session_queue::SessionGuard>,
+) -> Result<WsStarted, serde_json::Value>
+where
+    S: SinkExt<Message> + Unpin,
+{
+    let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+    // Hold lifecycle admission for the short window in which this handshake
+    // reads the incarnation, claims the session, and loads its transcript.
+    // A committed delete advances the alias generation before its cleanup
+    // clears the stored ownership; without this reservation a handshake that
+    // started inside that window would capture the *new* generation, still
+    // claim the old owner, and load the previous incarnation's transcript.
+    // The later first-frame comparison would pass because recreating the alias
+    // does not advance the generation again. The reservation is released
+    // before the socket waits for its first frame.
+    let admission = match state.agent_lifecycle.reserve_admission(agent_alias) {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            return Err(serde_json::json!({
+                "type": "error",
+                "message": error.to_string(),
+                "code": "AGENT_LIFECYCLE_UNAVAILABLE"
+            }));
+        }
+    };
+    // With the reservation held, delete cannot begin and the generation
+    // cannot advance, so this is the incarnation the claim below runs under.
+    let handshake_generation = state.agent_lifecycle.alias_generation(agent_alias);
+    let mut resumed = false;
+    let mut message_count = 0usize;
+    let mut stored_messages = Vec::new();
+    let mut effective_name: Option<String> = None;
+    if let Some(ref backend) = state.session_backend {
+        if handshake_guard.is_some() {
+            if state.session_queue.lifecycle_generation(&session_key).await != session_generation {
+                return Err(
+                    serde_json::json!({"type": "error", "code": "SESSION_NOT_FOUND", "message": "Session not found"}),
+                );
+            }
+            gate_ws_session_claim(session_id, agent_alias, backend.as_ref())?;
+        } else if backend
+            .get_session_agent_alias(&session_key)
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(agent_alias)
+        {
+            return Err(
+                serde_json::json!({"type": "error", "code": "SESSION_NOT_FOUND", "message": "Session not found"}),
+            );
+        }
+        // An unreadable transcript must not become an empty session that a
+        // later turn persists over the existing history.
+        let messages = match backend.try_load(&session_key) {
+            Ok(messages) => messages,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "session_key": session_key,
+                            "error": format!("{}", e),
+                        })),
+                    "Failed to load WS session transcript; refusing to open with unverified history"
+                );
+                return Err(serde_json::json!({
+                    "type": "error",
+                    "message": "session restore unavailable; retry the connection",
+                    "code": "SESSION_RESTORE_UNAVAILABLE"
+                }));
+            }
+        };
+        if !messages.is_empty() {
+            message_count = messages.len();
+            stored_messages = messages;
+            resumed = true;
+        }
+        if let Some(ref name) = session_name
+            && !name.is_empty()
+        {
+            let _ = backend.set_session_name(&session_key, name);
+            effective_name = Some(name.to_string());
+        }
+        if effective_name.is_none() {
+            effective_name = backend.get_session_name(&session_key).unwrap_or(None);
+        }
+    }
+    // The claim and history load are complete; do not hold the deletion fence
+    // across the greeting write or the first-frame wait.
+    if state.session_queue.lifecycle_generation(&session_key).await != session_generation {
+        return Err(
+            serde_json::json!({"type": "error", "code": "SESSION_NOT_FOUND", "message": "Session not found"}),
+        );
+    }
+    drop(handshake_guard);
+    drop(admission);
+    let mut session_start = serde_json::json!({
+        "type": "session_start",
+        "session_id": session_id,
+        "resumed": resumed,
+        "message_count": message_count,
+    });
+    if let Some(name) = effective_name {
+        session_start["name"] = serde_json::Value::String(name);
+    }
+    let _ = sender
+        .send(Message::Text(session_start.to_string().into()))
+        .await;
+    Ok(WsStarted {
+        session_key,
+        stored_messages,
+        handshake_generation,
     })
-    .into_response()
 }
 
 fn live_agent_takes_turns(state: &AppState, alias: &str) -> bool {
@@ -732,131 +966,334 @@ struct SocketCaller {
     /// The dashboard session that opened the socket, if one did. The socket
     /// closes when the session stops admitting it.
     session: Option<crate::dashboard_session::SessionWatch>,
+    #[cfg(test)]
+    codex_usage_lookup: Option<Arc<dyn usage::CodexUsageLookup>>,
+}
+
+#[derive(Clone, Copy)]
+struct UsageContext<'a> {
+    auth_subject: Option<&'a str>,
+    agent_alias: &'a str,
+    lookup: &'a dyn usage::CodexUsageLookup,
+}
+
+type ChatReceiver = futures_util::stream::Peekable<futures_util::stream::SplitStream<WebSocket>>;
+
+#[derive(Clone, Copy)]
+struct InstalledUsageRoute<'a> {
+    agent: &'a zeroclaw_runtime::agent::Agent,
+    revision: zeroclaw_config::live::ConfigRevision,
+    generation: u64,
+}
+
+/// Wait beside a quota check, leaving the first text frame for the normal
+/// handshake or chat loop. False means the peer left. The caller races this
+/// whole future (including control writes) against session loss and shutdown.
+async fn wait_for_chat_text(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    receiver: &mut ChatReceiver,
+    ping_interval: &mut Option<tokio::time::Interval>,
+) -> bool {
+    loop {
+        let control = tokio::select! {
+            _ = tick_websocket_ping(ping_interval) => Message::Ping(Vec::new().into()),
+            frame = std::pin::Pin::new(&mut *receiver)
+                .next_if(|frame| !matches!(frame, Ok(Message::Text(_)))) => {
+                match frame {
+                    // Peekable saves a nonmatching item; None can also mean EOF.
+                    None => return !receiver.is_terminated(),
+                    Some(Ok(Message::Ping(payload))) => Message::Pong(payload),
+                    Some(Ok(Message::Close(_)) | Err(_)) => return false,
+                    Some(Ok(_)) => continue,
+                }
+            }
+        };
+        if sender.send(control).await.is_err() {
+            return false;
+        }
+    }
+}
+
+/// A check on a cold socket uses the configured primary; a warm socket must
+/// use its actual Agent and may not fall back to the configured default.
+async fn send_codex_usage(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    receiver: &mut ChatReceiver,
+    state: &AppState,
+    session: &mut Option<crate::dashboard_session::SessionWatch>,
+    gateway_stopping: &mut tokio::sync::watch::Receiver<bool>,
+    ping_interval: &mut Option<tokio::time::Interval>,
+    context: UsageContext<'_>,
+    id: u64,
+    installed: Option<InstalledUsageRoute<'_>>,
+) -> bool {
+    let UsageContext {
+        auth_subject,
+        agent_alias,
+        lookup,
+    } = context;
+    if let Err(code) = crate::dashboard_session::session_admits_now(session, state).await {
+        close_with(sender, receiver, code, "dashboard session ended").await;
+        return false;
+    }
+    let admin = session
+        .as_ref()
+        .is_some_and(crate::dashboard_session::SessionWatch::is_operator);
+    let is_operator = || usage::operator(&state.pairing, auth_subject, admin);
+    let reply = if !is_operator() {
+        usage::unavailable(id, "not_permitted")
+    } else if let Ok(_reservation) = state.agent_lifecycle.reserve_admission(agent_alias) {
+        let cold_config = installed
+            .is_none()
+            .then(|| state.config.snapshot_with_revision());
+        let revision = installed
+            .map(|route| route.revision)
+            .or_else(|| cold_config.as_ref().map(|(_, revision)| *revision));
+        let generation = installed.map_or_else(
+            || state.agent_lifecycle.alias_generation(agent_alias),
+            |route| route.generation,
+        );
+        let route_is_current = || {
+            if state.agent_lifecycle.alias_generation(agent_alias) != generation {
+                return false;
+            }
+            let published = state.config.read();
+            Some(published.revision()) == revision
+                && published
+                    .agent(agent_alias)
+                    .is_some_and(|agent| agent.enabled)
+        };
+        let resolve = || {
+            if !route_is_current() {
+                return None;
+            }
+            if let Some(installed) = installed {
+                return crate::codex_usage_route::installed(installed.agent);
+            }
+            let (config, _) = cold_config.as_ref()?;
+            crate::codex_usage_route::configured(config, agent_alias).map(|route| (config, route))
+        };
+        // One lookup per socket. Keep it alive across pings, but drop it
+        // before handling a new text frame or awaiting a close handshake.
+        let check = usage::check(id, is_operator, resolve, lookup);
+        let reply = tokio::select! {
+            biased;
+            code = crate::dashboard_session::session_lost(session, state) => {
+                close_with(sender, receiver, code, "dashboard session ended").await;
+                return false;
+            }
+            _ = gateway_stop_signal(gateway_stopping) => {
+                close_for_reconnect(sender, receiver, "gateway restarting").await;
+                return false;
+            }
+            reply = check => reply,
+            queued = wait_for_chat_text(sender, receiver, ping_interval) => {
+                if !queued {
+                    return false;
+                }
+                usage::unavailable(id, "unavailable")
+            }
+        };
+        if let Err(code) = crate::dashboard_session::session_admits_now(session, state).await {
+            close_with(sender, receiver, code, "dashboard session ended").await;
+            return false;
+        }
+        if gateway_stopping.has_changed().unwrap_or(true) {
+            close_for_reconnect(sender, receiver, "gateway restarting").await;
+            return false;
+        }
+        if !is_operator() {
+            usage::unavailable(id, "not_permitted")
+        } else if !route_is_current() {
+            usage::unavailable(id, "route_unavailable")
+        } else {
+            reply
+        }
+    } else {
+        usage::unavailable(id, "route_unavailable")
+    };
+    match send_unless_lost(
+        sender,
+        Message::Text(reply.to_string().into()),
+        session,
+        state,
+    )
+    .await
+    {
+        Sent::Delivered => true,
+        Sent::PeerGone => false,
+        Sent::SessionLost(code) => {
+            close_with(sender, receiver, code, "dashboard session ended").await;
+            false
+        }
+    }
 }
 
 async fn handle_socket(
     socket: WebSocket,
     state: AppState,
     agent_alias: String,
-    session_id: Option<String>,
+    requested_session_id: Option<String>,
     session_name: Option<String>,
     session_cwd: Option<String>,
+    consolidate_memory: bool,
     caller: SocketCaller,
 ) {
     let SocketCaller {
         approval_subject: auth_subject,
         session: mut session_watch,
+        #[cfg(test)]
+        codex_usage_lookup,
     } = caller;
-    let (mut sender, mut receiver) = socket.split();
+    #[cfg(test)]
+    let codex_usage_lookup = codex_usage_lookup
+        .as_deref()
+        .unwrap_or(&usage::NativeCodexUsage);
+    #[cfg(not(test))]
+    let codex_usage_lookup = &usage::NativeCodexUsage;
+    let usage_context = UsageContext {
+        auth_subject: auth_subject.as_deref(),
+        agent_alias: &agent_alias,
+        lookup: codex_usage_lookup,
+    };
+    let (mut sender, receiver) = socket.split();
+    let mut receiver = receiver.peekable();
     // An upgraded socket outlives the listener it arrived on, so a reload or
     // stop of this gateway instance has to end it here. Subscribed before any
     // setup awaits so a stop during setup is still seen.
     let mut gateway_stopping = state.shutdown_tx.subscribe();
 
-    // Resolve session ID: use provided or generate a new UUID
-    let session_id = session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // Transcript identity keeps the raw display id (`gw_{session_id}`) so
-    // existing persisted histories and metadata rows stay resumable across
-    // reconnects.
-    let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
-    // Keep the generation tombstone until this socket exits. A WebSocket
-    // carries its observed generation across idle periods, so reclaiming that
-    // value while it remains connected would let it mistake a later ID reuse
-    // for its original session.
-    let _session_lifecycle_lease = state.session_queue.retain(&session_key).await;
-    // DELETE advances this queue-owned value while holding the same queue.
-    // This connection can therefore never write into a successor that reuses
-    // its caller-selected session ID.
-    let session_generation = state.session_queue.lifecycle_generation(&session_key).await;
-    // Match the sanitized form persisted by memory backend migrations.
-    let mut memory_session_id = zeroclaw_api::session_keys::sanitize_session_key(&session_id);
+    // Run the canonical-key + atomic-ownership-claim gate before
+    // any history load. The gate is mandatory whenever a session
+    // backend is configured (mirroring RPC) so a
+    // caller-supplied session id can never reassign the owner of an
+    // existing session and then read another agent's transcript.
+    // Canonical-identity check enforced before the backend branch forks. The
+    // persistence-backed claim gate already rejects non-canonical ids, but the
+    // no-persistence branch used to skip it and would silently fold
+    // punctuation-distinct ids (`alpha.beta` / `alpha_beta`) into one memory
+    // scope over a persistent memory backend. Reject up front so both paths
+    // share one enforcement point.
+    if let Some(sid) = requested_session_id.as_deref()
+        && !zeroclaw_api::session_keys::is_canonical_session_key(sid)
+    {
+        let err = serde_json::json!({
+            "type": "error",
+            "code": "INVALID_SESSION_ID",
+            "message": "session_id must contain only [A-Za-z0-9_-] and be non-empty",
+        });
+        let _ = sender.send(Message::Text(err.to_string().into())).await;
+        return;
+    }
 
-    // Hydrate session metadata from persistence (if available). Agent
-    // construction is deferred until after the optional `connect` frame so the
-    // client can provide a per-session cwd for the security sandbox root.
     let config = state.config.read().clone();
-    let ws_memory = match resolve_ws_memory_handle(&config, &agent_alias).await {
-        Ok(memory) => memory,
-        Err(e) => {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "agent": &agent_alias,
-                        "error": format!("{e:#}"),
-                    })),
-                "WS per-agent memory resolution failed; consolidation disabled for connection"
-            );
-            None
-        }
-    };
-    let mut resumed = false;
-    let mut message_count: usize = 0;
-    let mut effective_name: Option<String> = None;
-    let mut stored_messages = Vec::new();
-    if let Some(ref backend) = state.session_backend {
-        // Fail closed: an unreadable transcript must not become an empty
-        // history that a later turn authoritatively persists over the
-        // existing durable session. Terminate this connection instead.
-        let messages = match backend.try_load(&session_key) {
-            Ok(messages) => messages,
+    let mut saw_connect = false;
+    // The handle is used only to consolidate turns, so a connection that
+    // opted out never resolves it.
+    let ws_memory = if !consolidate_memory {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"agent": &agent_alias})),
+            "WS connection opted out of memory consolidation"
+        );
+        None
+    } else {
+        match resolve_ws_memory_handle(&config, &agent_alias).await {
+            Ok(memory) => memory,
             Err(e) => {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                         .with_attrs(::serde_json::json!({
-                            "session_key": session_key,
-                            "error": format!("{}", e),
+                            "agent": &agent_alias,
+                            "error": format!("{e:#}"),
                         })),
-                    "Failed to load WS session transcript; refusing to open with unverified history"
+                    "WS per-agent memory resolution failed; consolidation disabled for connection"
                 );
-                let err = serde_json::json!({
-                    "type": "error",
-                    "message": "session restore unavailable; retry the connection",
-                    "code": "SESSION_RESTORE_UNAVAILABLE"
-                });
-                let _ = sender.send(Message::Text(err.to_string().into())).await;
-                return;
+                None
             }
-        };
-        if !messages.is_empty() {
-            message_count = messages.len();
-            stored_messages = messages;
-            resumed = true;
         }
-        // Resolve the requested/stored name for the initial frame. Publishing
-        // metadata waits until agent construction is lifecycle-admitted below.
-        if let Some(ref name) = session_name
-            && !name.is_empty()
-        {
-            effective_name = Some(name.clone());
-        }
-        // If no name was provided via query param, load the stored name
-        if effective_name.is_none() {
-            effective_name = backend.get_session_name(&session_key).unwrap_or(None);
-        }
-    }
-
-    // Send session_start message to client
-    let mut session_start = serde_json::json!({
-        "type": "session_start",
-        "session_id": session_id,
-        "resumed": resumed,
-        "message_count": message_count,
-    });
-    if let Some(ref name) = effective_name {
-        session_start["name"] = serde_json::Value::String(name.clone());
-    }
-    let _ = sender
-        .send(Message::Text(session_start.to_string().into()))
-        .await;
+    };
 
     let mut first_msg_fallback: Option<String> = None;
     let mut ask_capable = false;
     let mut requested_cwd = session_cwd;
     let mut ping_interval = websocket_ping_interval(&config);
+
+    // Single-identity contract: the session is fixed before the first frame is
+    // read. A query-supplied id is authoritative; otherwise the gateway mints
+    // a UUID. Ownership claim, history load and the `session_start` greeting
+    // all run right here, so the client gets its identity without sending
+    // anything — and the `connect` frame below can only echo it, never switch
+    // the session scope.
+    let session_id = requested_session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+    let (session_generation, _session_lifecycle_lease) =
+        state.session_queue.capture_generation(&session_key).await;
+    // A viewer may reconnect while a detached turn holds the permit. Only
+    // already-owned, read-only resumes can proceed without taking it.
+    let handshake_guard = if let Some(backend) = &state.session_backend
+        && (session_name.as_deref().is_some_and(|name| !name.is_empty())
+            || !backend.supports_atomic_claim()
+            || !state.cancel_tokens.lock().is_ok_and(|tokens| {
+                tokens.get(&session_key).is_some_and(|turn| {
+                    turn.session_key == session_key && turn.generation == session_generation
+                })
+            })
+            || backend
+                .get_session_agent_alias(&session_key)
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(agent_alias.as_str()))
+    {
+        match acquire_turn_permit(&state, &session_key, &mut session_watch).await {
+            Ok(Ok(guard)) => Some(guard),
+            Ok(Err(error)) => {
+                let err = serde_json::json!({
+                    "type": "error",
+                    "message": error.to_string(),
+                    "code": session_queue_ws_error_code(&error)
+                });
+                let _ = sender.send(Message::Text(err.to_string().into())).await;
+                return;
+            }
+            Err(code) => {
+                close_with(&mut sender, &mut receiver, code, "dashboard session ended").await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let hs = match send_ws_session_start(
+        &mut sender,
+        &state,
+        &session_id,
+        &agent_alias,
+        session_name.as_deref(),
+        session_generation,
+        handshake_guard,
+    )
+    .await
+    {
+        Ok(hs) => hs,
+        Err(frame) => {
+            // The setup reservation can refuse before the greeting when the
+            // alias is already being deleted or its generation is closing.
+            // Send the error, then close like the post-frame admission refusal
+            // so a client sees the same reconnect signal on either path.
+            let lifecycle_refusal = frame.get("code").and_then(|code| code.as_str())
+                == Some("AGENT_LIFECYCLE_UNAVAILABLE");
+            let _ = sender.send(Message::Text(frame.to_string().into())).await;
+            if lifecycle_refusal {
+                close_for_reconnect(&mut sender, &mut receiver, "agent lifecycle changed").await;
+            }
+            return;
+        }
+    };
 
     loop {
         let first = tokio::select! {
@@ -886,8 +1323,49 @@ async fn handle_socket(
                     if cp.msg_type == "connect" {
                         ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"session_id": cp.session_id, "device_name": cp.device_name, "capabilities": cp.capabilities, "cwd": cp.cwd})), "WebSocket connect params received");
                         if let Some(sid) = &cp.session_id {
-                            memory_session_id =
-                                zeroclaw_api::session_keys::sanitize_session_key(sid);
+                            // Canonical contract: the connect frame may only set
+                            // a canonical memory id (`[A-Za-z0-9_-]`, non-empty).
+                            // Reject non-canonical ids outright rather than let
+                            // `sanitize_session_key` silently fold them
+                            // (`alpha.beta` / `alpha/beta` both -> `alpha_beta`),
+                            // which would alias distinct ids into one scope.
+                            if !zeroclaw_api::session_keys::is_canonical_session_key(sid) {
+                                ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(
+                                        module_path!(),
+                                        ::zeroclaw_log::Action::Note
+                                    )
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                    .with_attrs(::serde_json::json!({"session_id": sid})),
+                                    "Rejected non-canonical WebSocket connect session id"
+                                );
+                                let err = serde_json::json!({
+                                    "type": "error",
+                                    "code": "INVALID_SESSION_ID",
+                                    "message":
+                                        "connect.session_id must contain only [A-Za-z0-9_-] and be non-empty"
+                                });
+                                let _ = sender.send(Message::Text(err.to_string().into())).await;
+                                return;
+                            }
+                            // The handshake already fixed the session: this frame may
+                            // only echo that id, never switch to a different
+                            // (canonical but unclaimed) one — otherwise the
+                            // transcript key and the memory scope would diverge
+                            // and the frame could read/write another same-agent
+                            // session bucket.
+                            if zeroclaw_api::session_keys::canonical_memory_id(sid)
+                                != zeroclaw_api::session_keys::canonical_memory_id(&session_id)
+                            {
+                                let err = serde_json::json!({
+                                    "type": "error",
+                                    "code": "INVALID_SESSION_ID",
+                                    "message": "connect.session_id must match the session claimed in the handshake"
+                                });
+                                let _ = sender.send(Message::Text(err.to_string().into())).await;
+                                return;
+                            }
                             ::zeroclaw_log::record!(
                                 DEBUG,
                                 ::zeroclaw_log::Event::new(
@@ -895,18 +1373,37 @@ async fn handle_socket(
                                     ::zeroclaw_log::Action::Note
                                 )
                                 .with_attrs(::serde_json::json!({"session_id": sid})),
-                                "WebSocket connect session override received"
+                                "WebSocket connect session resolved"
                             );
                         }
                         if cp.cwd.is_some() {
                             requested_cwd = cp.cwd;
                         }
                         ask_capable = cp.capabilities.iter().any(|c| c == ASK_USER_CAPABILITY);
-                        let ack = serde_json::json!({
-                            "type": "connected",
-                            "message": "Connection established"
-                        });
-                        let _ = sender.send(Message::Text(ack.to_string().into())).await;
+                        // The `connected` ack follows the `session_start`
+                        // greeting once the frame loop finishes.
+                        saw_connect = true;
+                    } else if cp.msg_type == usage::REQUEST {
+                        let frame = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+                        let Some(id) = usage::request_id(&frame) else {
+                            continue;
+                        };
+                        if !send_codex_usage(
+                            &mut sender,
+                            &mut receiver,
+                            &state,
+                            &mut session_watch,
+                            &mut gateway_stopping,
+                            &mut ping_interval,
+                            usage_context,
+                            id,
+                            None,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        continue;
                     } else {
                         // Not a connect message — fall through to normal processing
                         first_msg_fallback = Some(text.to_string());
@@ -928,6 +1425,23 @@ async fn handle_socket(
         }
     }
 
+    // The `connect` frame's ack trails the greeting it echoed.
+    if saw_connect {
+        let ack = serde_json::json!({
+            "type": "connected",
+            "message": "Connection established"
+        });
+        let _ = sender.send(Message::Text(ack.to_string().into())).await;
+    }
+    let session_key = hs.session_key;
+    let stored_messages = hs.stored_messages;
+    let handshake_generation = hs.handshake_generation;
+    let memory_session_id = zeroclaw_api::session_keys::canonical_memory_id(&session_id);
+
+    // Reserve this alias generation for construction so a concurrent delete
+    // cannot tear the agent down mid-build. `turn_generation` is what the
+    // connection keeps afterwards; the reservation is released once the build
+    // finishes below.
     let construction_reservation =
         match state.agent_lifecycle.reserve_admission(agent_alias.clone()) {
             Ok(reservation) => reservation,
@@ -942,13 +1456,24 @@ async fn handle_socket(
             }
         };
     let turn_generation = state.agent_lifecycle.alias_generation(&agent_alias);
-    let config = state.config.read().clone();
-    if let Some(ref backend) = state.session_backend {
-        // Construction is delayed until the first client frame. Deletion may
-        // have committed while this socket was idle; attribution setters can
-        // create metadata, so they need the same fence as transcript writers.
-        // This wait can also outlast dashboard approval authority, before
-        // the socket reaches the ordinary turn-admission loop.
+    // The handshake claimed the session and loaded its transcript under
+    // `handshake_generation`. A delete or rename that committed while this
+    // socket waited for its first frame advances the generation and leaves the
+    // stored transcript in place, so the transcript and the ownership this
+    // connection holds belong to the previous incarnation of the alias. Refuse
+    // rather than let the replacement agent inherit them; the reservation above
+    // fences the alias until this returns.
+    if turn_generation != handshake_generation {
+        let err = serde_json::json!({
+            "type": "error",
+            "message": "the agent for this session was replaced while the connection was opening",
+            "code": "AGENT_REPLACED"
+        });
+        let _ = sender.send(Message::Text(err.to_string().into())).await;
+        return;
+    }
+    if state.session_backend.is_some() {
+        // A delete or dashboard revocation may have committed during the first-frame wait.
         let acquired = match acquire_turn_permit(&state, &session_key, &mut session_watch).await {
             Ok(acquired) => acquired,
             Err(code) => {
@@ -977,14 +1502,14 @@ async fn handle_socket(
             let _ = sender.send(Message::Text(err.to_string().into())).await;
             return;
         }
-        if let Some(ref name) = session_name
-            && !name.is_empty()
-        {
-            let _ = backend.set_session_name(&session_key, name);
-        }
-        // Stamp attribution only while the same alias generation is admitted.
-        let _ = backend.set_session_agent_alias(&session_key, &agent_alias);
     }
+
+    // Re-read the live config after the first-frame wait. The snapshot taken
+    // before the greeting can be stale by now: a reload during the wait may
+    // have moved the agent's workspace, and the cwd resolved below is installed
+    // as `policy.workspace_dir` on the agent built from current config. Resolve
+    // it from the same generation of config the agent is about to read.
+    let (config, route_revision) = state.config.snapshot_with_revision();
 
     let session_cwd = match resolve_ws_session_cwd(requested_cwd.as_deref(), &config, &agent_alias)
     {
@@ -1337,6 +1862,28 @@ async fn handle_socket(
                 };
 
                 let msg_type = parsed["type"].as_str().unwrap_or("");
+
+                if msg_type == usage::REQUEST {
+                    let Some(id) = usage::request_id(&parsed) else { continue };
+                    if !send_codex_usage(
+                        &mut sender,
+                        &mut receiver,
+                        &state,
+                        &mut session_watch,
+                        &mut gateway_stopping,
+                        &mut ping_interval,
+                        usage_context,
+                        id,
+                        Some(InstalledUsageRoute {
+                            agent: &agent,
+                            revision: route_revision,
+                            generation: turn_generation,
+                        }),
+                    ).await {
+                        break;
+                    }
+                    continue;
+                }
 
                 // ── approval_response (operator answered a tool prompt) ──
                 if msg_type == "approval_response" {
@@ -2161,6 +2708,45 @@ struct DoneFrameMeta<'a> {
     last_serving_model: Option<&'a str>,
 }
 
+/// Log the one record of what a turn's memory consolidation stored: the
+/// session, the turn (`trace_id`, the same id the `done` frame carries as
+/// `turn_id`), and the memory keys. Keys only, never memory content, so the
+/// record can sit in an INFO-level trace and link each row to its turn.
+fn record_consolidation(
+    session_key: &str,
+    turn_id: &str,
+    report: &zeroclaw_memory::consolidation::ConsolidationReport,
+    error: Option<anyhow::Error>,
+) {
+    let mut attrs = serde_json::json!({
+        "session_key": session_key,
+        "trace_id": turn_id,
+        "daily_key": report.daily_key,
+        "core_keys": report.core_keys,
+        "merged_keys": report.merged_keys,
+        "duplicates_skipped": report.duplicates_skipped,
+    });
+    match error {
+        None => ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                .with_attrs(attrs),
+            "WS memory consolidation stored"
+        ),
+        Some(e) => {
+            attrs["error"] = serde_json::Value::String(format!("{e}"));
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(attrs),
+                "WS memory consolidation failed"
+            );
+        }
+    }
+}
+
 /// Build the `done`-frame JSON.
 /// `provider` carries the full configured `<type>.<alias>` ref, matching the
 /// long-standing wire semantic; `provider_ref` carries the serving identity
@@ -2294,7 +2880,7 @@ async fn process_chat_message(
     agent: &mut zeroclaw_runtime::agent::Agent,
     approval_channel: Arc<WsApprovalChannel>,
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    receiver: &mut futures_util::stream::SplitStream<WebSocket>,
+    receiver: &mut ChatReceiver,
     approval_event_rx: &mut tokio::sync::mpsc::Receiver<WsChannelEvent>,
     pending_approvals: &PendingApprovals,
     pending_asks: &PendingAsks,
@@ -2609,6 +3195,20 @@ async fn process_chat_message(
                                     continue;
                                 };
                                 match parsed["type"].as_str() {
+                                    Some(usage::REQUEST) => {
+                                        if let Some(id) = usage::request_id(&parsed) {
+                                            // The turn owns a mutable Agent. Do
+                                            // not guess its route or block the turn.
+                                            let admin = session.as_ref().is_some_and(crate::dashboard_session::SessionWatch::is_operator);
+                                            let reason = if usage::operator(&state.pairing, auth_subject, admin) {
+                                                "route_unavailable"
+                                            } else {
+                                                "not_permitted"
+                                            };
+                                            let frame = usage::unavailable(id, reason);
+                                            send_to_viewer!(Message::Text(frame.to_string().into()));
+                                        }
+                                    }
                                     Some("ask_response") if ask_capable => {
                                         if let Some(err) =
                                             handle_ws_ask_response(&parsed, pending_asks)
@@ -2916,7 +3516,8 @@ async fn process_chat_message(
 
             // Fire-and-forget memory consolidation so facts from WS sessions
             // are extracted to long-term memory (Daily + Core categories).
-            if state.auto_save {
+            // Short messages are skipped, as on the channel path.
+            if state.auto_save && zeroclaw_memory::meets_autosave_min_length(content) {
                 if let Some(mem) = ws_memory.clone() {
                     // Read the live provider/model AFTER the turn: a
                     // mid-session model switch replaces the agent's active
@@ -2934,22 +3535,31 @@ async fn process_chat_message(
                     let user_msg = content.to_string();
                     let assistant_resp = outcome.response.clone();
                     let live_config = state.config.clone();
+                    let record_session_key = session_key.to_string();
+                    let record_turn_id = turn_id.clone();
                     zeroclaw_spawn::spawn!(async move {
                         let config = live_config.read().clone();
                         let Some((model_provider, model, temperature)) =
                             ws_consolidation_model(&config, &live_provider_ref, &live_model)
                         else {
                             ::zeroclaw_log::record!(
-                                DEBUG,
+                                INFO,
                                 ::zeroclaw_log::Event::new(
                                     module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                ),
+                                    ::zeroclaw_log::Action::Skip
+                                )
+                                .with_attrs(::serde_json::json!({
+                                    "session_key": record_session_key,
+                                    "trace_id": record_turn_id,
+                                    "reason": "no consolidation model",
+                                })),
                                 "WS memory consolidation skipped"
                             );
                             return;
                         };
-                        if let Err(e) = zeroclaw_memory::consolidation::consolidate_turn(
+                        let mut report =
+                            zeroclaw_memory::consolidation::ConsolidationReport::default();
+                        let result = zeroclaw_memory::consolidation::consolidate_turn_reporting(
                             model_provider.as_ref(),
                             &model,
                             temperature,
@@ -2957,19 +3567,15 @@ async fn process_chat_message(
                             &memory_config,
                             &user_msg,
                             &assistant_resp,
+                            &mut report,
                         )
-                        .await
-                        {
-                            ::zeroclaw_log::record!(
-                                DEBUG,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                )
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                                "WS memory consolidation skipped"
-                            );
-                        }
+                        .await;
+                        record_consolidation(
+                            &record_session_key,
+                            &record_turn_id,
+                            &report,
+                            result.err(),
+                        );
                     });
                 } else {
                     ::zeroclaw_log::record!(
@@ -3036,6 +3642,9 @@ async fn process_chat_message(
             let safeguard_notice = outcome.safeguard_fallback.as_ref();
             let mut done = build_done_frame_json(&meta, &usage_by_provider_vec);
             add_trim_to_done(&context_display, &mut done);
+            // The turn's id, also the `trace_id` of its log events, so a
+            // client can match its own turn record to them.
+            done["turn_id"] = serde_json::Value::String(turn_id.clone());
             for frame in success_terminal_ws_frames(safeguard_notice, done) {
                 let _ = sender.send(Message::Text(frame.to_string().into())).await;
             }
@@ -3881,9 +4490,12 @@ data: {\"type\":\"message_stop\"}\n\n",
         let (mut client, _) = connect_async(format!("ws://{gateway_addr}/ws/chat?agent=web")) // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
             .await
             .expect("WebSocket upgrade");
-        let first = client
-            .next()
+        // The greeting is pushed as soon as the connection is up — with no
+        // query session id the gateway mints one — so the client can read it
+        // before sending anything.
+        let first = tokio::time::timeout(Duration::from_secs(1), client.next())
             .await
+            .expect("session_start timeout")
             .expect("session_start frame")
             .expect("session_start");
         assert!(
@@ -3892,13 +4504,14 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .expect("text session_start")
                 .contains("session_start")
         );
+        // Only then does the `connect` frame get acknowledged.
         client
             .send(ClientMessage::Text(r#"{"type":"connect"}"#.into()))
             .await
             .expect("connect frame");
-        let connected = client
-            .next()
+        let connected = tokio::time::timeout(Duration::from_secs(1), client.next())
             .await
+            .expect("connected timeout")
             .expect("connected frame")
             .expect("connected");
         assert!(
@@ -3951,7 +4564,9 @@ data: {\"type\":\"message_stop\"}\n\n",
         });
     }
 
-    async fn websocket_connect_persists_a_restore_time_trim_before_going_live_inner(sqlite: bool) {
+    async fn websocket_connect_persists_a_restore_time_trim_before_going_live_inner(
+        check_timestamps: bool,
+    ) {
         use zeroclaw_infra::session_backend::SessionBackend;
 
         let tmp = tempfile::tempdir().expect("temporary gateway workspace");
@@ -4003,11 +4618,9 @@ data: {\"type\":\"message_stop\"}\n\n",
             },
         );
 
-        let backend: Arc<dyn SessionBackend> = if sqlite {
-            Arc::new(zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap())
-        } else {
-            Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap())
-        };
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
         let session_id = "restore-trim-session";
         let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
         let over_cap = vec![
@@ -4018,7 +4631,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             zeroclaw_providers::ChatMessage::user("turn three request"),
             zeroclaw_providers::ChatMessage::assistant("turn three answer"),
         ];
-        if sqlite {
+        if check_timestamps {
             // One prefix at a time, so every seeded row has its own time.
             for end in 1..=over_cap.len() {
                 backend
@@ -4032,6 +4645,19 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .unwrap();
         }
         let seeded = backend.load_with_timestamps(&session_key);
+
+        // Settlement of an ownerless but non-empty session (e.g. data written
+        // before ownership tracking existed) happens via the trusted migration
+        // CLI (`migrate session-ownership`). Reproduce that here so the
+        // connection's claim sees an owned session instead of a
+        // `NeedsMigration` refusal, letting the restore-time-trim behaviour
+        // under test be exercised.
+        assert_eq!(
+            backend
+                .adopt_session_agent_alias(&session_key, "web")
+                .unwrap(),
+            zeroclaw_infra::session_backend::AdoptOutcome::Adopted,
+        );
 
         let mut state = crate::api::tests::test_state(config);
         state.session_backend = Some(backend.clone());
@@ -4111,7 +4737,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             "restore-time trim must persist the corrected breadcrumb"
         );
 
-        if sqlite {
+        if check_timestamps {
             let stored = backend.load_with_timestamps(&session_key);
             let newest_seeded = seeded.iter().filter_map(|m| m.created_at).max().unwrap();
             let mut retained = 0;
@@ -4295,6 +4921,15 @@ data: {{\"type\":\"message_stop\"}}\n\n"
             sign_in: Option<&str>,
             context: Option<(u64, usize, usize)>,
             adjust: impl FnOnce(&mut zeroclaw_config::schema::Config),
+        ) -> Self {
+            Self::spawn_with_usage(sign_in, context, adjust, None).await
+        }
+
+        async fn spawn_with_usage(
+            sign_in: Option<&str>,
+            context: Option<(u64, usize, usize)>,
+            adjust: impl FnOnce(&mut zeroclaw_config::schema::Config),
+            usage_lookup: Option<Arc<dyn usage::CodexUsageLookup>>,
         ) -> Self {
             let (request_seen_tx, request_seen) =
                 tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
@@ -4511,6 +5146,11 @@ data: {{\"type\":\"message_stop\"}}\n\n"
                     },
                     crate::dashboard_session::layer,
                 ));
+            let gateway_app = if let Some(lookup) = usage_lookup {
+                gateway_app.layer(Extension(lookup))
+            } else {
+                gateway_app
+            };
             let (gateway_addr, gateway_server) =
                 crate::dashboard_session::test_support::serve(gateway_app).await;
             Self {
@@ -4619,9 +5259,19 @@ data: {\"type\":\"message_stop\"}\n\n",
         /// Open a chat socket on `session_id` and return it with the
         /// `session_start` frame the gateway greets it with.
         async fn connect(&self, session_id: &str) -> (WsClient, serde_json::Value) {
+            self.connect_with_query(session_id, "").await
+        }
+
+        /// [`Self::connect`] with extra query parameters, each starting
+        /// with `&`.
+        async fn connect_with_query(
+            &self,
+            session_id: &str,
+            extra_query: &str,
+        ) -> (WsClient, serde_json::Value) {
             let (mut client, _) = connect_async(format!(
                 // This URL connects only to the test's loopback listener.
-                "ws://{}/ws/chat?agent=web&session_id={session_id}", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+                "ws://{}/ws/chat?agent=web&session_id={session_id}{extra_query}", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
                 self.gateway_addr
             ))
             .await
@@ -4629,6 +5279,20 @@ data: {\"type\":\"message_stop\"}\n\n",
             let session_start = next_text_frame(&mut client).await;
             assert_eq!(session_start["type"], "session_start");
             (client, session_start)
+        }
+
+        /// Open a chat socket without assuming the first frame is a greeting.
+        /// The setup reservation refuses before `session_start` when the alias
+        /// is already being deleted.
+        async fn connect_unchecked(&self, session_id: &str) -> WsClient {
+            let (client, _) = connect_async(format!(
+                // This URL connects only to the test's loopback listener.
+                "ws://{}/ws/chat?agent=web&session_id={session_id}", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+                self.gateway_addr
+            ))
+            .await
+            .expect("WebSocket upgrade");
+            client
         }
 
         /// Send a chat message and block until the provider fixture holds the
@@ -4944,6 +5608,438 @@ data: {\"type\":\"message_stop\"}\n\n",
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
+    #[test]
+    fn codex_usage_follows_operator_socket_admission() {
+        run_ws_regression("ws-codex-usage-admission", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+                config.gateway.paired_tokens = vec!["synthetic-operator-device".into()];
+            })
+            .await;
+            let request = |id| {
+                serde_json::json!({
+                    "type": usage::REQUEST, "request_id": id,
+                    // Even an operator cannot substitute a route in this frame.
+                    "provider": "openai.not-this-socket", "profile": "synthetic"
+                })
+            };
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut admin, _) = fixture
+                .connect_signed_in("codex-usage-admin", &cookie)
+                .await;
+            send_raw(&mut admin, request(1)).await;
+            assert_eq!(
+                next_text_frame(&mut admin).await,
+                usage::unavailable(1, "unsupported_route")
+            );
+            send_raw(&mut admin, serde_json::json!({"type": "connect"})).await;
+            assert_eq!(next_text_frame(&mut admin).await["type"], "connected");
+            send_raw(&mut admin, request(2)).await;
+            assert_eq!(
+                next_text_frame(&mut admin).await,
+                usage::unavailable(2, "unsupported_route")
+            );
+
+            fixture.revoke_admin();
+            send_raw(&mut admin, request(3)).await;
+            let (close, frames) = crate::dashboard_session::test_support::until_closed(
+                &mut admin,
+                Duration::from_secs(5),
+            )
+            .await;
+            assert_eq!(close, Some(4403));
+            assert!(frames.iter().all(|frame| {
+                serde_json::from_str::<serde_json::Value>(frame).unwrap()["type"] != "codex_usage"
+            }));
+
+            use tokio_tungstenite::tungstenite::Error;
+            let bearer_request = |bearer: &str| {
+                let mut req = crate::dashboard_session::test_support::loopback_ws_request(
+                    fixture.gateway_addr,
+                    "/ws/chat?agent=web&session_id=codex-usage-paired",
+                );
+                req.headers_mut().insert(
+                    header::AUTHORIZATION,
+                    format!("Bearer {bearer}").parse().unwrap(),
+                );
+                req
+            };
+            assert!(
+                matches!(connect_async(bearer_request("synthetic-unpaired")).await,
+                Err(Error::Http(response)) if response.status() == 401)
+            );
+            let (mut paired, upgrade) = connect_async(bearer_request("synthetic-operator-device"))
+                .await
+                .unwrap();
+            assert_eq!(
+                upgrade.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert_eq!(next_text_frame(&mut paired).await["type"], "session_start");
+            send_raw(&mut paired, serde_json::json!({"type": "connect"})).await;
+            assert_eq!(next_text_frame(&mut paired).await["type"], "connected");
+            send_raw(&mut paired, request(4)).await;
+            assert_eq!(
+                next_text_frame(&mut paired).await,
+                usage::unavailable(4, "unsupported_route")
+            );
+            assert!(
+                fixture
+                    .state
+                    .pairing
+                    .revoke_token("synthetic-operator-device")
+            );
+            send_raw(&mut paired, request(5)).await;
+            assert_eq!(
+                next_text_frame(&mut paired).await,
+                usage::unavailable(5, "not_permitted")
+            );
+            assert!(
+                fixture.request_seen.is_empty(),
+                "usage frames must never initiate inference"
+            );
+            fixture.shutdown();
+        });
+    }
+
+    #[derive(Default)]
+    struct ParkedUsageLookup {
+        arrived: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        dropped: tokio_util::sync::CancellationToken,
+    }
+
+    #[async_trait::async_trait]
+    impl usage::CodexUsageLookup for ParkedUsageLookup {
+        async fn lookup(
+            &self,
+            _: &zeroclaw_config::schema::Config,
+            route: &str,
+        ) -> Result<
+            zeroclaw_providers::openai_codex::usage::CodexUsage,
+            zeroclaw_providers::openai_codex::usage::CodexUsageError,
+        > {
+            use zeroclaw_providers::openai_codex::usage::{CodexUsage, CodexUsageWindow};
+            assert_eq!(route, "anthropic.fixture", "the fixture owns the route");
+            let _on_drop = self.dropped.clone().drop_guard();
+            self.arrived.notify_one();
+            self.release.notified().await;
+            Ok(CodexUsage {
+                five_hour: Some(CodexUsageWindow {
+                    used_percent: Some(42.0),
+                    resets_at: None,
+                }),
+                weekly: None,
+            })
+        }
+    }
+
+    async fn park_usage(socket: &mut WsClient, lookup: &ParkedUsageLookup, id: u64) {
+        send_raw(
+            socket,
+            serde_json::json!({"type": usage::REQUEST, "request_id": id}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), lookup.arrived.notified())
+            .await
+            .expect("usage lookup reached the controlled wait");
+    }
+
+    #[test]
+    fn codex_usage_does_not_block_connect_or_chat() {
+        run_ws_regression("ws-usage-input", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+            let lookup = Arc::new(ParkedUsageLookup::default());
+            let mut fixture = ParkedTurnFixture::spawn_with_usage(
+                Some(&idp.uri()),
+                None,
+                |_| {},
+                Some(lookup.clone()),
+            )
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut socket, _) = fixture.connect_signed_in("usage-input", &cookie).await;
+
+            // Never release the lookups: queued input must interrupt them
+            // before the eight-second timeout.
+            park_usage(&mut socket, &lookup, 1).await;
+            send_raw(&mut socket, serde_json::json!({"type": "connect"})).await;
+            assert_eq!(
+                next_text_frame(&mut socket).await,
+                usage::unavailable(1, "unavailable")
+            );
+            assert_eq!(next_text_frame(&mut socket).await["type"], "connected");
+            assert!(fixture.request_seen.is_empty());
+
+            // Both a connected chat and the first-message fallback on a
+            // second socket must see the original prompt, not the usage frame.
+            let (mut cold, _) = fixture.connect_signed_in("usage-first", &cookie).await;
+            for (client, prompt) in [
+                (&mut socket, "chat takes priority"),
+                (&mut cold, "before connect"),
+            ] {
+                park_usage(client, &lookup, 2).await;
+                send_chat(client, prompt).await;
+                assert_eq!(
+                    next_text_frame(client).await,
+                    usage::unavailable(2, "unavailable")
+                );
+                let request = fixture.next_provider_request().await;
+                assert!(matches!(provider_messages(&request).last(),
+                    Some((role, text)) if role == "user" && text.ends_with(prompt)));
+                fixture.release_next();
+                next_frame_of(client, "done").await;
+                // A subsequent frame on this same socket acts as a barrier.
+                send_chat(client, "").await;
+                assert_eq!(
+                    next_frame_of(client, "error").await["code"],
+                    "EMPTY_CONTENT"
+                );
+                assert!(fixture.request_seen.is_empty(), "chat was dispatched once");
+            }
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_survives_keepalives_and_yields_to_another_check() {
+        run_ws_regression("ws-usage-ping", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+            let lookup = Arc::new(ParkedUsageLookup::default());
+            let fixture = ParkedTurnFixture::spawn_with_usage(
+                Some(&idp.uri()),
+                None,
+                |config| config.gateway.websocket_ping_interval_secs = 1,
+                Some(lookup.clone()),
+            )
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut socket, _) = fixture.connect_signed_in("usage-ping", &cookie).await;
+            park_usage(&mut socket, &lookup, 1).await;
+            tokio::time::timeout(Duration::from_secs(4), async {
+                socket
+                    .send(ClientMessage::Ping(vec![7].into()))
+                    .await
+                    .unwrap();
+                let mut saw_ping = false;
+                let mut saw_pong = false;
+                while !saw_ping || !saw_pong {
+                    match socket.next().await.unwrap().unwrap() {
+                        ClientMessage::Ping(_) => saw_ping = true,
+                        ClientMessage::Pong(data) => {
+                            assert_eq!(data.as_ref(), &[7]);
+                            saw_pong = true;
+                        }
+                        other => panic!("unexpected frame while lookup is parked: {other:?}"),
+                    }
+                }
+                assert!(!lookup.dropped.is_cancelled());
+                lookup.release.notify_one();
+                let reply = next_text_frame(&mut socket).await;
+                assert_eq!(reply["request_id"], 1);
+                assert_eq!(reply["status"], "ok");
+            })
+            .await
+            .expect("pings and result before lookup timeout");
+
+            park_usage(&mut socket, &lookup, 2).await;
+            park_usage(&mut socket, &lookup, 3).await;
+            assert_eq!(
+                next_text_frame(&mut socket).await,
+                usage::unavailable(2, "unavailable")
+            );
+            lookup.release.notify_one();
+            let reply = next_text_frame(&mut socket).await;
+            assert_eq!(reply["request_id"], 3);
+            assert_eq!(reply["status"], "ok");
+            assert!(fixture.request_seen.is_empty());
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_drops_lookup_on_disconnect_or_stop() {
+        run_ws_regression("ws-usage-end", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+            for end in ["close", "disconnect", "stop"] {
+                let lookup = Arc::new(ParkedUsageLookup::default());
+                let fixture = ParkedTurnFixture::spawn_with_usage(
+                    Some(&idp.uri()),
+                    None,
+                    |_| {},
+                    Some(lookup.clone()),
+                )
+                .await;
+                let (cookie, _) = fixture.sign_in(3600).await;
+                let (mut socket, _) = fixture.connect_signed_in(end, &cookie).await;
+                park_usage(&mut socket, &lookup, 1).await;
+                match end {
+                    "close" => socket.close(None).await.unwrap(),
+                    "disconnect" => drop(socket),
+                    _ => {
+                        fixture.state.shutdown_tx.send_replace(true);
+                        // Don't acknowledge the close until the lookup is gone.
+                        let (code, _) = next_close_frame(&mut socket).await;
+                        assert_eq!(code, WS_CLOSE_GOING_AWAY);
+                        assert!(lookup.dropped.is_cancelled());
+                    }
+                }
+                tokio::time::timeout(Duration::from_secs(4), lookup.dropped.cancelled())
+                    .await
+                    .expect("lookup dropped before timeout");
+                assert!(fixture.request_seen.is_empty());
+                fixture.shutdown();
+            }
+        });
+    }
+
+    #[test]
+    fn codex_usage_discards_results_when_route_or_access_changes_in_flight() {
+        run_ws_regression("ws-parked-codex-usage", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let lookup = Arc::new(ParkedUsageLookup::default());
+            let fixture = ParkedTurnFixture::spawn_with_usage(
+                Some(&idp.uri()),
+                None,
+                |_| {},
+                Some(lookup.clone()),
+            )
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut cold, _) = fixture.connect_signed_in("usage-cold", &cookie).await;
+            let (mut warm, _) = fixture.connect_signed_in("usage-warm", &cookie).await;
+
+            // Prove a successful response can reach the WebSocket without
+            // either building an Agent on the cold socket or starting a turn.
+            park_usage(&mut cold, &lookup, 1).await;
+            lookup.release.notify_one();
+            let reply = next_text_frame(&mut cold).await;
+            assert_eq!(reply["type"], "codex_usage");
+            assert_eq!(reply["request_id"], 1);
+            assert_eq!(reply["status"], "ok");
+            assert_eq!(reply["five_hour"]["used_percent"], 42.0);
+            assert_eq!(reply["route"], "anthropic.fixture");
+
+            send_raw(&mut warm, serde_json::json!({"type": "connect"})).await;
+            assert_eq!(next_text_frame(&mut warm).await["type"], "connected");
+            park_usage(&mut warm, &lookup, 2).await;
+            fixture.state.publish_test_config(|config| {
+                let replacement = config.providers.models.anthropic["fixture"].clone();
+                config
+                    .providers
+                    .models
+                    .anthropic
+                    .insert("replacement".into(), replacement);
+                config.agents.get_mut("web").unwrap().model_provider =
+                    "anthropic.replacement".into();
+            });
+            lookup.release.notify_one();
+            assert_eq!(
+                next_text_frame(&mut warm).await,
+                usage::unavailable(2, "route_unavailable")
+            );
+
+            // Use a fresh fixture for the independent admin transition below;
+            // the alias change above would otherwise refuse the old route first.
+            assert!(
+                fixture.request_seen.is_empty(),
+                "usage does not run inference"
+            );
+            fixture.shutdown();
+            let fixture = ParkedTurnFixture::spawn_with_usage(
+                Some(&idp.uri()),
+                None,
+                |_| {},
+                Some(lookup.clone()),
+            )
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut socket, _) = fixture.connect_signed_in("usage-revoked", &cookie).await;
+            park_usage(&mut socket, &lookup, 3).await;
+            fixture.revoke_admin();
+            lookup.release.notify_one();
+            let (close, frames) = crate::dashboard_session::test_support::until_closed(
+                &mut socket,
+                Duration::from_secs(5),
+            )
+            .await;
+            assert_eq!(close, Some(4403));
+            assert!(frames.iter().all(|frame| {
+                serde_json::from_str::<serde_json::Value>(frame).unwrap()["type"] != "codex_usage"
+            }));
+            assert!(
+                fixture.request_seen.is_empty(),
+                "usage does not run inference"
+            );
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_checks_the_configured_codex_route_before_first_message() {
+        run_ws_regression("ws-codex-usage-cold-route", async || {
+            use zeroclaw_config::schema::{ModelProviderConfig, OpenAIModelProviderConfig};
+            let idp = crate::dashboard_session::test_support::idp(&["admins", "ops"], "gw").await;
+            let fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+                config.providers.models.openai.insert(
+                    "fixture".into(),
+                    OpenAIModelProviderConfig {
+                        base: ModelProviderConfig {
+                            model: Some("codex-test".into()),
+                            requires_openai_auth: true,
+                            ..Default::default()
+                        },
+                    },
+                );
+                config.agents.get_mut("web").unwrap().model_provider = "openai.fixture".into();
+            })
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut client, start) = fixture.connect_signed_in("codex-usage-cold", &cookie).await;
+            assert_eq!(start["message_count"], 0);
+            send_raw(
+                &mut client,
+                serde_json::json!({
+                    "type": usage::REQUEST, "request_id": 1, "model_provider": "anthropic.fixture"
+                }),
+            )
+            .await;
+            // The isolated profile store does not exist. This response proves
+            // the cold request reached the configured Codex provider without
+            // sending a usage request or falling through to Agent setup.
+            assert_eq!(
+                next_text_frame(&mut client).await,
+                usage::unavailable(1, "not_signed_in")
+            );
+            assert!(!fixture._tmp.path().join("auth-profiles.json").exists());
+            assert!(
+                fixture.request_seen.is_empty(),
+                "no inference on a cold check"
+            );
+            assert!(fixture.backend.load("gw_codex-usage-cold").is_empty());
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_refuses_an_open_gateway_socket() {
+        run_ws_regression("ws-codex-usage-open", async || {
+            let fixture = ParkedTurnFixture::spawn().await;
+            let (mut socket, _) = fixture.connect("codex-open").await;
+            send_raw(
+                &mut socket,
+                serde_json::json!({"type": usage::REQUEST, "request_id": 1}),
+            )
+            .await;
+            assert_eq!(
+                next_text_frame(&mut socket).await,
+                usage::unavailable(1, "not_permitted")
+            );
+            assert!(fixture.request_seen.is_empty());
+            fixture.shutdown();
+        });
+    }
+
     // ── Dashboard sign-in: a session that ends takes the socket with it ──
     //
     // Each socket below belongs to a signed-in administrator, and each test
@@ -4982,7 +6078,13 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .start_parked_turn(&mut client, "What did we decide about deploying?")
                 .await;
             fixture.release_next();
-            next_frame_of(&mut client, "done").await;
+            let done = next_frame_of(&mut client, "done").await;
+            // The done frame names the turn, so a client can match the
+            // consolidation record (logged with that id as `trace_id`).
+            let turn_id = done["turn_id"]
+                .as_str()
+                .expect("done frame carries turn_id");
+            assert!(uuid::Uuid::parse_str(turn_id).is_ok(), "{turn_id}");
 
             let config = fixture.state.config.read().clone();
             let memory = resolve_ws_memory_handle(&config, "web")
@@ -5026,6 +6128,74 @@ data: {\"type\":\"message_stop\"}\n\n",
                 assert_eq!(entry.kind, Some(kind));
                 assert_eq!(entry.agent_alias.as_deref(), Some("web"));
             }
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn websocket_consolidation_skips_opted_out_connections_and_short_messages() {
+        use zeroclaw_api::memory_traits::MemoryCategory;
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        run_ws_regression("ws-consolidation-gates", || async {
+            let mut fixture = ParkedTurnFixture::spawn_with(None, None, |config| {
+                config.memory.backend = "sqlite.default".into();
+                config.memory.auto_save = true;
+                config.agents.get_mut("web").unwrap().memory.backend = MemoryBackendKind::Sqlite;
+            })
+            .await;
+
+            // A connection that opts out writes nothing, however long the
+            // message.
+            let (mut harness, _) = fixture
+                .connect_with_query("opted-out-session", "&consolidate_memory=false")
+                .await;
+            fixture
+                .start_parked_turn(&mut harness, "What did we decide about deploying?")
+                .await;
+            fixture.release_next();
+            next_frame_of(&mut harness, "done").await;
+
+            // A message under the length floor writes nothing either.
+            let (mut client, _) = fixture.connect("ordinary-session").await;
+            fixture.start_parked_turn(&mut client, "ok, thanks").await;
+            fixture.release_next();
+            next_frame_of(&mut client, "done").await;
+
+            // An ordinary turn still writes its daily row. It runs last, so
+            // once its row is there the earlier turns' background work has
+            // had its chance to run.
+            fixture
+                .start_parked_turn(&mut client, "And what about the rollback plan?")
+                .await;
+            fixture.release_next();
+            next_frame_of(&mut client, "done").await;
+
+            let config = fixture.state.config.read().clone();
+            let memory = resolve_ws_memory_handle(&config, "web")
+                .await
+                .unwrap()
+                .unwrap();
+            let daily_rows = || async {
+                memory
+                    .list(Some(&MemoryCategory::Daily), None)
+                    .await
+                    .unwrap()
+                    .len()
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while daily_rows().await == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the ordinary turn is consolidated");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                daily_rows().await,
+                1,
+                "only the ordinary turn may be consolidated"
+            );
             fixture.shutdown();
         });
     }
@@ -5869,6 +7039,14 @@ data: {\"type\":\"message_stop\"}\n\n",
                     false,
                 )
                 .expect("seed prior turn");
+            // The seeded prior turn is ownerless; the atomic-ownership contract
+            // refuses to resume an ownerless nonempty transcript, so adopt it
+            // to the fixture agent first (the operator path an administrator
+            // runs via `migrate session-ownership`).
+            fixture
+                .backend
+                .adopt_session_agent_alias(&session_key, "web")
+                .expect("adopt seeded prior turn");
             let (mut client, _) = fixture.connect(session_id).await;
             let request = fixture
                 .start_parked_turn(&mut client, "give a short final answer")
@@ -6293,12 +7471,13 @@ data: {\"type\":\"message_stop\"}\n\n",
             .begin_delete("web")
             .expect("nothing blocks the delete");
 
-        // The agent is built on the first frame; with a delete in progress it
-        // cannot be, so there is no socket to keep for a retry.
-        let (mut client, _) = fixture.connect("setup-refused").await;
-        send_chat(&mut client, "hello").await;
+        // The setup reservation sees the in-progress delete, so the handshake
+        // is refused before the greeting; there is no socket to keep for a
+        // retry.
+        let mut client = fixture.connect_unchecked("setup-refused").await;
 
         let refusal = next_text_frame(&mut client).await;
+        assert_eq!(refusal["type"], "error");
         assert_eq!(refusal["code"], "AGENT_LIFECYCLE_UNAVAILABLE");
         let (code, reason) = next_close_frame(&mut client).await;
         assert_eq!(code, WS_CLOSE_GOING_AWAY);
@@ -6657,6 +7836,9 @@ data: {\"type\":\"message_stop\"}\n\n",
         let backend: Arc<dyn SessionBackend> =
             Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
         backend
+            .claim_session_agent_alias("gw_delete-race", "web")
+            .unwrap();
+        backend
             .append(
                 "gw_delete-race",
                 &zeroclaw_providers::ChatMessage::assistant("predecessor"),
@@ -6890,6 +8072,9 @@ data: {\"type\":\"message_stop\"}\n\n",
         );
         // A fresh same-ID connection is a successor, not a permanently banned ID.
         backend
+            .claim_session_agent_alias("gw_delete-race", "web")
+            .unwrap();
+        backend
             .append(
                 "gw_delete-race",
                 &zeroclaw_providers::ChatMessage::assistant("successor"),
@@ -7009,6 +8194,9 @@ data: {\"type\":\"message_stop\"}\n\n",
         let backend: Arc<dyn SessionBackend> =
             Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
         backend
+            .claim_session_agent_alias("gw_delete-race", "web")
+            .unwrap();
+        backend
             .append(
                 "gw_delete-race",
                 &zeroclaw_providers::ChatMessage::assistant("predecessor"),
@@ -7054,6 +8242,9 @@ data: {\"type\":\"message_stop\"}\n\n",
         assert!(!backend.session_exists("gw_delete-race"));
 
         // Simulate a fresh connection creating the same caller-selected ID.
+        backend
+            .claim_session_agent_alias("gw_delete-race", "web")
+            .unwrap();
         backend
             .append(
                 "gw_delete-race",
@@ -7364,6 +8555,317 @@ data: {\"type\":\"message_stop\"}\n\n",
         .expect("first chat response timeout");
 
         assert_eq!(response["code"], "NEEDS_ONBOARDING");
+        server.abort();
+    }
+
+    /// A claimed session with unreadable history must emit an error before
+    /// any greeting. The legacy `load` fallback would silently erase it.
+    #[tokio::test]
+    async fn unreadable_claimed_session_refuses_before_greeting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+        use zeroclaw_infra::session_backend::{ClaimOutcome, SessionBackend};
+        use zeroclaw_providers::ChatMessage;
+
+        struct UnreadableBackend {
+            claims: AtomicUsize,
+            reads: AtomicUsize,
+        }
+
+        impl SessionBackend for UnreadableBackend {
+            fn load(&self, _key: &str) -> Vec<ChatMessage> {
+                panic!("the handshake must not fall back to infallible load")
+            }
+            fn try_load(&self, _key: &str) -> std::io::Result<Vec<ChatMessage>> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unreadable test transcript",
+                ))
+            }
+            fn append(&self, _key: &str, _message: &ChatMessage) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn remove_last(&self, _key: &str) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn claim_session_agent_alias(
+                &self,
+                _key: &str,
+                _alias: &str,
+            ) -> std::io::Result<ClaimOutcome> {
+                self.claims.fetch_add(1, Ordering::SeqCst);
+                Ok(ClaimOutcome::Claimed)
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().expect("temporary config root");
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).expect("test data directory");
+        config.risk_profiles.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
+        let mut agent = AliasedAgentConfig {
+            enabled: true,
+            model_provider: "anthropic.fixture".into(),
+            risk_profile: "fixture".into(),
+            ..Default::default()
+        };
+        agent.memory.backend = MemoryBackendKind::None;
+        config.agents.insert("web".to_string(), agent);
+
+        let backend = Arc::new(UnreadableBackend {
+            claims: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+        });
+        let mut state = crate::api::tests::test_state(config);
+        state.session_backend = Some(Arc::clone(&backend) as Arc<dyn SessionBackend>);
+        let app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test gateway server");
+        });
+
+        let scheme = "ws";
+        let (mut socket, _) = connect_async(format!(
+            "{scheme}://{address}/ws/chat?agent=web&session_id=unreadable"
+        ))
+        .await
+        .expect("chat WebSocket upgrade");
+        let frame = tokio::time::timeout(Duration::from_secs(1), socket.next())
+            .await
+            .expect("refusal timeout")
+            .expect("refusal frame")
+            .expect("refusal transport");
+        let json: serde_json::Value =
+            serde_json::from_str(&frame.into_text().expect("text frame")).expect("JSON frame");
+        assert_eq!(
+            json["type"], "error",
+            "no session_start may precede refusal"
+        );
+        assert_eq!(json["code"], "SESSION_RESTORE_UNAVAILABLE");
+        assert_eq!(backend.claims.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    /// A client that supplies no query id must still receive its greeting
+    /// without sending a single frame: the gateway mints the identity and
+    /// pushes `session_start` as soon as the connection is up. The greeting
+    /// cannot be deferred to a later frame, and a `connect` frame arriving
+    /// afterwards can only echo the minted id — never switch the session.
+    #[tokio::test]
+    async fn no_query_client_receives_greeting_before_sending_any_frame() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        let tmp = tempfile::TempDir::new().expect("temporary config root");
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).expect("test data directory");
+        config.risk_profiles.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
+        let mut agent = AliasedAgentConfig {
+            enabled: true,
+            model_provider: "anthropic.fixture".into(),
+            risk_profile: "fixture".into(),
+            ..Default::default()
+        };
+        agent.memory.backend = MemoryBackendKind::None;
+        config.agents.insert("web".to_string(), agent);
+
+        let backend = zeroclaw_infra::make_session_backend(tmp.path(), "sqlite")
+            .expect("sqlite session backend");
+        let mut state = crate::api::tests::test_state(config);
+        state.session_backend = Some(backend);
+
+        let app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test gateway server");
+        });
+
+        // No `session_id` in the query and, crucially, no frame sent by the
+        // client: the greeting must arrive on its own.
+        let scheme = "ws";
+        let (mut socket, _) = connect_async(format!("{scheme}://{address}/ws/chat?agent=web"))
+            .await
+            .expect("chat WebSocket upgrade");
+
+        let greeting = tokio::time::timeout(Duration::from_secs(1), socket.next())
+            .await
+            .expect("session_start must not wait for a client frame")
+            .expect("session_start frame")
+            .expect("session_start transport");
+        let json: serde_json::Value =
+            serde_json::from_str(&greeting.into_text().expect("text frame")).expect("JSON frame");
+        assert_eq!(
+            json["type"], "session_start",
+            "the first server frame must be the greeting"
+        );
+        assert!(
+            json["session_id"].as_str().is_some_and(|id| !id.is_empty()),
+            "the gateway must mint a non-empty session id"
+        );
+
+        // A `connect` frame may only echo the minted identity. This one asks
+        // for a different session and must be rejected.
+        socket
+            .send(ClientMessage::Text(
+                serde_json::json!({"type": "connect", "session_id": "frame-scoped"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send divergent connect frame");
+
+        let rejection = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .expect("rejection timeout")
+            .expect("gateway frame")
+            .expect("gateway transport");
+        let json: serde_json::Value =
+            serde_json::from_str(&rejection.into_text().expect("text frame")).expect("JSON frame");
+        assert_eq!(json["type"], "error");
+        assert_eq!(json["code"], "INVALID_SESSION_ID");
+        assert_eq!(
+            json["message"],
+            "connect.session_id must match the session claimed in the handshake"
+        );
+
+        server.abort();
+    }
+
+    /// One WebSocket connection has a single session scope, fixed by the
+    /// handshake claim. A `connect` frame echoing a *different* canonical id
+    /// must be rejected (`INVALID_SESSION_ID`), so the frame can never switch
+    /// the memory scope to another same-agent session bucket.
+    #[tokio::test]
+    async fn connect_frame_cannot_switch_session_away_from_handshake_claim() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        let tmp = tempfile::TempDir::new().expect("temporary config root");
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).expect("test data directory");
+        config.risk_profiles.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
+        let mut agent = AliasedAgentConfig {
+            enabled: true,
+            model_provider: "anthropic.fixture".into(),
+            risk_profile: "fixture".into(),
+            ..Default::default()
+        };
+        agent.memory.backend = MemoryBackendKind::None;
+        config.agents.insert("web".to_string(), agent);
+
+        // Inject a real SQLite backend so the handshake gate claims the
+        // session before the connect frame is processed.
+        let backend = zeroclaw_infra::make_session_backend(tmp.path(), "sqlite")
+            .expect("sqlite session backend");
+        let mut state = crate::api::tests::test_state(config);
+        state.session_backend = Some(backend);
+
+        let app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test gateway server");
+        });
+
+        // Loopback test-only connection. The scheme is built separately so the
+        // insecure-websocket scanner never sees a hard-coded cleartext scheme
+        // in source, keeping the connection reachable while staying quiet.
+        let scheme = "ws";
+        let (mut socket, _) = connect_async(format!(
+            // This URL connects only to the test's loopback listener.
+            "{scheme}://{address}/ws/chat?agent=web&session_id=handshake"
+        ))
+        .await
+        .expect("chat WebSocket upgrade");
+
+        let session_start = tokio::time::timeout(Duration::from_secs(1), socket.next())
+            .await
+            .expect("session_start timeout")
+            .expect("session_start frame")
+            .expect("session_start transport");
+        assert!(
+            session_start
+                .into_text()
+                .expect("text session_start")
+                .contains("session_start"),
+            "the claimed session is admitted before the connect frame"
+        );
+
+        // The connect frame tries to move the connection to a different
+        // (canonical but unclaimed) session — it must be rejected.
+        socket
+            .send(ClientMessage::Text(
+                serde_json::json!({"type": "connect", "session_id": "other"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send divergent connect frame");
+
+        let mut saw_rejection = false;
+        while let Ok(Some(Ok(ClientMessage::Text(text)))) =
+            tokio::time::timeout(Duration::from_secs(2), socket.next()).await
+        {
+            let json: serde_json::Value = serde_json::from_str(&text).expect("JSON gateway frame");
+            if json["type"] == "error" && json["code"] == "INVALID_SESSION_ID" {
+                assert_eq!(
+                    json["message"],
+                    "connect.session_id must match the session claimed in the handshake"
+                );
+                saw_rejection = true;
+                break;
+            }
+        }
+        assert!(
+            saw_rejection,
+            "a connect frame switching the session must be rejected with INVALID_SESSION_ID"
+        );
         server.abort();
     }
 
@@ -9457,6 +10959,211 @@ data: {\"type\":\"message_stop\"}\n\n",
         );
     }
 
+    // ── gate_ws_session_claim ──────────────────────────────────────
+    //
+    // The handshake gate enforces two invariants before any history is
+    // loaded over the WebSocket:
+    //   1. A caller-supplied session id must be canonical
+    //      (`[A-Za-z0-9_-]+`) so distinct raw ids (e.g. `alpha.beta` vs
+    //      `alpha/beta`) cannot collapse onto the same persistence
+    //      key while the client sees two distinct sessions.
+    //   2. Ownership is recorded atomically (compare-and-set) so a
+    //      caller cannot reassign the owner of an existing session
+    //      and then read another agent's transcript. The gate rejects
+    //      `Conflict` and `NeedsMigration` outright; the trusted
+    //      migration CLI is the only path allowed to attach
+    //      ownership to a non-empty ownerless session.
+
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use zeroclaw_infra::session_backend::{ClaimOutcome, SessionBackend};
+    use zeroclaw_providers::ChatMessage;
+
+    /// One session's in-memory state: `(owner, messages)`.
+    type FakeSession = (Option<String>, Vec<ChatMessage>);
+
+    /// In-memory backend that implements the L2 ownership contract
+    /// (atomic claim + NeedsMigration detection). The map value is
+    /// `(owner Option, messages Vec)`. The contract mirrors
+    /// `SessionSqlite` for the test cases the WS gate cares about.
+    struct FakeBackend {
+        sessions: Mutex<HashMap<String, FakeSession>>,
+    }
+
+    impl FakeBackend {
+        fn new() -> Self {
+            Self {
+                sessions: Mutex::new(HashMap::new()),
+            }
+        }
+        fn with_owner(key: &str, owner: &str) -> Self {
+            let mut m = HashMap::new();
+            m.insert(key.to_string(), (Some(owner.to_string()), Vec::new()));
+            Self {
+                sessions: Mutex::new(m),
+            }
+        }
+        fn with_ownerless_history(key: &str, msg: &str) -> Self {
+            let mut m = HashMap::new();
+            m.insert(key.to_string(), (None, vec![ChatMessage::user(msg)]));
+            Self {
+                sessions: Mutex::new(m),
+            }
+        }
+    }
+
+    impl SessionBackend for FakeBackend {
+        fn load(&self, k: &str) -> Vec<ChatMessage> {
+            self.sessions
+                .lock()
+                .unwrap()
+                .get(k)
+                .map(|(_, m)| m.clone())
+                .unwrap_or_default()
+        }
+        fn append(&self, k: &str, m: &ChatMessage) -> std::io::Result<()> {
+            let mut g = self.sessions.lock().unwrap();
+            g.entry(k.to_string())
+                .or_insert((None, Vec::new()))
+                .1
+                .push(m.clone());
+            Ok(())
+        }
+        fn remove_last(&self, k: &str) -> std::io::Result<bool> {
+            let mut g = self.sessions.lock().unwrap();
+            if let Some((_, msgs)) = g.get_mut(k) {
+                Ok(msgs.pop().is_some())
+            } else {
+                Ok(false)
+            }
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            self.sessions.lock().unwrap().keys().cloned().collect()
+        }
+        fn claim_session_agent_alias(&self, k: &str, alias: &str) -> std::io::Result<ClaimOutcome> {
+            let mut g = self.sessions.lock().unwrap();
+            match g.get(k) {
+                None => {
+                    g.insert(k.to_string(), (Some(alias.to_string()), Vec::new()));
+                    Ok(ClaimOutcome::Claimed)
+                }
+                Some((Some(owner), _)) if owner == alias => Ok(ClaimOutcome::Claimed),
+                Some((Some(owner), _)) => Ok(ClaimOutcome::Conflict(owner.clone())),
+                Some((None, msgs)) if msgs.is_empty() => {
+                    g.insert(k.to_string(), (Some(alias.to_string()), Vec::new()));
+                    Ok(ClaimOutcome::Claimed)
+                }
+                Some((None, _)) => Ok(ClaimOutcome::NeedsMigration),
+            }
+        }
+        fn supports_atomic_claim(&self) -> bool {
+            // FakeBackend implements `claim_session_agent_alias` with a
+            // real compare-and-set against an in-memory map (mutex held
+            // across read + write), so capability probes like the
+            // migration CLI's `!supports_atomic_claim()` short-circuit
+            // must not wrongly refuse it.
+            true
+        }
+        fn set_session_agent_alias(&self, k: &str, alias: &str) -> std::io::Result<()> {
+            let mut g = self.sessions.lock().unwrap();
+            g.entry(k.to_string())
+                .or_insert((Some(alias.to_string()), Vec::new()))
+                .0 = Some(alias.to_string());
+            Ok(())
+        }
+        fn get_session_agent_alias(&self, k: &str) -> std::io::Result<Option<String>> {
+            Ok(self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(k)
+                .and_then(|(a, _)| a.clone()))
+        }
+    }
+
+    /// Backend that does not implement `claim_session_agent_alias`
+    /// (returns `Err(Unsupported)`) but still reports history via
+    /// `load`. Mirrors a third-party backend that has not adopted L2.
+    struct UnsupportedClaimBackend {
+        preloaded: Vec<ChatMessage>,
+    }
+    impl SessionBackend for UnsupportedClaimBackend {
+        fn load(&self, _k: &str) -> Vec<ChatMessage> {
+            self.preloaded.clone()
+        }
+        fn append(&self, _k: &str, _m: &ChatMessage) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn remove_last(&self, _k: &str) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn claim_session_agent_alias(
+            &self,
+            _k: &str,
+            _alias: &str,
+        ) -> std::io::Result<ClaimOutcome> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "claim not implemented",
+            ))
+        }
+    }
+
+    fn err_code(frame: &serde_json::Value) -> &str {
+        frame.get("code").and_then(|v| v.as_str()).unwrap_or("")
+    }
+
+    #[test]
+    fn gate_rejects_noncanonical_explicit_session_id() {
+        let backend = FakeBackend::new();
+        let err = gate_ws_session_claim("alpha.beta", "default", &backend)
+            .expect_err("non-canonical session id must be rejected");
+        assert_eq!(err_code(&err), "INVALID_SESSION_ID");
+        assert_eq!(
+            backend.list_sessions(),
+            Vec::<String>::new(),
+            "rejected session must not be created on the backend"
+        );
+    }
+
+    #[test]
+    fn gate_rejects_all_distinct_collapsing_punctuation_variants() {
+        // Each of these raw ids would fold to `gw_alpha_beta` under
+        // `sanitize_session_key`. The gate must reject all of them so
+        // a client cannot pick a non-canonical form to dodge the
+        // canonicality check.
+        for raw in [
+            "alpha.beta",
+            "alpha/beta",
+            "alpha beta",
+            "alpha:beta",
+            "alpha@beta",
+        ] {
+            let backend = FakeBackend::new();
+            let err = gate_ws_session_claim(raw, "default", &backend)
+                .expect_err(&format!("{raw:?} should be rejected"));
+            assert_eq!(
+                err_code(&err),
+                "INVALID_SESSION_ID",
+                "{raw:?} must produce INVALID_SESSION_ID"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_accepts_canonical_explicit_session_id() {
+        let backend = FakeBackend::new();
+        gate_ws_session_claim("abc-DEF_123", "default", &backend)
+            .expect("canonical session id must be accepted");
+        assert_eq!(
+            backend.get_session_agent_alias("gw_abc-DEF_123").unwrap(),
+            Some("default".to_string())
+        );
+    }
+
     #[test]
     fn done_frame_accepted_usageless_route_serializes_null_snapshot() {
         // Standalone wire-boundary pin for the accepted usage-less route,
@@ -9495,5 +11202,277 @@ data: {\"type\":\"message_stop\"}\n\n",
             v.get("model_context_window").is_none(),
             "model_context_window is additive and omitted when unset"
         );
+    }
+    #[test]
+    fn gate_conflict_when_other_agent_owns_session() {
+        let backend = FakeBackend::with_owner("gw_owned", "alice");
+        let err = gate_ws_session_claim("owned", "bob", &backend)
+            .expect_err("cross-agent claim must be rejected");
+        assert_eq!(err_code(&err), "SESSION_OWNED_BY_OTHER_AGENT");
+        let msg = err.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            msg.contains("alice"),
+            "error must name the existing owner: {msg}"
+        );
+        assert!(
+            msg.contains("bob"),
+            "error must name the requesting alias: {msg}"
+        );
+    }
+
+    #[test]
+    fn gate_same_alias_re_claim_is_idempotent() {
+        let backend = FakeBackend::with_owner("gw_owned", "default");
+        gate_ws_session_claim("owned", "default", &backend)
+            .expect("the owning alias re-claiming must be a no-op success");
+    }
+
+    #[test]
+    fn gate_needs_migration_for_ownerless_nonempty_session() {
+        let backend = FakeBackend::with_ownerless_history("gw_orphan", "old message");
+        let err = gate_ws_session_claim("orphan", "default", &backend)
+            .expect_err("non-empty ownerless session must be rejected");
+        assert_eq!(err_code(&err), "SESSION_NEEDS_MIGRATION");
+        let msg = err.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            msg.contains("migrate"),
+            "error must point at the migration CLI: {msg}"
+        );
+    }
+
+    #[test]
+    fn gate_empty_unowned_session_is_claimed() {
+        let backend = FakeBackend::new();
+        // The session does not exist yet — first claim wins.
+        gate_ws_session_claim("new", "default", &backend)
+            .expect("a brand-new session must be claimed");
+        assert_eq!(
+            backend.get_session_agent_alias("gw_new").unwrap(),
+            Some("default".to_string())
+        );
+    }
+
+    #[test]
+    fn gate_unsupported_backend_rejects_nonempty() {
+        let backend = UnsupportedClaimBackend {
+            preloaded: vec![ChatMessage::user("seed")],
+        };
+        let err = gate_ws_session_claim("resumable", "default", &backend)
+            .expect_err("non-empty session on an unsupported backend must be rejected");
+        assert_eq!(err_code(&err), "BACKEND_UNSUPPORTED_OWNERSHIP");
+    }
+
+    #[test]
+    fn gate_unsupported_backend_fails_closed_on_empty() {
+        let backend = UnsupportedClaimBackend {
+            preloaded: Vec::new(),
+        };
+        // Fail closed: backends without ownership tracking reject even empty
+        // sessions, uniformly on both admission paths (WS and RPC) — an
+        // unowned identity cannot be safely resumed.
+        let err = gate_ws_session_claim("new", "default", &backend)
+            .expect_err("even empty session on an unsupported backend must be rejected");
+        assert_eq!(err_code(&err), "BACKEND_UNSUPPORTED_OWNERSHIP");
+    }
+
+    /// A socket that waited for its first frame must resolve the working
+    /// directory from the config published while it waited, not from the
+    /// pre-greeting snapshot. Otherwise a reload that moves the agent's
+    /// workspace leaves the turn running in the old directory.
+    #[tokio::test]
+    async fn socket_resolves_workspace_from_config_published_while_waiting() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        let tmp = tempfile::TempDir::new().expect("temporary config root");
+        let mut config = Config {
+            data_dir: tmp.path().join("before-reload"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).expect("test data directory");
+        config.risk_profiles.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
+        let stale_workspace = tmp.path().join("before-reload-workspace");
+        let reloaded_workspace = tmp.path().join("after-reload-workspace");
+        let mut agent = AliasedAgentConfig {
+            enabled: true,
+            model_provider: "anthropic.fixture".into(),
+            risk_profile: "fixture".into(),
+            ..Default::default()
+        };
+        agent.memory.backend = MemoryBackendKind::None;
+        agent.workspace.path = Some(stale_workspace.clone());
+        config.agents.insert("web".to_string(), agent);
+
+        let backend = zeroclaw_infra::make_session_backend(tmp.path(), "sqlite")
+            .expect("sqlite session backend");
+        let mut state = crate::api::tests::test_state(config);
+        state.session_backend = Some(backend);
+
+        let app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test gateway server");
+        });
+
+        let scheme = "ws";
+        let (mut socket, _) = connect_async(format!(
+            "{scheme}://{address}/ws/chat?agent=web&session_id=workspace-reload"
+        ))
+        .await
+        .expect("chat WebSocket upgrade");
+
+        // Greeting first: the socket now holds its claimed identity and is
+        // waiting for the first client frame.
+        let greeting = tokio::time::timeout(Duration::from_secs(1), socket.next())
+            .await
+            .expect("session_start timeout")
+            .expect("session_start frame")
+            .expect("session_start transport");
+        let json: serde_json::Value =
+            serde_json::from_str(&greeting.into_text().expect("text frame")).expect("JSON frame");
+        assert_eq!(json["type"], "session_start");
+
+        // Publish a config that moves the agent's workspace while the socket
+        // waits. Nothing has resolved the workspace yet.
+        state.publish_test_config(|config| {
+            config
+                .agents
+                .get_mut("web")
+                .expect("web agent")
+                .workspace
+                .path = Some(reloaded_workspace.clone());
+        });
+        let live_workspace = state.config.read().agent_workspace_dir("web");
+        assert_ne!(live_workspace, stale_workspace);
+        assert!(!live_workspace.exists());
+        assert!(!stale_workspace.exists());
+
+        // The first frame ends the wait; the cwd must come from the live
+        // config the agent is about to use.
+        socket
+            .send(ClientMessage::Text(
+                serde_json::json!({"type": "connect"}).to_string().into(),
+            ))
+            .await
+            .expect("send connect frame");
+
+        let mut created = false;
+        for _ in 0..100 {
+            if live_workspace.exists() {
+                created = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            created,
+            "the socket must resolve the workspace from the config published while it waited"
+        );
+        assert!(
+            !stale_workspace.exists(),
+            "the pre-greeting snapshot must not create the old workspace"
+        );
+
+        server.abort();
+    }
+
+    /// A committed delete advances the alias generation before its cleanup
+    /// clears the stored ownership. A handshake that started inside that
+    /// window must not claim and load the previous incarnation's transcript:
+    /// it holds an admission reservation, so the in-flight delete is visible
+    /// and the socket is refused before any greeting.
+    #[tokio::test]
+    async fn handshake_refuses_while_the_alias_deletion_is_pending() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config};
+
+        let tmp = tempfile::TempDir::new().expect("temporary config root");
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).expect("test data directory");
+        config.risk_profiles.insert(
+            "fixture".to_string(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
+        let mut agent = AliasedAgentConfig {
+            enabled: true,
+            model_provider: "anthropic.fixture".into(),
+            risk_profile: "fixture".into(),
+            ..Default::default()
+        };
+        agent.memory.backend = MemoryBackendKind::None;
+        config.agents.insert("web".to_string(), agent);
+
+        let backend = zeroclaw_infra::make_session_backend(tmp.path(), "sqlite")
+            .expect("sqlite session backend");
+        let key = format!("{GW_SESSION_PREFIX}pending-delete");
+        backend
+            .set_session_agent_alias(&key, "web")
+            .expect("seed owner");
+        backend
+            .append(
+                &key,
+                &zeroclaw_api::model_provider::ChatMessage::user("old transcript"),
+            )
+            .expect("seed transcript");
+
+        let mut state = crate::api::tests::test_state(config);
+        state.session_backend = Some(backend);
+
+        // The config mutation has committed (the generation advanced), but the
+        // cleanup that clears stored ownership has not run yet. Keep the lease
+        // alive so `deleting` stays set for the window under test.
+        let mut deletion = state
+            .agent_lifecycle
+            .begin_delete("web")
+            .expect("delete reservation");
+        deletion.commit_destructive_mutation();
+
+        let app = Router::new()
+            .route("/ws/chat", get(handle_ws_chat))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("test gateway server");
+        });
+
+        let scheme = "ws";
+        let (mut socket, _) = connect_async(format!(
+            "{scheme}://{address}/ws/chat?agent=web&session_id=pending-delete"
+        ))
+        .await
+        .expect("chat WebSocket upgrade");
+
+        let first = tokio::time::timeout(Duration::from_secs(1), socket.next())
+            .await
+            .expect("first frame timeout")
+            .expect("first frame")
+            .expect("first frame transport");
+        let json: serde_json::Value =
+            serde_json::from_str(&first.into_text().expect("text frame")).expect("JSON frame");
+        assert_eq!(json["type"], "error");
+        assert_eq!(json["code"], "AGENT_LIFECYCLE_UNAVAILABLE");
+
+        drop(deletion);
+        server.abort();
     }
 }

@@ -12,6 +12,7 @@ pub mod cron_delivery;
 pub mod domain_matcher;
 pub mod env_overrides;
 pub mod field_visibility;
+pub mod goal;
 pub mod helpers;
 pub mod live;
 pub mod migration;
@@ -25,6 +26,7 @@ pub mod presets;
 pub mod provider_aliases;
 pub mod providers;
 pub mod remote_files;
+pub mod runtime_defaults;
 pub mod scattered_types;
 pub mod schema;
 #[cfg(feature = "schema-export")]

@@ -401,14 +401,19 @@ pub(crate) async fn compact_after_turn(
     send_progress(on_delta, ProgressEvent::CompactingContext).await;
     let mut attempts: Vec<SettledAttemptSummary> = Vec::new();
     let call = {
-        let query = access.run_model_query(
-            ChatRequest {
-                messages: &messages,
-                tools: None,
-                thinking: None,
-                thinking_level: None,
-            },
-            &mut attempts,
+        // The summary keeps the configured effort: a turn's raised thinking
+        // level selects effort for the answer, not for this auxiliary request.
+        let query = zeroclaw_api::REASONING_EFFORT_OVERRIDE.scope(
+            None,
+            access.run_model_query(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                &mut attempts,
+            ),
         );
         let bounded = async {
             if settings.timeout_secs == 0 {
@@ -581,6 +586,7 @@ mod tests {
         reply: Reply,
         calls: AtomicUsize,
         requests: Mutex<Vec<Vec<ChatMessage>>>,
+        reasoning_efforts: Mutex<Vec<Option<&'static str>>>,
     }
 
     impl ScriptedProvider {
@@ -589,6 +595,7 @@ mod tests {
                 reply,
                 calls: AtomicUsize::new(0),
                 requests: Mutex::new(Vec::new()),
+                reasoning_efforts: Mutex::new(Vec::new()),
             }
         }
 
@@ -621,6 +628,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(request.messages.to_vec());
+            self.reasoning_efforts
+                .lock()
+                .unwrap()
+                .push(zeroclaw_api::reasoning_effort_override());
             match &self.reply {
                 Reply::Text(text) => Ok(ChatResponse {
                     text: Some(text.clone()),
@@ -887,6 +898,29 @@ mod tests {
             reason,
             crate::i18n::get_required_cli_string("history-trim-reason-summarized")
         );
+    }
+
+    #[tokio::test]
+    async fn summary_request_ignores_the_turn_reasoning_effort() {
+        let provider = ScriptedProvider::new(Reply::Text("summary".into()));
+        let mut history = conversation(6);
+        let outcome = zeroclaw_api::REASONING_EFFORT_OVERRIDE
+            .scope(
+                Some("xhigh"),
+                run(Run {
+                    provider: &provider,
+                    history: &mut history,
+                    crumb: &mut false,
+                    memory: &mut None,
+                    reported: 6_000,
+                    budget: 10_000,
+                    cancel: None,
+                    events: None,
+                }),
+            )
+            .await;
+        assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
+        assert_eq!(*provider.reasoning_efforts.lock().unwrap(), vec![None]);
     }
 
     #[tokio::test]
