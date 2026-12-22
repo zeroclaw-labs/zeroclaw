@@ -3230,89 +3230,6 @@ mod inbound {
         }
     }
 
-    #[cfg(test)]
-    mod owner_notice_delivery_tests {
-        use super::*;
-        use matrix_sdk::ruma::{event_id, events::room::member::MembershipState};
-        use matrix_sdk::test_utils::mocks::MatrixMockServer;
-        use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, User, event_factory::EventFactory};
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, ResponseTemplate};
-
-        #[tokio::test]
-        async fn cold_cache_reuses_joined_or_private_pending_owner_dm() {
-            let owner = User::Carol;
-            let user_id: &UserId = owner.into();
-            let room_id: &RoomId = TestRoom::Default.into();
-            for (membership, other_member, reuse) in [
-                (MembershipState::Join, None, true),
-                (MembershipState::Invite, None, true),
-                (MembershipState::Leave, None, false),
-                (MembershipState::Invite, Some(MembershipState::Join), false),
-                (
-                    MembershipState::Invite,
-                    Some(MembershipState::Invite),
-                    false,
-                ),
-            ] {
-                let matrix = MatrixMockServer::new().await;
-                let client = matrix.client_builder().build().await;
-                let event = EventFactory::new().room(room_id).sender(User::Default);
-                let mut room = JoinedRoomBuilder::new(room_id)
-                    .add_state_event(event.member(User::Default))
-                    .add_state_event(event.member(owner).membership(membership.clone()));
-                let mut members = vec![
-                    event.member(User::Default).into_raw(),
-                    event.member(owner).membership(membership).into_raw(),
-                ];
-                if let Some(state) = other_member {
-                    room = room.add_state_event(event.member(User::Bob).membership(state.clone()));
-                    members.push(event.member(User::Bob).membership(state).into_raw());
-                }
-                matrix
-                    .mock_sync()
-                    .ok_and_run(&client, |builder| {
-                        builder.add_joined_room(room).add_global_account_data(
-                            event.direct().add_user(owner, TestRoom::Default),
-                        );
-                    })
-                    .await;
-                assert_eq!(client.get_dm_room(user_id).unwrap().room_id(), room_id);
-                matrix.mock_get_members().ok(members).mount().await;
-                matrix.mock_room_state_encryption().plain().mount().await;
-                matrix
-                    .mock_room_send()
-                    .for_room(room_id)
-                    .ok(event_id!("$owner-notice"))
-                    .expect(if reuse { 1 } else { 0 })
-                    .mount()
-                    .await;
-                Mock::given(method("POST"))
-                    .and(path("/_matrix/client/v3/createRoom"))
-                    .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
-                        "errcode": "M_FORBIDDEN", "error": "test prevents actual room creation"
-                    })))
-                    .expect(if reuse { 0 } else { 1 })
-                    .mount(matrix.server())
-                    .await;
-
-                let cache = Arc::new(TokioMutex::new(None));
-                deliver_owner_notice(
-                    client,
-                    Arc::clone(&cache),
-                    user_id.to_string(),
-                    "owner notice".to_owned(),
-                    "matrix.test".to_owned(),
-                )
-                .await;
-                assert_eq!(
-                    cache.lock().await.as_ref().map(|(_, id)| id.as_str()),
-                    reuse.then(|| room_id.as_str())
-                );
-            }
-        }
-    }
-
     async fn handle_message(
         ctx: HandlerCtx,
         ev: OriginalSyncRoomMessageEvent,
@@ -4125,6 +4042,89 @@ mod inbound {
             anyhow::Error::msg(format!("read {}: {e}", path.display()))
         })?;
         manager.transcribe(&bytes, file_name).await.map(Some)
+    }
+
+    #[cfg(test)]
+    mod owner_notice_delivery_tests {
+        use super::*;
+        use matrix_sdk::ruma::{event_id, events::room::member::MembershipState};
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, User, event_factory::EventFactory};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        #[tokio::test]
+        async fn cold_cache_reuses_joined_or_private_pending_owner_dm() {
+            let owner = User::Carol;
+            let user_id: &UserId = owner.into();
+            let room_id: &RoomId = TestRoom::Default.into();
+            for (membership, other_member, reuse) in [
+                (MembershipState::Join, None, true),
+                (MembershipState::Invite, None, true),
+                (MembershipState::Leave, None, false),
+                (MembershipState::Invite, Some(MembershipState::Join), false),
+                (
+                    MembershipState::Invite,
+                    Some(MembershipState::Invite),
+                    false,
+                ),
+            ] {
+                let matrix = MatrixMockServer::new().await;
+                let client = matrix.client_builder().build().await;
+                let event = EventFactory::new().room(room_id).sender(User::Default);
+                let mut room = JoinedRoomBuilder::new(room_id)
+                    .add_state_event(event.member(User::Default))
+                    .add_state_event(event.member(owner).membership(membership.clone()));
+                let mut members = vec![
+                    event.member(User::Default).into_raw(),
+                    event.member(owner).membership(membership).into_raw(),
+                ];
+                if let Some(state) = other_member {
+                    room = room.add_state_event(event.member(User::Bob).membership(state.clone()));
+                    members.push(event.member(User::Bob).membership(state).into_raw());
+                }
+                matrix
+                    .mock_sync()
+                    .ok_and_run(&client, |builder| {
+                        builder.add_joined_room(room).add_global_account_data(
+                            event.direct().add_user(owner, TestRoom::Default),
+                        );
+                    })
+                    .await;
+                assert_eq!(client.get_dm_room(user_id).unwrap().room_id(), room_id);
+                matrix.mock_get_members().ok(members).mount().await;
+                matrix.mock_room_state_encryption().plain().mount().await;
+                matrix
+                    .mock_room_send()
+                    .for_room(room_id)
+                    .ok(event_id!("$owner-notice"))
+                    .expect(if reuse { 1 } else { 0 })
+                    .mount()
+                    .await;
+                Mock::given(method("POST"))
+                    .and(path("/_matrix/client/v3/createRoom"))
+                    .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                        "errcode": "M_FORBIDDEN", "error": "test prevents actual room creation"
+                    })))
+                    .expect(if reuse { 0 } else { 1 })
+                    .mount(matrix.server())
+                    .await;
+
+                let cache = Arc::new(TokioMutex::new(None));
+                deliver_owner_notice(
+                    client,
+                    Arc::clone(&cache),
+                    user_id.to_string(),
+                    "owner notice".to_owned(),
+                    "matrix.test".to_owned(),
+                )
+                .await;
+                assert_eq!(
+                    cache.lock().await.as_ref().map(|(_, id)| id.as_str()),
+                    reuse.then(|| room_id.as_str())
+                );
+            }
+        }
     }
 }
 
