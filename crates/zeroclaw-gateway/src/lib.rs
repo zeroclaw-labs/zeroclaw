@@ -6,6 +6,7 @@ pub mod acp;
 pub mod agent_owned_state;
 pub mod api;
 pub mod api_browse;
+mod api_codex_usage;
 pub mod api_config;
 pub mod api_logs;
 pub mod api_oidc;
@@ -31,6 +32,7 @@ pub mod api_webhook;
 pub mod auth_rate_limit;
 pub mod canvas;
 mod chat_core;
+mod codex_usage_route;
 pub mod core_rpc;
 pub mod dashboard_core;
 pub mod dashboard_session;
@@ -949,12 +951,19 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
                 .post(api_config::mutate_plugin_tls_credential)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
+        .route(
+            "/api/config/http-credentials",
+            get(api_config::list_http_credentials)
+                .post(api_config::mutate_http_credential)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/config/list", get(api_config::handle_list))
         .route("/api/config/drift", get(api_config::handle_drift))
         .route(
             "/api/config/reload-status",
             get(api_config::handle_reload_status),
         )
+        .route("/api/config/activity", get(api::handle_config_activity))
         .route("/api/config/templates", get(api_config::handle_templates))
         .route("/api/config/map-keys", get(api_config::handle_get_map_keys))
         .route(
@@ -1321,6 +1330,41 @@ fn webauthn_secret_store(config: &Config) -> Arc<zeroclaw_runtime::security::Sec
 async fn gateway_stop_requested(stopping: &mut tokio::sync::watch::Receiver<bool>) {
     if stopping.changed().await.is_err() {
         std::future::pending::<()>().await;
+    }
+}
+
+/// Choose the gateway's memory backend from config.
+///
+/// No agents configured means memory is intentionally off: a silent no-op
+/// (`NoneMemory`) is the correct behavior. A configured backend that fails to
+/// build is a different state: the gateway must still boot (config editor and
+/// repair endpoints), but every memory operation must fail loudly instead of
+/// acknowledging writes that were never stored — hence `FailedMemory`, never
+/// `NoneMemory`, for construction errors.
+fn select_gateway_memory(
+    config: &zeroclaw_config::schema::Config,
+    api_key: Option<&str>,
+) -> Arc<dyn Memory> {
+    if config.agents.is_empty() {
+        return Arc::new(zeroclaw_memory::NoneMemory::new("none"));
+    }
+    match zeroclaw_memory::create_memory_from_config(config, api_key) {
+        Ok(m) => Arc::from(m),
+        Err(e) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note,)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"error": format!("{e}")})),
+                "Gateway: memory backend failed to construct; memory operations will \
+                 return errors until the backend is fixed. Fix [memory] and \
+                 POST /admin/reload."
+            );
+            Arc::new(zeroclaw_memory::FailedMemory::new(
+                &config.memory.backend,
+                &e,
+            ))
+        }
     }
 }
 
@@ -1760,28 +1804,8 @@ pub async fn run_gateway_with_plugin_webhooks(
     // here would clobber the "let the provider decide" intent for models
     // (e.g. claude-opus-4-7) that reject `temperature`.
     let temperature: Option<f64> = fallback.and_then(|e| e.temperature);
-    let mem: Arc<dyn Memory> = if config.agents.is_empty() {
-        Arc::new(zeroclaw_memory::NoneMemory::new("none"))
-    } else {
-        match zeroclaw_memory::create_memory_from_config(
-            &config,
-            fallback.and_then(|e| e.api_key.as_deref()),
-        ) {
-            Ok(m) => Arc::from(m),
-            Err(e) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note,)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": format!("{e}")})),
-                    "Gateway: memory backend failed to construct; falling back to \
-                     NoneMemory so the gateway can still boot. Fix [memory] and \
-                     POST /admin/reload."
-                );
-                Arc::new(zeroclaw_memory::NoneMemory::new("none"))
-            }
-        }
-    };
+    let mem: Arc<dyn Memory> =
+        select_gateway_memory(&config, fallback.and_then(|e| e.api_key.as_deref()));
     let runtime: Arc<dyn platform::RuntimeAdapter> = match platform::create_runtime(&config.runtime)
     {
         Ok(r) => Arc::from(r),
@@ -18623,5 +18647,81 @@ mod webauthn_key_directory_tests {
                 assert_eq!(std::fs::read(&key_path).unwrap(), key);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod select_gateway_memory_tests {
+    use super::select_gateway_memory;
+    use zeroclaw_config::schema::{AliasedAgentConfig, Config, MemoryConfig};
+
+    fn config_with_backend(backend: &str, data_dir: &std::path::Path) -> Config {
+        let mut config = Config {
+            memory: MemoryConfig {
+                backend: backend.into(),
+                ..MemoryConfig::default()
+            },
+            data_dir: data_dir.to_path_buf(),
+            ..Config::default()
+        };
+        config.agents.insert(
+            "main".to_string(),
+            AliasedAgentConfig {
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn unknown_backend_installs_failed_memory_not_none() {
+        // A construction failure used to install NoneMemory, so
+        // `POST /api/memory` answered 200 ok while nothing was stored.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = config_with_backend("sqilte", tmp.path());
+        let mem = select_gateway_memory(&config, None);
+        assert_eq!(mem.name(), "failed", "failed builds must fail loudly");
+    }
+
+    #[test]
+    fn malformed_dotted_reference_installs_failed_memory() {
+        // `.default` used to classify as the blank-disables input and
+        // silently disable persistence.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = config_with_backend(".default", tmp.path());
+        let mem = select_gateway_memory(&config, None);
+        assert_eq!(mem.name(), "failed");
+    }
+
+    #[test]
+    fn blank_backend_installs_failed_memory() {
+        // Blank is not an explicit `none`: it must fail loudly, never
+        // select NoneMemory that acknowledges writes it never stores.
+        let tmp = tempfile::TempDir::new().unwrap();
+        for raw in ["", "   "] {
+            let config = config_with_backend(raw, tmp.path());
+            let mem = select_gateway_memory(&config, None);
+            assert_eq!(mem.name(), "failed", "backend {raw:?}");
+        }
+    }
+
+    #[test]
+    fn no_agents_still_selects_none_memory() {
+        let mut config = Config {
+            data_dir: std::env::temp_dir(),
+            ..Config::default()
+        };
+        config.agents.clear();
+        let mem = select_gateway_memory(&config, None);
+        assert_eq!(mem.name(), "none");
+    }
+
+    #[test]
+    fn healthy_markdown_backend_still_constructs() {
+        // Control: a valid backend must not be affected by the failure path.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = config_with_backend("markdown", tmp.path());
+        let mem = select_gateway_memory(&config, None);
+        assert_eq!(mem.name(), "markdown");
     }
 }

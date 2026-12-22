@@ -83,7 +83,33 @@ The sandbox passes through only the env vars listed in `[risk_profiles.<alias>].
 
 ### Process limits
 
-Per-tool wall-time timeouts live on the tool's own config block (`[shell_tool].timeout_secs`, etc.). Docker-specific limits (memory, CPU) live on `[runtime.docker]` when the agent's runtime kind is set to `docker`:
+The shell tool uses `[runtime_profiles.<alias>].shell_timeout_secs` when it is
+nonzero (the profile default is 60 seconds). Set it to `0` to inherit
+`[shell_tool].timeout_secs`, or set the profile value to the desired timeout.
+Other per-tool wall-time timeouts live on the tool's own config block.
+
+For the Docker runtime, shell timeout and cancellation remove that invocation's
+container before terminating its local Docker launcher. Cleanup can take up to
+10 additional seconds; a cleanup failure is reported rather than claiming the
+container stopped. Cancellation cleanup continues while the async runtime is
+running; abrupt ZeroClaw process termination cannot guarantee cleanup.
+A zero exit status from forced removal alone does not confirm removal: an
+absent container is accepted only after its launcher has finished creation.
+Runtime-owned cleanup currently requires a sandbox that explicitly authorizes
+cleanup in the same unconfined host boundary as the launcher. The production
+factory does not always select `NoopSandbox`: `sandbox_backend = "auto"` can
+select a confining host sandbox on Linux or macOS. Combining that sandbox with
+runtime-owned cleanup is refused before spawning the launcher; cleanup does
+not bypass the selected sandbox.
+
+With `[runtime] kind = "docker"` and `sandbox_backend = "docker"`, the factory
+uses the runtime's container boundary (`docker-runtime`) and adds no second
+sandbox container. Disabling the additional wrapper with
+`sandbox_enabled = false` or `sandbox_backend = "none"`, or falling back to
+`docker-runtime` when no host backend is available, also retains that container
+boundary. These cases use `NoopSandbox` for the host wrapper and permit cleanup.
+Docker-specific limits (memory, CPU) live on `[runtime.docker]` when the agent's
+runtime kind is set to `docker`.
 
 ### Shell binary
 
@@ -117,7 +143,7 @@ POSIX shells disagree on a few forms that decide where a heredoc body ends or wh
 
 The same runtime selection is reported to the model. The system prompt's `## Runtime` line carries a `Shell:` field naming the configured interpreter (`bash`, `zsh`, `pwsh`, `powershell`, `cmd`), and when a registered tool takes a model-authored command (`shell`, `cron_add`, `cron_update`, `schedule`) a `## Shell` section lists the command forms that dialect accepts, so the model writes `Get-ChildItem` under PowerShell and `dir /a` under `cmd.exe` instead of guessing from the OS name. Both come from the same adapter that builds the command, so the reported shell cannot drift from the executed one. Runtimes without shell access (such as WASM) omit both. Deletion advice in the safety section follows the dialect too: `trash` is only suggested where it exists.
 
-PowerShell policy accepts a bounded grammar: simple command invocations, plain or quoted arguments, and pipelines. Simple variable reads such as `$PSHOME` and `$PSVersionTable.PSVersion` are limited to a standalone `Write-Output`/`echo` command so they cannot hide filesystem paths from later commands. Expressions and alternate invocation forms, including subexpressions, parentheses, script blocks, type literals/static method calls, call operators, redirection, statement separators, backtick escapes, scoped variables such as `$env:NAME`, PowerShell provider paths, direct script execution, and nested command interpreters, are classified as high risk. PowerShell-only command names are not added to the cross-dialect default allowlist; add the cmdlets you need to `allowed_commands`, or opt into `"*"` with the corresponding approval and high-risk settings. Known mutation cmdlets follow the medium/high-risk approval gates; unknown bare commands and `Verb-Noun` cmdlets are high risk by default.
+PowerShell policy accepts a bounded grammar: simple command invocations, plain or quoted arguments, and pipelines. Simple variable reads such as `$PSHOME` and `$PSVersionTable.PSVersion` are limited to a standalone `Write-Output`/`echo` command so they cannot hide filesystem paths from later commands. Expressions and alternate invocation forms, including subexpressions, parentheses, script blocks, type literals/static method calls, call operators, redirection, statement separators, backtick escapes, scoped variables such as `$env:NAME`, PowerShell provider paths, direct script execution, and nested command interpreters, are classified as high risk. PowerShell-only command names are not added to the cross-dialect default allowlist. Add the cmdlets you need to `allowed_commands`; the allowlist decides whether a command may run at all, but `block_high_risk_commands` blocks a high-risk command regardless of the allowlist, so an unknown cmdlet also needs `block_high_risk_commands = false` before the remaining approval gates apply. Opting into `"*"` with the corresponding approval and high-risk settings is the alternative. Known mutation cmdlets follow the medium/high-risk approval gates; unknown bare commands and `Verb-Noun` cmdlets are high risk by default.
 
 Cron shell jobs inherit the global runtime boundary at both validation and execution time. Native jobs use the configured native shell, while Docker jobs run through the configured image, mount, network, CPU, memory, and read-only-root settings. A cron row stores the command, not a copied runtime or dialect. After a daemon reload recreates the scheduler and tool registry, existing jobs therefore use the newly loaded `[runtime]` configuration on their next run. Scheduled cron runs are revalidated and are never pre-approved.
 

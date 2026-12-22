@@ -739,8 +739,7 @@ OpenAI-compatible LLM router; model ids are pinned as `provider/model` (for
 example `z-ai/glm-5.3` or `google-aistudio/gemini-4-neon`), and the keyed
 `GET /v1/models` endpoint lists them. Create an
 [API key](https://platform.hopscotchlabs.ai/keys) first. The default API base is
-`https://api.hopscotchlabs.ai/v1`. Hopscotch has no embeddings endpoint, so use
-another provider for embeddings.
+`https://api.hopscotchlabs.ai/v1`. The `hopscotch` slot covers chat.
 
 ```toml
 schema_version = 4
@@ -756,6 +755,21 @@ Set the key through the typed profile's environment override:
 
 ```sh
 export ZEROCLAW_providers__models__hopscotch__default__api_key="$HOPSCOTCH_API_KEY"
+```
+
+Hopscotch also serves embeddings at `/v1/embeddings`. Memory can use them
+through the generic `custom:` embedding provider, with an embedding model id
+such as `cohere/embed-english-v3.0` (1024 dimensions):
+
+```toml
+[memory]
+embedding_provider = "custom:https://api.hopscotchlabs.ai/v1"
+embedding_model = "cohere/embed-english-v3.0"
+embedding_dimensions = 1024
+```
+
+```sh
+export ZEROCLAW_memory__embedding_api_key="$HOPSCOTCH_API_KEY"
 ```
 
 **Cheaper Inference**: slot `cheaperinference`. An OpenAI-compatible LLM
@@ -811,6 +825,17 @@ key. Create a key at
 ```toml
 [providers.models.martllm.default]
 model = "deepseek/deepseek-v4.1-flash"
+api_key = "..."
+```
+
+**AtmoRouter**: slot `atmorouter`. OpenAI-compatible endpoint
+`https://atmorouter.dev/v1` with bearer-token auth.
+`GET https://atmorouter.dev/v1/models` lists available model IDs without a
+key. Model IDs carry a route prefix, for example `zai/glm-5.4`.
+
+```toml
+[providers.models.atmorouter.default]
+model = "zai/glm-5.4"
 api_key = "..."
 ```
 

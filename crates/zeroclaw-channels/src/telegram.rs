@@ -2981,7 +2981,7 @@ impl TelegramChannel {
                 && route.model == selected.model
         };
         if !Self::configured_model_provider(config, &selected.model_provider)
-            || !config.model_routes.iter().any(&is_selected_route)
+            || !config.model_routes.iter().any(is_selected_route)
             || !runtime_routes.iter().any(|route| route == selected)
         {
             return Some(ModelPickerExclusion::Unresolvable);
@@ -12046,6 +12046,13 @@ Ensure only one `zeroclaw` process is using this bot token."
             handle.abort();
         }
         Ok(())
+    }
+
+    /// Telegram posts its own acknowledgement on receipt; the orchestrator's
+    /// `add_reaction` is the trait no-op. So an empty `ack_reaction_in_progress`
+    /// still leaves a real reaction for `remove_reaction` to clear.
+    fn posts_native_ack(&self) -> bool {
+        true
     }
 
     /// Withdraw the bot's acknowledgement reaction once the reply is done.
