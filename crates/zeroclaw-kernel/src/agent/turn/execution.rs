@@ -1147,6 +1147,253 @@ mod run_model_query_tests {
         }
     }
 
+    async fn check_fallback_refusal_chargeability(
+        trigger: Option<serde_json::Value>,
+        expected_cost: Option<f64>,
+        expected_unpriced: u64,
+        stop_reason: &str,
+        budget_check: bool,
+        prior_output: u64,
+    ) {
+        use std::collections::HashMap;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_providers::anthropic::AnthropicModelProvider;
+
+        let server = MockServer::start().await;
+        let mut fallback = serde_json::json!({
+            "type": "fallback",
+            "from": {"model": "model-a"},
+            "to": {"model": "model-b"}
+        });
+        if let Some(trigger) = trigger {
+            fallback["trigger"] = trigger;
+        }
+        Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "model": "model-b",
+                    "content": [fallback, {"type": "text", "text": "done"}],
+                    "stop_reason": stop_reason,
+                    "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
+                        {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": prior_output},
+                        {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 264}
+                    ]}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&server.uri())
+            .server_fallback_models(vec!["model-b".into()])
+            .build();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(
+            crate::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig {
+                    daily_limit_usd: if budget_check { 0.5 } else { 10.0 },
+                    ..Default::default()
+                },
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let ctx = ToolLoopCostTrackingContext::new(
+            Arc::clone(&tracker),
+            Arc::new(HashMap::from([(
+                "anthropic.test".to_string(),
+                HashMap::from([
+                    (
+                        "model-a.input".to_string(),
+                        if budget_check { 1000.0 } else { 1.0 },
+                    ),
+                    ("model-a.output".to_string(), 2.0),
+                    ("model-b.input".to_string(), 3.0),
+                    ("model-b.output".to_string(), 4.0),
+                ]),
+            )])),
+        );
+        let turn_usage = Arc::clone(&ctx.turn_usage);
+        let messages = [ChatMessage::user("hello")];
+        let mut summaries = Vec::new();
+        let result = TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                ResolvedModelAccess {
+                    model_provider: &provider,
+                    provider_name: "anthropic.test",
+                    model: "model-a",
+                    dispatch_model: "model-a",
+                    temperature: None,
+                }
+                .run_model_query(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                        thinking_level: None,
+                    },
+                    &mut summaries,
+                )
+                .await
+            })
+            .await;
+        if stop_reason == "max_tokens" {
+            let error = result.expect_err("an incomplete response remains an error");
+            let incomplete = error
+                .downcast_ref::<zeroclaw_api::model_provider::AnthropicIncompleteError>()
+                .expect("typed incomplete response");
+            assert_eq!(
+                incomplete.reason,
+                zeroclaw_api::model_provider::AnthropicIncompleteReason::OutputLimit
+            );
+            assert!(!incomplete.recovery_eligible);
+        } else {
+            result.expect("fallback response");
+        }
+        let ledger = std::fs::read_to_string(workspace.path().join("state/costs.jsonl"))
+            .expect("persisted cost ledger");
+        let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].usage.total_tokens, 535 + prior_output);
+        let serialized = serde_json::to_value(&rows[0]).unwrap();
+        assert!(serialized.get("chargeability").is_none());
+        assert!(serialized["usage"].get("chargeability").is_none());
+        assert_eq!(rows[0].usage.unpriced_tokens, expected_unpriced);
+        assert_eq!(rows[0].usage.pricing_available, expected_cost.is_some());
+        let total = *turn_usage.lock();
+        assert_eq!(total.input_tokens, 947);
+        assert_eq!(total.output_tokens, 264 + prior_output);
+        assert_eq!(total.unpriced_tokens, expected_unpriced);
+        match (total.complete_cost(), expected_cost) {
+            (Some(actual), Some(prior)) => assert!((actual - prior - 0.002292).abs() < 1e-12),
+            (None, None) => {}
+            pair => panic!("unexpected total cost: {pair:?}"),
+        }
+        match (summaries[0].cost_usd, expected_cost) {
+            (Some(actual), Some(expected)) => assert!((actual - expected).abs() < 1e-12),
+            (None, None) => {}
+            pair => panic!("unexpected attempt cost: {pair:?}"),
+        }
+        if let Some(expected) = expected_cost {
+            assert!((rows[0].usage.cost_usd - expected).abs() < 1e-12);
+        }
+        assert!((rows[1].usage.cost_usd - 0.002292).abs() < 1e-12);
+        if budget_check {
+            let exceeded = matches!(
+                tracker.check_budget(0.0).unwrap(),
+                zeroclaw_config::cost::types::BudgetCheck::Exceeded { .. }
+            );
+            assert_eq!(exceeded, expected_cost == Some(0.535));
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_fallback_chargeability_unbilled() {
+        check_fallback_refusal_chargeability(
+            Some(serde_json::json!({"type": "refusal", "category": "cyber"})),
+            Some(0.0),
+            0,
+            "end_turn",
+            false,
+            0,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_fallback_chargeability_unbilled_incomplete() {
+        check_fallback_refusal_chargeability(
+            Some(serde_json::json!({"type": "refusal", "category": "cyber"})),
+            Some(0.0),
+            0,
+            "max_tokens",
+            false,
+            0,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_fallback_chargeability_billed() {
+        check_fallback_refusal_chargeability(
+            Some(serde_json::json!({"type": "refusal", "category": "bio"})),
+            Some(0.000535),
+            0,
+            "end_turn",
+            false,
+            0,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_fallback_chargeability_unknown() {
+        check_fallback_refusal_chargeability(None, None, 535, "end_turn", false, 0).await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_fallback_chargeability_unbilled_preserves_budget() {
+        check_fallback_refusal_chargeability(
+            Some(serde_json::json!({"type": "refusal", "category": "cyber"})),
+            Some(0.0),
+            0,
+            "end_turn",
+            true,
+            0,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_fallback_chargeability_billed_spends_budget() {
+        check_fallback_refusal_chargeability(
+            Some(serde_json::json!({"type": "refusal", "category": "bio"})),
+            Some(0.535),
+            0,
+            "end_turn",
+            true,
+            0,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_fallback_chargeability_category_matrix() {
+        for (category, cost) in [
+            (serde_json::json!("frontier_llm"), 0.000535),
+            (serde_json::json!("reasoning_extraction"), 0.000535),
+            (serde_json::json!("general_harms"), 0.0),
+            (serde_json::json!("cryptanalysis"), 0.0),
+            (serde_json::Value::Null, 0.0),
+        ] {
+            check_fallback_refusal_chargeability(
+                Some(serde_json::json!({"type": "refusal", "category": category})),
+                Some(cost),
+                0,
+                "end_turn",
+                false,
+                0,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_fallback_chargeability_output_is_billed() {
+        check_fallback_refusal_chargeability(
+            Some(serde_json::json!({"type": "refusal", "category": "cyber"})),
+            Some(0.000555),
+            0,
+            "end_turn",
+            false,
+            10,
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn a_dropped_run_model_query_still_bills_its_finished_attempts() {
         let calls = Arc::new(AtomicUsize::new(0));
