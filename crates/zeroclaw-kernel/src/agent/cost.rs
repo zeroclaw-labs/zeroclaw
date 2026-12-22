@@ -1917,6 +1917,60 @@ mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn chargeability_prices_billed_cache_bands_and_keeps_unbilled_usage() {
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            cached_input_tokens: Some(20),
+            cache_creation_input_tokens: Some(30),
+            ..Default::default()
+        };
+        let rates = ModelRates {
+            input_per_mtok: Some(2.0),
+            cached_input_per_mtok: Some(1.0),
+            cache_write_per_mtok: Some(3.0),
+            output_per_mtok: Some(4.0),
+        };
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ToolLoopCostTrackingContext::usage_only()), async {
+                let (billed, billed_gap) = price_usage_with_attribution(
+                    "provider.test",
+                    "uncatalogued-model",
+                    &usage,
+                    Some(rates),
+                    AttemptPricing::RateSheet,
+                )
+                .unwrap();
+                let (unbilled, unbilled_gap) = price_usage_with_attribution(
+                    "provider.test",
+                    "uncatalogued-model",
+                    &usage,
+                    Some(rates),
+                    AttemptPricing::NotBilled,
+                )
+                .unwrap();
+                assert!((billed.cost_usd - 0.000250).abs() < 1e-12);
+                assert_eq!(unbilled.cost_usd, 0.0);
+                assert_eq!(
+                    (
+                        billed.cached_input_tokens,
+                        billed.cache_creation_input_tokens
+                    ),
+                    (20, 30)
+                );
+                assert_eq!(
+                    (
+                        unbilled.cached_input_tokens,
+                        unbilled.cache_creation_input_tokens
+                    ),
+                    (20, 30)
+                );
+                assert_eq!((billed_gap.tokens, unbilled_gap.tokens), (0, 0));
+            })
+            .await;
+    }
+
     fn pricing_with_cache_write(
         model: &str,
         input: f64,
@@ -2259,6 +2313,82 @@ mod tests {
             std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_pricing_warning(&event)),
             "attributed unpriced usage must emit a missing-pricing warning"
         );
+    }
+
+    #[tokio::test]
+    async fn unbilled_usage_without_rates_does_not_warn() {
+        const CHILD: &str = "ZEROCLAW_TEST_UNBILLED_COST_WARNING";
+        const TEST: &str = "agent::cost::tests::unbilled_usage_without_rates_does_not_warn";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .output()
+                .await
+                .expect("run isolated warning test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        zeroclaw_log::try_install_capture_subscriber();
+        assert!(zeroclaw_log::__private_test_capture_layer_active());
+        let mut events = zeroclaw_log::subscribe_or_install();
+        crate::agent::pricing_catalog::set_global_pricing_catalog(
+            crate::agent::pricing_catalog::GlobalPricingCatalog::default(),
+        );
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(CostTracker::new(Default::default(), workspace.path()).unwrap());
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(0),
+            ..Default::default()
+        };
+        let ctx = ToolLoopCostTrackingContext::new(tracker.clone(), Arc::new(HashMap::new()));
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                record_tool_loop_cost_usage_with_attribution(
+                    "provider",
+                    "unpriced-model",
+                    &usage,
+                    true,
+                    None,
+                    AttemptPricing::NotBilled,
+                )
+                .expect("record unbilled usage");
+            })
+            .await;
+        let is_warning = |event: &serde_json::Value| {
+            event["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Cost tracking: pricing is incomplete"))
+        };
+        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_warning(&event)));
+        let ledger = std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
+        let row: zeroclaw_config::cost::types::CostRecord =
+            serde_json::from_str(ledger.lines().next().unwrap()).unwrap();
+        assert!(row.usage.pricing_available);
+        assert_eq!((row.usage.cost_usd, row.usage.unpriced_tokens), (0.0, 0));
+        let ctx = ToolLoopCostTrackingContext::new(tracker, Arc::new(HashMap::new()));
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                record_tool_loop_cost_usage_with_attribution(
+                    "provider",
+                    "unpriced-model",
+                    &usage,
+                    true,
+                    None,
+                    AttemptPricing::RateSheet,
+                )
+                .expect("record billed usage");
+            })
+            .await;
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_warning(&event)));
     }
 
     #[test]

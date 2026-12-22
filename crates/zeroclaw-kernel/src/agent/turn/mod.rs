@@ -1981,9 +1981,9 @@ impl<'a> TurnState<'a> {
     }
 }
 
-/// Emit `TurnEvent::Usage` for each billable attempt in `attempts` as a
+/// Emit `TurnEvent::Usage` for each usage-bearing attempt in `attempts` as a
 /// rejected (`accepted: false`) event, so the gateway's `usage_by_provider`
-/// breakdown includes all billable attempts (accepted + rejected). Callers
+/// breakdown includes usage-bearing attempts (accepted + rejected). Callers
 /// pass the attempts settled for an iteration that will not reach an
 /// accepted response: each iteration's `attempts` vec is fresh from its own
 /// `call_provider`, so projecting here cannot double-emit.
@@ -2006,7 +2006,7 @@ async fn emit_rejected_attempt_usage(
                     provider_ref: billable.attempt.provider_ref().to_string(),
                     model: billable.attempt.model().to_string(),
                     accepted: false,
-                    // Rejected billing telemetry never feeds the context
+                    // Rejected attempt telemetry never feeds the context
                     // meter, so it carries no display estimate.
                     estimated_input_tokens: None,
                 })
@@ -3819,8 +3819,8 @@ async fn run_tool_call_loop_scoped<'a>(
             &attempts[..attempts.len().saturating_sub(1)],
             None,
         );
-        // Emit TurnEvent::Usage for each billable rejected attempt so the
-        // gateway's usage_by_provider breakdown includes all billable attempts
+        // Emit TurnEvent::Usage for each usage-bearing rejected attempt so the
+        // gateway's usage_by_provider breakdown includes those attempts
         // (accepted + rejected). This makes the breakdown the single source of
         // truth that the done-frame cost_usd can be derived from.
         emit_rejected_attempt_usage(ctx.event_tx, &attempts[..attempts.len().saturating_sub(1)])
@@ -8351,6 +8351,68 @@ vision_model_provider = "custom.vision"
             "the text primary must have been called at least once"
         );
     }
+    #[tokio::test]
+    async fn unknown_fallback_chargeability_emits_usage_without_cost() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_api::model_provider::ChatRequest;
+        use zeroclaw_providers::anthropic::AnthropicModelProvider;
+        use zeroclaw_providers::dispatch::{AccountedChatScope, ProviderDispatch};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "model-b", "stop_reason": "end_turn",
+                "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}}, {"type": "text", "text": "done"}],
+                "usage": {"input_tokens": 20, "output_tokens": 2, "iterations": [
+                    {"type": "message", "model": "model-a", "input_tokens": 10, "output_tokens": 0},
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 20, "output_tokens": 2}
+                ]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&server.uri())
+            .server_fallback_models(vec!["model-b".into()])
+            .build();
+        let messages = [ChatMessage::user("hello")];
+        let scope = AccountedChatScope::new();
+        let result = scope
+            .scope(ProviderDispatch::from_ref(&provider).chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "model-a",
+                None,
+            ))
+            .await;
+        result.expect("fallback succeeds");
+        scope.mark_logical_success();
+        let report = scope.take();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        super::emit_rejected_attempt_usage(Some(&tx), &report.attempts()[..1]).await;
+        match rx.recv().await.expect("usage event") {
+            TurnEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                accepted,
+                ..
+            } => {
+                assert_eq!(
+                    (input_tokens, output_tokens, cost_usd, accepted),
+                    (Some(10), Some(0), None, false)
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn anthropic_fallback_turn_events_keep_route_limits_and_attempt_identity() {
         if super::run_anthropic_test_in_fresh_process(

@@ -2887,8 +2887,7 @@ impl AnthropicModelProvider {
             };
         }
         let observation = Self::merge_terminal_usage(top.as_ref(), terminal.usage.as_ref());
-        let terminal_chargeability = if entries.is_empty() && fallback_positions.is_empty()
-            || response.stop_reason.as_deref() != Some("refusal")
+        let terminal_chargeability = if response.stop_reason.as_deref() != Some("refusal")
             || top
                 .as_ref()
                 .and_then(|u| u.output_tokens)
@@ -11105,6 +11104,68 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[test]
+    fn single_iteration_refusal_uses_terminal_chargeability() {
+        for kind in ["message", "fallback_message"] {
+            let mut body = serde_json::json!({
+                "model": "model-b", "stop_reason": "refusal", "content": [],
+                "stop_details": {"category": "cyber"},
+                "usage": {"input_tokens": 412, "output_tokens": 0, "iterations": [
+                    {"type": kind, "model": "model-b", "input_tokens": 412, "output_tokens": 0}
+                ]}
+            });
+            assert_eq!(
+                fixture_chain(body.clone(), "model-b")
+                    .terminal
+                    .chargeability,
+                AttemptChargeability::NotBilled
+            );
+            body["stop_details"] = serde_json::json!({});
+            assert_eq!(
+                fixture_chain(body.clone(), "model-b")
+                    .terminal
+                    .chargeability,
+                AttemptChargeability::Unknown
+            );
+            body["stop_details"] = serde_json::json!({"category": "bio"});
+            assert_eq!(
+                fixture_chain(body.clone(), "model-b")
+                    .terminal
+                    .chargeability,
+                AttemptChargeability::Billable
+            );
+            body["stop_details"] = serde_json::json!({"category": "cyber"});
+            body["content"] = serde_json::json!([{"type": "text", "text": "output"}]);
+            assert_eq!(
+                fixture_chain(body, "model-b").terminal.chargeability,
+                AttemptChargeability::Billable
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_refusal_content_with_earlier_output_has_unknown_chargeability() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["model"] = serde_json::json!("model-c");
+        body["stop_reason"] = serde_json::json!("refusal");
+        body["stop_details"] = serde_json::json!({"category": "cyber"});
+        body["content"] = serde_json::json!([
+            {"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": "cyber"}},
+            {"type": "fallback", "from": {"model": "model-b"}, "to": {"model": "model-c"}, "trigger": {"type": "refusal", "category": "cyber"}},
+            {"type": "text", "text": "ambiguous output"}
+        ]);
+        body["usage"] = serde_json::json!({"input_tokens": 412, "output_tokens": 0, "iterations": [
+            {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+            {"type": "message", "model": "model-b", "input_tokens": 100, "output_tokens": 1},
+            {"type": "fallback_message", "model": "model-c", "input_tokens": 412, "output_tokens": 0}
+        ]});
+        assert_eq!(
+            fixture_chain(body, "model-a").terminal.chargeability,
+            AttemptChargeability::Unknown
+        );
+    }
+
+    #[test]
     fn fallback_chargeability_requires_every_hop_to_align() {
         let mut body =
             refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
@@ -11158,6 +11219,29 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(
             partial.prior[1].chargeability,
             AttemptChargeability::Unknown
+        );
+    }
+
+    #[test]
+    fn swapped_fallback_blocks_leave_chargeability_unknown() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type": "refusal", "category": "cyber"}));
+        body["model"] = serde_json::json!("model-c");
+        body["content"] = serde_json::json!([
+            {"type": "fallback", "from": {"model": "model-b"}, "to": {"model": "model-c"}, "trigger": {"type": "refusal", "category": "bio"}},
+            {"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}, "trigger": {"type": "refusal", "category": "cyber"}},
+            {"type": "text", "text": "done"}
+        ]);
+        body["usage"]["iterations"] = serde_json::json!([
+            {"type": "message", "model": "model-a", "input_tokens": 535, "output_tokens": 0},
+            {"type": "message", "model": "model-b", "input_tokens": 100, "output_tokens": 0},
+            {"type": "fallback_message", "model": "model-c", "input_tokens": 412, "output_tokens": 264}
+        ]);
+        assert!(
+            fixture_chain(body, "model-a")
+                .prior
+                .iter()
+                .all(|attempt| attempt.chargeability == AttemptChargeability::Unknown)
         );
     }
 
