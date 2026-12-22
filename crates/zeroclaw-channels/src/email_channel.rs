@@ -854,7 +854,6 @@ impl EmailChannel {
                         "channel": "email",
                         "alias": self.alias,
                         "sender": email.sender,
-                        "subject": email.subject,
                         "reason": reason,
                     })),
                 "Ignoring automatic email (RFC 3834)"
@@ -870,7 +869,6 @@ impl EmailChannel {
                         "channel": "email",
                         "alias": self.alias,
                         "sender": email.sender,
-                        "subject": email.subject,
                         "reason": "not_allowlisted",
                     })),
                 &format!("Blocked email from {}", email.sender)
@@ -3099,7 +3097,8 @@ mod tests {
         assert_eq!(record["attributes"]["channel"], "email");
         assert_eq!(record["attributes"]["alias"], "email_test_alias");
         assert_eq!(record["attributes"]["sender"], "sender@example.invalid");
-        assert_eq!(record["attributes"]["subject"], "Out of office");
+        assert!(record["attributes"].get("subject").is_none());
+        assert!(!record.to_string().contains("Out of office"));
     }
 
     #[tokio::test]
@@ -3138,7 +3137,8 @@ mod tests {
         assert_eq!(record["attributes"]["channel"], "email");
         assert_eq!(record["attributes"]["alias"], "email_test_alias");
         assert_eq!(record["attributes"]["sender"], "sender@example.invalid");
-        assert_eq!(record["attributes"]["subject"], "Hello");
+        assert!(record["attributes"].get("subject").is_none());
+        assert!(!record.to_string().contains("Hello"));
     }
 
     #[test]
