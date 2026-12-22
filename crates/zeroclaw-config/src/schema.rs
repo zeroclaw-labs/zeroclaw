@@ -7157,8 +7157,9 @@ pub struct TtsProviderConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub api_key: Option<String>,
-    /// Model name. OpenAI uses this for `tts-1`/`tts-1-hd`; elevenlabs uses
-    /// it as the model_id (e.g. `eleven_monolingual_v1`).
+    /// Model name. Required for OpenAI TTS: set the model your configured
+    /// endpoint expects (`tts-1` on OpenAI is retired on 2027-01-06).
+    /// ElevenLabs uses it as the model_id (e.g. `eleven_multilingual_v2`).
     pub model: Option<String>,
     /// Voice override for this instance. When empty, falls back to
     /// `[tts].default_voice`.
@@ -26792,6 +26793,24 @@ impl Config {
         }
         for (alias, em) in &self.channels.email {
             warnings.extend(validate_email_smtp_semantics(alias, em));
+        }
+        for (alias, entry) in &self.providers.tts.openai {
+            if entry
+                .base
+                .model
+                .as_deref()
+                .is_none_or(|model| model.trim().is_empty())
+            {
+                warnings.push(crate::validation_warnings::ValidationWarning::new(
+                    crate::validation_warnings::OPENAI_TTS_MODEL_MISSING,
+                    format!(
+                        "providers.tts.openai.{alias}.model is not set, so this OpenAI TTS \
+                         provider entry is skipped. Set `model` to the model name the configured \
+                         endpoint expects."
+                    ),
+                    format!("providers.tts.openai.{alias}.model"),
+                ));
+            }
         }
         for (alias, mx) in &self.channels.matrix {
             if mx.enabled && !matrix_has_auth(mx) {
@@ -63782,6 +63801,24 @@ group_policy = "all"
             .insert("primary".to_string(), entry);
 
         assert!(config.collect_warnings().is_empty());
+    }
+
+    #[test]
+    async fn openai_tts_model_missing_warns() {
+        let mut config = Config::default();
+        suppress_semantic_memory_warning(&mut config);
+        config
+            .providers
+            .tts
+            .openai
+            .insert("work".to_string(), OpenAITtsProviderConfig::default());
+
+        let warnings = warnings_with_code(
+            &config,
+            crate::validation_warnings::OPENAI_TTS_MODEL_MISSING,
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].path, "providers.tts.openai.work.model");
     }
 
     #[test]
