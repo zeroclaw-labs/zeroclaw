@@ -1644,6 +1644,8 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
         let auth_service = crate::auth::AuthService::new(&state_dir, opts.secrets_encrypt);
         let mut b = crate::gemini::GeminiModelProvider::builder(alias)
             .base_url(api_url)
+            .api_mode(self.api_mode)
+            .oauth_mode(self.oauth_mode)
             .api_key(key)
             .max_tokens(opts.provider_max_tokens)
             .extra_headers(opts.extra_headers.clone())
@@ -3822,6 +3824,47 @@ mod tests {
                 .build()
                 .supports_single_tool_rounds("gpt-4o")
         );
+    }
+
+    #[test]
+    fn forced_tool_choice_is_limited_to_verified_anthropic_routes() {
+        let opts = ModelProviderRuntimeOptions::default();
+        let config = AnthropicModelProviderConfig::default();
+        let official = config
+            .create_provider("test", Some("test-key"), None, &opts)
+            .unwrap();
+        for model in [
+            "claude-sonnet-4-6",
+            "claude-opus-5",
+            "claude-fable-5",
+            "claude-haiku-5-5",
+        ] {
+            assert!(official.supports_forced_tool_choice(model), "{model}");
+        }
+        for model in [
+            "claude-sonnet-5-5",
+            "claude-opus-5-5-fast",
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-mythos-5-1",
+            "claude-mythos-5-2",
+        ] {
+            assert!(!official.supports_forced_tool_choice(model), "{model}");
+        }
+        let custom = config
+            .create_provider(
+                "test",
+                Some("test-key"),
+                Some("https://custom.example"),
+                &opts,
+            )
+            .unwrap();
+        assert!(!custom.supports_forced_tool_choice("claude-sonnet-4-6"));
+        let openai = OpenAIModelProviderConfig::default()
+            .create_provider("test", Some("test-key"), None, &opts)
+            .unwrap();
+        assert!(openai.supports_native_tools());
+        assert!(!openai.supports_forced_tool_choice("gpt-4o"));
     }
 
     #[test]
