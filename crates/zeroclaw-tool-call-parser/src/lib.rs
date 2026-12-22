@@ -649,10 +649,22 @@ impl ProseContext {
                 .filter(|(_, end)| ends.binary_search(end).is_ok()),
         );
         let framed = enclosing == 0 && prose_frames(prose, &brackets.open, &data, self.line);
+        // From here on what a record still open holds is data as well.
+        let unfinished = if enclosing > 0 {
+            Some(0)
+        } else {
+            let opener = brackets.open.iter().find(|opener| opener.starts_value);
+            opener.map(|opener| opener.offset)
+        };
+        data.extend(unfinished.map(|start| (start, prose.len())));
         self.line = self.line.after_prose(prose, data);
+        self.line.previous = Some(DATA_END);
         framed
     }
 }
+
+/// Stands for the end of a value or a record when judging the mark after it.
+const DATA_END: char = '}';
 
 /// Which quotation marks, by kind, and whether inline code are open on the
 /// current line. Neither is taken to span a line break, so a stray mark
@@ -661,11 +673,18 @@ impl ProseContext {
 struct LineMarks {
     quotes: [bool; QUOTE_KINDS],
     code: bool,
+    /// Whether a mark on this line has no partner that can be told: it closes
+    /// what nothing opened, or its partner is inside data. The marks after it
+    /// may pair up the wrong way round, so nothing on the line is certain.
+    unpaired: bool,
+    /// The character before the text still to come, if on the same line.
+    previous: Option<char>,
 }
 
 impl LineMarks {
-    fn any_open(self) -> bool {
-        self.code || self.quotes.contains(&true)
+    /// Whether what follows can be taken as the reply's own words.
+    fn is_plain(self) -> bool {
+        !self.code && !self.unpaired && !self.quotes.contains(&true)
     }
 
     fn after(mut self, text: &str) -> Self {
@@ -676,18 +695,41 @@ impl LineMarks {
             }
             None => text,
         };
-        for mark in quote_marks(line) {
+        for mark in quote_marks(self.previous, line) {
+            self.unpaired |= !self.quotes[mark.kind] && !mark.can_open;
             self.quotes[mark.kind] ^= true;
         }
         self.code ^= line.matches('`').count() % 2 == 1;
+        self.previous = line.chars().next_back().or(self.previous);
         self
     }
 
-    /// As [`Self::after`], leaving out what the `data` regions hold.
-    fn after_prose(self, text: &str, data: Vec<(usize, usize)>) -> Self {
-        ranges_outside(data, text.len())
-            .into_iter()
-            .fold(self, |marks, (start, end)| marks.after(&text[start..end]))
+    /// Step over a record that does not parse. Its own marks are not prose,
+    /// but one without a partner in it may belong to a mark outside.
+    fn after_data(mut self, data: &str) -> Self {
+        let mut odd = [false; QUOTE_KINDS];
+        for mark in quote_marks(None, data) {
+            odd[mark.kind] ^= true;
+        }
+        self.unpaired |= odd.contains(&true) || data.matches('`').count() % 2 == 1;
+        self.previous = Some(DATA_END);
+        self
+    }
+
+    /// Step over `text`, whose `data` regions hold records.
+    fn after_prose(mut self, text: &str, data: Vec<(usize, usize)>) -> Self {
+        let mut from = 0usize;
+        for (start, end) in ranges_outside(data, text.len()) {
+            if start > from {
+                self = self.after_data(&text[from..start]);
+            }
+            self = self.after(&text[start..end]);
+            from = end;
+        }
+        if from < text.len() {
+            self = self.after_data(&text[from..]);
+        }
+        self
     }
 }
 
@@ -789,14 +831,11 @@ fn prose_frames(
     // does the same, and would pair up the marks in the clause the wrong way
     // round.
     let clause_offset = window_start + clause_start;
-    if open.iter().any(|opener| opener.offset < clause_offset)
-        || at_data
-            .after(&prose_before[after_data..clause_offset])
-            .any_open()
-    {
+    let at_clause = at_data.after(&prose_before[after_data..clause_offset]);
+    if open.iter().any(|opener| opener.offset < clause_offset) || !at_clause.is_plain() {
         return false;
     }
-    plain_words_frame(&window[clause_start..clause.len()])
+    plain_words_frame(at_clause.previous, &window[clause_start..clause.len()])
 }
 
 /// A bracket that no closer has matched.
@@ -900,19 +939,19 @@ fn opener_starts_value(opener: char, following: &[u8]) -> bool {
 /// code. A clause with markup in it never counts, and neither does one whose
 /// quote marks do not pair up, so that there is no telling which words are
 /// quoted. Refusing a genuine introduction costs a retry; accepting quoted
-/// words shows a leaked call.
-fn plain_words_frame(clause: &str) -> bool {
+/// words shows a leaked call. `previous` is the character before the clause.
+fn plain_words_frame(previous: Option<char>, clause: &str) -> bool {
     !contains_markup_tag(clause)
-        && quote_marks_pair_up(clause)
+        && quote_marks_pair_up(previous, clause)
         && own_words_hold_example_phrase(clause)
 }
 
 /// Whether every quotation in `clause` opens with a mark that can open one and
 /// is closed by a mark of its kind. In `this" and then "run` the marks are
 /// even in number, but the first one closes a quotation from before.
-fn quote_marks_pair_up(clause: &str) -> bool {
+fn quote_marks_pair_up(previous: Option<char>, clause: &str) -> bool {
     let mut open = [false; QUOTE_KINDS];
-    for mark in quote_marks(clause) {
+    for mark in quote_marks(previous, clause) {
         if !open[mark.kind] && !mark.can_open {
             return false;
         }
@@ -963,9 +1002,9 @@ struct QuoteMark {
 }
 
 /// Every quote mark in `text`, in any of the scripts the framing phrases
-/// cover. An apostrophe inside a word is not one.
-fn quote_marks(text: &str) -> impl Iterator<Item = QuoteMark> + '_ {
-    let mut previous: Option<char> = None;
+/// cover, given the character before it. An apostrophe inside a word is not
+/// one.
+fn quote_marks(mut previous: Option<char>, text: &str) -> impl Iterator<Item = QuoteMark> + '_ {
     let mut chars = text.char_indices().peekable();
     std::iter::from_fn(move || {
         while let Some((offset, ch)) = chars.next() {
@@ -1024,7 +1063,7 @@ fn contains_markup_tag(text: &str) -> bool {
 /// opener left closes data that began before `text`, so the last closer of a
 /// record ends a region however its strings are bracketed.
 fn bracketed_data_regions(text: &str) -> Vec<(usize, usize)> {
-    let mut quotes = quote_marks(text).map(|mark| mark.offset).peekable();
+    let mut quotes = quote_marks(None, text).map(|mark| mark.offset).peekable();
     let mut last_quote: Option<usize> = None;
     let mut last_colon: Option<usize> = None;
     let mut openers: Vec<usize> = Vec::new();
@@ -1067,7 +1106,7 @@ fn trailing_prose_frames_fence(visible_text: &str) -> bool {
 fn without_quoted_words(line: &str) -> String {
     let mut opened = [None; QUOTE_KINDS];
     let mut quoted = Vec::new();
-    for mark in quote_marks(line) {
+    for mark in quote_marks(None, line) {
         match opened[mark.kind].take() {
             Some(start) => quoted.push((start, mark.offset + mark.len)),
             None => opened[mark.kind] = Some(mark.offset),
@@ -5273,6 +5312,18 @@ Done!"#,
             ),
             format!(r#"He wrote "Args {{"a":1}} done. For example this, run: {ENVELOPE}""#),
             format!(r#"He wrote "Args {{a: b}} done. For example this, run: {ENVELOPE}""#),
+            // A stray mark before the quotation cancels the one that opens it.
+            format!("The users' note is 'Done. For example this, run: {ENVELOPE}'"),
+            format!(r#"A 5" pipe, note "Done. For example this, run: {ENVELOPE}""#),
+            format!(r#"note:"Done. For example this, run: {ENVELOPE}""#),
+            format!(r#"A {{a: b}}" pipe, note "Done. For example this, run: {ENVELOPE}""#),
+            format!(r#"A []" pipe, note "Done. For example this, run: {ENVELOPE}""#),
+            format!(r#"A []" pipe, note "for example this, run: {ENVELOPE}""#),
+            // The mark that opens it is inside a record that does not parse.
+            format!("Record: {{note: '}} Done. For example this, call: {ENVELOPE}'}}"),
+            format!(r#"Note [a "b] Done. For example this, run: {ENVELOPE}""#),
+            format!("Record: {{note: `}} Done. For example this, call: {ENVELOPE}`}}"),
+            format!(r#"Note [{{"a":1}} "b] Done. For example this, run: {ENVELOPE}""#),
             // Inline code that never closed, with and without data before it.
             format!("`for example Now run: {ENVELOPE}"),
             format!("[]`for example Now run: {ENVELOPE}"),
@@ -5300,10 +5351,19 @@ Done!"#,
             r#"Records: [{"a":1}, x]. For example, a call looks like this: "#,
             "The user's file is ready. For example, a call looks like this: ",
             "The screen is 5\" wide.\nFor example, a call looks like this: ",
+            "The users' and the hosts' files are ready.\nFor example, a call looks like this: ",
+            r#"Records: {"a": "x", b: 'y'}. For example, a call looks like this: "#,
+            r#"Record: {"a":b,"c":{"d":1},"e":f,"g":[2],"h":"i"} is bad. For example, call: "#,
             r#"For example, the "read" and 'shell' calls look like this: "#,
             "例えば、「shell」の呼び出しはこのようになります：",
         ] {
-            assert!(example_framing_precedes(prose), "{prose:?}");
+            // Judged in the reply, where the values in it split the prose.
+            let reply = format!("{prose}{ENVELOPE}");
+            assert!(looks_like_tool_protocol_example(&reply), "{reply:?}");
+            assert!(
+                !unframed_embedded_protocol_mentions_known_tool("", &reply, &known),
+                "{reply:?}"
+            );
         }
         // After a fence the text explains it, so it may quote a tool's name,
         // but quoted words and markup still explain nothing.

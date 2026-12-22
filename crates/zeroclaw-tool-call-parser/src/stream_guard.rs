@@ -1601,6 +1601,8 @@ mod embedded_protocol_stream_tests {
             format!(r#"He wrote "Done. For example this" and then "run: {envelope}"#),
             format!(r#"He wrote "Args {{"a":1}} done. For example this, run: {envelope}""#),
             format!("Record: {{note: '}}', x: Done. For example this, call: {envelope}}}"),
+            format!("The users' note is 'Done. For example this, run: {envelope}'"),
+            format!("Record: {{note: '}} Done. For example this, call: {envelope}'}}"),
         ] {
             let (suppressed, forwarded) = stream(&text);
             assert!(suppressed, "{text:?}");
