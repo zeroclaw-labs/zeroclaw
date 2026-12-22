@@ -2616,6 +2616,13 @@ async fn run_quickstart_cli(
                         break;
                     };
                     if i < form.channels.len() {
+                        #[cfg(feature = "channel-simplex")]
+                        if let ChannelChoice::Fresh { kind, alias, .. } = &form.channels[i]
+                            && kind == "simplex"
+                        {
+                            let reference = format!("simplex.{alias}");
+                            form.peer_groups.retain(|pg| pg.channel != reference);
+                        }
                         form.channels.remove(i);
                         continue;
                     }
@@ -2701,12 +2708,50 @@ async fn run_quickstart_cli(
                                 "cli-quickstart-alias-for",
                                 &[("name", &chosen.display_name)],
                             ))
-                            .default(chosen.kind.clone())
+                            .default(if chosen.kind == "simplex" {
+                                "personal".to_owned()
+                            } else {
+                                chosen.kind.clone()
+                            })
                             .allow_empty(false)
                             .interact_text()
                         else {
                             continue;
                         };
+                        #[cfg(feature = "channel-simplex")]
+                        if chosen.kind == "simplex" {
+                            let duplicate = form.channels.iter().any(|ch| {
+                                matches!(ch, ChannelChoice::Fresh { kind, alias: current, .. }
+                                    if kind == "simplex" && current == &alias)
+                            });
+                            if duplicate {
+                                eprintln!(
+                                    "{}",
+                                    t("cli-simplex-in-use", "Channel already configured.")
+                                );
+                                continue;
+                            }
+                            match Box::pin(channels::simplex_setup::pair(&cfg, &alias)).await {
+                                Ok(Some(pair)) => {
+                                    form.channels.push(ChannelChoice::Fresh {
+                                        kind: chosen.kind.clone(),
+                                        alias,
+                                        extras: std::collections::BTreeMap::from([
+                                            ("websocket_url".into(), pair.settings.websocket_url),
+                                            (
+                                                "managed_cli".into(),
+                                                pair.settings.managed_cli.to_string(),
+                                            ),
+                                        ]),
+                                    });
+                                    form.peer_groups.push(pair.group);
+                                    form.peer_groups_visited = true;
+                                }
+                                Ok(None) => {}
+                                Err(err) => eprintln!("{err:#}"),
+                            }
+                            continue;
+                        }
                         let descriptors = field_shape(FieldSection::Channel, &chosen.kind);
                         let mut extras: std::collections::BTreeMap<String, String> =
                             std::collections::BTreeMap::new();

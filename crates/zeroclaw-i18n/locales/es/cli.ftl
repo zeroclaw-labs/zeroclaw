@@ -471,6 +471,13 @@ channel-telegram-cmd-stop-desc = Cancelar la tarea en curso
 channel-telegram-cmd-model-desc = Mostrar o cambiar el modelo actual
 channel-telegram-cmd-models-desc = Listar los proveedores de modelos disponibles o cambiar de proveedor
 channel-telegram-cmd-config-desc = Mostrar la configuración actual
+channel-simplex-cmd-new-label = Nueva sesión
+channel-simplex-cmd-clear-label = Borrar sesión
+channel-simplex-cmd-stop-label = Detener tarea
+channel-simplex-cmd-thinking-label = Razonamiento
+channel-simplex-cmd-model-label = Modelo
+channel-simplex-cmd-models-label = Proveedores
+channel-simplex-cmd-config-label = Configuración
 onboard-openai-auth-note =
     Autenticación de OpenAI:
     • Clave de API — acceso estándar a la API mediante platform.openai.com (sk-...)
@@ -1496,6 +1503,22 @@ channel-approval-opt-allow-always = Permitir siempre
 channel-approval-opt-reject = Rechazar
 channel-approval-opt-reject-with-edit = Rechazar con edición
 tool-git-operations-error-docker-runtime-write-unsupported = Los comandos de escritura de Git no están disponibles con el entorno de ejecución Docker porque no pueden confinarse a su contenedor.
+
+cli-simplex-in-use = Elige un alias de SimpleX y un puerto dedicado sin usar. No se sobrescribirán los permisos existentes.
+cli-simplex-tty = El emparejamiento de SimpleX requiere un terminal interactivo.
+cli-simplex-mode = ¿Cómo debe conectarse ZeroClaw a SimpleX?
+cli-simplex-managed = Configurar automáticamente una identidad de SimpleX dedicada
+cli-simplex-external = Usar una CLI de SimpleX dedicada que ya se ejecuta en este equipo
+cli-simplex-install = ¿Instalar o reutilizar la CLI verificada de SimpleX v7.1.6 de GitHub (91 MB) y ejecutarla localmente para este canal?
+cli-simplex-flux = ¿Permitir descargas de los seis servidores oficiales de Flux para notas de voz y archivos? Se guardan en la CLI de SimpleX y pueden ver tu IP durante las descargas. Los servidores de subida no cambian.
+cli-simplex-flux-ready = Servidores de descarga de Flux verificados.
+cli-simplex-port = Puerto local de la CLI de SimpleX (usa un bot privado sin otros clientes)
+cli-simplex-preparing = Preparando la identidad privada de SimpleX…
+cli-simplex-scan = Escanea la invitación en SimpleX desde tu teléfono en los próximos tres minutos. No compartas esta pantalla.
+cli-simplex-allow = ¿Permitir que { $name } (contacto { $id }) use el agente y sus herramientas? Confirma solo si acabas de conectar este dispositivo.
+cli-simplex-agent-needed = Crea un agente con quickstart antes de emparejar.
+cli-simplex-agent = ¿Qué agente debe responder a este contacto?
+cli-simplex-saved = Contacto de SimpleX autorizado. Reinicia el servicio para activar el canal.
 tool-spawn-subagent-model-hint-description = Opcional. Ejecuta el subagente con el modelo de una ruta definida por el operador. Para tareas mecánicas a gran escala, por ejemplo, elige un modelo más ligero o que dedique menos esfuerzo al razonamiento. Omite este parámetro para usar el modelo de este agente.
 tool-spawn-subagent-error-model-hint-invalid = spawn_subagent: model_hint debe ser una cadena no vacía que nombre una ruta configurada; omítelo para ejecutar con el modelo propio de este agente.
 tool-spawn-subagent-error-model-hint-unknown = spawn_subagent: model_hint desconocido "{ $hint }"; sugerencias configuradas: { $hints }

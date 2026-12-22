@@ -17031,6 +17031,7 @@ backend = "markdown"
             references: Vec::new(),
             merged_message_ids: Vec::new(),
             voice_origin: false,
+            control: None,
         }
     }
 

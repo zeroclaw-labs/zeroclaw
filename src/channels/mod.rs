@@ -1,6 +1,8 @@
 pub use zeroclaw_channels::orchestrator::*;
 #[cfg(feature = "channel-matrix")]
 pub mod matrix;
+#[cfg(feature = "channel-simplex")]
+pub mod simplex_setup;
 #[cfg(feature = "channel-telegram")]
 pub mod telegram;
 pub mod session_backend {
@@ -87,6 +89,10 @@ pub async fn handle_command(command: crate::ChannelCommands, config: &Config) ->
         }
         crate::ChannelCommands::Remove { name } => {
             anyhow::bail!("Remove channel '{name}' — edit ~/.zeroclaw/config.toml directly");
+        }
+        #[cfg(feature = "channel-simplex")]
+        crate::ChannelCommands::Setup { alias, .. } => {
+            Box::pin(simplex_setup::run(config, &alias)).await
         }
         crate::ChannelCommands::BindTelegram { identity, alias } => {
             Box::pin(bind_telegram_identity(config, &identity, &alias)).await

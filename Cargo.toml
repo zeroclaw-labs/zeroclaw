@@ -395,7 +395,7 @@ default-channels = [
 channels-full = [
     "default-channels", "zeroclaw-channels/channels-full", "channel-lark",
     "channel-line",
-    "channel-slack", "channel-signal",
+    "channel-slack", "channel-signal", "simplex-native-call",
     "channel-mattermost", "channel-xmpp", "channel-zulip", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
     "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
@@ -461,6 +461,8 @@ channel-nostr = ["zeroclaw-channels/channel-nostr"]
 channel-matrix = ["zeroclaw-channels/channel-matrix"]
 channel-discord = ["zeroclaw-channels/channel-discord"]
 channel-slack = ["zeroclaw-channels/channel-slack"]
+channel-simplex = ["zeroclaw-channels/channel-simplex"]
+simplex-native-call = ["channel-simplex", "zeroclaw-channels/simplex-native-call"]
 channel-signal = ["zeroclaw-channels/channel-signal"]
 channel-mattermost = ["zeroclaw-channels/channel-mattermost"]
 channel-xmpp = ["zeroclaw-channels/channel-xmpp"]

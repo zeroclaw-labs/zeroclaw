@@ -866,7 +866,9 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
                 )
             }
             FieldSection::Channel => {
-                let essentials = if type_key == "webhook" {
+                let essentials = if type_key == "simplex" {
+                    &["websocket_url", "managed_cli"][..]
+                } else if type_key == "webhook" {
                     WEBHOOK_CHANNEL_ESSENTIALS
                 } else {
                     CHANNEL_ESSENTIALS
@@ -3619,6 +3621,34 @@ mod tests {
             "123:ABC"
         );
         assert!(reloaded.channels.telegram["ops"].enabled);
+    }
+
+    #[tokio::test]
+    async fn simplex_quickstart_persists_one_scoped_contact() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "simplex",
+            "phone",
+            &[
+                ("websocket_url", "ws://127.0.0.1:5225"),
+                ("managed_cli", "true"),
+            ],
+        ))];
+        submission.peer_groups = vec![zeroclaw_config::presets::QuickstartPeerGroup {
+            name: "simplex_phone_default".into(),
+            channel: "simplex.phone".into(),
+            external_peers: vec!["42".into()],
+            ignore: vec![],
+        }];
+        let (dir, _) = apply_to_temp(submission).await;
+        let cfg = reload(&dir);
+        let sx = &cfg.channels.simplex["phone"];
+        assert!(sx.enabled && sx.managed_cli && !sx.calls_enabled && !sx.attachments_enabled);
+        assert_eq!(cfg.agent_for_channel("simplex.phone"), Some("bot"));
+        assert_eq!(
+            cfg.peer_groups["simplex_phone_default"].external_peers[0].as_str(),
+            "42"
+        );
     }
 
     #[tokio::test]

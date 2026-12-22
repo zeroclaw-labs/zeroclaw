@@ -1728,6 +1728,17 @@ jobs:
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-mqtt --lib orchestrator::mqtt"
           - name: QQ
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-qq --lib qq::tests::health_check one_off_send_resolves_dotted_qq_alias deliver_announcement_routes_qq_to_qq_arm deliver_announcement_rejects_disabled_qq_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+          - name: SimpleX
+            command: >-
+              cargo nextest run --locked -p zeroclaw-channels -p zeroclaw-providers
+              --no-default-features --features zeroclaw-channels/simplex-native-call
+              --lib --test live_voice_session --test transcription_stream
+              -E 'test(/simplex/) | binary(live_voice_session) | binary(transcription_stream)'
+          - name: SimpleX messaging
+            command: >-
+              cargo nextest run --locked -p zeroclaw-channels -p zeroclaw-config
+              --no-default-features --features zeroclaw-channels/channel-simplex --lib
+              -E 'test(/simplex/)'
           - name: Zulip
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-zulip --lib zulip:: deliver_announcement_routes_zulip_to_zulip_arm deliver_announcement_sends_to_the_zulip_alias_site deliver_announcement_rejects_disabled_zulip_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
     steps:

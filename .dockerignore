@@ -13,6 +13,8 @@ web/dist
 # Documentation and examples (not needed for runtime)
 docs
 examples
+!crates/zeroclaw-channels/examples/
+!crates/zeroclaw-channels/examples/simplex_rtc_probe.rs
 
 # Markdown files (README, CHANGELOG, etc.)
 *.md

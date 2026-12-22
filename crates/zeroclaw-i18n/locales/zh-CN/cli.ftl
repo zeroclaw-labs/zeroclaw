@@ -470,6 +470,13 @@ channel-telegram-cmd-stop-desc = 取消当前进行中的任务
 channel-telegram-cmd-model-desc = 显示或切换当前模型
 channel-telegram-cmd-models-desc = 列出可用的模型提供商或切换提供商
 channel-telegram-cmd-config-desc = 显示当前配置
+channel-simplex-cmd-new-label = 新建会话
+channel-simplex-cmd-clear-label = 清除会话
+channel-simplex-cmd-stop-label = 停止任务
+channel-simplex-cmd-thinking-label = 思考
+channel-simplex-cmd-model-label = 模型
+channel-simplex-cmd-models-label = 模型提供商
+channel-simplex-cmd-config-label = 配置
 onboard-openai-auth-note =
     OpenAI 身份验证：
     • API 密钥 — 通过 platform.openai.com 的标准 API 访问（sk-...）
@@ -1505,6 +1512,21 @@ tool-spawn-subagent-error-model-hint-needs-approval = spawn_subagent：model_hin
 turn-context-window-exceeded-error = 本次请求超过所选模型的上下文容量。请减少请求内容或启用的工具，或选择上下文容量更大的模型。
 cron-agent-job-failed = 定时任务未能完成，请重试或联系管理员查看日志。
 
+cli-simplex-in-use = 请选择未使用的 SimpleX 别名和空闲的专用端口。无法覆盖已有的授权。
+cli-simplex-tty = SimpleX 配对需要交互式终端。
+cli-simplex-mode = ZeroClaw 应如何连接 SimpleX？
+cli-simplex-managed = 自动设置专用 SimpleX 身份
+cli-simplex-external = 使用此计算机上已运行的专用 SimpleX CLI
+cli-simplex-install = 是否安装或复用从 GitHub 下载并验证的 SimpleX CLI v7.1.6（91 MB），并在本地为此频道运行它？
+cli-simplex-flux = 允许从六个官方 Flux 文件中继下载语音消息和文件吗？这些中继将保存在 SimpleX CLI 中，下载时可能看到你的 IP 地址。上传服务器保持不变。
+cli-simplex-flux-ready = 已验证 Flux 下载中继。
+cli-simplex-port = SimpleX CLI 本地端口（请使用没有其他客户端连接的专用机器人）
+cli-simplex-preparing = 正在准备专用 SimpleX 身份…
+cli-simplex-scan = 请在三分钟内用手机上的 SimpleX 扫描此私人邀请。请勿分享此屏幕。
+cli-simplex-allow = 允许 { $name }（联系人 { $id }）使用智能体及其工具吗？仅在你刚刚连接此设备时确认。
+cli-simplex-agent-needed = 请先通过 quickstart 创建智能体再配对。
+cli-simplex-agent = 应由哪个智能体回复此联系人？
+cli-simplex-saved = SimpleX 联系人已获授权。请重启守护进程以启用频道。
 cli-plugin-registry-command-unavailable = 无法提供可直接复制的安装命令。请另行指定原始注册表 URL；注册表 ID 不是 URL。
 cli-quickstart-plugins-load-check-command-unavailable = 未安装 {$name}：无法在此主机上加载：{$error}。没有可直接复制的重试命令。
 cli-plugin-command-unavailable = 没有可直接复制的命令。请为目标来源分别提供原始参数。
