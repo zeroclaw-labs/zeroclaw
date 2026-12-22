@@ -2501,6 +2501,29 @@ fn heartbeat_decision_turn<'a>(
     )
 }
 
+// The heartbeat period is completion-relative. Shifting every sleep would
+// lengthen the period, so consume the phase only after the first wake.
+async fn wait_for_heartbeat(minutes: u32, first_offset: &mut Option<Duration>) {
+    let interval = Duration::from_secs(u64::from(minutes) * 60);
+    if let Some(offset) = *first_offset {
+        let due = tokio::time::Instant::now() + interval;
+        tokio::time::sleep_until(due + offset).await;
+        *first_offset = None;
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "jitter_ms": offset.as_millis(),
+                    "elapsed_ms": due.elapsed().as_millis()
+                })
+            ),
+            "First daemon heartbeat dispatch"
+        );
+    } else {
+        tokio::time::sleep(interval).await;
+    }
+}
+
 async fn run_heartbeat_worker(
     config: Config,
     execution_capability: crate::live_config_authority::AgentExecutionCapability,
@@ -2607,9 +2630,11 @@ async fn run_heartbeat_worker(
 
     let base_interval = config.heartbeat.interval_minutes.max(1);
     let mut sleep_mins = base_interval;
+    let mut first_offset = (config.scheduler.jitter_secs != 0)
+        .then(|| crate::cron::scheduler::dispatch_offset(&config, &agent_alias, None));
 
     loop {
-        tokio::time::sleep(Duration::from_secs(u64::from(sleep_mins) * 60)).await;
+        wait_for_heartbeat(sleep_mins, &mut first_offset).await;
 
         // Update uptime
         {
@@ -3272,6 +3297,39 @@ mod tests {
     use zeroclaw_config::schema::MattermostListenMode;
 
     const DAEMON_DEADLOCK_GUARD: Duration = Duration::from_secs(30);
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_jitter_only_shifts_the_first_completed_sleep() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        let mut phase = Some(Duration::from_secs(7));
+        let start = tokio::time::Instant::now();
+        wait_for_heartbeat(1, &mut phase).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(67));
+        assert_eq!(phase, None);
+        wait_for_heartbeat(1, &mut phase).await;
+        wait_for_heartbeat(3, &mut phase).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(307));
+        let event = recv_log_event(&mut rx, "First daemon heartbeat dispatch").await;
+        assert_eq!(event["attributes"]["jitter_ms"], 7000);
+        assert_eq!(event["attributes"]["elapsed_ms"], 7000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_jitter_survives_cancelled_wait_and_zero_keeps_cadence() {
+        let mut phase = Some(Duration::from_secs(5));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(61), wait_for_heartbeat(1, &mut phase))
+                .await
+                .is_err()
+        );
+        assert_eq!(phase, Some(Duration::from_secs(5)));
+        let start = tokio::time::Instant::now();
+        wait_for_heartbeat(1, &mut None).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+    }
 
     /// The reload drain must report the connections that were still unwinding
     /// when its budget expired, not silently declare the generation retired.
@@ -4583,6 +4641,7 @@ mod tests {
                 reply_queue_depth_max: 0,
                 approval_timeout_secs: 300,
                 purpose_as_instructions: false,
+                ..Default::default()
             },
         );
         assert!(has_supervised_channels(&config));
@@ -5004,9 +5063,16 @@ mod tests {
         let _broadcast_guard = hold_broadcast_hooks().await;
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);
+        let mut ownership =
+            crate::live_config_authority::ConfigOwnershipGuard::acquire(&config.data_dir).unwrap();
         let mut previous: Option<zeroclaw_infra::gateway_session::GatewaySessionCoordination> =
             None;
         for _ in 0..2 {
+            // The production daemon transfers ownership between reloads. Reuse
+            // that guard instead of dropping and immediately reacquiring the
+            // lock while a parallel test may be spawning a child process.
+            let authority =
+                crate::LiveConfigAuthority::new_with_ownership(config.clone(), ownership);
             let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
             let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::unbounded_channel();
             let attempts = Arc::new(AtomicUsize::new(0));
@@ -5043,21 +5109,14 @@ mod tests {
                     Ok(())
                 })
             }));
-            let (exit, current) = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, async {
+            let (daemon_result, current) = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, async {
                 tokio::join!(
                     async {
                         // Preserve startup errors instead of masking them with
                         // a closed observation channel in the sibling future.
-                        run(
-                            config.clone(),
-                            "127.0.0.1".into(),
-                            0,
-                            registry,
-                            false,
-                            false,
-                        )
-                        .await
-                        .expect("coordination fixture daemon must start and reload")
+                        run_with_authority(authority, "127.0.0.1".into(), 0, registry, false, false)
+                            .await
+                            .expect("coordination fixture daemon must start and reload")
                     },
                     async {
                         let (first, _) = gateway_rx.recv().await.unwrap();
@@ -5074,13 +5133,16 @@ mod tests {
             })
             .await
             .expect("supervised restart and reload must complete");
+            let (exit, transferred_ownership) = daemon_result;
             assert_eq!(exit, DaemonExit::Reload);
+            ownership = transferred_ownership.expect("reload transfers process ownership");
             if let Some(old) = previous {
                 assert!(!Arc::ptr_eq(old.queue(), current.queue()));
                 assert!(!Arc::ptr_eq(old.cancellations(), current.cancellations()));
             }
             previous = Some(current);
         }
+        drop(ownership);
     }
 
     #[allow(clippy::await_holding_lock)]

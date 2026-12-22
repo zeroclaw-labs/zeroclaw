@@ -251,7 +251,7 @@ pub fn build_spec() -> serde_json::Value {
                                     "kind": {"type": "string"},
                                     "http_use_allowed": {"type": "boolean"},
                                     "revision": {"type": "string"},
-                                    "header": {"type": ["string", "null"], "enum": ["bearer", "x_api_key", null]}
+                                    "header": {"type": ["string", "null"], "enum": ["bearer", "x_api_key", "token", null]}
                                 }
                             }}
                         }
@@ -283,7 +283,7 @@ pub fn build_spec() -> serde_json::Value {
                                     "required": ["kind"],
                                     "properties": {
                                         "kind": {"type": "string", "enum": ["api_key", "user_password"]},
-                                        "header": {"type": "string", "enum": ["bearer", "x_api_key"]},
+                                        "header": {"type": "string", "enum": ["bearer", "x_api_key", "token"]},
                                         "username": {"type": "string", "writeOnly": true},
                                         "value": {"type": "string", "writeOnly": true},
                                         "password": {"type": "string", "writeOnly": true}
@@ -1206,6 +1206,13 @@ mod tests {
         let spec = build_spec();
         let path = &spec["paths"]["/api/config/http-credentials"];
         assert!(path["get"]["responses"]["200"].is_object());
+        assert!(
+            path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+                ["credentials"]["items"]["properties"]["header"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("token"))
+        );
         assert!(path["post"]["responses"]["204"].is_object());
         assert!(path["post"]["responses"]["409"].is_object());
         assert!(path["post"]["responses"]["422"].is_object());

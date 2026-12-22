@@ -356,6 +356,39 @@ fn interactive_context_recovery_budget(
     context_limits.model_context_window.saturating_mul(9) / 10
 }
 
+/// An install prompt replaces the entire turn. Only offer it to a caller
+/// who can act on it, never on the strength of the prompt text or CLI output mode.
+fn install_suggestion_for_turn<'a>(
+    config: &Config,
+    origin: TurnOrigin,
+    prompt: &str,
+    skills: &[crate::ports::skills::Skill],
+    effective_tools: impl Iterator<Item = &'a str>,
+    channels: &tools::PerToolChannelHandle,
+) -> Option<String> {
+    if !config.skills.install_suggestions.enabled
+        || !matches!(origin, TurnOrigin::Interactive | TurnOrigin::Channel)
+    {
+        return None;
+    }
+
+    // seed_channel_handles always populates the reaction handle, even without
+    // the tool. Multi-instance maps may have no bare key; never match aliases.
+    crate::ports::skills::skill_port().render_install_suggestion_with_channels(
+        prompt,
+        skills,
+        &effective_tools.collect::<Vec<_>>(),
+        &config.data_dir,
+        &config.skills.extra_registries,
+        &|name| {
+            channels
+                .read()
+                .values()
+                .any(|channel| channel.name().eq_ignore_ascii_case(name))
+        },
+    )
+}
+
 /// The single autosave decision for a turn's user-side text, shared by both
 /// store sites in this file so the gates cannot drift apart.
 ///
@@ -2376,12 +2409,12 @@ async fn run_inner(
             ));
         }
         tool_descs.push((
-        "cron_add",
-        "Create a cron job. Supports schedule kinds: cron, at, every; and job types: shell or agent.",
-    ));
+            "cron_add",
+            crate::i18n::get_tool_description("cron_add").unwrap_or_default(),
+        ));
         tool_descs.push((
             "cron_list",
-            "List all cron jobs with schedule, status, and metadata.",
+            crate::i18n::get_tool_description("cron_list").unwrap_or_default(),
         ));
         tool_descs.push(("cron_remove", "Remove a cron job by job_id."));
         tool_descs.push((
@@ -2390,7 +2423,7 @@ async fn run_inner(
     ));
         tool_descs.push((
             "cron_run",
-            "Force-run a cron job immediately and record a run history entry.",
+            crate::i18n::get_tool_description("cron_run").unwrap_or_default(),
         ));
         tool_descs.push(("cron_runs", "Show recent run history for a cron job."));
         tool_descs.push((
@@ -2623,21 +2656,17 @@ async fn run_inner(
 
             let excluded_tool_names: HashSet<&str> =
                 excluded_tools.iter().map(String::as_str).collect();
-            let runtime_capability_names = tools_registry
-                .iter()
-                .map(|tool| tool.name())
-                .filter(|name| !excluded_tool_names.contains(*name))
-                .collect::<Vec<_>>();
-            if let Some(suggestion) = crate::ports::skills::skill_port()
-                .render_missing_skill_install_suggestion(
-                    &effective_msg,
-                    &skills,
-                    &runtime_capability_names,
-                    &config.data_dir,
-                    &config.skills.extra_registries,
-                    config.skills.install_suggestions.enabled,
-                )
-            {
+            if let Some(suggestion) = install_suggestion_for_turn(
+                &config,
+                origin,
+                &effective_msg,
+                &skills,
+                tools_registry
+                    .iter()
+                    .map(|tool| tool.name())
+                    .filter(|name| !excluded_tool_names.contains(*name)),
+                &reaction_handle,
+            ) {
                 final_output = suggestion;
                 if interactive {
                     println!("{final_output}");
@@ -3187,21 +3216,17 @@ async fn run_inner(
 
                 let excluded_tool_names: HashSet<&str> =
                     excluded_tools.iter().map(String::as_str).collect();
-                let runtime_capability_names = tools_registry
-                    .iter()
-                    .map(|tool| tool.name())
-                    .filter(|name| !excluded_tool_names.contains(*name))
-                    .collect::<Vec<_>>();
-                if let Some(suggestion) = crate::ports::skills::skill_port()
-                    .render_missing_skill_install_suggestion(
-                        &effective_input,
-                        &skills,
-                        &runtime_capability_names,
-                        &config.data_dir,
-                        &config.skills.extra_registries,
-                        config.skills.install_suggestions.enabled,
-                    )
-                {
+                if let Some(suggestion) = install_suggestion_for_turn(
+                    &config,
+                    origin,
+                    &effective_input,
+                    &skills,
+                    tools_registry
+                        .iter()
+                        .map(|tool| tool.name())
+                        .filter(|name| !excluded_tool_names.contains(*name)),
+                    &reaction_handle,
+                ) {
                     final_output = suggestion;
                     if let Err(e) = zeroclaw_api::channel::Channel::send(
                         &*cli,
@@ -4602,17 +4627,14 @@ async fn process_message_inner(
         );
 
         let effective_msg_ref = effective_message.as_str();
-        let runtime_capability_names: Vec<&str> = effective_tool_names.iter().copied().collect();
-        if let Some(suggestion) = crate::ports::skills::skill_port()
-            .render_missing_skill_install_suggestion(
-                effective_msg_ref,
-                &skills,
-                &runtime_capability_names,
-                &config.data_dir,
-                &config.skills.extra_registries,
-                config.skills.install_suggestions.enabled,
-            )
-        {
+        if let Some(suggestion) = install_suggestion_for_turn(
+            &config,
+            ingress.origin,
+            effective_msg_ref,
+            &skills,
+            effective_tool_names.iter().copied(),
+            &reaction_handle,
+        ) {
             return Ok(suggestion);
         }
 
@@ -8553,6 +8575,7 @@ mod tests {
             trust: zeroclaw_api::ingress::TrustClass::Untrusted,
             origin: zeroclaw_api::ingress::TurnOrigin::Channel,
             internal_principal: None,
+            thread_ts: None,
         })
         .await;
 
@@ -18440,6 +18463,7 @@ This is an example, not an invocation."#;
                     output_tokens: Some(200),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             }]))),
@@ -18553,6 +18577,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(5),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18564,6 +18589,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(7),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18770,6 +18796,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(4),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18781,6 +18808,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(7),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -19279,6 +19307,7 @@ This is an example, not an invocation."#;
                     output_tokens: Some(100),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             }]))),
@@ -21552,6 +21581,7 @@ This is an example, not an invocation."#;
                         output_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -22158,6 +22188,7 @@ This is an example, not an invocation."#;
                         output_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -23434,6 +23465,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(20),
                 cached_input_tokens: Some(0),
                 cache_creation_input_tokens: None,
+                ..Default::default()
             };
             let model_provider = ScriptedModelProvider::from_text_with_usage("done", usage);
             let tools_registry =
