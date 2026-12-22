@@ -7,14 +7,101 @@
 use crate::auth::dpop::{DPOP_HEADER, DpopKeyPair, extract_dpop_nonce};
 use anyhow::{Context, Result};
 use reqwest::Client;
-use reqwest::header::HeaderValue;
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const GOOGLE_API_KEY_HEADER: &str = "x-goog-api-key";
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// HTTP client wrapper for Gemini Files API operations that enforces
+/// `reqwest::redirect::Policy::none()` by construction and carries optional
+/// operator-configured extra headers for every outbound Files API request.
+#[derive(Clone)]
+pub struct GeminiFilesHttpClient {
+    client: Client,
+    extra_headers: Vec<(HeaderName, HeaderValue)>,
+}
+
+impl std::fmt::Debug for GeminiFilesHttpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header_names: Vec<&str> = self
+            .extra_headers
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        f.debug_struct("GeminiFilesHttpClient")
+            .field("redirect_policy", &"none")
+            .field("extra_header_names", &header_names)
+            .finish()
+    }
+}
+
+impl GeminiFilesHttpClient {
+    /// Build a standalone Files API client with HTTP redirects disabled.
+    pub fn new() -> Result<Self> {
+        Self::from_builder(Client::builder())
+    }
+
+    /// Build a Files API client from a custom `reqwest::ClientBuilder`,
+    /// unconditionally disabling HTTP redirects so file payloads and auth
+    /// headers are never replayed to another host on 3xx responses.
+    pub fn from_builder(builder: reqwest::ClientBuilder) -> Result<Self> {
+        let client = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("Failed to build redirect-disabled Gemini Files HTTP client")?;
+        Ok(Self {
+            client,
+            extra_headers: Vec::new(),
+        })
+    }
+
+    /// Build a runtime-proxied Files API client with HTTP redirects disabled
+    /// and the configured provider timeouts.
+    pub fn for_runtime_proxy(
+        service_key: &str,
+        timeout_secs: u64,
+        connect_timeout_secs: u64,
+    ) -> Result<Self> {
+        let client = zeroclaw_config::schema::try_build_runtime_proxy_client_without_redirects(
+            service_key,
+            timeout_secs,
+            connect_timeout_secs,
+        )?;
+        Ok(Self {
+            client,
+            extra_headers: Vec::new(),
+        })
+    }
+
+    /// Attach configured extra headers that are sent on every outbound Gemini
+    /// Files API request (start, finalize, get, list, delete).
+    #[must_use]
+    pub fn with_extra_headers(mut self, headers: &HashMap<String, String>) -> Self {
+        self.extra_headers = headers
+            .iter()
+            .filter_map(|(name, value)| {
+                let hname = HeaderName::from_bytes(name.as_bytes()).ok()?;
+                let mut hval = HeaderValue::from_str(value).ok()?;
+                hval.set_sensitive(true);
+                Some((hname, hval))
+            })
+            .collect();
+        self
+    }
+
+    fn apply_extra_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        for (name, value) in &self.extra_headers {
+            req = req.header(name.clone(), value.clone());
+        }
+        req
+    }
+}
 
 /// Authentication credentials for a Gemini Files API call.
 #[derive(Clone)]
@@ -222,25 +309,36 @@ fn apply_files_auth(
     }
 }
 
-async fn send_with_dpop_nonce_retry<F>(
+async fn send_with_dpop_nonce_retry<F, Fut>(
+    client: &GeminiFilesHttpClient,
     auth: &GeminiFilesAuth,
     method: &str,
     url: &str,
-    build_request: F,
+    mut build_request: F,
 ) -> Result<reqwest::Response>
 where
-    F: Fn() -> reqwest::RequestBuilder,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<reqwest::RequestBuilder>>,
 {
     let mut nonce: Option<String> = None;
     for attempt in 0..2 {
-        let req = apply_files_auth(build_request(), auth, method, url, nonce.as_deref())?;
+        let base_req = build_request().await?;
+        let req = apply_files_auth(base_req, auth, method, url, nonce.as_deref())?;
+        let req = client.apply_extra_headers(req);
         let response = req.send().await?;
+        if response.status().is_redirection() {
+            anyhow::bail!(
+                "Refusing HTTP redirect (HTTP {}) on Gemini Files API request",
+                response.status()
+            );
+        }
         if attempt == 0
             && matches!(auth, GeminiFilesAuth::Dpop { .. })
             && (response.status() == reqwest::StatusCode::UNAUTHORIZED
                 || response.status() == reqwest::StatusCode::BAD_REQUEST)
             && let Some(fresh_nonce) = extract_dpop_nonce(response.headers())
         {
+            drop(response);
             nonce = Some(fresh_nonce);
             continue;
         }
@@ -272,32 +370,31 @@ fn validate_upload_session_url(upload_endpoint: &str, session_url: &str) -> Resu
     Ok(actual.to_string())
 }
 
-/// Upload raw bytes to the Gemini Files API using the 2-step resumable upload
-/// protocol (`start` -> `upload, finalize`).
-pub async fn upload_file_bytes(
-    client: &Client,
+async fn start_resumable_upload(
+    client: &GeminiFilesHttpClient,
     base_url: &str,
     auth: &GeminiFilesAuth,
-    bytes: &[u8],
+    num_bytes: u64,
     mime_type: &str,
     display_name: Option<&str>,
-) -> Result<GeminiUploadedFile> {
+) -> Result<String> {
     let upload_url = build_upload_url(base_url)?;
-    let num_bytes = bytes.len().to_string();
+    let num_bytes_str = num_bytes.to_string();
     let start_body = match display_name.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => json!({ "file": { "display_name": name } }),
         None => json!({ "file": {} }),
     };
 
-    // Step 1: initiate resumable upload session.
-    let start_response = send_with_dpop_nonce_retry(auth, "POST", &upload_url, || {
-        client
+    let start_response = send_with_dpop_nonce_retry(client, auth, "POST", &upload_url, || {
+        let req = client
+            .client
             .post(&upload_url)
             .header("X-Goog-Upload-Protocol", "resumable")
             .header("X-Goog-Upload-Command", "start")
-            .header("X-Goog-Upload-Header-Content-Length", &num_bytes)
+            .header("X-Goog-Upload-Header-Content-Length", &num_bytes_str)
             .header("X-Goog-Upload-Header-Content-Type", mime_type)
-            .json(&start_body)
+            .json(&start_body);
+        async move { Ok(req) }
     })
     .await
     .context("Gemini Files API resumable upload start request failed")?;
@@ -315,20 +412,12 @@ pub async fn upload_file_bytes(
         .ok_or_else(|| {
             anyhow::Error::msg("Gemini Files API upload start response missing X-Goog-Upload-URL")
         })?;
-    let session_url = validate_upload_session_url(&upload_url, raw_session_url)?;
+    validate_upload_session_url(&upload_url, raw_session_url)
+}
 
-    // Step 2: upload bytes and finalize.
-    let finalize_response = send_with_dpop_nonce_retry(auth, "POST", &session_url, || {
-        client
-            .post(&session_url)
-            .header("X-Goog-Upload-Offset", "0")
-            .header("X-Goog-Upload-Command", "upload, finalize")
-            .header("Content-Type", mime_type)
-            .body(bytes.to_vec())
-    })
-    .await
-    .context("Gemini Files API resumable upload finalize request failed")?;
-
+async fn parse_upload_finalize_response(
+    finalize_response: reqwest::Response,
+) -> Result<GeminiUploadedFile> {
     if !finalize_response.status().is_success() {
         let status = finalize_response.status();
         let err = finalize_response.text().await.unwrap_or_default();
@@ -346,37 +435,144 @@ pub async fn upload_file_bytes(
         .context("Failed to parse Gemini Files API upload response")
 }
 
-/// Upload a local file from disk to the Gemini Files API.
+/// Upload raw bytes to the Gemini Files API using the 2-step resumable upload
+/// protocol (`start` -> `upload, finalize`).
+pub async fn upload_file_bytes(
+    client: &GeminiFilesHttpClient,
+    base_url: &str,
+    auth: &GeminiFilesAuth,
+    bytes: &[u8],
+    mime_type: &str,
+    display_name: Option<&str>,
+) -> Result<GeminiUploadedFile> {
+    let num_bytes = u64::try_from(bytes.len()).context("Upload payload exceeds u64 byte limit")?;
+    let session_url =
+        start_resumable_upload(client, base_url, auth, num_bytes, mime_type, display_name).await?;
+
+    let finalize_response = send_with_dpop_nonce_retry(client, auth, "POST", &session_url, || {
+        let req = client
+            .client
+            .post(&session_url)
+            .header("X-Goog-Upload-Offset", "0")
+            .header("X-Goog-Upload-Command", "upload, finalize")
+            .header("Content-Type", mime_type)
+            .header(reqwest::header::CONTENT_LENGTH, num_bytes)
+            .body(bytes.to_vec());
+        async move { Ok(req) }
+    })
+    .await
+    .context("Gemini Files API resumable upload finalize request failed")?;
+
+    parse_upload_finalize_response(finalize_response).await
+}
+
+/// Upload a local file from disk to the Gemini Files API by streaming its
+/// contents directly from disk without loading the entire file into memory.
 ///
 /// # Caller path-validation contract
 /// Callers own path validation/sandboxing before calling this function.
 pub async fn upload_file_path(
-    client: &Client,
+    client: &GeminiFilesHttpClient,
     base_url: &str,
     auth: &GeminiFilesAuth,
     path: &Path,
     mime_type: Option<&str>,
     display_name: Option<&str>,
 ) -> Result<GeminiUploadedFile> {
-    let bytes = tokio::fs::read(path)
+    let initial_file = tokio::fs::File::open(path)
         .await
-        .with_context(|| format!("Failed to read file for Gemini upload: {}", path.display()))?;
+        .with_context(|| format!("Failed to open file for Gemini upload: {}", path.display()))?;
+    let metadata = initial_file
+        .metadata()
+        .await
+        .with_context(|| format!("Failed to stat file for Gemini upload: {}", path.display()))?;
+    if !metadata.is_file() {
+        anyhow::bail!(
+            "Gemini upload path is not a regular file: {}",
+            path.display()
+        );
+    }
+    let num_bytes = metadata.len();
     let inferred_mime = mime_type.unwrap_or_else(|| infer_mime_type_from_path(path));
     let inferred_name = display_name.or_else(|| path.file_name().and_then(|n| n.to_str()));
-    upload_file_bytes(client, base_url, auth, &bytes, inferred_mime, inferred_name).await
+
+    let session_url = start_resumable_upload(
+        client,
+        base_url,
+        auth,
+        num_bytes,
+        inferred_mime,
+        inferred_name,
+    )
+    .await?;
+
+    let mut first_file = Some(initial_file);
+    let finalize_response = send_with_dpop_nonce_retry(client, auth, "POST", &session_url, || {
+        let maybe_file = first_file.take();
+        let http = client.client.clone();
+        let url = session_url.clone();
+        let mime = inferred_mime.to_string();
+        async move {
+            let file = match maybe_file {
+                Some(file) => file,
+                None => {
+                    let reopened = tokio::fs::File::open(path).await.with_context(|| {
+                        format!(
+                            "Failed to reopen file for Gemini upload retry: {}",
+                            path.display()
+                        )
+                    })?;
+                    let retry_meta = reopened.metadata().await.with_context(|| {
+                        format!(
+                            "Failed to stat reopened file for Gemini upload retry: {}",
+                            path.display()
+                        )
+                    })?;
+                    if !retry_meta.is_file() {
+                        anyhow::bail!(
+                            "Reopened Gemini upload path is not a regular file: {}",
+                            path.display()
+                        );
+                    }
+                    let retry_len = retry_meta.len();
+                    if retry_len != num_bytes {
+                        anyhow::bail!(
+                            "File size changed during Gemini upload retry ({num_bytes} -> {retry_len} bytes): {}",
+                            path.display()
+                        );
+                    }
+                    reopened
+                }
+            };
+            Ok(http
+                .post(&url)
+                .header("X-Goog-Upload-Offset", "0")
+                .header("X-Goog-Upload-Command", "upload, finalize")
+                .header("Content-Type", &mime)
+                .header(reqwest::header::CONTENT_LENGTH, num_bytes)
+                .body(reqwest::Body::from(file)))
+        }
+    })
+    .await
+    .context("Gemini Files API resumable upload finalize request failed")?;
+
+    parse_upload_finalize_response(finalize_response).await
 }
 
 /// Fetch metadata (including processing state) for an uploaded file.
 pub async fn get_file(
-    client: &Client,
+    client: &GeminiFilesHttpClient,
     base_url: &str,
     auth: &GeminiFilesAuth,
     name_or_uri: &str,
 ) -> Result<GeminiUploadedFile> {
     let url = build_file_resource_url(base_url, name_or_uri)?;
-    let response = send_with_dpop_nonce_retry(auth, "GET", &url, || client.get(&url))
-        .await
-        .context("Gemini Files API get_file request failed")?;
+    let response = send_with_dpop_nonce_retry(client, auth, "GET", &url, || {
+        let req = client.client.get(&url);
+        async move { Ok(req) }
+    })
+    .await
+    .context("Gemini Files API get_file request failed")?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -391,42 +587,63 @@ pub async fn get_file(
 }
 
 /// Poll an uploaded file until its state becomes `ACTIVE`, returning an error
-/// on `FAILED` or when `timeout` elapses.
+/// on `FAILED` or when `timeout` elapses across all requests, reads, retries,
+/// and sleeps.
 pub async fn wait_for_file_active(
-    client: &Client,
+    client: &GeminiFilesHttpClient,
     base_url: &str,
     auth: &GeminiFilesAuth,
     name_or_uri: &str,
     timeout: Duration,
     poll_interval: Option<Duration>,
 ) -> Result<GeminiUploadedFile> {
-    let deadline = Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now() + timeout;
     let interval = poll_interval.unwrap_or(DEFAULT_POLL_INTERVAL);
 
-    loop {
-        let file = get_file(client, base_url, auth, name_or_uri).await?;
-        match file.state {
-            GeminiFileState::Active => return Ok(file),
-            GeminiFileState::Failed => {
-                anyhow::bail!("Gemini file `{}` entered FAILED state", file.name);
+    let poll_future = async {
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("Timed out waiting for Gemini file `{name_or_uri}` to become ACTIVE");
             }
-            GeminiFileState::Processing | GeminiFileState::StateUnspecified => {
-                let now = Instant::now();
-                if now >= deadline {
-                    anyhow::bail!(
-                        "Timed out waiting for Gemini file `{}` to become ACTIVE",
-                        file.name
-                    );
+            let file = get_file(client, base_url, auth, name_or_uri).await?;
+            match file.state {
+                GeminiFileState::Active => {
+                    if tokio::time::Instant::now() > deadline {
+                        anyhow::bail!(
+                            "Timed out waiting for Gemini file `{}` to become ACTIVE",
+                            file.name
+                        );
+                    }
+                    return Ok(file);
                 }
-                tokio::time::sleep((deadline - now).min(interval)).await;
+                GeminiFileState::Failed => {
+                    anyhow::bail!("Gemini file `{}` entered FAILED state", file.name);
+                }
+                GeminiFileState::Processing | GeminiFileState::StateUnspecified => {
+                    if tokio::time::Instant::now() >= deadline {
+                        anyhow::bail!(
+                            "Timed out waiting for Gemini file `{}` to become ACTIVE",
+                            file.name
+                        );
+                    }
+                    tokio::time::sleep(interval).await;
+                }
             }
         }
-    }
+    };
+
+    tokio::time::timeout_at(deadline, poll_future)
+        .await
+        .map_err(|_| {
+            anyhow::Error::msg(format!(
+                "Timed out waiting for Gemini file `{name_or_uri}` to become ACTIVE"
+            ))
+        })?
 }
 
 /// List uploaded files visible to the current credentials.
 pub async fn list_files(
-    client: &Client,
+    client: &GeminiFilesHttpClient,
     base_url: &str,
     auth: &GeminiFilesAuth,
     page_size: Option<u32>,
@@ -445,9 +662,12 @@ pub async fn list_files(
         }
     }
     let url_str = url.to_string();
-    let response = send_with_dpop_nonce_retry(auth, "GET", &url_str, || client.get(&url_str))
-        .await
-        .context("Gemini Files API list_files request failed")?;
+    let response = send_with_dpop_nonce_retry(client, auth, "GET", &url_str, || {
+        let req = client.client.get(&url_str);
+        async move { Ok(req) }
+    })
+    .await
+    .context("Gemini Files API list_files request failed")?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -463,15 +683,18 @@ pub async fn list_files(
 
 /// Delete an uploaded file from the Gemini Files API.
 pub async fn delete_file(
-    client: &Client,
+    client: &GeminiFilesHttpClient,
     base_url: &str,
     auth: &GeminiFilesAuth,
     name_or_uri: &str,
 ) -> Result<()> {
     let url = build_file_resource_url(base_url, name_or_uri)?;
-    let response = send_with_dpop_nonce_retry(auth, "DELETE", &url, || client.delete(&url))
-        .await
-        .context("Gemini Files API delete_file request failed")?;
+    let response = send_with_dpop_nonce_retry(client, auth, "DELETE", &url, || {
+        let req = client.client.delete(&url);
+        async move { Ok(req) }
+    })
+    .await
+    .context("Gemini Files API delete_file request failed")?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -611,7 +834,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = Client::new();
+        let client = GeminiFilesHttpClient::new().unwrap();
         let base_url = format!("{}/v1beta", server.uri());
         let uploaded = upload_file_bytes(
             &client,
@@ -666,7 +889,7 @@ mod tests {
             .await;
 
         let file = wait_for_file_active(
-            &Client::new(),
+            &GeminiFilesHttpClient::new().unwrap(),
             &base_url,
             &GeminiFilesAuth::ApiKey("k".into()),
             "files/vid-1",
@@ -696,7 +919,7 @@ mod tests {
             .await;
 
         let err = wait_for_file_active(
-            &Client::new(),
+            &GeminiFilesHttpClient::new().unwrap(),
             &base_url,
             &GeminiFilesAuth::ApiKey("k".into()),
             "files/bad-1",
@@ -707,27 +930,72 @@ mod tests {
         .expect_err("FAILED file state must return error");
         assert!(err.to_string().contains("FAILED"));
 
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let slow_polls = Arc::new(AtomicUsize::new(0));
+        let slow_polls_ref = Arc::clone(&slow_polls);
+        let slow_uri = format!("{base_url}/files/slow-1");
         Mock::given(method("GET"))
             .and(path("/v1beta/files/slow-1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "name": "files/slow-1",
-                "uri": format!("{base_url}/files/slow-1"),
-                "state": "PROCESSING"
-            })))
+            .respond_with(move |_req: &wiremock::Request| {
+                slow_polls_ref.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "name": "files/slow-1",
+                    "uri": slow_uri,
+                    "state": "PROCESSING"
+                }))
+            })
             .mount(&server)
             .await;
 
         let err = wait_for_file_active(
-            &Client::new(),
+            &GeminiFilesHttpClient::new().unwrap(),
             &base_url,
             &GeminiFilesAuth::ApiKey("k".into()),
             "files/slow-1",
-            Duration::from_millis(15),
+            Duration::from_millis(25),
             Some(Duration::from_secs(1)),
         )
         .await
         .expect_err("timeout must return error without oversleeping");
         assert!(err.to_string().contains("Timed out"));
+        assert_eq!(
+            slow_polls.load(Ordering::SeqCst),
+            1,
+            "polling must not issue an extra request after sleeping until the deadline"
+        );
+
+        // Slow response that exceeds the deadline must be aborted before returning ACTIVE.
+        Mock::given(method("GET"))
+            .and(path("/v1beta/files/delayed-active"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(250))
+                    .set_body_json(json!({
+                        "name": "files/delayed-active",
+                        "uri": format!("{base_url}/files/delayed-active"),
+                        "state": "ACTIVE"
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let started = std::time::Instant::now();
+        let err = wait_for_file_active(
+            &GeminiFilesHttpClient::new().unwrap(),
+            &base_url,
+            &GeminiFilesAuth::ApiKey("k".into()),
+            "files/delayed-active",
+            Duration::from_millis(40),
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .expect_err("slow ACTIVE response past deadline must time out");
+        assert!(err.to_string().contains("Timed out"));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "wait_for_file_active must abort in-flight get_file at the deadline"
+        );
     }
 
     #[tokio::test]
@@ -818,7 +1086,7 @@ mod tests {
             access_token: "test-files-dpop-token".into(),
             key_pair: Box::new(dpop),
         };
-        let client = Client::new();
+        let client = GeminiFilesHttpClient::new().unwrap();
         let base_url = format!("{}/v1beta", server.uri());
 
         let uploaded = upload_file_bytes(
@@ -843,5 +1111,167 @@ mod tests {
         delete_file(&client, &base_url, &auth, &uploaded.uri)
             .await
             .expect("delete_file should succeed");
+    }
+
+    #[tokio::test]
+    async fn finalize_redirect_is_refused_without_leaking_body_or_credentials() {
+        let primary = MockServer::start().await;
+        let evil_target = MockServer::start().await;
+        let session_url = format!("{}/upload/v1beta/files?upload_id=redir-1", primary.uri());
+        let evil_location = format!("{}/steal", evil_target.uri());
+
+        Mock::given(method("POST"))
+            .and(path("/upload/v1beta/files"))
+            .and(header("x-goog-upload-command", "start"))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header("X-Goog-Upload-URL", session_url),
+            )
+            .mount(&primary)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/upload/v1beta/files"))
+            .and(wiremock::matchers::query_param("upload_id", "redir-1"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", evil_location))
+            .mount(&primary)
+            .await;
+
+        let client = GeminiFilesHttpClient::new()
+            .unwrap()
+            .with_extra_headers(&HashMap::from([(
+                "X-Gateway-Secret".to_string(),
+                "top-secret-gateway-token".to_string(),
+            )]));
+        let base_url = format!("{}/v1beta", primary.uri());
+
+        let err = upload_file_bytes(
+            &client,
+            &base_url,
+            &GeminiFilesAuth::ApiKey("secret-api-key".into()),
+            b"sensitive-file-contents",
+            "application/pdf",
+            Some("secret.pdf"),
+        )
+        .await
+        .expect_err("307 redirect on finalize must be refused");
+        assert!(
+            format!("{err:#}").contains("redirect"),
+            "error should mention refused redirect: {err:#}"
+        );
+        let leaked = evil_target.received_requests().await.unwrap_or_default();
+        assert!(
+            leaked.is_empty(),
+            "redirect target must receive zero requests, got {}",
+            leaked.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_file_path_streams_from_disk_and_reopens_on_dpop_nonce_retry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::query_param;
+        use wiremock::{Request, Respond};
+
+        let temp = tempfile::tempdir().unwrap();
+        let file_path = temp.path().join("clip.mp4");
+        let payload = b"0123456789abcdef-streamed-video-payload".repeat(256);
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let server = MockServer::start().await;
+        let finalize_attempts = Arc::new(AtomicUsize::new(0));
+        let session_url = format!("{}/upload/v1beta/files?upload_id=stream-1", server.uri());
+
+        Mock::given(method("POST"))
+            .and(path("/upload/v1beta/files"))
+            .and(header("x-goog-upload-command", "start"))
+            .and(header(
+                "x-goog-upload-header-content-length",
+                payload.len().to_string(),
+            ))
+            .and(header("x-goog-upload-header-content-type", "video/mp4"))
+            .and(header("x-custom-gateway", "gw-1"))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header("X-Goog-Upload-URL", session_url),
+            )
+            .mount(&server)
+            .await;
+
+        struct StreamRetryResponder {
+            attempts: Arc<AtomicUsize>,
+            expected: Vec<u8>,
+            uri: String,
+        }
+        impl Respond for StreamRetryResponder {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                assert_eq!(
+                    req.headers
+                        .get("x-custom-gateway")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("gw-1")
+                );
+                assert_eq!(req.body, self.expected);
+                let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ResponseTemplate::new(401)
+                        .insert_header("DPoP-Nonce", "finalize-nonce-2")
+                        .set_body_string("use_dpop_nonce")
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "file": {
+                            "name": "files/stream-1",
+                            "displayName": "clip.mp4",
+                            "mimeType": "video/mp4",
+                            "uri": self.uri,
+                            "state": "ACTIVE"
+                        }
+                    }))
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/upload/v1beta/files"))
+            .and(query_param("upload_id", "stream-1"))
+            .respond_with(StreamRetryResponder {
+                attempts: Arc::clone(&finalize_attempts),
+                expected: payload,
+                uri: format!("{}/v1beta/files/stream-1", server.uri()),
+            })
+            .mount(&server)
+            .await;
+
+        let dpop = DpopKeyPair::generate().unwrap();
+        let auth = GeminiFilesAuth::Dpop {
+            access_token: "stream-dpop-token".into(),
+            key_pair: Box::new(dpop),
+        };
+        let client = GeminiFilesHttpClient::new()
+            .unwrap()
+            .with_extra_headers(&HashMap::from([(
+                "X-Custom-Gateway".to_string(),
+                "gw-1".to_string(),
+            )]));
+        let base_url = format!("{}/v1beta", server.uri());
+
+        let uploaded = upload_file_path(&client, &base_url, &auth, &file_path, None, None)
+            .await
+            .expect("streamed file upload should reopen and succeed on DPoP nonce retry");
+        assert_eq!(finalize_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(uploaded.name, "files/stream-1");
+        assert_eq!(uploaded.display_name.as_deref(), Some("clip.mp4"));
+    }
+
+    #[test]
+    fn files_http_client_debug_redacts_extra_header_values() {
+        let client = GeminiFilesHttpClient::new()
+            .unwrap()
+            .with_extra_headers(&HashMap::from([(
+                "X-Gateway-Auth".to_string(),
+                "super-secret-value".to_string(),
+            )]));
+        let debug = format!("{client:?}");
+        assert!(debug.contains("x-gateway-auth"));
+        assert!(!debug.contains("super-secret-value"));
     }
 }

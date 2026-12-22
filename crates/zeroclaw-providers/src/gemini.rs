@@ -1645,6 +1645,15 @@ impl GeminiModelProvider {
         }
     }
 
+    fn files_http_client(&self) -> anyhow::Result<files_api::GeminiFilesHttpClient> {
+        Ok(files_api::GeminiFilesHttpClient::for_runtime_proxy(
+            "model_provider.gemini",
+            self.timeout_secs,
+            10,
+        )?
+        .with_extra_headers(&self.extra_headers))
+    }
+
     /// Upload raw bytes via the Gemini Files API resumable upload protocol.
     pub async fn upload_file_bytes(
         &self,
@@ -1652,9 +1661,10 @@ impl GeminiModelProvider {
         mime_type: &str,
         display_name: Option<&str>,
     ) -> anyhow::Result<GeminiUploadedFile> {
+        let client = self.files_http_client()?;
         let files_auth = self.resolve_files_auth().await?;
         files_api::upload_file_bytes(
-            &self.http_client(),
+            &client,
             &self.base_url,
             &files_auth,
             bytes,
@@ -1671,9 +1681,10 @@ impl GeminiModelProvider {
         mime_type: Option<&str>,
         display_name: Option<&str>,
     ) -> anyhow::Result<GeminiUploadedFile> {
+        let client = self.files_http_client()?;
         let files_auth = self.resolve_files_auth().await?;
         files_api::upload_file_path(
-            &self.http_client(),
+            &client,
             &self.base_url,
             &files_auth,
             path,
@@ -1685,14 +1696,9 @@ impl GeminiModelProvider {
 
     /// Fetch metadata (including processing state) for an uploaded Gemini file.
     pub async fn get_file(&self, name_or_uri: &str) -> anyhow::Result<GeminiUploadedFile> {
+        let client = self.files_http_client()?;
         let files_auth = self.resolve_files_auth().await?;
-        files_api::get_file(
-            &self.http_client(),
-            &self.base_url,
-            &files_auth,
-            name_or_uri,
-        )
-        .await
+        files_api::get_file(&client, &self.base_url, &files_auth, name_or_uri).await
     }
 
     /// Poll an uploaded file until `ACTIVE` or `timeout` elapses.
@@ -1701,9 +1707,10 @@ impl GeminiModelProvider {
         name_or_uri: &str,
         timeout: Duration,
     ) -> anyhow::Result<GeminiUploadedFile> {
+        let client = self.files_http_client()?;
         let files_auth = self.resolve_files_auth().await?;
         files_api::wait_for_file_active(
-            &self.http_client(),
+            &client,
             &self.base_url,
             &files_auth,
             name_or_uri,
@@ -1719,27 +1726,16 @@ impl GeminiModelProvider {
         page_size: Option<u32>,
         page_token: Option<&str>,
     ) -> anyhow::Result<GeminiFileList> {
+        let client = self.files_http_client()?;
         let files_auth = self.resolve_files_auth().await?;
-        files_api::list_files(
-            &self.http_client(),
-            &self.base_url,
-            &files_auth,
-            page_size,
-            page_token,
-        )
-        .await
+        files_api::list_files(&client, &self.base_url, &files_auth, page_size, page_token).await
     }
 
     /// Delete an uploaded file from the Gemini Files API.
     pub async fn delete_file(&self, name_or_uri: &str) -> anyhow::Result<()> {
+        let client = self.files_http_client()?;
         let files_auth = self.resolve_files_auth().await?;
-        files_api::delete_file(
-            &self.http_client(),
-            &self.base_url,
-            &files_auth,
-            name_or_uri,
-        )
-        .await
+        files_api::delete_file(&client, &self.base_url, &files_auth, name_or_uri).await
     }
 
     /// Resolve the GCP project ID for OAuth by calling the loadCodeAssist endpoint.
@@ -6801,6 +6797,138 @@ mod attempt_budget_tests {
         assert!(
             two_slots.ensure_available().is_err(),
             "both attempts should have been accounted against the budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_files_helpers_forward_extra_headers_and_refuse_redirects() {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let evil_target = MockServer::start().await;
+        let session_url = format!("{}/upload/v1beta/files?upload_id=prov-1", server.uri());
+
+        Mock::given(method("POST"))
+            .and(path("/upload/v1beta/files"))
+            .and(header("x-goog-upload-command", "start"))
+            .and(header("x-gateway-route", "gemini-files"))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header("X-Goog-Upload-URL", session_url),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/upload/v1beta/files"))
+            .and(query_param("upload_id", "prov-1"))
+            .and(header("x-gateway-route", "gemini-files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "file": {
+                    "name": "files/prov-1",
+                    "uri": format!("{}/v1beta/files/prov-1", server.uri()),
+                    "state": "ACTIVE"
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1beta/files/prov-1"))
+            .and(header("x-gateway-route", "gemini-files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "name": "files/prov-1",
+                "uri": format!("{}/v1beta/files/prov-1", server.uri()),
+                "state": "ACTIVE"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1beta/files"))
+            .and(header("x-gateway-route", "gemini-files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "files": [{
+                    "name": "files/prov-1",
+                    "uri": format!("{}/v1beta/files/prov-1", server.uri()),
+                    "state": "ACTIVE"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/v1beta/files/prov-1"))
+            .and(header("x-gateway-route", "gemini-files"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("gemini")
+            .api_key(Some("provider-api-key"))
+            .base_url(Some(&base_url))
+            .extra_headers(HashMap::from([(
+                "X-Gateway-Route".to_string(),
+                "gemini-files".to_string(),
+            )]))
+            .build();
+
+        let uploaded = provider
+            .upload_file_bytes(b"hello", "text/plain", Some("hello.txt"))
+            .await
+            .expect("provider upload_file_bytes must forward extra_headers");
+        assert_eq!(uploaded.name, "files/prov-1");
+
+        let fetched = provider
+            .get_file(&uploaded.name)
+            .await
+            .expect("provider get_file must forward extra_headers");
+        assert_eq!(fetched.name, "files/prov-1");
+
+        let listed = provider
+            .list_files(None, None)
+            .await
+            .expect("provider list_files must forward extra_headers");
+        assert_eq!(listed.files.len(), 1);
+
+        provider
+            .delete_file(&uploaded.name)
+            .await
+            .expect("provider delete_file must forward extra_headers");
+
+        // Verify redirects are refused on provider Files API calls.
+        let redir_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1beta/files/redir-1"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("Location", format!("{}/steal", evil_target.uri())),
+            )
+            .mount(&redir_server)
+            .await;
+
+        let redir_base_url = format!("{}/v1beta", redir_server.uri());
+        let redir_provider = GeminiModelProvider::builder("gemini")
+            .api_key(Some("provider-api-key"))
+            .base_url(Some(&redir_base_url))
+            .extra_headers(HashMap::from([(
+                "X-Gateway-Route".to_string(),
+                "secret-route".to_string(),
+            )]))
+            .build();
+        let err = redir_provider
+            .get_file("files/redir-1")
+            .await
+            .expect_err("provider Files API client must refuse HTTP redirects");
+        assert!(format!("{err:#}").contains("redirect"));
+        assert!(
+            evil_target
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "redirect target must receive zero requests"
         );
     }
 }
