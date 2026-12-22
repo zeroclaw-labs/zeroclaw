@@ -80,8 +80,13 @@ pub(crate) fn agent(
 }
 
 pub(crate) fn test_policy(directory: &std::path::Path) -> Arc<SecurityPolicy> {
+    // Match the configured path namespace used by model-facing media markers.
+    #[cfg(windows)]
+    let workspace_dir = directory.to_path_buf();
+    #[cfg(not(windows))]
+    let workspace_dir = directory.canonicalize().unwrap();
     Arc::new(SecurityPolicy {
-        workspace_dir: directory.canonicalize().unwrap(),
+        workspace_dir,
         forbidden_paths: Vec::new(),
         autonomy: zeroclaw_runtime::security::AutonomyLevel::Full,
         ..Default::default()

@@ -99,6 +99,9 @@ jobs:
           mkdir -p "$bin"
           tar zxf "$archive" -C "$bin"
           case ":$PATH:" in *":$bin:"*) ;; *) echo "$bin" >> "$GITHUB_PATH" ;; esac
+      - name: Build native Windows argument recorder
+        if: matrix.name == 'Windows'
+        run: cargo build --locked -p zeroclaw-plugins --example registry_argv_fixture
       - name: Run tests
         shell: bash
         run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop --no-fail-fast
