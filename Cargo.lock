@@ -14864,6 +14864,8 @@ name = "zeroclaw-log"
 version = "0.9.1"
 dependencies = [
  "anyhow",
+ "cap-fs-ext",
+ "cap-std",
  "chrono",
  "log",
  "memchr",
