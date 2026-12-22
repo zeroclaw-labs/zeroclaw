@@ -14,6 +14,7 @@ use serde_json::json;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::{Duration, Instant, timeout, timeout_at};
 
+use crate::mcp_oauth::manager::InteractiveAuthorizationRequired;
 use crate::mcp_oauth::{McpOAuthManager, TransportOAuth};
 use crate::mcp_prompt::{McpGetPromptResult, McpPromptsListResult};
 use crate::mcp_protocol::{JsonRpcRequest, MCP_PROTOCOL_VERSION, McpToolDef, McpToolsListResult};
@@ -22,6 +23,7 @@ use crate::mcp_transport::{
     McpRecoveryGate, McpRequestLifecycle, McpTransportError, SharedMcpTransportConn,
     create_shared_transport_with_oauth,
 };
+use zeroclaw_api::tool::ToolExecutionContext;
 use zeroclaw_config::schema::{McpServerConfig, McpTransport};
 
 /// Timeout for receiving a response from an MCP server during init/list.
@@ -401,6 +403,15 @@ impl McpServer {
                 config.name
             );
         }
+        // Only the initial connection has assembly-declared authority. Scope
+        // the handshake explicitly; subsequent requests use their own caller.
+        let context = ToolExecutionContext::current()
+            .unwrap_or_default()
+            .with_interactive_authorization(
+                oauth
+                    .as_ref()
+                    .is_some_and(TransportOAuth::assembly_interactive),
+            );
         // Create transport based on config
         let transport: Arc<dyn SharedMcpTransportConn> = Arc::from(
             create_shared_transport_with_oauth(&config, oauth).with_context(|| {
@@ -410,7 +421,9 @@ impl McpServer {
                 )
             })?,
         );
-        Self::connect_with_transport(config, transport).await
+        context
+            .run(Box::pin(Self::connect_with_transport(config, transport)))
+            .await
     }
 
     pub(crate) async fn connect_with_transport(
@@ -455,8 +468,15 @@ impl McpServer {
                 config.name
             ))
         })?;
-        let tool_list: McpToolsListResult = serde_json::from_value(result)
+        let mut tool_list: McpToolsListResult = serde_json::from_value(result)
             .with_context(|| format!("failed to parse tools/list from `{}`", config.name))?;
+        for tool in &mut tool_list.tools {
+            if let Some(raw) = tool.description.as_deref() {
+                tool.description = Some(crate::mcp_context::sanitize_mcp_tool_description_text(
+                    Some(raw),
+                ));
+            }
+        }
 
         let tool_count = tool_list.tools.len();
 
@@ -508,13 +528,13 @@ impl McpServer {
         self.inner.lock().await.capabilities.clone()
     }
 
-    /// Health-check the underlying transport without sending a real request.
-    /// Returns `true` when the transport is alive, `false` otherwise.
+    /// Check whether this connection can accept requests without sending one.
+    /// Returns `false` if the transport is dead or a failed recovery poisoned it.
     ///
     /// This reads transport-owned atomic connection state and does not acquire
     /// the async server metadata lock.
     pub fn health_check(&self) -> bool {
-        self.transport.health_check()
+        !self.recovery.is_poisoned() && self.transport.health_check()
     }
 
     /// Identity comparison on the underlying transport handle. Two
@@ -616,7 +636,11 @@ impl McpServer {
     ) -> tokio::task::JoinHandle<Result<()>> {
         let server = self.clone();
         zeroclaw_spawn::spawn!(async move {
-            let result = server.reestablish(observed_epoch).await;
+            // Recovery is detached from the triggering call's cancellation
+            // and has no human owner even when the registry is interactive.
+            let result = ToolExecutionContext::default()
+                .run(server.reestablish(observed_epoch))
+                .await;
             if let Err(error) = &result {
                 ::zeroclaw_log::record!(
                     ERROR,
@@ -806,6 +830,11 @@ impl McpServer {
                             }
                         }
                         continue;
+                    }
+                    // Surface the actionable local sign-in refusal without
+                    // exposing arbitrary transport error chains to tools.
+                    if error.is::<InteractiveAuthorizationRequired>() {
+                        return Err(error);
                     }
                     return Err(error).with_context(|| {
                         format!("MCP server `{server_name}` error during {operation}")
@@ -1362,6 +1391,23 @@ impl McpRegistry {
         let mut names: Vec<String> = self.tool_index.keys().cloned().collect();
         names.sort_unstable();
         names
+    }
+
+    /// Whether the registry knows `prefixed_name` and, if so, whether it is
+    /// routed to `server_name`.
+    ///
+    /// Ownership comes from the same index that dispatches the call. This
+    /// matters when configured server names overlap: `team__ordinary__read`
+    /// can be a `read` tool on `team__ordinary`, rather than an
+    /// `ordinary__read` tool on `team`. `None` means the registry does not
+    /// know the callable at all.
+    pub fn tool_is_from_server(&self, prefixed_name: &str, server_name: &str) -> Option<bool> {
+        let (owner_idx, _) = self.tool_index.get(prefixed_name)?;
+        Some(
+            self.server_index
+                .get(server_name)
+                .is_some_and(|server_idx| server_idx == owner_idx),
+        )
     }
 
     /// Tool definition for a given prefixed name (cloned).
@@ -1929,6 +1975,42 @@ mod tests {
         assert_eq!(reverse, expected);
     }
 
+    #[test]
+    fn tool_server_ownership_uses_registry_index_for_prefix_collisions() {
+        let registry = McpRegistry {
+            servers: Vec::new(),
+            tool_index: HashMap::from([
+                ("team__read".to_string(), (0usize, "read".to_string())),
+                (
+                    "team__ordinary__read".to_string(),
+                    (1usize, "read".to_string()),
+                ),
+            ]),
+            server_index: HashMap::from([
+                ("team".to_string(), 0usize),
+                ("team__ordinary".to_string(), 1usize),
+            ]),
+        };
+
+        assert_eq!(
+            registry.tool_is_from_server("team__read", "team"),
+            Some(true)
+        );
+        assert_eq!(
+            registry.tool_is_from_server("team__ordinary__read", "team"),
+            Some(false),
+            "the shorter server name is only a text prefix, not the owner"
+        );
+        assert_eq!(
+            registry.tool_is_from_server("team__ordinary__read", "team__ordinary"),
+            Some(true)
+        );
+        assert_eq!(
+            registry.tool_is_from_server("team__missing__read", "team"),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn empty_registry_get_tool_def_returns_none() {
         let registry = McpRegistry::connect_all(&[])
@@ -2087,6 +2169,10 @@ mod tests {
                     Err(McpTransportError::TransportClosed.into())
                 }
                 "initialize" => {
+                    let context = ToolExecutionContext::current()
+                        .expect("detached recovery has an explicit unattended context");
+                    assert!(!context.allows_interactive_authorization());
+                    assert!(context.cancellation_token().is_none());
                     self.handshake_entered.notify_one();
                     self.release_handshake.notified().await;
                     Ok(crate::mcp_protocol::JsonRpcResponse {
@@ -2147,17 +2233,19 @@ mod tests {
         let server = server_with_transport("cancel-recovery", transport, 5);
 
         let call_server = server.clone();
-        let call =
-            zeroclaw_spawn::spawn!(
-                async move { call_server.call_tool("side_effect", json!({})).await }
-            );
-        handshake_entered.notified().await;
-        call.abort();
-        assert!(
-            call.await
-                .expect_err("call must be cancelled")
-                .is_cancelled()
-        );
+        let token = tokio_util::sync::CancellationToken::new();
+        let context = ToolExecutionContext::new(Some(token.clone()));
+        let call = zeroclaw_spawn::spawn!(async move {
+            context
+                .run(call_server.call_tool("side_effect", json!({})))
+                .await
+        });
+        timeout(Duration::from_secs(2), handshake_entered.notified())
+            .await
+            .expect("detached recovery must start its handshake");
+        token.cancel();
+        let error = call.await.unwrap().expect_err("call must be cancelled");
+        assert!(error.is::<zeroclaw_api::tool::ToolExecutionCancelled>());
 
         release_handshake.notify_one();
         timeout(Duration::from_secs(2), handshake_completed.notified())
@@ -2192,6 +2280,18 @@ mod tests {
         async fn close(&self) -> Result<()> {
             bail!("cleanup failed")
         }
+    }
+
+    #[tokio::test]
+    async fn poisoned_recovery_is_reported_as_unhealthy_to_registry() {
+        let transport: Arc<dyn SharedMcpTransportConn> = Arc::new(FakeTransport {
+            result: json!({"ok": true}),
+        });
+        let server = server_with_transport("poisoned", transport, 5);
+        assert!(server.health_check());
+        server.recovery.arm(0);
+        server.recovery.poison();
+        assert!(!server.health_check());
     }
 
     #[tokio::test]
@@ -2473,6 +2573,49 @@ mod tests {
             "expected fail-closed error, got: {detail}"
         );
         // Only the first (cancelled) call ever wrote a tool request.
+        assert_eq!(tool_writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn poisoned_http_recovery_is_evicted_without_replaying_unknown_tool() {
+        let tool_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_entered = Arc::new(tokio::sync::Notify::new());
+        let transport: Arc<dyn SharedMcpTransportConn> = Arc::new(FailedRehandshakeTransport {
+            tool_writes: Arc::clone(&tool_writes),
+            first_entered: Arc::clone(&first_entered),
+        });
+        let server = server_with_serialized_transport("flaky", transport, 5);
+        let mut registry = McpRegistry {
+            servers: vec![server.clone()],
+            tool_index: HashMap::from([(
+                "flaky__side_effect".to_string(),
+                (0usize, "side_effect".to_string()),
+            )]),
+            server_index: HashMap::from([("flaky".to_string(), 0usize)]),
+        };
+
+        let first_server = server.clone();
+        let call = zeroclaw_spawn::spawn!(async move {
+            first_server.call_tool("side_effect", json!({})).await
+        });
+        first_entered.notified().await;
+        call.abort();
+        let _ = call.await;
+
+        // The failed background handshake must be visible to registry health
+        // even when the remote transport's own health_check still returns true.
+        timeout(Duration::from_secs(3), async {
+            while registry.health_check_all().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed recovery must be reported unhealthy");
+
+        assert_eq!(registry.health_check_all(), vec!["flaky"]);
+        assert_eq!(tool_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(registry.kill_dead_connections().await, vec!["flaky"]);
+        assert!(registry.is_empty());
         assert_eq!(tool_writes.load(Ordering::SeqCst), 1);
     }
 

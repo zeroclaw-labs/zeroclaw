@@ -220,6 +220,9 @@ async fn token_request(
     let refresh_token = parsed.refresh_token.filter(|token| !token.is_empty());
     let expires_at = expires_at_for(expires_in_secs(parsed.expires_in.as_ref()));
     Ok(TokenSet {
+        dpop_private_key_pkcs8: None,
+        oauth_client_id: None,
+        oauth_client_secret: None,
         access_token: parsed.access_token,
         refresh_token,
         id_token: parsed.id_token,

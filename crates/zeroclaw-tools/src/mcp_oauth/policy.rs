@@ -292,7 +292,10 @@ pub async fn build_oauth_http_client(
         .no_proxy();
     if let Some(ca_path) = config.tls_ca_cert_path.as_deref() {
         crate::mcp_transport::require_https_url(&config.name, target.as_str(), "OAuth endpoint")?;
-        let pem = crate::mcp_transport::load_tls_ca_pem(config, ca_path)?;
+        let pem = crate::mcp_transport::load_tls_ca_pem(
+            &format!("MCP server `{}`", config.name),
+            ca_path,
+        )?;
         let bundle = reqwest::Certificate::from_pem_bundle(&pem)
             .context("OAuth custom CA bundle contained no parseable certificates")?;
         if bundle.is_empty() {

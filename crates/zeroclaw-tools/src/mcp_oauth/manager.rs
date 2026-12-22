@@ -1872,13 +1872,10 @@ impl McpOAuthManager {
         // the registration request must be built from the SAME config view.
         let policy = state.policy();
         if !interactive {
-            bail!(
-                "MCP server `{}` requires an OAuth sign-in that must be started from an \
-                 interactive session (the background runtime never opens a browser); connect \
-                 once from an interactive ZeroClaw to authorize {}",
-                policy.config.name,
-                state.canonical.resource()
-            );
+            return Err(InteractiveAuthorizationRequired {
+                server: policy.config.name.clone(),
+            }
+            .into());
         }
         let discovery = state
             .discovery
@@ -2024,9 +2021,19 @@ impl McpOAuthManager {
     }
 }
 
+/// Returned before binding a callback listener when this caller cannot sign in.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "MCP server `{server}` requires an OAuth sign-in that must be started from an interactive session (the background runtime never opens a browser); connect once from an interactive ZeroClaw to authorize this server"
+)]
+pub(crate) struct InteractiveAuthorizationRequired {
+    server: String,
+}
+
 /// The cheap, cloneable handle a remote transport holds: manager + the
-/// server config it belongs to + the interactive posture frozen at connect
-/// time. Transports never learn tokens directly; they ask for a header
+/// server config it belongs to + the interactive authorization ceiling set at
+/// connect time. Each request must also have an effective caller that owns
+/// interactive authorization. Transports never learn tokens directly; they ask for a header
 /// value and report 401s back.
 #[derive(Clone)]
 pub struct TransportOAuth {
@@ -2053,11 +2060,22 @@ impl TransportOAuth {
         }
     }
 
+    pub(crate) fn assembly_interactive(&self) -> bool {
+        self.interactive
+    }
+
+    fn caller_interactive(&self) -> bool {
+        self.interactive
+            && zeroclaw_api::tool::ToolExecutionContext::current()
+                .is_some_and(|context| context.allows_interactive_authorization())
+    }
+
     /// Current usable `Authorization` header value (refreshes proactively
     /// near expiry; authorizes on first use).
     pub async fn bearer(&self, www_authenticate: Option<&str>) -> Result<String> {
+        let interactive = self.caller_interactive();
         self.manager
-            .bearer_for(&self.config, www_authenticate, self.interactive)
+            .bearer_for(&self.config, www_authenticate, interactive)
             .await
     }
 
@@ -2068,8 +2086,9 @@ impl TransportOAuth {
         www_authenticate: Option<&str>,
         used_token: &str,
     ) -> Result<String> {
+        let interactive = self.caller_interactive();
         self.manager
-            .on_unauthorized(&self.config, www_authenticate, used_token, self.interactive)
+            .on_unauthorized(&self.config, www_authenticate, used_token, interactive)
             .await
     }
 }
@@ -2781,6 +2800,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-stale".to_string(),
                     refresh_token: Some("rt-stale-spent".to_string()),
                     id_token: None,
@@ -2813,6 +2835,9 @@ mod tests {
         // The concurrent winner: a rotated set committed by a refresh.
         *state.grant.write().await = Some(Grant {
             tokens: TokenSet {
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
                 access_token: "at-fresh".to_string(),
                 refresh_token: Some("rt-fresh".to_string()),
                 id_token: None,
@@ -2872,6 +2897,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-7".to_string(),
                     refresh_token: Some("rt-issuer-cross".to_string()),
                     id_token: None,
@@ -3079,6 +3107,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-external".to_string(),
                     refresh_token: Some("rt-external".to_string()),
                     id_token: None,
@@ -3717,6 +3748,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-live".to_string(),
                     refresh_token: Some("rt-live".to_string()),
                     id_token: None,
@@ -3912,6 +3946,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-dead".to_string(),
                     refresh_token: None,
                     id_token: None,
@@ -3979,6 +4016,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-spent".to_string(),
                     refresh_token: Some("rt-spent".to_string()),
                     id_token: None,
@@ -4062,6 +4102,9 @@ mod tests {
                 "cid",
                 &issuer,
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-spent".to_string(),
                     refresh_token: Some("rt-spent".to_string()),
                     id_token: None,
@@ -4120,6 +4163,9 @@ mod tests {
             // A second connection completed its own sign-in: store and live
             // slot both hold a credential this process never minted.
             let replacement = TokenSet {
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
                 access_token: "at-new".to_string(),
                 refresh_token: Some("rt-new".to_string()),
                 id_token: None,
@@ -4228,6 +4274,9 @@ mod tests {
                 "cid",
                 &issuer,
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-spent".to_string(),
                     refresh_token: Some("rt-spent".to_string()),
                     id_token: None,
@@ -4292,6 +4341,9 @@ mod tests {
             // operator's saved grant, so the stored profile and the live
             // slot have both moved to a token this process never sent.
             let replacement = TokenSet {
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
                 access_token: "at-new".to_string(),
                 refresh_token: Some("rt-new".to_string()),
                 id_token: None,
@@ -4402,6 +4454,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-stale".to_string(),
                     refresh_token: Some("rt-stale".to_string()),
                     id_token: None,
@@ -4455,6 +4510,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-live".to_string(),
                     refresh_token: Some("rt-live".to_string()),
                     id_token: None,
@@ -4518,6 +4576,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-old".to_string(),
                     refresh_token: Some("rt-old".to_string()),
                     id_token: None,
@@ -4587,6 +4648,9 @@ mod tests {
                 "cfg-cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-old".to_string(),
                     refresh_token: Some("rt-old".to_string()),
                     id_token: None,
@@ -4653,6 +4717,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-soon".to_string(),
                     refresh_token: None,
                     id_token: None,
@@ -4723,6 +4790,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-live".to_string(),
                     refresh_token: Some("rt-live".to_string()),
                     id_token: None,
@@ -4937,6 +5007,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-live".to_string(),
                     refresh_token: Some("rt-live".to_string()),
                     id_token: None,
@@ -5109,6 +5182,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-live".to_string(),
                     refresh_token: Some("rt-live".to_string()),
                     id_token: None,
@@ -5427,6 +5503,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-expired".to_string(),
                     refresh_token: Some("rt-live".to_string()),
                     id_token: None,
@@ -5529,6 +5608,9 @@ mod tests {
     fn grant_debug_redacts_tokens() {
         let grant = Grant {
             tokens: TokenSet {
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
                 access_token: "topsecret".to_string(),
                 refresh_token: Some("rtopsecret".to_string()),
                 id_token: None,
@@ -5566,6 +5648,9 @@ mod tests {
                     "cid",
                     &issuer,
                     TokenSet {
+                        dpop_private_key_pkcs8: None,
+                        oauth_client_id: None,
+                        oauth_client_secret: None,
                         access_token: access,
                         refresh_token: Some("rt-live".to_string()),
                         id_token: None,
@@ -5655,6 +5740,9 @@ mod tests {
             // The other pass' sign-in, live and on disk for the party its
             // discovery named: not something this fetch may invalidate.
             let tokens = TokenSet {
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
                 access_token: "at-a".to_string(),
                 refresh_token: Some("rt-a".to_string()),
                 id_token: None,
@@ -5794,6 +5882,9 @@ mod tests {
         seed_grant(&manager, &stub, &issuer_a, "at-a", None).await;
         *state.grant.write().await = Some(Grant {
             tokens: TokenSet {
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
                 access_token: "at-a".to_string(),
                 refresh_token: Some("rt-a".to_string()),
                 id_token: None,
@@ -5812,6 +5903,9 @@ mod tests {
                 "cid",
                 &Url::parse(&stub.as_.uri()).expect("issuer b"),
                 TokenSet {
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                     access_token: "at-b".to_string(),
                     refresh_token: None,
                     id_token: None,
@@ -5863,6 +5957,9 @@ mod tests {
         seed_grant(&manager, &stub, &issuer_a, "at-a2", None).await;
         *state.grant.write().await = Some(Grant {
             tokens: TokenSet {
+                dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
                 access_token: "at-a".to_string(),
                 refresh_token: Some("rt-a".to_string()),
                 id_token: None,

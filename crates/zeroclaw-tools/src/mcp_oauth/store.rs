@@ -315,6 +315,9 @@ mod tests {
 
     fn tokens(access: &str) -> TokenSet {
         TokenSet {
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
             access_token: access.to_string(),
             refresh_token: Some(format!("refresh-{access}")),
             id_token: None,
@@ -343,6 +346,9 @@ mod tests {
         let store = McpTokenStore::new(tmp.path(), true).expect("store");
         let canonical = canonical("https://mcp.example.com/mcp");
         let tokens = TokenSet {
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
             access_token: "op://vault/item/field".to_string(),
             refresh_token: Some("enc2:not-hex".to_string()),
             id_token: None,
