@@ -2766,6 +2766,7 @@ impl AnthropicModelProvider {
                 output_tokens: usage.output_tokens,
                 cached_input_tokens: usage.cache_read_input_tokens,
                 cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                ..Default::default()
             }
         })
     }
@@ -2793,6 +2794,7 @@ impl AnthropicModelProvider {
             output_tokens: usage.output_tokens,
             cached_input_tokens: usage.cache_read_input_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
+            ..TokenUsage::default()
         })
     }
 
@@ -2806,6 +2808,13 @@ impl AnthropicModelProvider {
         );
     }
 
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "callers downcast the concrete error to recover usage and retry eligibility"
+        )
+    )]
     fn check_output_limit(
         response: &NativeChatResponse,
         native_thinking: bool,
@@ -3662,6 +3671,7 @@ impl AnthropicModelProvider {
                                 output_tokens,
                                 cached_input_tokens,
                                 cache_creation_input_tokens,
+                                ..Default::default()
                             })
                         } else {
                             None
@@ -3733,6 +3743,7 @@ impl AnthropicModelProvider {
                                 output_tokens,
                                 cached_input_tokens,
                                 cache_creation_input_tokens,
+                                ..Default::default()
                             })))
                             .await;
                     }
@@ -13897,6 +13908,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     output_tokens: Some(0),
                     cached_input_tokens: Some(100),
                     cache_creation_input_tokens: Some(50),
+                    ..
                 })
             }
         ));

@@ -684,8 +684,14 @@ mod approval {
     /// prompt text to the requesting recipient, with voice synthesis
     /// suppressed. Kept as a small, pure helper so tests can assert its shape
     /// (recipient, voice suppression) without standing up a live client.
-    pub(super) fn build_prompt_message(prompt: String, recipient: &str) -> SendMessage {
-        SendMessage::new(prompt, recipient).suppress_voice()
+    pub(super) fn build_prompt_message(
+        prompt: String,
+        recipient: &str,
+        thread_ts: Option<String>,
+    ) -> SendMessage {
+        SendMessage::new(prompt, recipient)
+            .in_thread(thread_ts)
+            .suppress_voice()
     }
 
     /// Try to parse an approval reply. Returns `Some((token, response))` if the
@@ -5148,7 +5154,7 @@ impl MatrixChannel {
         room_id: &OwnedRoomId,
         event_id: &OwnedEventId,
         still_live: bool,
-        recipient: &str,
+        prompt: &SendMessage,
         token: &str,
     ) {
         let attrs = || {
@@ -5164,8 +5170,7 @@ impl MatrixChannel {
             let (failed_tx, failed_rx) = oneshot::channel();
             let fallback = async {
                 if failed_rx.await.is_ok() {
-                    self.send_hidden_typed_commands(client, recipient, token)
-                        .await;
+                    self.send_hidden_typed_commands(client, prompt, token).await;
                 }
             };
             tokio::join!(
@@ -5204,19 +5209,19 @@ impl MatrixChannel {
                     .with_attrs(attrs()),
                 "matrix: approval room missing; skipping reactions"
             );
-            self.send_hidden_typed_commands(client, recipient, token)
-                .await;
+            self.send_hidden_typed_commands(client, prompt, token).await;
         }
     }
 
     /// Sends the typed approval commands when `approval_typed_instructions`
     /// left them out of the prompt. Failure is logged; the prompt stands.
-    async fn send_hidden_typed_commands(&self, client: &Client, recipient: &str, token: &str) {
+    async fn send_hidden_typed_commands(&self, client: &Client, prompt: &SendMessage, token: &str) {
         if self.config.approval_typed_instructions {
             return;
         }
         let reply = crate::util::build_approve_deny_reply_instruction(token);
-        let message = approval::build_prompt_message(reply, recipient);
+        let recipient = &prompt.recipient;
+        let message = approval::build_prompt_message(reply, recipient, prompt.thread_ts.clone());
         if let Err(error) = outbound::send(&self.outbox(client), &message).await {
             ::zeroclaw_log::record!(
                 WARN,
@@ -6417,6 +6422,7 @@ impl Channel for MatrixChannel {
             self.config.approval_typed_instructions,
         );
 
+        let send_msg = approval::build_prompt_message(prompt, recipient, request.thread_ts.clone());
         let send_result = if strict_session_prompt_approval {
             // The proposed text is approval data, not an outbound instruction:
             // bypass marker expansion, Markdown rendering and body truncation.
@@ -6425,8 +6431,15 @@ impl Channel for MatrixChannel {
                     outbound::resolve_joined_room(client, &self.alias_cache, recipient).await?;
                 let mut content =
                     matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
-                        &prompt,
+                        &send_msg.content,
                     );
+                if let Some(anchor) =
+                    outbound::thread_anchor_from_message(&self.outbox(client), &send_msg)
+                {
+                    use matrix_sdk::ruma::events::{relation::Thread, room::message::Relation};
+                    content.relates_to =
+                        Some(Relation::Thread(Thread::plain(anchor.clone(), anchor)));
+                }
                 // An explicit empty mention set also disables legacy push rules
                 // that could interpret proposed @room text as a notification.
                 content.mentions = Some(matrix_sdk::ruma::events::Mentions::new());
@@ -6434,7 +6447,6 @@ impl Channel for MatrixChannel {
             }
             .await
         } else {
-            let send_msg = approval::build_prompt_message(prompt, recipient);
             outbound::send(&self.outbox(client), &send_msg).await
         };
         let event_id = match send_result {
@@ -6467,7 +6479,7 @@ impl Channel for MatrixChannel {
         let seed = async {
             if !strict_session_prompt_approval {
                 self.prepare_approval_reactions(
-                    client, &room_id, &event_id, still_live, recipient, &token,
+                    client, &room_id, &event_id, still_live, &send_msg, &token,
                 )
                 .await;
             }
@@ -6576,6 +6588,7 @@ mod tests {
                 arguments_summary: "[FILE:report.txt]".into(),
                 raw_arguments: None,
                 position: None,
+                thread_ts: None,
                 strict_session_prompt_approval: true,
             };
             assert!(
@@ -6633,6 +6646,7 @@ mod tests {
                 arguments_summary: summary.clone(),
                 raw_arguments: None,
                 position: None,
+                thread_ts: None,
                 strict_session_prompt_approval: true,
             };
 
@@ -6846,6 +6860,7 @@ mod tests {
                 OpenAITtsProviderConfig {
                     base: TtsProviderConfig {
                         api_key: Some("test-key".to_string()),
+                        model: Some("tts-1".to_string()),
                         uri: Some(uri),
                         response_format: Some("opus".to_string()),
                         ..TtsProviderConfig::default()
@@ -9997,6 +10012,7 @@ mod tests {
                 arguments_summary: "pwd".into(),
                 raw_arguments: None,
                 position: None,
+                thread_ts: None,
                 strict_session_prompt_approval: false,
             }
         }
@@ -10345,7 +10361,7 @@ mod tests {
                     &room_id!("!room:localhost").to_owned(),
                     &event_id!("$prompt:localhost").to_owned(),
                     true,
-                    "!room:localhost",
+                    &zeroclaw_api::channel::SendMessage::new(prompt, "!room:localhost"),
                     "APPROVAL",
                 )
                 .await;
@@ -10437,6 +10453,7 @@ mod tests {
                     arguments_summary: "pwd".to_string(),
                     raw_arguments: None,
                     position: None,
+                    thread_ts: None,
                     strict_session_prompt_approval: false,
                 };
                 let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -10594,6 +10611,7 @@ mod tests {
                 arguments_summary: "pwd".to_string(),
                 raw_arguments: None,
                 position: None,
+                thread_ts: None,
                 strict_session_prompt_approval: false,
             };
             let expected_messages = if typed_instructions { 1 } else { 2 };
@@ -11123,7 +11141,7 @@ mod tests {
                 None,
             );
 
-            let message = build_prompt_message(prompt.clone(), "!room:example.invalid");
+            let message = build_prompt_message(prompt.clone(), "!room:example.invalid", None);
 
             assert_eq!(message.recipient, "!room:example.invalid");
             assert_eq!(message.content, prompt);
@@ -11132,6 +11150,96 @@ mod tests {
                 "the approval prompt must suppress voice synthesis"
             );
             assert!(!message.force_voice);
+        }
+
+        /// Sends one approval prompt through a mock homeserver, lets it time
+        /// out, and returns the body of the `m.room.message` it posted.
+        async fn sent_approval_prompt(thread_ts: Option<&str>) -> serde_json::Value {
+            use matrix_sdk::ruma::room_id;
+            use matrix_sdk::test_utils::mocks::MatrixMockServer;
+            use std::sync::Arc;
+            use wiremock::matchers::{method, path_regex};
+            use wiremock::{Mock, ResponseTemplate};
+            use zeroclaw_api::channel::{Channel, ChannelApprovalRequest};
+            use zeroclaw_config::schema::MatrixConfig;
+            let matrix = MatrixMockServer::new().await;
+            let client = matrix.client_builder().build().await;
+            matrix.mock_room_state_encryption().plain().mount().await;
+            matrix
+                .sync_joined_room(&client, room_id!("!room:localhost"))
+                .await;
+            Mock::given(method("PUT"))
+                .and(path_regex("/send/m.room.message/"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"event_id":"$prompt:localhost"})),
+                )
+                .expect(1)
+                .mount(matrix.server())
+                .await;
+            // Threaded sends fetch the thread root to build the relation.
+            Mock::given(method("GET"))
+                .and(path_regex("/rooms/.*/event/"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "type": "m.room.message",
+                    "event_id": "$root:localhost",
+                    "room_id": "!room:localhost",
+                    "sender": "@operator:localhost",
+                    "origin_server_ts": 1,
+                    "content": {"msgtype": "m.text", "body": "check my email"}
+                })))
+                .mount(matrix.server())
+                .await;
+            let workspace = tempfile::tempdir().unwrap();
+            let channel = super::super::MatrixChannel::new(
+                MatrixConfig {
+                    homeserver: matrix.server().uri(),
+                    access_token: Some("test-token".to_string()),
+                    approval_timeout_secs: 1,
+                    reply_in_thread: true,
+                    ..MatrixConfig::default()
+                },
+                "test",
+                Arc::new(|| vec!["@operator:localhost".to_string()]),
+                workspace.path().to_path_buf(),
+            )
+            .unwrap();
+            channel.client.set(client).unwrap();
+            let request = ChannelApprovalRequest {
+                tool_name: "shell".to_string(),
+                arguments_summary: "pwd".to_string(),
+                raw_arguments: None,
+                position: None,
+                thread_ts: thread_ts.map(str::to_owned),
+                strict_session_prompt_approval: false,
+            };
+            channel
+                .request_approval_attributed("!room:localhost", &request)
+                .await
+                .unwrap();
+            let requests = matrix.server().received_requests().await.unwrap();
+            requests
+                .iter()
+                .find(|req| req.url.path().contains("/send/m.room.message/"))
+                .expect("the prompt was sent")
+                .body_json::<serde_json::Value>()
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn approval_prompt_stays_in_the_originating_thread() {
+            let body = sent_approval_prompt(Some("$root:localhost")).await;
+            assert_eq!(body["m.relates_to"]["rel_type"], "m.thread", "{body}");
+            assert_eq!(
+                body["m.relates_to"]["event_id"], "$root:localhost",
+                "{body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn approval_prompt_without_a_thread_goes_to_the_room() {
+            let body = sent_approval_prompt(None).await;
+            assert!(body.get("m.relates_to").is_none(), "{body}");
         }
 
         #[test]

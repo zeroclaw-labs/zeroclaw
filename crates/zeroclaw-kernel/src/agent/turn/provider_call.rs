@@ -832,6 +832,7 @@ mod payload_capture_tests {
             turn_id: "trace-req-test",
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         }
     }
 
@@ -2052,6 +2053,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         }
     }
     struct NativeLevelRecoveryProvider {
@@ -2507,6 +2509,7 @@ mod streaming_fallback_tests {
                     output_tokens: Some(7),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -2532,6 +2535,7 @@ mod streaming_fallback_tests {
                         output_tokens: Some(5),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     })),
                     Ok(StreamEvent::TextDelta(
                         zeroclaw_api::model_provider::StreamChunk::reasoning("private reasoning"),
@@ -2628,6 +2632,7 @@ mod streaming_fallback_tests {
                         output_tokens: Some(5),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 });
@@ -2686,6 +2691,7 @@ mod streaming_fallback_tests {
                         output_tokens: Some(3),
                         cached_input_tokens: Some(1),
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     })),
                     attempted_candidate: None,
                     attempted_candidate_index: None,
@@ -2721,6 +2727,7 @@ mod streaming_fallback_tests {
                     output_tokens: Some(4),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -2885,6 +2892,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = TOOL_LOOP_TURN_USAGE
@@ -3003,6 +3011,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = call_provider(
@@ -3068,6 +3077,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let error = call_provider(
@@ -3214,6 +3224,7 @@ mod streaming_fallback_tests {
                 parent_agent_alias: None,
                 serving_provider_name: None,
                 serving_model: None,
+                channel_thread_ts: None,
             };
 
             let outcome = call_provider(
@@ -4484,6 +4495,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let (outcome, notice) = zeroclaw_providers::scope_safeguard_fallback(async {
@@ -4599,6 +4611,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let error = call_provider(
@@ -4681,6 +4694,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = call_provider(
@@ -4764,6 +4778,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = call_provider(
@@ -4863,6 +4878,7 @@ mod streaming_fallback_tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 })),
                 Ok(StreamEvent::Final),
             ]))
@@ -5771,6 +5787,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = TOOL_LOOP_TURN_USAGE
@@ -5887,6 +5904,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = TOOL_LOOP_TURN_USAGE
@@ -6003,6 +6021,7 @@ mod streaming_fallback_tests {
                     output_tokens: Some(2),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -6093,6 +6112,7 @@ mod streaming_fallback_tests {
                     output_tokens: Some(1),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 })),
                 Err(zeroclaw_providers::traits::StreamError::ModelProvider(
                     "503 Service Unavailable".to_string(),
@@ -6156,6 +6176,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = TOOL_LOOP_TURN_USAGE
@@ -6243,6 +6264,7 @@ mod streaming_fallback_tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let outcome = TOOL_LOOP_TURN_USAGE
