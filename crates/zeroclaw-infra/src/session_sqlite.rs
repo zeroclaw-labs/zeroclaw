@@ -15,6 +15,7 @@ use zeroclaw_api::session_backend::{
     SessionBackend, SessionContext, SessionDeletionAdmission, SessionDeletionAuthorization,
     SessionDeletionCandidate, SessionEffectAuthorization, SessionMetadata, SessionPrompt,
     SessionPromptBudget, SessionPromptOwner, SessionPromptSetOutcome, SessionQuery, SessionState,
+    StaleSettlement,
 };
 
 /// How long opening the session store waits on another connection that holds
