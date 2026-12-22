@@ -395,43 +395,45 @@ impl AzureOpenAiModelProvider {
         })
     }
 
-    /// Return the configured `reasoning_effort` when the model accepts it
-    /// (GPT-5.x / o-series), otherwise `None`.  Mirrors the compatible
-    /// provider's `reasoning_effort_for_model` so Azure parity is maintained.
-    fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
-        let effort = self.reasoning_effort.as_ref()?;
-        let id = model
-            .rsplit('/')
-            .next()
-            .unwrap_or(model)
-            .to_ascii_lowercase();
-        // gpt-5*-chat-latest are non-reasoning router models; they reject
-        // reasoning_effort, so exclude them the same way compatible.rs does.
-        let is_gpt5_chat_latest = id.starts_with("gpt-5") && id.ends_with("-chat-latest");
-        let is_reasoning_model = id == "o1"
-            || id.starts_with("o1-")
-            || id == "o3"
-            || id.starts_with("o3-")
-            || id == "o4"
-            || id.starts_with("o4-")
-            || (id.starts_with("gpt-5") && !is_gpt5_chat_latest);
-        is_reasoning_model.then(|| effort.clone())
+    /// The `reasoning_effort` to send for `model`: this turn's effort fitted
+    /// to the model, else the configured one, and only when the model
+    /// accepts it (GPT-5.x / o-series). Mirrors the compatible provider's
+    /// `reasoning_effort_for_model` so Azure parity is maintained.
+    fn reasoning_effort_for_model(
+        &self,
+        model: &str,
+        turn_effort: Option<&'static str>,
+    ) -> Option<String> {
+        if !super::is_openai_reasoning_model(model) {
+            return None;
+        }
+        turn_effort
+            .map(|effort| super::turn_reasoning_effort_for_model(model, effort).to_string())
+            .or_else(|| self.reasoning_effort.clone())
     }
 
     async fn send_native_chat_request(
         &self,
         credential: &str,
         request: &mut NativeChatRequest,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<reqwest::Response> {
         let tools_count = request.tools.as_ref().map_or(0, Vec::len);
+        let mut previous_error = None;
         loop {
-            let response = self
-                .http_client()
+            let client = match budget {
+                Some(_) => crate::bounded::timeout_client(
+                    "model_provider.azure_openai",
+                    self.timeout_secs,
+                )?,
+                None => self.http_client(),
+            };
+            let request_builder = client
                 .post(self.chat_completions_url())
                 .header("api-key", credential)
-                .json(request)
-                .send()
-                .await?;
+                .json(request);
+            let response =
+                crate::bounded::send(request_builder, budget, previous_error.take()).await?;
             if response.status().is_success() {
                 return Ok(response);
             }
@@ -452,6 +454,7 @@ impl AzureOpenAiModelProvider {
                 && request.reasoning_effort.as_deref() != Some("none")
                 && super::rejects_tools_with_reasoning_effort(status, &body)
             {
+                previous_error = Some(super::api_error_from_parts("Azure OpenAI", status, &body));
                 request.reasoning_effort = Some("none".to_string());
                 ::zeroclaw_log::record!(
                     WARN,
@@ -601,6 +604,77 @@ impl AzureOpenAiModelProvider {
     }
 }
 
+impl AzureOpenAiModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        let credential = self.credential.as_ref().ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
+                "azure_openai: API key not configured"
+            );
+            anyhow::Error::msg(
+                "Azure OpenAI API key not set. Set AZURE_OPENAI_API_KEY or edit config.toml.",
+            )
+        })?;
+
+        let tools = Self::convert_tools(request.tools);
+        let mut native_request = NativeChatRequest {
+            messages: Self::convert_messages(request.messages),
+            temperature,
+            // Omit tool_choice when the tool list is empty — Azure (and
+            // spec-compliant validators) reject tool_choice without a
+            // non-empty tools field (HTTP 400).
+            tool_choice: tools
+                .as_ref()
+                .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
+            tools,
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
+            completion_limit: self.completion_limit(),
+        };
+
+        let response = self
+            .send_native_chat_request(credential, &mut native_request, budget)
+            .await?;
+
+        let native_response: NativeChatResponse = response.json().await?;
+        let usage = native_response.usage.map(|u| TokenUsage {
+            input_tokens: u.prompt_tokens,
+            output_tokens: u.completion_tokens,
+            cached_input_tokens: None,
+            cache_creation_input_tokens: None,
+        });
+        let message = native_response
+            .choices
+            .into_iter()
+            .next()
+            .map(|c| c.message)
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    "azure_openai: empty choices in response"
+                );
+                anyhow::Error::msg("No response from Azure OpenAI")
+            })?;
+        let mut result = Self::parse_native_response(message);
+        result.usage = usage;
+        Ok(result)
+    }
+}
+
 #[async_trait]
 impl ModelProvider for AzureOpenAiModelProvider {
     fn capabilities(&self) -> ProviderCapabilities {
@@ -675,7 +749,8 @@ impl ModelProvider for AzureOpenAiModelProvider {
         let request = ChatRequest {
             messages,
             temperature,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             completion_limit: self.completion_limit(),
         };
 
@@ -716,62 +791,19 @@ impl ModelProvider for AzureOpenAiModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"missing": "credentials"})),
-                "azure_openai: API key not configured"
-            );
-            anyhow::Error::msg(
-                "Azure OpenAI API key not set. Set AZURE_OPENAI_API_KEY or edit config.toml.",
-            )
-        })?;
+        self.chat_inner(request, model, temperature, None).await
+    }
 
-        let tools = Self::convert_tools(request.tools);
-        let mut native_request = NativeChatRequest {
-            messages: Self::convert_messages(request.messages),
-            temperature,
-            // Omit tool_choice when the tool list is empty — Azure (and
-            // spec-compliant validators) reject tool_choice without a
-            // non-empty tools field (HTTP 400).
-            tool_choice: tools
-                .as_ref()
-                .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
-            tools,
-            reasoning_effort: self.reasoning_effort_for_model(model),
-            completion_limit: self.completion_limit(),
-        };
-
-        let response = self
-            .send_native_chat_request(credential, &mut native_request)
-            .await?;
-
-        let native_response: NativeChatResponse = response.json().await?;
-        let usage = native_response.usage.map(|u| TokenUsage {
-            input_tokens: u.prompt_tokens,
-            output_tokens: u.completion_tokens,
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-        });
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "azure_openai: empty choices in response"
-                );
-                anyhow::Error::msg("No response from Azure OpenAI")
-            })?;
-        let mut result = Self::parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, Some(budget))
+            .await
     }
 
     async fn chat_with_tools(
@@ -814,12 +846,13 @@ impl ModelProvider for AzureOpenAiModelProvider {
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
             tools: native_tools,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             completion_limit: self.completion_limit(),
         };
 
         let response = self
-            .send_native_chat_request(credential, &mut native_request)
+            .send_native_chat_request(credential, &mut native_request, None)
             .await?;
 
         let native_response: NativeChatResponse = response.json().await?;
@@ -1058,14 +1091,37 @@ mod tests {
             .build();
 
         assert_eq!(
-            p.reasoning_effort_for_model("gpt-5"),
+            p.reasoning_effort_for_model("gpt-5", None),
             Some("high".to_string()),
             "eligible models keep the operator-selected effort"
         );
         assert_eq!(
-            p.reasoning_effort_for_model("gpt-5-chat-latest"),
+            p.reasoning_effort_for_model("gpt-5-chat-latest", None),
             None,
             "ineligible router models still omit reasoning_effort"
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_for_model_prefers_turn_effort() {
+        let p = AzureOpenAiModelProvider::builder("test")
+            .resource_name("resource")
+            .deployment_name("deployment")
+            .credential(Some("key"))
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+
+        assert_eq!(
+            p.reasoning_effort_for_model("gpt-5", Some("high")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            p.reasoning_effort_for_model("o4-mini", Some("xhigh")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            p.reasoning_effort_for_model("gpt-5-chat-latest", Some("high")),
+            None
         );
     }
 
@@ -1883,5 +1939,56 @@ mod tests {
                 .is_some_and(reqwest::Error::is_timeout),
             "expected request timeout, got {error:#}"
         );
+    }
+}
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    #[tokio::test]
+    async fn azure_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::CHAT_OK),
+            fixture::Reply::json(200, fixture::CHAT_OK),
+        ])
+        .await;
+        let provider = AzureOpenAiModelProvider::builder("fixture")
+            .resource_name("fixture")
+            .deployment_name("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
+    }
+
+    #[tokio::test]
+    async fn denied_internal_retry_preserves_the_provider_cause() {
+        let server = fixture::server(vec![fixture::Reply::json(
+            400,
+            r#"{"error":{"message":"Function tools with reasoning effort are not supported"}}"#,
+        )])
+        .await;
+        let provider = AzureOpenAiModelProvider::builder("fixture")
+            .resource_name("fixture")
+            .deployment_name("fixture")
+            .credential(Some("fixture-key"))
+            .build();
+        let budget = crate::traits::GenerationAttemptBudget::new(1);
+        let tools = [zeroclaw_api::tool::ToolSpec::new(
+            "fixture",
+            "fixture",
+            serde_json::json!({"type":"object"}),
+        )];
+        let error =
+            fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, Some(&tools)))
+                .await
+                .unwrap_err();
+        assert!(
+            error.is::<crate::traits::GenerationAttemptBudgetExhausted>(),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("reasoning effort"));
+        assert_eq!(server.requests.lock().len(), 1);
     }
 }
