@@ -10879,6 +10879,17 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 temperature,
                 ..
             } => {
+                // This build has no emergency-stop authority and no daemon, so a
+                // provider that starts its own coding agent (`kilocli`) would run
+                // ungated. Refuse as the full build does for `agent`.
+                if config.security.estop.enabled {
+                    anyhow::bail!(ta(
+                        "cli-estop-standalone-refused",
+                        &[("command", "agent")],
+                        // i18n-exempt: English fallback when Fluent (agent-runtime) is disabled
+                        "`zeroclaw {$command}` runs tools in its own process, outside the daemon that owns the emergency stop, and security.estop.enabled is set, so it could not honor a stop. Nothing was started. Run the work through the daemon, or turn security.estop.enabled off."
+                    ));
+                }
                 if config.agent(&agent_alias).is_none() {
                     anyhow::bail!(
                         "`zeroclaw agent --agent {agent_alias}` is not configured (no [agents.{agent_alias}] entry)"
