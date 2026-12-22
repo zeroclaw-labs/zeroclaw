@@ -28,6 +28,12 @@ pub struct SqliteSessionBackend {
 
 type DeletionRow = (String, Option<String>, String);
 
+struct StoredRow {
+    role: String,
+    content: String,
+    created_at: String,
+}
+
 struct SqliteExistingAppend {
     backend: std::sync::Arc<SqliteSessionBackend>,
     key: String,
@@ -565,11 +571,33 @@ impl SqliteSessionBackend {
     }
 
     fn prompt_owner(&self, session_key: &str) -> std::io::Result<SessionPromptOwner> {
-        let conn = self.conn.lock();
-        let incarnation =
-            Self::current_prompt_incarnation(&conn, session_key)?.ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "session not found")
-            })?;
+        let mut conn = self.conn.lock();
+        let incarnation = match Self::current_prompt_incarnation(&conn, session_key)? {
+            Some(incarnation) => incarnation,
+            None => {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session_metadata WHERE session_key = ?1)",
+                        params![session_key],
+                        |row| row.get(0),
+                    )
+                    .map_err(std::io::Error::other)?;
+                if !exists {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "session not found",
+                    ));
+                }
+                conn.execute(
+                    "UPDATE session_metadata SET prompt_incarnation = lower(hex(randomblob(16))) WHERE session_key = ?1 AND prompt_incarnation IS NULL",
+                    params![session_key],
+                )
+                .map_err(std::io::Error::other)?;
+                Self::current_prompt_incarnation(&conn, session_key)?.ok_or_else(|| {
+                    std::io::Error::other("session prompt incarnation was not initialized")
+                })?
+            }
+        };
         Ok(SessionPromptOwner::from_parts(
             session_key.to_owned(),
             incarnation,
@@ -722,13 +750,45 @@ impl SqliteSessionBackend {
         session_key: &str,
         messages: &[ChatMessage],
     ) -> rusqlite::Result<()> {
+        let mut old = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT role, content, created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![session_key], |row| {
+                Ok(StoredRow {
+                    role: row.get(0)?,
+                    content: row.get(1)?,
+                    created_at: row.get(2)?,
+                })
+            })?;
+            for row in rows {
+                old.push(row?);
+            }
+        }
         conn.execute(
             "DELETE FROM sessions WHERE session_key = ?1",
             params![session_key],
         )?;
         let now = Utc::now().to_rfc3339();
+        let mut used = vec![false; old.len()];
         for message in messages {
-            Self::append_on(conn, session_key, message, &now)?;
+            let created_at = old
+                .iter()
+                .enumerate()
+                .find(|(index, row)| {
+                    !used[*index] && row.role == message.role && row.content == message.content
+                })
+                .map(|(index, row)| {
+                    used[index] = true;
+                    row.created_at.as_str()
+                })
+                .unwrap_or(now.as_str());
+            conn.execute(
+                "INSERT INTO sessions (session_key, role, content, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![session_key, message.role, message.content, created_at],
+            )?;
         }
         conn.execute(
             "UPDATE session_metadata SET message_count = ?2 WHERE session_key = ?1",
