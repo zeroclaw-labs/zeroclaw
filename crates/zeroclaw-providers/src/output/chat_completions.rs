@@ -82,6 +82,9 @@ impl Response {
                 output_tokens: usage.completion_tokens,
                 cached_input_tokens,
                 cache_creation_input_tokens,
+                reasoning_tokens: None,
+                provider_total_tokens: None,
+                provider_cost_usd: None,
             });
             if !details.is_empty() {
                 response.output_blocks.push(ProviderOutputBlock::ProtocolMetadata {

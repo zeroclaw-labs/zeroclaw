@@ -225,6 +225,7 @@ impl OpenAiCodexModelProvider {
             reasoning_catalog: catalog::ReasoningCatalog::default(),
             multimodal: options.multimodal.clone(),
             nat64_prefixes: options.nat64_prefixes.clone(),
+            timeout_secs: options.provider_timeout_secs.unwrap_or(0),
         })
     }
 

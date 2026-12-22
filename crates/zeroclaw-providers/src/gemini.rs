@@ -550,6 +550,9 @@ pub struct GeminiBuilder {
 }
 
 impl GeminiBuilder {
+    pub fn api_mode(self, _mode: Option<zeroclaw_config::schema::GeminiApiMode>) -> Self {
+        self
+    }
     pub fn base_url(mut self, url: Option<&str>) -> Self {
         self.base_url = url
             .map(str::trim)
@@ -1213,6 +1216,9 @@ impl GeminiModelProvider {
             output_tokens,
             cached_input_tokens: usage.cached_content_token_count,
             cache_creation_input_tokens: None,
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
         })
     }
 

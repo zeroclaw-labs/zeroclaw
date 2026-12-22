@@ -803,6 +803,7 @@ impl BedrockBuilder {
             max_tokens: self
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
+            timeout_secs: self.timeout_secs.unwrap_or(120),
             cred_cache: Mutex::new(None),
             #[cfg(test)]
             test_endpoint: None,
@@ -1552,6 +1553,9 @@ impl BedrockModelProvider {
                 output_tokens: u.output_tokens,
                 cached_input_tokens: u.cache_read_input_tokens,
                 cache_creation_input_tokens: u.cache_write_input_tokens,
+                reasoning_tokens: None,
+                provider_total_tokens: None,
+                provider_cost_usd: None,
             }
         });
 

@@ -2329,6 +2329,9 @@ impl AnthropicModelProvider {
                 output_tokens: usage.output_tokens,
                 cached_input_tokens: usage.cache_read_input_tokens,
                 cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                reasoning_tokens: None,
+                provider_total_tokens: None,
+                provider_cost_usd: None,
             }
         })
     }
@@ -3573,6 +3576,7 @@ impl ModelProvider for AnthropicModelProvider {
                 Some(&tool_specs)
             },
             thinking: None,
+            thinking_level: None,
         };
         self.chat(request, model, temperature).await
     }

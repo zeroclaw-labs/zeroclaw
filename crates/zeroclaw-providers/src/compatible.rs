@@ -2136,6 +2136,9 @@ impl UsageInfo {
             output_tokens: self.completion_tokens,
             cached_input_tokens,
             cache_creation_input_tokens,
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
         }
     }
 }
@@ -3613,6 +3616,8 @@ impl OpenAiCompatibleModelProvider {
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
     ) -> NativeChatRequest {
+        let _ = contents;
+        let _ = contents;
         let _ = contents;
         let has_tool_entries = tools.as_ref().is_some_and(|tools| !tools.is_empty());
         let tool_choice = has_tool_entries.then(|| "auto".to_string());
@@ -5381,7 +5386,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     merge,
                     system_merged,
                     thinking_owned,
-                    Some(prepared_contents),
+                    None,
                     turn_effort,
                 ))
             } else {
