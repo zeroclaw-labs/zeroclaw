@@ -1320,6 +1320,7 @@ cli-estop-scope-tools = `--tool` only applies with `--level tool-freeze`. Nothin
 cli-estop-scope-domains = `--domain` only applies with `--level domain-block`, and no runtime path enforces domain-block, so the daemon refuses that level. Nothing was changed.
 cli-estop-refused-kill-all = emergency stop is engaged (kill-all, revision { $revision })
 cli-estop-refused-tool-frozen = tool `{ $tool }` is frozen by the emergency stop (revision { $revision })
+cli-estop-session-refused = not building a session for agent `{ $agent }`: its MCP stdio servers cannot start while the emergency stop is engaged
 cli-estop-level-not-enforced = network-kill and domain-block are not enforced by any runtime path and cannot be engaged
 cli-estop-tool-freeze-needs-tools = tool-freeze requires at least one tool name
 cli-estop-tool-name-empty = Tool name must not be empty

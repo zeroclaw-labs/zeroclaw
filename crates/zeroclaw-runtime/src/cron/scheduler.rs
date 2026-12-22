@@ -5252,7 +5252,7 @@ mod tests {
         #[tokio::test]
         async fn a_stop_engaged_while_a_job_waits_out_its_jitter_releases_it_unrun() {
             /// Poll once with `allowed` work checks passing and the rest refused,
-            /// long past the job's jitter offset. Returns the runs recorded, whether
+            /// until the job's start comes. Returns the runs recorded, whether
             /// the job still holds its claim, how many work checks were asked, and
             /// whether its schedule is untouched.
             async fn wait_out_the_jitter(allowed: usize) -> (usize, bool, usize, bool) {
@@ -5278,10 +5278,17 @@ mod tests {
                         Duration::from_secs(60),
                     );
                     tokio::pin!(poll);
+                    // Wait for the event, not for a fixed time: the dispatch asking
+                    // the stop, or the job running when nothing refuses it.
                     assert!(
-                        !drive_until(poll.as_mut(), Duration::from_secs(3), || false).await,
-                        "the poll runs until it is cancelled"
+                        drive_until(poll.as_mut(), Duration::from_secs(15), || {
+                            gate.checks() >= 2 || !runs_oldest_first(&config, &job).is_empty()
+                        })
+                        .await,
+                        "the job's start never came"
                     );
+                    // Then give a start that was wrongly allowed time to show.
+                    drive_until(poll.as_mut(), Duration::from_millis(750), || false).await;
                     cancel.cancel();
                     poll.await.unwrap();
                 })

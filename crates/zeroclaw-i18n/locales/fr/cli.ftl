@@ -1132,6 +1132,7 @@ cli-estop-scope-tools = `--tool` ne s'applique qu'avec `--level tool-freeze`. Ri
 cli-estop-scope-domains = `--domain` ne s'applique qu'avec `--level domain-block`, et aucun chemin d'exécution n'applique domain-block : le daemon refuse ce niveau. Rien n'a été modifié.
 cli-estop-refused-kill-all = l'arrêt d'urgence est engagé (kill-all, révision { $revision })
 cli-estop-refused-tool-frozen = l'outil `{ $tool }` est gelé par l'arrêt d'urgence (révision { $revision })
+cli-estop-session-refused = aucune session n'est créée pour l'agent `{ $agent }` : ses serveurs MCP stdio ne peuvent pas démarrer tant que l'arrêt d'urgence est engagé
 cli-estop-level-not-enforced = aucun chemin d'exécution n'applique network-kill ni domain-block : ces niveaux ne peuvent pas être engagés
 cli-estop-tool-freeze-needs-tools = tool-freeze exige au moins un nom d'outil
 cli-estop-tool-name-empty = Le nom de l'outil ne doit pas être vide

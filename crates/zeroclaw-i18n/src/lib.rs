@@ -3203,7 +3203,7 @@ mod tests {
     #[test]
     fn estop_strings_are_translated_in_every_locale() {
         type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
-        let cases: [Case; 30] = [
+        let cases: [Case; 31] = [
             ("cli-estop-about", &[], &[]),
             ("cli-status-estop", &[("v", "true")], &["true"]),
             (
@@ -3306,6 +3306,11 @@ mod tests {
             ("cli-estop-otp-required", &[], &["OTP"]),
             ("cli-estop-otp-validator-missing", &[], &["OTP"]),
             ("cli-estop-otp-invalid", &[], &["OTP"]),
+            (
+                "cli-estop-session-refused",
+                &[("agent", "worker")],
+                &["`worker`", "MCP", "stdio"],
+            ),
         ];
 
         let english_source = include_str!("../locales/en/cli.ftl");

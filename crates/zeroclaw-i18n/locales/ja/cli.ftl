@@ -1127,6 +1127,7 @@ cli-estop-scope-tools = `--tool` は `--level tool-freeze` でのみ使えます
 cli-estop-scope-domains = `--domain` は `--level domain-block` でのみ使えますが、domain-block はどの実行経路でも強制されないため、デーモンはこのレベルを拒否します。何も変更されていません。
 cli-estop-refused-kill-all = 緊急停止が有効です（kill-all、リビジョン { $revision }）
 cli-estop-refused-tool-frozen = ツール `{ $tool }` は緊急停止により凍結されています（リビジョン { $revision }）
+cli-estop-session-refused = エージェント `{ $agent }` のセッションは作成されません。緊急停止が有効な間は、その MCP stdio サーバーを起動できません
 cli-estop-level-not-enforced = network-kill と domain-block はどの実行経路でも強制されないため、有効にできません
 cli-estop-tool-freeze-needs-tools = tool-freeze には少なくとも 1 つのツール名が必要です
 cli-estop-tool-name-empty = ツール名を空にすることはできません

@@ -1128,6 +1128,7 @@ cli-estop-scope-tools = `--tool` 仅适用于 `--level tool-freeze`。未更改�
 cli-estop-scope-domains = `--domain` 仅适用于 `--level domain-block`，但没有任何运行路径会强制执行 domain-block，因此守护进程会拒绝该级别。未更改任何内容。
 cli-estop-refused-kill-all = 急停已启用（kill-all，修订版本 { $revision }）
 cli-estop-refused-tool-frozen = 工具 `{ $tool }` 已被急停冻结（修订版本 { $revision }）
+cli-estop-session-refused = 不为智能体 `{ $agent }` 创建会话：急停启用期间，其 MCP stdio 服务器无法启动
 cli-estop-level-not-enforced = 没有任何运行路径会强制执行 network-kill 和 domain-block，因此无法启用
 cli-estop-tool-freeze-needs-tools = tool-freeze 至少需要一个工具名称
 cli-estop-tool-name-empty = 工具名称不能为空

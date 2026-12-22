@@ -31677,7 +31677,12 @@ mod tests {
         .expect_err("a stdio grant is refused while the stop refuses work");
         assert!(
             refused.message.contains("emergency stop"),
-            "the stop's reason reaches the caller: {}",
+            "the refusal is named: {}",
+            refused.message
+        );
+        assert!(
+            refused.message.contains("refused by test gate"),
+            "the stop's own reason reaches the caller, not only the context: {}",
             refused.message
         );
         assert!(

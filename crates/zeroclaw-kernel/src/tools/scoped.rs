@@ -750,13 +750,15 @@ fn mcp_tool_reaches_delegated_agents(
 /// refuses is logged and left out, and a session that lives across turns keeps
 /// that registry, so nothing brings the server back after `resume`: the session
 /// would run without those tools for good. Refusing the build instead leaves the
-/// caller with an error it can retry once the stop is lifted. The callers that
-/// keep an `Agent` across turns ask this before building it; a build that lasts
-/// one request is not asked, because the next request connects again. Only
-/// stdio servers count: they are the ones the stop refuses to start, and an
-/// agent that grants none is not affected. A session that already exists is not
-/// touched. A stop engaged after this check and before the connection is not
-/// seen.
+/// caller with an error it can retry once the stop is lifted. Each caller that
+/// keeps an `Agent` across turns asks this before building it: RPC `session/new`,
+/// the gateway WebSocket and the ACP session build. A build that lasts one
+/// request is not asked, because the next request connects again, and the channel
+/// listeners and the gateway tool listing, which assemble once at start-up, do
+/// not ask it either. Only stdio servers count: they are the ones the stop
+/// refuses to start, and an agent that grants none is not affected. The error
+/// names the agent, not its servers, because it can reach a remote caller. A
+/// stop engaged after this check and before the connection is not seen.
 pub fn refuse_mcp_assembly_during_stop(config: &Config, agent_alias: &str) -> anyhow::Result<()> {
     use anyhow::Context as _;
     use zeroclaw_config::schema::McpTransport;
@@ -764,22 +766,19 @@ pub fn refuse_mcp_assembly_during_stop(config: &Config, agent_alias: &str) -> an
     if !config.mcp.enabled {
         return Ok(());
     }
-    let stdio_servers: Vec<String> = config
+    let grants_stdio = config
         .mcp_servers_for_agent(agent_alias)
-        .into_iter()
-        .filter(|server| server.transport == McpTransport::Stdio)
-        .map(|server| server.name)
-        .collect();
-    if stdio_servers.is_empty() {
+        .iter()
+        .any(|server| server.transport == McpTransport::Stdio);
+    if !grants_stdio {
         return Ok(());
     }
     zeroclaw_api::dispatch_gate::check_work("MCP session assembly")
         .map_err(anyhow::Error::new)
         .with_context(|| {
-            format!(
-                "not assembling a session for agent `{agent_alias}`: its MCP stdio server(s) {} \
-                 cannot start while the emergency stop is engaged",
-                stdio_servers.join(", ")
+            zeroclaw_i18n::get_required_cli_string_with_args(
+                "cli-estop-session-refused",
+                &[("agent", agent_alias)],
             )
         })
 }
@@ -3048,8 +3047,11 @@ mod tests {
             "the stop's own error stays under the context: {refused:#}"
         );
         let text = format!("{refused:#}");
-        assert!(text.contains("local"), "{text}");
         assert!(text.contains("granted"), "{text}");
+        assert!(
+            !text.contains("local"),
+            "the error names the agent, not its servers: {text}"
+        );
 
         // The stop does not refuse work: the assembly goes ahead.
         refuse_mcp_assembly_during_stop(&granting_stdio, "granted")
