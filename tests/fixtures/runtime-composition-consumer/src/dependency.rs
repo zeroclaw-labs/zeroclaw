@@ -163,6 +163,9 @@ fn dependency_boundary() {
     // The coordinator may use canonical logging, blocking-task scheduling,
     // and tool-call parsing, but must not close a runtime cycle or import
     // concrete storage, provider, channel, or tool factories.
+    // The kernel must not regain the transitional runtime crate through a
+    // direct dependency. Other implementation edges remain explicitly listed
+    // in the retained policy until their extraction PR lands.
     for dependency in package("zeroclaw-kernel")["dependencies"]
         .as_array()
         .unwrap()
@@ -181,6 +184,10 @@ fn dependency_boundary() {
                 "kernel imported implementation crate {name}"
             );
         }
+        assert_ne!(
+            name, "zeroclaw-runtime",
+            "kernel imported the transitional runtime crate"
+        );
     }
     let forbidden = [
         "tools::all_tools_",

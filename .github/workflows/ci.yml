@@ -119,13 +119,30 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      # Bound the first attempt so a stalled lazy checkout cannot consume the job.
+      - id: checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        timeout-minutes: 2
+        continue-on-error: true
         with:
-          # The guard needs the commit graph for `git merge-base`, not every tree
-          # and blob in the repository's history. A treeless clone fetches the
-          # commits; the checkout then fetches only the files at HEAD.
+          # Keep the entire graph for merge-base, but materialize only the guard and its fixture.
           fetch-depth: 0
           filter: tree:0
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/ci.yml
+            /scripts/ci/common_ancestor_guard*.sh
+      - name: Retry history checkout
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        timeout-minutes: 2
+        with:
+          fetch-depth: 0
+          filter: tree:0
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/ci.yml
+            /scripts/ci/common_ancestor_guard*.sh
       - name: Test common ancestor guard
         run: bash scripts/ci/common_ancestor_guard.test.sh
       - name: Reject unrelated PR history
@@ -223,6 +240,8 @@ jobs:
           python3 scripts/ci/unused_i18n_keys_gate.py
       - name: Test hardware feature test-lane contract
         run: bash scripts/ci/hardware_feature_test_lane.test.sh
+      - name: Test offline CI checkout inputs
+        run: bash scripts/ci/ci_checkout.test.sh
 
       - name: Test release announcement composer
         run: bash scripts/ci/release_post_text.test.sh
@@ -258,6 +277,8 @@ jobs:
       run: ${{ steps.changed.outputs.run }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
       - name: Detect relay container smoke changes
         id: changed
         shell: bash
@@ -268,8 +289,7 @@ jobs:
 
           case "${{ github.event_name }}" in
             pull_request)
-              # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-              git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+              bash scripts/ci/ensure_ci_base.sh "${{ github.event.pull_request.base.sha }}"
               git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD > "$changed_files"
               ;;
             push|merge_group)
@@ -424,7 +444,7 @@ jobs:
     name: Clippy (x86_64-pc-windows-msvc, targeted)
     needs: [windows-clippy-tools-changes]
     if: ${{ !cancelled() && needs.windows-clippy-tools-changes.result == 'success' && needs.windows-clippy-tools-changes.outputs.run == 'true' }}
-    runs-on: windows-latest
+    runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -510,6 +530,13 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      # The installer tests exercise the real user PATH only on a disposable GitHub-hosted VM.
+      - name: Test Windows prebuilt verification (PowerShell 5.1)
+        shell: powershell
+        run: ./scripts/ci/windows_prebuilt.test.ps1
+      - name: Test Windows prebuilt verification (PowerShell 7)
+        shell: pwsh
+        run: ./scripts/ci/windows_prebuilt.test.ps1
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: 1.100.1
@@ -647,16 +674,10 @@ jobs:
     name: Check x86_64-pc-windows-msvc
     needs: [master-debounce, windows-required-changes]
     if: ${{ !cancelled() && needs.master-debounce.result != 'failure' && needs.windows-required-changes.result == 'success' && (needs.windows-required-changes.outputs.windows_root == 'true' || needs.windows-required-changes.outputs.windows_voice_wake == 'true') }}
-    runs-on: windows-latest
+    runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Test Windows prebuilt verification (PowerShell 5.1)
-        shell: powershell
-        run: ./scripts/ci/windows_prebuilt.test.ps1
-      - name: Test Windows prebuilt verification (PowerShell 7)
-        shell: pwsh
-        run: ./scripts/ci/windows_prebuilt.test.ps1
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: 1.100.1
@@ -729,7 +750,7 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
-      # Keep a recovery cache on this runner; do not assume the GitHub build
+      # Keep a recovery cache on this runner; do not assume the Windows build
       # cache's Rust environment hash matches. Only successful master pushes seed
       # it; PRs and merge-queue runs read without competing writes.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -1728,6 +1749,8 @@ jobs:
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-mqtt --lib orchestrator::mqtt"
           - name: QQ
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-qq --lib qq::tests::health_check one_off_send_resolves_dotted_qq_alias deliver_announcement_routes_qq_to_qq_arm deliver_announcement_rejects_disabled_qq_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+          - name: Microsoft Teams
+            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-msteams --lib msteams a_teams_configuration_failure_is_reported_once_instead_of_restarted compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
           - name: Zulip
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-zulip --lib zulip:: deliver_announcement_routes_zulip_to_zulip_arm deliver_announcement_sends_to_the_zulip_alias_site deliver_announcement_rejects_disabled_zulip_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
     steps:
@@ -1944,6 +1967,8 @@ jobs:
       scope: ${{ steps.changed.outputs.scope }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
       - name: Test parallel runtime scope classifier
         run: bash scripts/ci/parallel_runtime_test_scope.test.sh
       - name: Detect parallel runtime test changes
@@ -1955,8 +1980,7 @@ jobs:
           case "${{ github.event_name }}" in
             pull_request)
               changed_files="$(mktemp)"
-              # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-              git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+              bash scripts/ci/ensure_ci_base.sh "${{ github.event.pull_request.base.sha }}"
               git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD > "$changed_files"
               if scope="$(bash scripts/ci/parallel_runtime_test_scope.sh < "$changed_files")"; then
                 echo "run=true" >> "$GITHUB_OUTPUT"
@@ -2123,6 +2147,8 @@ jobs:
       web: ${{ steps.filter.outputs.web }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
       - name: Classify changed paths
         id: filter
         shell: bash
@@ -2145,8 +2171,7 @@ jobs:
           esac
 
           changed="$(mktemp)"
-          # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+          bash scripts/ci/ensure_ci_base.sh "${{ github.event.pull_request.base.sha }}"
           git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD > "$changed"
 
           emit() {
@@ -2191,7 +2216,14 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - id: checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        timeout-minutes: 2
+        continue-on-error: true
+      - name: Retry Nix hash checkout
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        timeout-minutes: 2
       - name: Test Nix hash drift detection
         run: python3 scripts/ci/list_git_dep_keys_test.py
       - name: Validate nix/hashes.json matches Cargo.lock git deps
@@ -2203,26 +2235,21 @@ jobs:
     if: needs.path-changes.outputs.docs == 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
+    env:
+      # A master push already compares HEAD to itself. Queue runs must include the entire group.
+      BASE_SHA: ${{ github.event_name == 'push' && github.sha || github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          # The docs gates need `git merge-base` and a diff against it. A
-          # blobless clone has every commit and tree for that, and fetches
-          # file contents only for the paths the gates read.
-          fetch-depth: 0
-          filter: blob:none
-      - name: Resolve base SHA
-        id: base
-        run: echo "sha=$(git merge-base origin/master HEAD)" >> "$GITHUB_OUTPUT"
+          # Include base blobs so changed-line diffs never need a lazy network fetch.
+          fetch-depth: 2
+      - name: Ensure docs comparison base
+        run: bash scripts/ci/ensure_ci_base.sh "$BASE_SHA"
       - name: Docs gate Git diff regression tests
         run: python3 scripts/ci/docs_diff_gate_test.py
       - name: Docs quality gate (markdown lint + em-dash prose check)
-        env:
-          BASE_SHA: ${{ steps.base.outputs.sha }}
         run: bash scripts/ci/docs_quality_gate.sh
       - name: Docs link gate (added links)
-        env:
-          BASE_SHA: ${{ steps.base.outputs.sha }}
         run: bash scripts/ci/docs_links_gate.sh
       - name: Docs link gate (all internal links)
         run: python3 scripts/ci/check_internal_docs_links.py
