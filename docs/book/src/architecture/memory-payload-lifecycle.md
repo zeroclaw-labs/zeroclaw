@@ -113,6 +113,11 @@ when the turn has no safe session scope or is not user-initiated. Generic memory
 loading filters autosave noise and relevance, but does not by itself enforce
 that channel-loop Conversation exclusion.
 
+Maximal marginal relevance (MMR) reranking breaks ties in favor of the
+earlier candidate in relevance order. With `mmr_lambda = 1.0`, a scoreless
+recall keeps the backend's order, so a newest-first list stays newest first
+when the result is limited.
+
 The provider request can therefore contain recalled memory without making the
 current turn a new memory. Review prompt-assembly changes by asking:
 
