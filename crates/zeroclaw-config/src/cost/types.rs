@@ -23,6 +23,20 @@ pub struct TokenUsage {
     pub cache_creation_input_tokens: u64,
     /// Total tokens (input + output, ignoring the cached subset).
     pub total_tokens: u64,
+    /// Provider-reported reasoning / thinking tokens when captured from the
+    /// wire. Optional so older ledger rows remain readable; never folded into
+    /// `output_tokens` or re-priced here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    /// Provider-reported `total_tokens` when captured from the wire. May
+    /// exceed `input_tokens + output_tokens` for hidden reasoning. Distinct
+    /// from recomputed `total_tokens` above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_total_tokens: Option<u64>,
+    /// Provider-reported spend in USD when captured from the wire. Distinct
+    /// from rate-sheet `cost_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_cost_usd: Option<f64>,
     /// Calculated cost in USD
     pub cost_usd: f64,
     /// Token-bearing dimensions that had no valid resolved price when this
@@ -110,7 +124,6 @@ impl TokenUsage {
     /// A non-positive write rate keeps the historical behavior — cache
     /// writes stay inside the plain uncached-input band at the input rate —
     /// so sheets without a write rate reproduce yesterday's totals exactly.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_cache_write(
         model: impl Into<String>,
         input_tokens: u64,
@@ -166,6 +179,9 @@ impl TokenUsage {
             cached_input_tokens,
             cache_creation_input_tokens,
             total_tokens,
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             cost_usd,
             unpriced_tokens: 0,
             pricing_available: true,
@@ -317,6 +333,14 @@ pub struct CostSummary {
     pub total_tokens: u64,
     /// Number of requests
     pub request_count: usize,
+    /// Ledger lines the summary scan could not read as complete cost
+    /// records. This is a ledger-wide integrity count, not a count scoped
+    /// to the summary's window, agent, or task: a torn line has no
+    /// readable timestamp, so it can't be attributed to a scope. Non-zero
+    /// means the ledger is damaged and the totals above may exclude
+    /// whatever those lines held; the raw lines stay in the ledger.
+    #[serde(default)]
+    pub rejected_records: usize,
     /// Breakdown by model
     pub by_model: std::collections::HashMap<String, ModelStats>,
     /// Breakdown by agent alias. Empty when `[cost].track_per_agent =
@@ -385,6 +409,7 @@ impl Default for CostSummary {
             monthly_cost_usd: 0.0,
             total_tokens: 0,
             request_count: 0,
+            rejected_records: 0,
             by_model: std::collections::HashMap::new(),
             by_agent: std::collections::HashMap::new(),
         }

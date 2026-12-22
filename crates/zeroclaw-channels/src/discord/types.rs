@@ -23,9 +23,9 @@ pub(crate) struct DiscordOutgoing {
 pub(crate) struct DiscordMessageFlags(pub(crate) u64);
 
 impl DiscordOutgoing {
-    /// A content-only payload (no embeds/components/flags) — the shape every
-    /// channel-message builder produces today. EPIC C/B add embed/component
-    /// constructors alongside this one.
+    /// A content-only payload (no embeds/components/flags) — the shape plain
+    /// channel messages use. Payloads with embeds or
+    /// components are built alongside this one (see `with_components`).
     pub(crate) fn text(content: impl Into<String>) -> Self {
         Self {
             content: Some(content.into()),
@@ -49,7 +49,7 @@ impl DiscordOutgoing {
 
     /// Build the REST message JSON. Keys for `embeds`/`components`/`flags` are
     /// omitted while empty/zero, so a content-only payload serialises to exactly
-    /// `{"content": <content>}` — the behaviour-neutrality invariant for EPIC A.
+    /// `{"content": <content>}` — the behaviour-neutrality invariant for content-only messages.
     pub(crate) fn to_rest_json(&self) -> serde_json::Value {
         let mut obj = serde_json::Map::new();
         if let Some(content) = &self.content {
@@ -237,7 +237,7 @@ mod tests {
     #[test]
     fn empty_embeds_vec_omits_the_key_preserving_byte_identity() {
         // An explicitly-empty embeds vec must not grow an `"embeds"` key, or the
-        // EPIC A content-only byte-identity invariant breaks.
+        // content-only byte-identity invariant breaks.
         let out = DiscordOutgoing {
             content: Some("hi".to_string()),
             embeds: Vec::new(),
