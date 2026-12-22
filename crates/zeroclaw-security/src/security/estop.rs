@@ -229,7 +229,19 @@ impl EstopAuthority {
             );
         }
 
-        let state_path = resolve_state_file_path(config_dir, &config.state_file);
+        let state_path = state_path_for(config_dir, &config.state_file);
+        if state_path != resolve_state_file_path(config_dir, &config.state_file) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "path": state_path.display().to_string(),
+                    })),
+                "estop state is kept at the earlier default location; set \
+                 security.estop.state_file to keep it elsewhere"
+            );
+        }
         let mut fail_closed = false;
         let mut state = match fs::read(&state_path) {
             Ok(raw) => match serde_json::from_slice::<EstopState>(&raw) {
@@ -386,6 +398,13 @@ impl EstopAuthority {
         }
 
         let _txn = self.txn.lock();
+        // A missing state directory fails every write: refuse before the
+        // one-time code is consumed.
+        if let Some(dir) = state_dir(&self.state_path)
+            && let Err(error) = ensure_state_dir_exists(dir)
+        {
+            return Err(self.resume_not_saved(&error, false));
+        }
         self.authorize_resume(otp_code)?;
 
         let mut next = self.inner.read().state.clone();
@@ -415,7 +434,7 @@ impl EstopAuthority {
         let sync_error = match persist_replacing(&self.state_path, &next) {
             Ok(sync_error) => sync_error,
             Err(error) => {
-                return Err(self.resume_not_saved(&error));
+                return Err(self.resume_not_saved(&error, true));
             }
         };
         let mut inner = self.inner.write();
@@ -443,8 +462,9 @@ impl EstopAuthority {
         Ok(inner.snapshot())
     }
 
-    /// The error for a resume whose state file could not be written.
-    fn resume_not_saved(&self, error: &anyhow::Error) -> anyhow::Error {
+    /// The error for a resume whose state file could not be written. It
+    /// carries the cause, so the operator learns it without the daemon log.
+    fn resume_not_saved(&self, error: &anyhow::Error, code_spent: bool) -> anyhow::Error {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -455,13 +475,14 @@ impl EstopAuthority {
                 })),
             "estop resume authorized but the state file could not be written"
         );
-        let spent = if self.require_otp_to_resume {
+        let spent = if self.require_otp_to_resume && code_spent {
             "; the one-time code was used, so the next attempt needs a new one"
         } else {
             ""
         };
         anyhow::Error::new(ResumeNotSaved(format!(
-            "the emergency-stop state file could not be written, so the stop is still in place{spent}"
+            "the emergency-stop state file could not be written ({error:#}), so the stop is \
+             still in place{spent}"
         )))
     }
 
@@ -495,27 +516,29 @@ impl EstopAuthority {
         }
     }
 
+    /// The state lock is held only to read the decision; the message is
+    /// formatted after it is released.
     fn deny_reason(&self, tool: Option<&str>) -> Option<String> {
-        let inner = self.inner.read();
-        if inner.state.kill_all {
+        let (kill_all, frozen_tool, revision) = {
+            let inner = self.inner.read();
+            let frozen_tool = tool
+                .map(|tool| tool.trim().to_ascii_lowercase())
+                .filter(|canonical| inner.state.frozen_tools.contains(canonical));
+            (inner.state.kill_all, frozen_tool, inner.state.revision)
+        };
+        let revision = revision.to_string();
+        if kill_all {
             return Some(zeroclaw_i18n::get_required_cli_string_with_args(
                 "cli-estop-refused-kill-all",
-                &[("revision", &inner.state.revision.to_string())],
+                &[("revision", &revision)],
             ));
         }
-        if let Some(tool) = tool {
-            let canonical = tool.trim().to_ascii_lowercase();
-            if inner.state.frozen_tools.contains(&canonical) {
-                return Some(zeroclaw_i18n::get_required_cli_string_with_args(
-                    "cli-estop-refused-tool-frozen",
-                    &[
-                        ("tool", &canonical),
-                        ("revision", &inner.state.revision.to_string()),
-                    ],
-                ));
-            }
-        }
-        None
+        frozen_tool.map(|tool| {
+            zeroclaw_i18n::get_required_cli_string_with_args(
+                "cli-estop-refused-tool-frozen",
+                &[("tool", &tool), ("revision", &revision)],
+            )
+        })
     }
 }
 
@@ -662,7 +685,7 @@ fn estop_settings_a_reload_cannot_change(
     let wanted_path = config
         .config_path
         .parent()
-        .map(|dir| resolve_state_file_path(dir, &estop.state_file));
+        .map(|dir| state_path_for(dir, &estop.state_file));
     if wanted_path.is_some_and(|path| path != authority.state_path) {
         changed.push("security.estop.state_file");
     }
@@ -686,6 +709,33 @@ fn estop_settings_a_reload_cannot_change(
         }
     }
     changed
+}
+
+/// The file the authority keeps its state in: `state_file` resolved against
+/// `config_dir`, except that the default name keeps using a state file at the
+/// earlier default location while there is none beside `config.toml`, so a
+/// stop recorded there is not lost when the default moved.
+pub fn state_path_for(config_dir: &Path, state_file: &str) -> PathBuf {
+    state_path_with_earlier_default(
+        config_dir,
+        state_file,
+        zeroclaw_config::schema::earlier_default_estop_state_path().as_deref(),
+    )
+}
+
+fn state_path_with_earlier_default(
+    config_dir: &Path,
+    state_file: &str,
+    earlier_default: Option<&Path>,
+) -> PathBuf {
+    let resolved = resolve_state_file_path(config_dir, state_file);
+    if state_file != zeroclaw_config::schema::DEFAULT_ESTOP_STATE_FILE || resolved.exists() {
+        return resolved;
+    }
+    match earlier_default {
+        Some(earlier) if earlier != resolved && earlier.exists() => earlier.to_path_buf(),
+        _ => resolved,
+    }
 }
 
 pub fn resolve_state_file_path(config_dir: &Path, state_file: &str) -> PathBuf {
@@ -718,9 +768,7 @@ fn persist(state_path: &Path, state: &EstopState) -> Result<()> {
 /// after the write was reported durable, and a start with no state file
 /// starts with nothing engaged.
 fn persist_replacing(state_path: &Path, state: &EstopState) -> Result<Option<String>> {
-    let parent = state_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
+    let parent = state_dir(state_path);
     if let Some(parent) = parent {
         ensure_state_dir_exists(parent)?;
     }
@@ -777,6 +825,13 @@ fn persist_replacing(state_path: &Path, state: &EstopState) -> Result<Option<Str
     }
 
     Ok(None)
+}
+
+/// The directory that holds the state file, when the path names one.
+fn state_dir(state_path: &Path) -> Option<&Path> {
+    state_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
 }
 
 /// Refuse to write into a directory that does not exist: see
@@ -1545,10 +1600,84 @@ mod tests {
         assert!(engaged.durable, "{:?}", engaged.persist_error);
 
         fs::remove_dir_all(&state_dir).unwrap();
-        assert!(authority.resume(ResumeSelector::KillAll, None).is_err());
+        let refused = authority
+            .resume(ResumeSelector::KillAll, None)
+            .expect_err("a resume into a missing directory is refused");
+        assert!(refused.is::<ResumeNotSaved>(), "{refused:#}");
+        assert!(
+            format!("{refused:#}").contains("does not exist"),
+            "the refusal names the cause: {refused:#}"
+        );
         assert!(authority.check_tool("shell").is_err());
         assert_eq!(authority.status().revision, engaged.revision);
         assert!(!state_dir.exists(), "the directory is not created");
+    }
+
+    /// The missing directory is found before the one-time code is checked,
+    /// so the code is not spent and works once the directory exists.
+    #[test]
+    fn a_resume_into_a_missing_state_dir_does_not_spend_the_code() {
+        let dir = tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let state_path = state_dir.join("estop-state.json");
+        let mut cfg = estop_config(&state_path);
+        cfg.require_otp_to_resume = true;
+        let validator = otp_validator(dir.path());
+        let code = validator.code_for_timestamp(now_secs());
+        let authority = EstopAuthority::new(&cfg, dir.path(), Some(validator)).unwrap();
+        authority.engage(EstopLevel::KillAll).unwrap();
+
+        let refused = authority
+            .resume(ResumeSelector::KillAll, Some(&code))
+            .expect_err("a resume into a missing directory is refused");
+        assert!(
+            !format!("{refused:#}").contains("one-time code was used"),
+            "{refused:#}"
+        );
+
+        fs::create_dir(&state_dir).unwrap();
+        let resumed = authority
+            .resume(ResumeSelector::KillAll, Some(&code))
+            .expect("the code was not spent by the refused attempt");
+        assert!(!resumed.state.kill_all);
+        assert!(resumed.durable, "{:?}", resumed.persist_error);
+    }
+
+    #[test]
+    fn the_default_state_file_keeps_a_stop_recorded_at_the_earlier_default() {
+        let config_dir = tempdir().unwrap();
+        let earlier_dir = tempdir().unwrap();
+        let earlier = earlier_dir.path().join("estop-state.json");
+        let default_name = zeroclaw_config::schema::DEFAULT_ESTOP_STATE_FILE;
+        let beside_config = config_dir.path().join(default_name);
+
+        // Nothing recorded anywhere: the file beside config.toml.
+        assert_eq!(
+            state_path_with_earlier_default(config_dir.path(), default_name, Some(&earlier)),
+            beside_config
+        );
+        // A stop recorded at the earlier default is kept there.
+        fs::write(&earlier, "{}").unwrap();
+        assert_eq!(
+            state_path_with_earlier_default(config_dir.path(), default_name, Some(&earlier)),
+            earlier
+        );
+        // Once a file exists beside config.toml, it wins.
+        fs::write(&beside_config, "{}").unwrap();
+        assert_eq!(
+            state_path_with_earlier_default(config_dir.path(), default_name, Some(&earlier)),
+            beside_config
+        );
+        // A configured path is never redirected.
+        let configured = config_dir.path().join("elsewhere.json");
+        assert_eq!(
+            state_path_with_earlier_default(
+                config_dir.path(),
+                &configured.display().to_string(),
+                Some(&earlier)
+            ),
+            configured
+        );
     }
 
     #[test]

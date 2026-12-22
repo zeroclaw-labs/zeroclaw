@@ -13219,16 +13219,19 @@ impl RpcDispatcher {
     /// Lift the stop for a caller that held operator grants when the request
     /// was admitted.
     ///
-    /// A resume can wait for another engage or resume to finish writing the
-    /// state file, so the grants checked at admission may be stale by the
-    /// time it runs. Every accepted-policy publication and every paired-token
-    /// revocation takes the config writer gate (see
-    /// `recheck_cron_write_authority`), so the resume takes that gate, checks
-    /// the caller's current grants under it, and holds it until the stop is
-    /// lifted: operator access revoked while the request waited is refused,
-    /// and none can be revoked between the check and the change. An engage
-    /// does not take the gate: it must not wait on configuration, and an
-    /// engage by a caller whose access was just revoked is the safe direction.
+    /// A resume can wait for the config writer gate, held by another resume or
+    /// by a configuration commit, so the grants checked at admission may be
+    /// stale by the time it runs. Every accepted-policy publication and every
+    /// paired-token revocation takes that gate (see
+    /// `recheck_cron_write_authority`), so the resume takes it, checks the
+    /// caller's current grants under it, and holds it until the stop is
+    /// lifted, even if the request is cancelled meanwhile: operator access
+    /// revoked while the request waited for the gate is refused, and a
+    /// revocation that arrives after the check, including while the resume
+    /// waits for an engage that is writing the state file, takes effect after
+    /// the resume. An engage does not take the gate: it must not wait on
+    /// configuration, and an engage by a caller whose access was just revoked
+    /// is the safe direction.
     async fn resume_estop(
         &self,
         authority: std::sync::Arc<crate::security::estop::EstopAuthority>,
@@ -13259,11 +13262,15 @@ impl RpcDispatcher {
             selectors.push(ResumeSelector::KillAll);
         }
         let otp = req.otp;
-        let result =
-            tokio::task::spawn_blocking(move || authority.resume_many(selectors, otp.as_deref()))
-                .await
-                .map_err(|e| rpc_err(INTERNAL_ERROR, e.to_string()))?;
-        drop(config_writer);
+        // The gate moves into the blocking task: a cancelled request does not
+        // release it while the resume still runs.
+        let result = tokio::task::spawn_blocking(move || {
+            let result = authority.resume_many(selectors, otp.as_deref());
+            drop(config_writer);
+            result
+        })
+        .await
+        .map_err(|e| rpc_err(INTERNAL_ERROR, e.to_string()))?;
         let actor = self.estop_actor();
         let snapshot = match result {
             Ok(snapshot) => snapshot,
@@ -51623,6 +51630,23 @@ mod tests {
             .expect("the narrowed policy compiles");
     }
 
+    /// Republish the accepted policy with alice's operator access gone but
+    /// `system:execute` kept, so the admitted method itself is still allowed
+    /// and only the operator check can refuse.
+    fn revoke_alice_admin_keep_system_execute(ctx: &Arc<RpcContext>) {
+        use zeroclaw_api::grants::{Resource, Verb};
+        let mut narrowed = ctx.config.read().clone();
+        let profile = narrowed
+            .permission_profiles
+            .get_mut("reader")
+            .expect("the fixture profile exists");
+        profile.admin = false;
+        profile.grants.insert(Resource::System, vec![Verb::Execute]);
+        ctx.auth
+            .refresh_from_config(&narrowed)
+            .expect("the narrowed policy compiles");
+    }
+
     /// An authority of its own (not the process-wide one) with `kill-all`
     /// engaged and no OTP required.
     fn engaged_estop_authority(
@@ -51675,6 +51699,33 @@ mod tests {
 
     /// The same parked resume with no policy change lifts the stop: the
     /// recheck refuses only a caller whose access changed.
+    /// The revocation leaves alice `system:execute`, so the method is still
+    /// admitted; the resume must still be refused because she is no longer
+    /// an operator.
+    #[tokio::test]
+    async fn estop_resume_by_a_caller_no_longer_an_operator_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctx = enforcement_ctx(estop_operator_config_in(&tmp, 4242));
+        let (alice, _rx) = roster_peer(&ctx, 4242).await;
+        let authority = engaged_estop_authority(&tmp);
+        let queued = Arc::clone(&authority);
+
+        let result = rpc_result_after_midwait_policy_change(
+            Arc::clone(&ctx),
+            async move { alice.resume_estop(queued, resume_kill_all()).await },
+            revoke_alice_admin_keep_system_execute,
+        )
+        .await;
+
+        let err = result.expect_err("a caller no longer an operator must not lift the stop");
+        assert_eq!(err.code, FORBIDDEN, "{err:?}");
+        assert!(
+            err.message.contains("operator (admin) grants"),
+            "refused by the operator check: {err:?}"
+        );
+        assert!(authority.status().state.kill_all, "the stop stays in place");
+    }
+
     #[tokio::test]
     async fn estop_resume_with_unchanged_grants_lifts_the_stop_after_the_recheck() {
         let tmp = tempfile::TempDir::new().unwrap();

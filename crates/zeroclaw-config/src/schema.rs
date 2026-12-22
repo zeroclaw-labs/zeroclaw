@@ -22636,7 +22636,12 @@ pub struct EstopConfig {
     pub enabled: bool,
 
     /// File where the daemon records the stop state so a restart can recover it.
-    /// Its directory must already exist: the daemon does not create it.
+    /// A relative path is resolved against the directory that holds
+    /// `config.toml`; the default, `estop-state.json`, is kept there. While
+    /// that default file does not exist and one does at the earlier default
+    /// location (`estop-state.json` under `ZEROCLAW_CONFIG_DIR`, or under
+    /// `~/.zeroclaw`), the earlier file is used. Its directory must already
+    /// exist: the daemon does not create it.
     /// Read once when the process starts; it is not the live authority.
     #[serde(default = "default_estop_state_file")]
     pub state_file: String,
@@ -22648,8 +22653,23 @@ pub struct EstopConfig {
     pub require_otp_to_resume: bool,
 }
 
+/// Default `security.estop.state_file`: relative, so it is kept beside
+/// `config.toml` wherever the install's config directory is.
+pub const DEFAULT_ESTOP_STATE_FILE: &str = "estop-state.json";
+
 fn default_estop_state_file() -> String {
-    default_path_under_config_dir("estop-state.json")
+    DEFAULT_ESTOP_STATE_FILE.to_string()
+}
+
+/// Where the default `security.estop.state_file` pointed before it became
+/// relative: under `ZEROCLAW_CONFIG_DIR`, or under `~/.zeroclaw`, which is not
+/// the config directory of every install. Read only to keep a stop recorded
+/// there.
+#[must_use]
+pub fn earlier_default_estop_state_path() -> Option<PathBuf> {
+    default_config_dir()
+        .ok()
+        .map(|dir| dir.join(DEFAULT_ESTOP_STATE_FILE))
 }
 
 impl Default for EstopConfig {
