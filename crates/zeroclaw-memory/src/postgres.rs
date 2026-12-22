@@ -1394,33 +1394,56 @@ impl PostgresMemory {
             let vector_entries = if need_vector {
                 match vector_literal.as_deref() {
                     Some(literal) => {
-                        let stored_identity = Self::stored_embedding_identity_on_client(
+                        let stored_identity_result = Self::stored_embedding_identity_on_client(
                             &mut client,
                             &qualified_meta,
                             &table,
-                        )?;
+                        );
+                        let (stored_identity, metadata_unavailable) = match stored_identity_result {
+                            Ok(identity) => (identity, false),
+                            Err(error) => {
+                                if matches!(mode_for_thread, SearchMode::Embedding) {
+                                    return Err(error.context(
+                                        "PostgreSQL embedding identity lookup failed",
+                                    ));
+                                }
+                                ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(
+                                        module_path!(),
+                                        ::zeroclaw_log::Action::Note
+                                    )
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                                    "memory recall: embedding metadata unavailable; using keyword results only"
+                                );
+                                (None, true)
+                            }
+                        };
                         let identity_matches = expected_identity
                             .as_ref()
                             .is_some_and(|expected| stored_identity.as_ref() == Some(expected));
                         if !identity_matches {
-                            if matches!(mode_for_thread, SearchMode::Embedding) {
-                                return Err(anyhow::Error::msg(
-                                    "PostgreSQL embedding identity changed; vector recall is disabled until the backend is refreshed",
-                                ));
+                            if !metadata_unavailable {
+                                if matches!(mode_for_thread, SearchMode::Embedding) {
+                                    return Err(anyhow::Error::msg(
+                                        "PostgreSQL embedding identity changed; vector recall is disabled until the backend is refreshed",
+                                    ));
+                                }
+                                ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(
+                                        module_path!(),
+                                        ::zeroclaw_log::Action::Note
+                                    )
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({
+                                        "stored_identity": stored_identity.map(|identity| identity.to_string()),
+                                        "expected_identity": expected_identity.as_ref().map(ToString::to_string),
+                                    })),
+                                    "memory recall: stored embedding identity does not match this handle; using keyword results only"
+                                );
                             }
-                            ::zeroclaw_log::record!(
-                                WARN,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                )
-                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({
-                                    "stored_identity": stored_identity.map(|identity| identity.to_string()),
-                                    "expected_identity": expected_identity.as_ref().map(ToString::to_string),
-                                })),
-                                "memory recall: stored embedding identity does not match this handle; using keyword results only"
-                            );
                             Vec::new()
                         } else {
                             let sql = Self::build_vector_recall_sql(
@@ -2059,51 +2082,39 @@ impl Memory for PostgresMemory {
             let now = Utc::now();
             let mut client = client.lock();
             let id = Uuid::new_v4().to_string();
-            if include_embedding_column {
-                let mut tx = client.transaction()?;
-                Self::lock_identity_guard_tx(&mut tx, &qualified_meta, &table)?;
-                let stored_identity = Self::stored_embedding_identity_for_update_tx(
-                    &mut tx,
-                    &qualified_meta,
-                    &table,
-                )?;
-                let identity_matches = expected_identity
-                    .as_ref()
-                    .is_some_and(|expected| stored_identity.as_ref() == Some(expected));
-                let final_embedding = if embedding_literal.is_some() && !identity_matches {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({
-                                "key": key,
-                                "stored_identity": stored_identity.map(|identity| identity.to_string()),
-                                "expected_identity": expected_identity.as_ref().map(ToString::to_string),
-                            })),
-                        "memory store: embedding identity changed before the database write; persisting row without a vector"
-                    );
-                    None
-                } else {
-                    embedding_literal
-                };
-                let stmt = format!(
-                    "
-                    INSERT INTO {qualified_table}
-                        (id, key, content, category, created_at, updated_at, session_id, agent_id, embedding)
-                    VALUES
-                        ($1, $2, $3, $4, $5, $6, $7,
-                         COALESCE($8, (SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1)),
-                         $9::TEXT::VECTOR)
-                    ON CONFLICT (agent_id, key) DO UPDATE SET
-                        content = EXCLUDED.content,
-                        category = EXCLUDED.category,
-                        updated_at = EXCLUDED.updated_at,
-                        session_id = EXCLUDED.session_id,
-                        embedding = EXCLUDED.embedding
-                    "
-                );
-                tx.execute(
-                    &stmt,
+            let stmt_with_embedding = format!(
+                "
+                INSERT INTO {qualified_table}
+                    (id, key, content, category, created_at, updated_at, session_id, agent_id, embedding)
+                VALUES
+                    ($1, $2, $3, $4, $5, $6, $7,
+                     COALESCE($8, (SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1)),
+                     $9::TEXT::VECTOR)
+                ON CONFLICT (agent_id, key) DO UPDATE SET
+                    content = EXCLUDED.content,
+                    category = EXCLUDED.category,
+                    updated_at = EXCLUDED.updated_at,
+                    session_id = EXCLUDED.session_id,
+                    embedding = EXCLUDED.embedding
+                "
+            );
+            let stmt_plain = format!(
+                "
+                INSERT INTO {qualified_table}
+                    (id, key, content, category, created_at, updated_at, session_id, agent_id)
+                VALUES
+                    ($1, $2, $3, $4, $5, $6, $7,
+                     COALESCE($8, (SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1)))
+                ON CONFLICT (agent_id, key) DO UPDATE SET
+                    content = EXCLUDED.content,
+                    category = EXCLUDED.category,
+                    updated_at = EXCLUDED.updated_at,
+                    session_id = EXCLUDED.session_id
+                "
+            );
+            let write_embedding_fallback = |client: &mut Client| -> Result<()> {
+                match client.execute(
+                    &stmt_with_embedding,
                     &[
                         &id,
                         &key,
@@ -2113,27 +2124,129 @@ impl Memory for PostgresMemory {
                         &now,
                         &sid,
                         &aid,
-                        &final_embedding,
+                        &None::<String>,
                     ],
-                )?;
-                tx.commit()?;
+                ) {
+                    Ok(_) => Ok(()),
+                    Err(error) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "key": key.as_str(),
+                                "error": format!("{error}"),
+                            })),
+                            "memory store: could not write the embedding column; persisting row without touching it"
+                        );
+                        client.execute(&stmt_plain, &[&id, &key, &content, &category, &now, &now, &sid, &aid])?;
+                        Ok(())
+                    }
+                }
+            };
+
+            if include_embedding_column {
+                if let Some(literal) = embedding_literal {
+                    let mut fallback = false;
+                    {
+                        let mut tx = client.transaction()?;
+                        let metadata = Self::lock_identity_guard_tx(&mut tx, &qualified_meta, &table)
+                            .and_then(|()| {
+                                Self::stored_embedding_identity_for_update_tx(
+                                    &mut tx,
+                                    &qualified_meta,
+                                    &table,
+                                )
+                            });
+                        match metadata {
+                            Ok(stored_identity) => {
+                                let identity_matches = expected_identity.as_ref().is_some_and(
+                                    |expected| stored_identity.as_ref() == Some(expected),
+                                );
+                                let final_embedding = if identity_matches {
+                                    Some(literal)
+                                } else {
+                                    ::zeroclaw_log::record!(
+                                        WARN,
+                                        ::zeroclaw_log::Event::new(
+                                            module_path!(),
+                                            ::zeroclaw_log::Action::Note
+                                        )
+                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                        .with_attrs(::serde_json::json!({
+                                            "key": key.as_str(),
+                                            "stored_identity": stored_identity.map(|identity| identity.to_string()),
+                                            "expected_identity": expected_identity.as_ref().map(ToString::to_string),
+                                        })),
+                                        "memory store: embedding identity changed before the database write; persisting row without a vector"
+                                    );
+                                    None
+                                };
+                                match tx.execute(
+                                    &stmt_with_embedding,
+                                    &[
+                                        &id,
+                                        &key,
+                                        &content,
+                                        &category,
+                                        &now,
+                                        &now,
+                                        &sid,
+                                        &aid,
+                                        &final_embedding,
+                                    ],
+                                ) {
+                                    Ok(_) => tx.commit()?,
+                                    Err(error) => {
+                                        ::zeroclaw_log::record!(
+                                            WARN,
+                                            ::zeroclaw_log::Event::new(
+                                                module_path!(),
+                                                ::zeroclaw_log::Action::Note
+                                            )
+                                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                            .with_attrs(::serde_json::json!({
+                                                "key": key.as_str(),
+                                                "error": format!("{error}"),
+                                            })),
+                                            "memory store: vector write failed; retrying row without a vector"
+                                        );
+                                        fallback = true;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(
+                                        module_path!(),
+                                        ::zeroclaw_log::Action::Note
+                                    )
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({
+                                        "key": key.as_str(),
+                                        "error": format!("{error}"),
+                                    })),
+                                    "memory store: embedding metadata unavailable; persisting row without a vector"
+                                );
+                                fallback = true;
+                            }
+                        }
+                    }
+                    if fallback {
+                        write_embedding_fallback(&mut client)?;
+                    }
+                } else {
+                    // No validated vector to guard: never read identity metadata
+                    // just to save content, and clear stale vectors best-effort.
+                    write_embedding_fallback(&mut client)?;
+                }
             } else {
-                let stmt = format!(
-                    "
-                    INSERT INTO {qualified_table}
-                        (id, key, content, category, created_at, updated_at, session_id, agent_id)
-                    VALUES
-                        ($1, $2, $3, $4, $5, $6, $7,
-                         COALESCE($8, (SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1)))
-                    ON CONFLICT (agent_id, key) DO UPDATE SET
-                        content = EXCLUDED.content,
-                        category = EXCLUDED.category,
-                        updated_at = EXCLUDED.updated_at,
-                        session_id = EXCLUDED.session_id
-                    "
-                );
                 client.execute(
-                    &stmt,
+                    &stmt_plain,
                     &[&id, &key, &content, &category, &now, &now, &sid, &aid],
                 )?;
             }
@@ -2275,12 +2388,33 @@ impl Memory for PostgresMemory {
             let updated = run_on_os_thread(move || -> Result<Option<u64>> {
                 let mut client = client.lock();
                 let mut tx = client.transaction()?;
-                Self::lock_identity_guard_tx(&mut tx, &qualified_meta, &table)?;
-                let stored_identity = Self::stored_embedding_identity_for_update_tx(
-                    &mut tx,
-                    &qualified_meta,
-                    &table,
-                )?;
+                let metadata = Self::lock_identity_guard_tx(&mut tx, &qualified_meta, &table)
+                    .and_then(|()| {
+                        Self::stored_embedding_identity_for_update_tx(
+                            &mut tx,
+                            &qualified_meta,
+                            &table,
+                        )
+                    });
+                let stored_identity = match metadata {
+                    Ok(identity) => identity,
+                    Err(error) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "error_key": "memory.reindex_embedding_failed",
+                                "error": format!("{error}"),
+                            })),
+                            "memory reindex: embedding metadata unavailable; stopping backfill"
+                        );
+                        return Ok(None);
+                    }
+                };
                 if expected_identity.as_ref().is_none()
                     || stored_identity.as_ref() != expected_identity.as_ref()
                 {
@@ -2304,7 +2438,7 @@ impl Memory for PostgresMemory {
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                             .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                        "memory reindex: embedding identity changed during backfill; stopping"
+                        "memory reindex: embedding identity changed or metadata became unavailable during backfill; stopping"
                     );
                     break;
                 }
@@ -4053,5 +4187,78 @@ mod tests {
                 "updated getter settings must be used without recreating the handle"
             );
         });
+    }
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_store_survives_unavailable_identity_metadata() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "meta_unavailable");
+        let runtime = vector_test_runtime();
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(TestEmbedding::new(4)),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+        runtime.block_on(async {
+            memory
+                .store("k", "teal old content", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        });
+        assert!(!embedding_is_null(
+            &mut schema,
+            &memory.qualified_table,
+            "k"
+        ));
+
+        schema
+            .admin
+            .batch_execute(&format!(
+                "ALTER TABLE {}.memory_meta RENAME TO memory_meta_hidden",
+                quote_identifier(&schema.name)
+            ))
+            .unwrap();
+
+        runtime.block_on(async {
+            memory
+                .store(
+                    "k",
+                    "updated content without metadata",
+                    MemoryCategory::Core,
+                    None,
+                )
+                .await
+                .unwrap();
+            memory
+                .store(
+                    "k2",
+                    "second row without metadata",
+                    MemoryCategory::Core,
+                    None,
+                )
+                .await
+                .unwrap();
+            let hits = memory
+                .recall("updated content", 5, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].key, "k");
+            assert_eq!(
+                memory.reindex().await.unwrap(),
+                0,
+                "reindex must stop cleanly when metadata is unavailable"
+            );
+        });
+        assert!(embedding_is_null(&mut schema, &memory.qualified_table, "k"));
+        assert!(embedding_is_null(
+            &mut schema,
+            &memory.qualified_table,
+            "k2"
+        ));
     }
 }
