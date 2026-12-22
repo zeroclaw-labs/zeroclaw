@@ -62,7 +62,10 @@ and vector stages; PostgreSQL keeps strict session scoping.
 `store` embeds only the entry `content` (query prefixes apply only to recall
 queries) before taking the database lock. If embedding fails, the row is still
 stored and its `embedding` becomes `NULL`, clearing any vector from older content.
-`search_mode = bm25` ignores vectors even when vectors are stored.
+If the database role cannot write the `embedding` column at all, content is still
+saved and the table's vectors are marked stale so recall stays keyword-only until
+`reindex()` can rebuild them. `search_mode = bm25` ignores vectors even when
+vectors are stored.
 
 Embedding identity (`provider/model/dimensions`) is recorded in `memory_meta`,
 scoped to the configured memory table so multiple tables in one schema keep

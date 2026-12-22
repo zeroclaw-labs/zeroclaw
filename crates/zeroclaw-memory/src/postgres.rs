@@ -708,6 +708,35 @@ impl PostgresMemory {
         Ok(())
     }
 
+    fn vectors_marked_stale_on_client(
+        client: &mut Client,
+        qualified_meta: &str,
+        table: &str,
+    ) -> Result<bool> {
+        let key = Self::stale_meta_key(table);
+        let row = client.query_opt(
+            &format!("SELECT value FROM {qualified_meta} WHERE key = $1"),
+            &[&key],
+        )?;
+        Ok(row.is_some_and(|row| row.get::<_, String>(0) != "0"))
+    }
+
+    fn mark_vectors_stale_on_client(
+        client: &mut Client,
+        qualified_meta: &str,
+        table: &str,
+    ) -> Result<()> {
+        let key = Self::stale_meta_key(table);
+        client.execute(
+            &format!(
+                "INSERT INTO {qualified_meta} (key, value) VALUES ($1, '1') \
+                 ON CONFLICT (key) DO UPDATE SET value = '1'"
+            ),
+            &[&key],
+        )?;
+        Ok(())
+    }
+
     fn mark_vectors_stale_if_meta_exists(
         client: &mut Client,
         schema: &str,
@@ -1423,8 +1452,53 @@ impl PostgresMemory {
                         let identity_matches = expected_identity
                             .as_ref()
                             .is_some_and(|expected| stored_identity.as_ref() == Some(expected));
-                        if !identity_matches {
-                            if !metadata_unavailable {
+                        let vectors_stale = if !metadata_unavailable && identity_matches {
+                            match Self::vectors_marked_stale_on_client(
+                                &mut client,
+                                &qualified_meta,
+                                &table,
+                            ) {
+                                Ok(stale) => stale,
+                                Err(error) => {
+                                    if matches!(mode_for_thread, SearchMode::Embedding) {
+                                        return Err(error.context(
+                                            "PostgreSQL embedding staleness lookup failed",
+                                        ));
+                                    }
+                                    ::zeroclaw_log::record!(
+                                        WARN,
+                                        ::zeroclaw_log::Event::new(
+                                            module_path!(),
+                                            ::zeroclaw_log::Action::Note
+                                        )
+                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                        .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                                        "memory recall: could not check embedding staleness; using keyword results only"
+                                    );
+                                    true
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        if !identity_matches || vectors_stale {
+                            if vectors_stale && !metadata_unavailable {
+                                if matches!(mode_for_thread, SearchMode::Embedding) {
+                                    return Err(anyhow::Error::msg(
+                                        "PostgreSQL vectors are marked stale; run `zeroclaw memory reindex` after fixing embedding write access",
+                                    ));
+                                }
+                                ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(
+                                        module_path!(),
+                                        ::zeroclaw_log::Action::Note
+                                    )
+                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                                    "memory recall: table vectors are marked stale; using keyword results only"
+                                );
+                            }
+                            if !identity_matches && !metadata_unavailable {
                                 if matches!(mode_for_thread, SearchMode::Embedding) {
                                     return Err(anyhow::Error::msg(
                                         "PostgreSQL embedding identity changed; vector recall is disabled until the backend is refreshed",
@@ -2142,7 +2216,29 @@ impl Memory for PostgresMemory {
                             })),
                             "memory store: could not write the embedding column; persisting row without touching it"
                         );
-                        client.execute(&stmt_plain, &[&id, &key, &content, &category, &now, &now, &sid, &aid])?;
+                        client.execute(
+                            &stmt_plain,
+                            &[&id, &key, &content, &category, &now, &now, &sid, &aid],
+                        )?;
+                        if let Err(marker_error) = Self::mark_vectors_stale_on_client(
+                            client,
+                            &qualified_meta,
+                            &table,
+                        ) {
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({
+                                    "key": key.as_str(),
+                                    "error": format!("{marker_error}"),
+                                })),
+                                "memory store: saved content without updating the embedding column, but could not mark table vectors stale"
+                            );
+                        }
                         Ok(())
                     }
                 }
@@ -2305,6 +2401,40 @@ impl Memory for PostgresMemory {
     async fn reindex(&self) -> Result<usize> {
         let initial = self.vector.read().clone();
         if !self.vector_enabled || !initial.ready || initial.embedder.dimensions() == 0 {
+            return Ok(0);
+        }
+
+        let stale_client = self.client.get().clone();
+        let stale_table = self.table.clone();
+        let stale_meta = self.qualified_meta.clone();
+        let stale_qualified_table = self.qualified_table.clone();
+        let stale_cleared = run_on_os_thread(move || -> Result<()> {
+            let mut client = stale_client.lock();
+            let mut tx = client.transaction()?;
+            Self::lock_identity_guard_tx(&mut tx, &stale_meta, &stale_table)?;
+            if !Self::vectors_marked_stale_tx(&mut tx, &stale_meta, &stale_table)? {
+                tx.commit()?;
+                return Ok(());
+            }
+            tx.execute(
+                &format!(
+                    "UPDATE {stale_qualified_table} SET embedding = NULL WHERE embedding IS NOT NULL"
+                ),
+                &[],
+            )?;
+            Self::clear_vectors_marked_stale_tx(&mut tx, &stale_meta, &stale_table)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await;
+        if let Err(error) = stale_cleared {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"error": format!("{error}")})),
+                "memory reindex: could not clear stale vectors; fix embedding write access or metadata availability and retry"
+            );
             return Ok(0);
         }
 
@@ -4259,6 +4389,86 @@ mod tests {
             &mut schema,
             &memory.qualified_table,
             "k2"
+        ));
+    }
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_store_fallback_marks_vectors_stale_and_reindex_rebuilds() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "stale_fallback");
+        let runtime = vector_test_runtime();
+        let memory = new_vector_memory(
+            &database_url,
+            &schema,
+            4,
+            SearchMode::Hybrid,
+            Arc::new(TestEmbedding::new(4)),
+            Some(test_identity("model-a", 4)),
+            true,
+        );
+        runtime.block_on(async {
+            memory
+                .store("k", "teal old content", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        });
+        assert!(!embedding_is_null(
+            &mut schema,
+            &memory.qualified_table,
+            "k"
+        ));
+
+        // Simulate a role that can update content columns but cannot write the
+        // embedding column, so both embedding-aware writes fail.
+        schema
+            .admin
+            .batch_execute(&format!(
+                "ALTER TABLE {} RENAME COLUMN embedding TO embedding_old",
+                memory.qualified_table
+            ))
+            .unwrap();
+        runtime.block_on(async {
+            memory
+                .store("k", "updated content", MemoryCategory::Core, None)
+                .await
+                .unwrap();
+            let stale_hits = memory.recall("teal", 5, None, None, None).await.unwrap();
+            assert!(
+                stale_hits.is_empty(),
+                "old vectors must be excluded from recall once the table is marked stale"
+            );
+            let keyword_hits = memory
+                .recall("updated content", 5, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(keyword_hits.len(), 1);
+            assert_eq!(
+                memory.reindex().await.unwrap(),
+                0,
+                "reindex cannot rebuild while the embedding column is unwritable"
+            );
+        });
+
+        schema
+            .admin
+            .batch_execute(&format!(
+                "ALTER TABLE {} RENAME COLUMN embedding_old TO embedding",
+                memory.qualified_table
+            ))
+            .unwrap();
+        runtime.block_on(async {
+            assert_eq!(memory.reindex().await.unwrap(), 1);
+            let hits = memory
+                .recall("updated content", 5, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].key, "k");
+        });
+        assert!(!embedding_is_null(
+            &mut schema,
+            &memory.qualified_table,
+            "k"
         ));
     }
 }
