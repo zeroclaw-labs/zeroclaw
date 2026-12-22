@@ -6520,8 +6520,7 @@ mod tests {
         TokenUsage {
             input_tokens: Some(input),
             output_tokens: Some(output),
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
+            ..TokenUsage::default()
         }
     }
 

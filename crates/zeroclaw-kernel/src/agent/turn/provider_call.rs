@@ -1064,8 +1064,7 @@ mod payload_capture_tests {
                     usage: Some(Box::new(TokenUsage {
                         input_tokens: Some(5),
                         output_tokens: Some(1),
-                        cached_input_tokens: None,
-                        cache_creation_input_tokens: None,
+                        ..TokenUsage::default()
                     })),
                     attempted_candidate: None,
                     attempted_candidate_index: None,
