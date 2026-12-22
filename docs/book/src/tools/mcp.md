@@ -455,11 +455,7 @@ sign-in with an actionable "connect once from an interactive session" error
 instead. Note in particular that `zeroclaw daemon` started in the foreground
 of a terminal is not interactive by this rule: its turns answer channel and
 dashboard traffic, so a sign-in attempted from one of them fails fast
-instead of holding that turn up to the 5-minute wait. The division is
-workable, not a dead end: a running daemon re-reads the credential store
-whenever it holds no live grant, so signing in once from an interactive CLI
-lets already-running daemons and gateways pick the grant up on their next
-connect without a restart.
+instead of holding that turn up to the 5-minute wait. For the first sign-in or after a grant expires permanently, stop the daemon that owns the instance's configuration and data directory. Run `zeroclaw agent` interactively with the same configuration and an agent that uses the MCP server, complete sign-in, and exit the CLI before starting the daemon again. The daemon can use the stored grant when connecting; a foreground CLI cannot acquire the same data-directory ownership while the daemon is running.
 
 Token lifecycle: tokens are refreshed proactively before expiry and once per
 401; a 401 challenge that advertises a different metadata location triggers
@@ -474,10 +470,7 @@ a mutation cannot run twice. A refresh response that omits
 clears the stored grant and asks for a new sign-in. If the authorization
 server behind a stored grant changes (discovered issuer no longer matches the
 issuer that minted it), ZeroClaw drops the grant rather than sending its
-tokens to the new server. A stored profile written by a DIFFERENT sign-in (the
-interactive CLI signing the resource in while the daemon runs, for example) is
-not deleted by that verdict, and when it was minted by the new server it is
-adopted instead of asking you to sign in again. ZeroClaw does not call the
+tokens to the new server. A stored profile written by a different sign-in is preserved by that verdict. If the new server minted the stored grant, ZeroClaw adopts it and can connect without asking you to sign in again. ZeroClaw does not call the
 authorization server's revocation endpoint (RFC 7009) when it drops or replaces
 a grant, so server-side sessions live out their own expiry; revoking at the
 provider always wins on the next call, and client-initiated revocation is a
@@ -572,7 +565,7 @@ url = "http://127.0.0.1:8000/mcp"
 oauth = true
 ```
 
-Run an interactive `zeroclaw`: sign-in starts when the server's transport
+With the daemon stopped, run `zeroclaw agent` interactively: sign-in starts when the server's transport
 connects (the bearer is fetched before `initialize`), typically at session
 start; complete the browser step (or paste the printed URL) and confirm the
 tool list resolves. Expected failure shapes:

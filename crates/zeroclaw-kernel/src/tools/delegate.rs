@@ -20568,7 +20568,7 @@ mod tests {
             Arc::new(McpOAuthManager::with_launcher(&state_path, true, launcher.clone()).unwrap());
         let registry = Arc::new(
             Box::pin(McpRegistry::connect_all_with_oauth(
-                &[mcp_config.clone()],
+                std::slice::from_ref(&mcp_config),
                 Some(&manager),
                 true,
             ))
@@ -20587,7 +20587,7 @@ mod tests {
         // even if a later caller is explicitly foreground.
         let unattended_registry = Arc::new(
             Box::pin(McpRegistry::connect_all_with_oauth(
-                &[mcp_config.clone()],
+                std::slice::from_ref(&mcp_config),
                 Some(&manager),
                 false,
             ))
