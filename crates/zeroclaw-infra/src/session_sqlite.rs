@@ -2998,6 +2998,63 @@ impl SessionBackend for SqliteSessionBackend {
         Ok(StaleSettlement::Superseded)
     }
 
+    fn delete_session_key_set_owned(
+        &self,
+        session_keys: &[&str],
+        owner_principal_id: &str,
+    ) -> std::io::Result<bool> {
+        let mut conn = self.conn.lock();
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let mut owned_keys = Vec::new();
+        for session_key in session_keys {
+            if owned_keys.contains(session_key) {
+                continue;
+            }
+            let owner: Option<Option<String>> = transaction
+                .query_row(
+                    "SELECT principal_id FROM session_metadata WHERE session_key = ?1",
+                    params![session_key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(std::io::Error::other)?;
+            match owner {
+                Some(Some(owner)) if owner == owner_principal_id => {
+                    owned_keys.push(*session_key);
+                }
+                Some(_) => return Ok(false),
+                None => {}
+            }
+        }
+
+        for session_key in &owned_keys {
+            // Keep the predicate on the deleting statement as well as the
+            // transaction-wide preflight. No alias can be deleted if another
+            // existing alias belongs to a different principal.
+            let deleted = transaction
+                .execute(
+                    "DELETE FROM session_metadata WHERE session_key = ?1 AND principal_id = ?2",
+                    params![session_key, owner_principal_id],
+                )
+                .map_err(std::io::Error::other)?;
+            if deleted != 1 {
+                return Err(std::io::Error::other(
+                    "owned session key changed during deletion",
+                ));
+            }
+            transaction
+                .execute(
+                    "DELETE FROM sessions WHERE session_key = ?1",
+                    params![session_key],
+                )
+                .map_err(std::io::Error::other)?;
+        }
+        transaction.commit().map_err(std::io::Error::other)?;
+        Ok(!owned_keys.is_empty())
+    }
+
     fn set_session_context(
         &self,
         session_key: &str,
