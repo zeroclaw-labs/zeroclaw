@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { useLocation } from 'react-router-dom';
-import { AlertTriangle, X } from 'lucide-react';
+import { AlertTriangle, ChevronDown, X } from 'lucide-react';
 import { getDrift, getReloadStatus, type DriftEntry } from '@/lib/api';
 import ReloadDaemonButton from '@/components/sections/ReloadDaemonButton';
 import { useReloadAvailable } from '@/lib/reloadAvailability';
@@ -29,6 +29,8 @@ interface BannerState {
 export default function ReloadBanner() {
   const [state, setState] = useState<BannerState | null>(null);
   const [pollKey, setPollKey] = useState(0);
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
   // Signature of the banner content the user last dismissed. The banner
   // re-appears when the underlying signal changes (new drift paths, or
   // pending flips back on) because the recomputed signature won't match.
@@ -49,6 +51,10 @@ export default function ReloadBanner() {
         ]);
         if (!isStale()) {
           setState({ pendingReload: pending_reload, drifted });
+          if (!pending_reload && !drifted.length) {
+            setDismissedSig(null);
+            setExpanded(false);
+          }
         }
       } catch {
         // Network blip or auth lapse: keep the prior state.
@@ -86,56 +92,73 @@ export default function ReloadBanner() {
     return null;
   }
 
+  const summary = pendingReload && driftedCount > 0
+    ? t('reload_banner.pending_and_drift')
+    : pendingReload
+      ? t('reload_banner.pending_only')
+      : driftedCount === 1
+        ? t('reload_banner.drift_one')
+        : t('reload_banner.drift_many').replace('{count}', String(driftedCount));
+
   return (
-    <div className="px-4 py-3 border-b border-status-warning/25 bg-status-warning/[0.06] flex items-center gap-3">
-      <AlertTriangle className="h-4 w-4 flex-shrink-0 mt-0.5 text-status-warning" />
-      <div className="flex-1 min-w-0">
-        <p className="text-sm font-medium text-pc-text">
-          {pendingReload && driftedCount > 0
-            ? t('reload_banner.pending_and_drift')
-            : pendingReload
-              ? t('reload_banner.pending_only')
-              : `${driftedCount} ${driftedCount === 1 ? t('reload_banner.path_singular') : t('reload_banner.path_plural')} ${t('reload_banner.differ_suffix')}`}
-        </p>
-        {driftedCount > 0 && (
-          <ul className="text-xs mt-1 flex flex-col gap-0.5 text-pc-text-muted">
-            {drifted.slice(0, 4).map((d) => (
-              <li key={d.path} className="font-mono break-all">
-                {d.path}
-                {d.secret && (
-                  <span className="text-pc-text-faint">
-                    {' '}
-                    {t('reload_banner.secret_label')}
-                  </span>
-                )}
-              </li>
-            ))}
-            {driftedCount > 4 && (
-              <li className="text-pc-text-faint">
-                {t('reload_banner.and_more_prefix')}
-                {driftedCount - 4}
-                {t('reload_banner.and_more_suffix')}
-              </li>
-            )}
-          </ul>
-        )}
-        {!reloadAvailable && (
-          <p className="text-xs mt-1 text-pc-text-muted">
-            {t('reload_banner.remote_note_prefix')}{' '}
-            <code className="font-mono">zeroclaw reload</code>
-            {t('reload_banner.remote_note_suffix')}
-          </p>
-        )}
-      </div>
-      {reloadAvailable && (
-        <ReloadDaemonButton onReloaded={() => setPollKey((k) => k + 1)} />
-      )}
+    <div className="reload-banner shrink-0 border-b border-status-warning/25 bg-status-warning/[0.06]">
+      <AlertTriangle aria-hidden="true" className="h-4 w-4 text-status-warning" />
       <button
         type="button"
-        onClick={() => setDismissedSig(sig)}
+        aria-expanded={expanded}
+        aria-controls={detailsId}
+        onClick={() => setExpanded((open) => !open)}
+        className="reload-toggle min-w-0 items-center justify-between gap-2 text-start text-sm font-medium text-pc-text"
+      >
+        <span>{t('reload_banner.changed')}</span>
+        <ChevronDown aria-hidden="true" className={`h-4 w-4 shrink-0 ${expanded ? 'rotate-180' : ''}`} />
+      </button>
+      <div id={detailsId} className="reload-details min-w-0">
+        <div className="min-w-0 flex-1">
+          <p className="text-sm font-medium text-pc-text">{summary}</p>
+          {driftedCount > 0 && (
+            <ul className="text-xs mt-1 flex flex-col gap-0.5 text-pc-text-muted">
+              {drifted.slice(0, 4).map((d) => (
+                <li key={d.path} className="font-mono break-all">
+                  {d.path}
+                  {d.secret && (
+                    <span className="text-pc-text-faint">
+                      {' '}
+                      {t('reload_banner.secret_label')}
+                    </span>
+                  )}
+                </li>
+              ))}
+              {driftedCount > 4 && (
+                <li className="text-pc-text-faint">
+                  {t('reload_banner.and_more_prefix')}
+                  {driftedCount - 4}
+                  {t('reload_banner.and_more_suffix')}
+                </li>
+              )}
+            </ul>
+          )}
+          {!reloadAvailable && (
+            <p className="text-xs mt-1 text-pc-text-muted">
+              {t('reload_banner.remote_note_prefix')}{' '}
+              <code className="font-mono">zeroclaw reload</code>
+              {t('reload_banner.remote_note_suffix')}
+            </p>
+          )}
+        </div>
+        {reloadAvailable && (
+          <ReloadDaemonButton
+            onOpen={() => setExpanded(true)}
+            onReloaded={() => setPollKey((k) => k + 1)}
+          />
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={() => { setExpanded(false); setDismissedSig(sig); }}
         aria-label={t('reload_banner.dismiss')}
         title={t('reload_banner.dismiss')}
-        className="flex-shrink-0 p-1 rounded-[var(--radius-sm)] text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
+        className="reload-dismiss flex items-center justify-center p-1 rounded-[var(--radius-sm)] text-pc-text-muted transition-colors hover:bg-[var(--pc-hover)] hover:text-pc-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-pc-base"
       >
         <X className="h-4 w-4" />
       </button>
