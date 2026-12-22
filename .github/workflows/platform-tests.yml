@@ -99,7 +99,22 @@ jobs:
           case ":$PATH:" in *":$bin:"*) ;; *) echo "$bin" >> "$GITHUB_PATH" ;; esac
       - name: Build native Windows argument recorder
         if: matrix.name == 'Windows'
-        run: cargo build --locked -p zeroclaw-plugins --example registry_argv_fixture
+        shell: pwsh
+        run: |
+          $messages = @(& cargo build --locked -p zeroclaw-plugins --example registry_argv_fixture --message-format=json)
+          if ($LASTEXITCODE -ne 0) { throw 'Native argument recorder build failed.' }
+          $executables = @($messages | ForEach-Object {
+            $message = $_ | ConvertFrom-Json
+            if ($message.reason -eq 'compiler-artifact' -and
+                $message.target.name -eq 'registry_argv_fixture' -and
+                $null -ne $message.executable) { $message.executable }
+          })
+          if ($executables.Count -ne 1) { throw 'Expected exactly one native argument recorder.' }
+          # Cargo/nextest build layouts need not place examples beside test binaries.
+          $fixture = Join-Path $env:RUNNER_TEMP 'zeroclaw-registry-argv-fixture.exe'
+          Copy-Item -LiteralPath $executables[0] -Destination $fixture
+          "ZEROCLAW_REGISTRY_ARGV_FIXTURE=$fixture" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-FileHash -Algorithm SHA256 -LiteralPath $fixture
       - name: Run tests
         shell: bash
         run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop --no-fail-fast
