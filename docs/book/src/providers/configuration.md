@@ -498,6 +498,56 @@ The setting requires an Anthropic account enrolled in the
 request. Set `display = "off"` (or remove the field) to return to the
 previous wire behavior.
 
+## Per-turn reasoning effort (OpenAI-style providers)
+
+`runtime.reasoning_effort` fixes one effort for every request. With
+`native_thinking = true`, a turn whose thinking level differs from
+`default_level` also sends a matching effort to the `openai` Responses,
+Azure OpenAI, OpenAI-compatible, and Codex subscription providers. A turn
+gets a different level from an inline `/think:<level>` directive, a
+`/thinking <level>` session override, or a delegate agent's own thinking
+config.
+
+| Thinking level   | Reasoning effort |
+|------------------|------------------|
+| `off`, `minimal` | `minimal`        |
+| `low`            | `low`            |
+| `medium`         | `medium`         |
+| `high`           | `high`           |
+| `max`            | `xhigh`          |
+
+```toml
+[runtime]
+reasoning_effort = "medium"
+
+[runtime_profiles.default.thinking]
+default_level = "medium"
+native_thinking = true
+```
+
+With this profile, `/think:max` sends `xhigh` for that turn on the Azure
+OpenAI, OpenAI-compatible, and Codex subscription providers, and turns at
+`medium` send the configured `runtime.reasoning_effort` unchanged. Requests
+from configs without `native_thinking` are unchanged on those providers.
+
+The native `openai` Responses provider is different: it already maps the
+turn's thinking level, including `default_level`, through its model
+profile. A default-level turn can therefore replace `runtime.reasoning_effort`
+with the profile's effort for that level; for example, `default_level = "medium"`
+sends `medium` even when `runtime.reasoning_effort = "high"`.
+
+The per-turn effort is fitted to the model: only GPT-5 base models keep
+`minimal` (others get `low`), and only GPT-5.2 and later or `*-codex-max`
+models keep `xhigh` (others get `high`). `gpt-5.1-codex-mini` accepts only
+`medium` and `high`, so lower efforts become `medium`; `gpt-5-pro` accepts
+only `high`, and the GPT-5.2 and later Pro models start at `medium`, so
+lower efforts become `medium`. The Codex provider applies the same model
+bounds for its subscription models. A per-turn
+effort is only sent to OpenAI reasoning models (o-series and GPT-5, except
+`gpt-5*-chat-latest`); other models keep the configured effort, and
+OpenAI-compatible providers with `reasoning_effort_passthrough` forward it
+to any model.
+
 ## Prompt cache passthrough (chat-completions gateways)
 
 `cache_passthrough = true` on a chat-completions provider alias opts its
@@ -808,7 +858,31 @@ deployment = "gpt-4o-prod"
 api_version = "2024-10-21"
 ```
 
-The `resource`, `deployment`, and `api_version` values live in this typed config, they are not read from Azure-specific environment variables. Use `uri` only when you need to override the computed endpoint completely.
+Set `auth_method` per alias. Existing aliases default to `api_key`. To use
+Microsoft Entra ID, grant the selected identity the **Cognitive Services OpenAI
+User** role on the Azure OpenAI resource and omit `api_key`.
+
+```toml
+[providers.models.azure.workload]
+auth_method = "workload_identity"
+model = "gpt-4o"
+resource = "example-resource"
+deployment = "gpt-4o-prod"
+api_version = "2024-10-21"
+```
+
+| Method | Setup |
+| --- | --- |
+| `managed_identity` | Enable managed identity on App Service, Azure Functions, or an Azure VM. App Service and Functions use the platform-provided `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`. VMs use IMDS. Set `managed_identity_client_id` for a user-assigned identity. Metadata requests connect directly even when a proxy is configured. |
+| `workload_identity` | Configure federation and provide `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_FEDERATED_TOKEN_FILE`. Optionally set `AZURE_AUTHORITY_HOST` to an HTTPS origin. ZeroClaw rereads the projected assertion on each token exchange and uses the configured Azure provider proxy for the exchange. |
+| `azure_cli` | Install Azure CLI 2.54.0 or later and run `az login` as the user running ZeroClaw. This mode is intended for local development. |
+
+Quickstart accepts the same auth methods and Azure deployment settings.
+Identity aliases can also appear in a provider's `fallback` list. ZeroClaw
+requests Cognitive Services tokens, keeps them in memory per alias, and starts
+refreshing them about five minutes before expiry. To switch back to API-key
+authentication, set `auth_method = "api_key"`, configure `api_key`, and remove
+`managed_identity_client_id` if present.
 
 ### Amazon Bedrock
 
