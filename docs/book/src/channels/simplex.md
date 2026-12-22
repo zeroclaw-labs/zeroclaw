@@ -150,6 +150,11 @@ reload the daemon after changing the CLI endpoint.
 
 Set `attachments_enabled = true` in the SimpleX channel instance to enable
 file transfers. Leave it off to keep the default text and voice behavior.
+On connection and when this setting changes, ZeroClaw sets the dedicated
+SimpleX bot profile's Files preference to match. This affects all contacts
+on that profile, including when you run the CLI separately. Contact-specific
+preferences can still restrict attachments.
+
 Only admitted direct contacts can transfer files. Each file is limited to
 5 MiB. The CLI decrypts incoming files into private staging and the adapter
 copies them into a new directory in the owning agent's workspace. Treat

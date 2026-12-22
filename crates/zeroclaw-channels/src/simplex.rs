@@ -1580,7 +1580,11 @@ impl Channel for SimplexChannel {
         let cancel = self.inner.cancel.lock().clone();
         let mut ingress =
             OrderedMessageIngress::new(self.clone(), tx, MAX_CONCURRENT_BATCH_TRANSCRIPTIONS);
-        *self.inner.cli_route.lock() = Some(cli.route(settings.websocket_url));
+        let route = cli.route(settings.websocket_url.clone());
+        let mut file_cli = route
+            .client(&settings.websocket_url)?
+            .context("simplex_cli_closed")?;
+        *self.inner.cli_route.lock() = Some(route);
         let menu = async {
             let Ok(mut cli) = self.native_cli().await else {
                 return Vec::new();
@@ -1589,7 +1593,37 @@ impl Channel for SimplexChannel {
             let _ = recovery::recover(self, &mut cli).await;
             notes::Notes::recover(&mut cli).await.unwrap_or_default()
         };
-        tokio::pin!(menu);
+        // Serialize profile writes with menu setup. File admission still checks live policy.
+        let files = async {
+            let mut confirmed = None;
+            loop {
+                let desired = self
+                    .inner
+                    .config
+                    .read()
+                    .channels
+                    .simplex
+                    .get(&self.inner.alias)
+                    .filter(|s| s.enabled && s.websocket_url == settings.websocket_url)
+                    .map(|s| s.attachments_enabled);
+                if let Some(enabled) = desired
+                    && desired != confirmed
+                    && file_cli.sync_bot_files(enabled).await.is_err()
+                {
+                    confirmed = None;
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail),
+                        "simplex_bot_files_sync_failed"
+                    );
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+                confirmed = desired;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        tokio::pin!(menu, files);
         let mut menu_pending = true;
         let mut expiry = tokio::time::interval(Duration::from_secs(5));
         let mut note_tasks = JoinSet::new();
@@ -1598,6 +1632,7 @@ impl Channel for SimplexChannel {
         loop {
         tokio::select! {
             () = cancel.cancelled() => return Ok(()),
+            () = &mut files, if !menu_pending => return Ok(()),
             invitations = &mut menu, if menu_pending => {
                 menu_pending = false;
                 for event in invitations {
@@ -2509,6 +2544,24 @@ mod tests {
                 let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
                 assert_eq!(frame["cmd"], "/u");
                 profile.send(Message::Text(json!({"corrId":frame["corrId"], "resp":{"type":"activeUser"}}).to_string().into())).await.unwrap();
+            }
+            let bot = |allow| json!({"type":"userProfile","profile":{"peerType":"bot","preferences":{"files":{"allow":allow}}}});
+            for (change, steps) in [
+                (None, vec![("/p", bot("no"))]),
+                (Some(true), vec![("/p", bot("no")), ("/set files yes", json!({"type":"userProfileUpdated"})), ("/p", bot("yes"))]),
+                (Some(false), vec![("/p", bot("yes")), ("/set files no", json!({"type":"userProfileUpdated"})), ("/p", bot("no"))]),
+            ] {
+                if let Some(enabled) = change {
+                    let mut config = live.snapshot();
+                    config.channels.simplex.get_mut("personal").unwrap().attachments_enabled = enabled;
+                    live.publish(live.next_revision().unwrap(), config).unwrap();
+                }
+                for (command, response) in steps {
+                    let frame = profile.next().await.unwrap().unwrap();
+                    let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    assert_eq!(frame["cmd"], command);
+                    profile.send(Message::Text(json!({"corrId":frame["corrId"],"resp":response}).to_string().into())).await.unwrap();
+                }
             }
             let sending = zeroclaw_spawn::spawn!(async move {
                 channel.send(&SendMessage::new("**Hi**", "17")).await
