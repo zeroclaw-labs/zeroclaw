@@ -1160,17 +1160,7 @@ pub(crate) fn finish_current_attempt_after_completed_response(usage: Option<Toke
 fn with_current_open_leaf(action: impl FnOnce(&mut Node)) {
     let _ = ACTIVE_COLLECTOR.try_with(|collector| {
         let key = collector_key(collector);
-        let node = POLL_STACK
-            .try_with(|stack| {
-                stack
-                    .borrow()
-                    .iter()
-                    .rev()
-                    .find_map(|(stack_key, node)| (*stack_key == key).then_some(*node))
-            })
-            .ok()
-            .flatten();
-        let Some(node) = node else {
+        let Some(node) = current_node(key) else {
             return;
         };
         let mut state = collector.lock();
