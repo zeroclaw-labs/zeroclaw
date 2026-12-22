@@ -526,6 +526,7 @@ fn acp_sessions_migrate_metadata_typed_history_context_and_checkpoints_to_standa
         history.push(ConversationMessage::ToolResults(vec![ToolResultMessage {
             success: None,
             attachments: Vec::new(),
+            session_prompt_tool_result: false,
             tool_call_id: "call-1".into(),
             content: "result api_key=fixture-secret".into(),
             tool_name: "read".into(),

@@ -5290,7 +5290,9 @@ mod tests {
                 tool_call_id: "call-1".into(),
                 content: "ok".into(),
                 tool_name: "shell".into(),
+                success: None,
                 session_prompt_tool_result: false,
+                attachments: Vec::new(),
             }]),
             // A later visible user row has no separately recorded arrival.
             ConversationMessage::Chat(ChatMessage::user("steering")),
@@ -8804,7 +8806,9 @@ mod tests {
                     tool_call_id: "call-1".into(),
                     content: output.into(),
                     tool_name: "tool_a".into(),
+                    success: None,
                     session_prompt_tool_result: false,
+                    attachments: Vec::new(),
                 },
             ]),
         ]
@@ -9373,7 +9377,9 @@ mod tests {
                     tool_call_id: "nope".into(),
                     content: "x".into(),
                     tool_name: "t".into(),
+                    success: None,
                     session_prompt_tool_result: false,
+                    attachments: Vec::new(),
                 },
             ]),
         ];
