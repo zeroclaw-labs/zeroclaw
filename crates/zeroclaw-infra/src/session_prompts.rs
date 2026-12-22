@@ -3,7 +3,9 @@
 use std::io::{Error, ErrorKind, Result};
 
 use crate::session_backend::SessionBackend;
-use zeroclaw_api::session_backend::{SessionPrompt, SessionPromptOwner};
+pub use zeroclaw_api::session_backend::{
+    SessionPrompt, SessionPromptOwner, SessionPromptSetOutcome,
+};
 
 pub const MAX_SESSION_PROMPTS: usize = 4;
 pub const MAX_SESSION_PROMPT_BYTES: usize = 2_048;
