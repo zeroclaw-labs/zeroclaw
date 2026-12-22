@@ -325,13 +325,15 @@ pub(crate) async fn begin_goal_dispatch_if_scoped()
 /// Poll the dispatch once under its guard, then release it. Cancellation and
 /// timeout wrappers must remain outside this future: they can yield before
 /// polling their inner future and therefore are not the dispatch boundary.
-pub(crate) async fn release_after_first_poll<F: std::future::Future>(
+/// Heap-pin at construction so the wrapper and enclosing timeout/select
+/// futures do not duplicate a large provider future on nested debug stacks.
+pub(crate) fn release_after_first_poll<F: std::future::Future>(
     mut start: Option<zeroclaw_goal::task::GoalDispatchStart>,
     future: F,
-) -> F::Output {
-    let mut future = std::pin::pin!(future);
+) -> impl std::future::Future<Output = F::Output> {
+    let mut future = Box::pin(future);
     let mut entered = false;
-    std::future::poll_fn(|cx| {
+    std::future::poll_fn(move |cx| {
         if !entered {
             mark_goal_dispatch_entered();
             entered = true;
@@ -340,7 +342,6 @@ pub(crate) async fn release_after_first_poll<F: std::future::Future>(
         drop(start.take());
         result
     })
-    .await
 }
 
 /// Release a Goal admission only when provider dispatch was never polled.
@@ -1311,6 +1312,82 @@ mod tests {
     use zeroclaw_providers::dispatch::{
         AccountedChatScope, AttemptUsageOutcome, InvalidUsageReason, with_exact_dispatch_route,
     };
+
+    #[test]
+    fn dispatch_fence_wrapper_does_not_inline_the_provider_future() {
+        // Nested delegate turns must not copy a large provider future into the
+        // dispatch fence and each enclosing debug-mode poll frame.
+        let inner = async {
+            let buffer = [0_u8; 4096];
+            std::future::ready(()).await;
+            std::hint::black_box(&buffer);
+        };
+        let inner_size = std::mem::size_of_val(&inner);
+        let wrapped = release_after_first_poll(None, inner);
+        let wrapped_size = std::mem::size_of_val(&wrapped);
+        assert!(
+            wrapped_size < 256 && wrapped_size < inner_size,
+            "dispatch wrapper size {wrapped_size}, inner future size {inner_size}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_fence_wrapper_holds_gate_only_through_first_poll() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
+
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let polls = Arc::new(AtomicUsize::new(0));
+
+        // Dropping unpolled work releases the gate without entering dispatch.
+        let start = zeroclaw_goal::task::GoalDispatchStart::new(gate.clone().lock_owned().await);
+        let unpolled_count = Arc::clone(&polls);
+        let unpolled = release_after_first_poll(
+            Some(start),
+            std::future::poll_fn(move |_| {
+                unpolled_count.fetch_add(1, Ordering::SeqCst);
+                Poll::<()>::Ready(())
+            }),
+        );
+        drop(unpolled);
+        assert!(gate.try_lock().is_ok());
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+        // The gate covers the first poll, not a later response wait.
+        let start = zeroclaw_goal::task::GoalDispatchStart::new(gate.clone().lock_owned().await);
+        let inner_gate = Arc::clone(&gate);
+        let inner_count = Arc::clone(&polls);
+        let mut pending = Box::pin(release_after_first_poll(
+            Some(start),
+            std::future::poll_fn(move |_| {
+                if inner_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    assert!(inner_gate.try_lock().is_err());
+                    Poll::Pending
+                } else {
+                    assert!(inner_gate.try_lock().is_ok());
+                    Poll::Ready(42)
+                }
+            }),
+        ));
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        assert!(gate.try_lock().is_ok());
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert_eq!(futures_util::poll!(pending.as_mut()), Poll::Ready(42));
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+
+        // An immediately ready dispatch releases the gate too.
+        let start = zeroclaw_goal::task::GoalDispatchStart::new(gate.clone().lock_owned().await);
+        let ready_gate = Arc::clone(&gate);
+        let mut ready = Box::pin(release_after_first_poll(
+            Some(start),
+            std::future::poll_fn(move |_| {
+                assert!(ready_gate.try_lock().is_err());
+                Poll::Ready(7)
+            }),
+        ));
+        assert_eq!(futures_util::poll!(ready.as_mut()), Poll::Ready(7));
+        assert!(gate.try_lock().is_ok());
+    }
 
     #[test]
     fn turn_usage_is_zero_skips_empty_usage() {
