@@ -87,13 +87,7 @@ new agent is applied when config loads and is not checked, so do not
 reintroduce a retired alias that way before its delete converges. A stale
 retirement cannot purge a later incarnation's new rows.
 
-Initial rename works through the supported gateway or CLI lifecycle surfaces.
-After a partially committed rename, the gateway can retry through its local
-residue probe and the RPC lifecycle path can resume the shared owned-state
-cascade when the destination exists and residue remains. The CLI cannot retry
-after the source alias has been durably removed.
-[Issue #10373](https://github.com/zeroclaw-labs/zeroclaw/issues/10373) tracks a
-shared committed-rename recovery contract across all three surfaces.
+Initial rename works through the gateway, RPC and CLI lifecycle surfaces. After a partially committed rename removes the source alias, none of these surfaces can safely retry. Remaining knowledge and an existing target cannot prove where the rename committed. Preserve the remaining state. Automated recovery of an incomplete committed rename is unsupported. [Issue #10373](https://github.com/zeroclaw-labs/zeroclaw/issues/10373) tracks a shared committed-rename recovery contract across all three surfaces.
 
 Delete writes recoverable memory, knowledge, cron, and ACP exports before it
 purges those stores. A list, inspection, or archive-write failure retains the

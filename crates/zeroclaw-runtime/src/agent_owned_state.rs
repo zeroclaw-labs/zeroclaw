@@ -385,7 +385,9 @@ pub async fn committed_delete_residue_exists(
     .await
 }
 
-/// Does state still require re-pointing after an agent rename was committed?
+/// Inspect state that a known committed rename may still need to re-point.
+/// Residue alone cannot prove that the rename committed or identify its
+/// destination; it must never authorize a recovery operation.
 ///
 /// Unlike delete recovery, memory checks the alias identity row through
 /// `Memory::count_agent`, exactly mirroring `Memory::rename_agent` even when

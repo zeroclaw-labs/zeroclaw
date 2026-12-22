@@ -3293,27 +3293,6 @@ async fn move_renamed_workspace(
     }
 }
 
-/// Committed-rename recovery probe for the gateway surface.
-///
-/// Delegates to the shared runtime contract so gateway, CLI, and RPC agree on
-/// what counts as residue. That contract fails toward residue whenever a store
-/// or a path cannot be inspected, which is what keeps a committed rename over
-/// an unreadable workspace retryable instead of reporting convergence while the
-/// retired state is still there.
-async fn rename_residue_exists(
-    state: &AppState,
-    working: &zeroclaw_config::schema::Config,
-    from: &str,
-) -> bool {
-    zeroclaw_runtime::agent_owned_state::committed_rename_residue_exists(
-        working,
-        Some(&state.mem),
-        state.session_backend.as_ref(),
-        from,
-    )
-    .await
-}
-
 async fn rename_agent_cascade(
     state: &AppState,
     principal: &RequestPrincipal,
@@ -3335,8 +3314,7 @@ async fn rename_agent_cascade(
     }
 
     // The rename's own intent is authorized before anything happens at
-    // all, the residue re-run included (it writes no config but moves the
-    // agent's owned state). The complete write set, once the cascade has
+    // all. The complete write set, once the cascade has
     // computed it, is authorized again below before the persist.
     let before = state.config.read().clone();
     if let Err(denied) = authorize_config_write(
@@ -3353,11 +3331,10 @@ async fn rename_agent_cascade(
     // (custom paths are read off the entry, which is about to move).
     let old_ws = working.agent_workspace_dir(from);
 
-    let committed_to = working.agent(from).is_none() && working.agent(to).is_some();
-    let skip_persist = committed_to && rename_residue_exists(state, &working, from).await;
-    let (dirty_count, authorization) = if skip_persist {
-        (0, None)
-    } else {
+    // A missing source and old owned state cannot establish that a rename
+    // ever committed to this destination. Require the configured source and
+    // use the normal cascade validation before moving any state (#10373).
+    let (dirty_count, authorization) =
         match alias_refs::rename_with_cascade(&mut working, &AliasKind::Agent, from, to) {
             Ok(report) => {
                 for path in &report.dirty_paths {
@@ -3372,11 +3349,10 @@ async fn rename_agent_cascade(
                     Ok(authorization) => authorization,
                     Err(denied) => return denied.into_response(),
                 };
-                (dirty_count, Some(authorization))
+                (dirty_count, authorization)
             }
             Err(e) => return rename_error_response(&body.path, from, e),
-        }
-    };
+        };
     // The NEW workspace path off the prepared config (the rewritten `to`);
     // identical to the post-swap live config once persistence lands.
     let new_ws = working.agent_workspace_dir(to);
@@ -3400,21 +3376,16 @@ async fn rename_agent_cascade(
         // Save the prepared config and install the matching live
         // snapshot; a true pre-commit save error rolls back disk state
         // and ends this task with both reservations uncommitted and
-        // generations unchanged. A resume run (config already committed
-        // `from -> to` by a prior crashed attempt) skips the persist.
-        let prepared = if !skip_persist {
-            persist_and_swap_prepared(
-                &guard,
-                pending_reload.clone(),
-                reload_controls,
-                working.clone(),
-                authorization.expect("persisting rename was authorized"),
-                false,
-            )
-            .await?
-        } else {
-            None
-        };
+        // generations unchanged.
+        let prepared = persist_and_swap_prepared(
+            &guard,
+            pending_reload.clone(),
+            reload_controls,
+            working.clone(),
+            authorization,
+            false,
+        )
+        .await?;
         // Committed: advance both alias generations exactly once.
         // Synchronous — no await between the live swap and this commit.
         for lease in &mut lifecycle_leases {
@@ -3445,7 +3416,7 @@ async fn rename_agent_cascade(
         // Both committed leases release only when this future completes.
         Ok((workspace_moved, warnings, owned))
     });
-    let (workspace_moved, warnings, owned) = match cleanup.await {
+    let (workspace_moved, mut warnings, owned) = match cleanup.await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => return error,
         Err(error) => {
@@ -3457,13 +3428,17 @@ async fn rename_agent_cascade(
     };
 
     // The config rename committed. A non-empty `warnings` means a post-persist
-    // side-effect did not follow (config is `to`, some follower lags at `from`,
-    // re-runnable) - escalate to WARN so that degraded outcome is visible
+    // side-effect did not follow (config is `to`, some follower lags at `from`).
+    // Escalate to WARN so that the degraded outcome is visible
     // operationally instead of buried at INFO.
     if warnings.is_empty() {
         ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"from": from, "to": to, "memory": owned.memory_rows, "knowledge": owned.knowledge_rows, "cron": owned.cron_jobs, "acp": owned.acp_sessions, "sessions": owned.sessions_repointed, "workspace_moved": workspace_moved, "dirty_paths": dirty_count})), "agent renamed with owned-state cascade");
     } else {
-        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"from": from, "to": to, "memory": owned.memory_rows, "knowledge": owned.knowledge_rows, "cron": owned.cron_jobs, "acp": owned.acp_sessions, "sessions": owned.sessions_repointed, "workspace_moved": workspace_moved, "dirty_paths": dirty_count, "warnings": warnings})), "agent rename persisted but a post-persist side-effect did not follow; re-issue the rename to converge");
+        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"from": from, "to": to, "memory": owned.memory_rows, "knowledge": owned.knowledge_rows, "cron": owned.cron_jobs, "acp": owned.acp_sessions, "sessions": owned.sessions_repointed, "workspace_moved": workspace_moved, "dirty_paths": dirty_count, "warnings": warnings})), "agent rename persisted but a post-persist side-effect did not follow; preserve the old state for recovery");
+    }
+
+    if !warnings.is_empty() {
+        warnings.push("The config rename has committed. Automatic recovery of an incomplete committed rename is unsupported. Preserve the old state.".into());
     }
 
     // Persisted rename. `warnings` carries any post-persist side-effect that did
@@ -8510,7 +8485,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_rename_resume_converges_when_config_already_to() {
+    async fn agent_rename_refuses_retired_source_with_unrelated_destination() {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = zeroclaw_config::schema::Config {
             config_path: tmp.path().join("config.toml"), // writable
@@ -8518,6 +8493,11 @@ mod tests {
             ..Default::default()
         };
         std::fs::create_dir_all(&config.data_dir).unwrap();
+        config.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
         let from_agent = zeroclaw_config::schema::AliasedAgentConfig {
             risk_profile: "default".into(),
             ..Default::default()
@@ -8537,11 +8517,26 @@ mod tests {
         let old_ws = config.agent_workspace_dir("from");
         std::fs::create_dir_all(&old_ws).unwrap();
 
-        // Simulate the post-persist window: config already committed the rename
-        // to `to` (so `from` is gone from config), while the cron row + workspace
-        // above still lag at `from`. The cron DB lives under data_dir and survives
-        // this in-memory config edit.
-        config.agents.remove("from");
+        let knowledge_path = config.knowledge.resolved_db_path();
+        let knowledge = zeroclaw_memory::knowledge_graph::KnowledgeGraph::new(
+            &knowledge_path,
+            config.knowledge.max_nodes,
+        )
+        .unwrap();
+        knowledge
+            .add_node(
+                &zeroclaw_memory::knowledge_graph::KnowledgeScope::for_agent("from", Vec::new()),
+                zeroclaw_memory::knowledge_graph::NodeType::Pattern,
+                "Retired knowledge",
+                "must stay with its original owner",
+                &[],
+                None,
+            )
+            .unwrap();
+        drop(knowledge);
+
+        // An unrelated target already exists. The source config was removed,
+        // but its retirement did not finish purging owned state.
         config.agents.insert(
             "to".to_string(),
             zeroclaw_config::schema::AliasedAgentConfig {
@@ -8549,6 +8544,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        config.agents.remove("from");
 
         let state = crate::api::test_state(config.clone());
         let body = RenameMapKeyBody {
@@ -8556,8 +8552,6 @@ mod tests {
             from: "from".to_string(),
             to: "to".to_string(),
         };
-        // Re-issue the SAME rename. Beforethis returned 404 (from absent in
-        // the committed config); now it resumes and re-runs the lagging effects.
         let guard = state.begin_config_commit().await.unwrap();
         let resp = rename_agent_cascade(
             &state,
@@ -8568,44 +8562,34 @@ mod tests {
             test_agent_rename_leases(&state, &body),
         )
         .await;
-        assert!(
-            resp.status().is_success(),
-            "re-issuing a rename after a post-persist lag must converge, not 404"
-        );
-
-        // Owned state converged onto `to`.
+        assert!(!resp.status().is_success());
         assert_eq!(
-            zeroclaw_runtime::cron::list_jobs_by_agent(&config, "to")
-                .unwrap()
-                .len(),
-            1,
-            "lagged cron re-points to `to` on resume"
-        );
-        assert!(
             zeroclaw_runtime::cron::list_jobs_by_agent(&config, "from")
                 .unwrap()
-                .is_empty(),
-            "no cron left under `from` after convergence"
+                .len(),
+            1
         );
-        // Workspace converged onto `to`.
         assert!(
-            state.config.read().agent_workspace_dir("to").exists(),
-            "workspace moved to `to` on resume"
+            zeroclaw_runtime::cron::list_jobs_by_agent(&config, "to")
+                .unwrap()
+                .is_empty()
         );
-        assert!(!old_ws.exists(), "old `from` workspace no longer present");
-        // Config still names `to` and never regained `from` (no double-rename).
+        assert!(old_ws.exists());
+        assert!(!state.config.read().agent_workspace_dir("to").exists());
+        let knowledge = zeroclaw_memory::knowledge_graph::KnowledgeGraph::new(
+            &knowledge_path,
+            config.knowledge.max_nodes,
+        )
+        .unwrap();
+        assert_eq!(knowledge.count_owner("from").unwrap(), 1);
+        assert_eq!(knowledge.count_owner("to").unwrap(), 0);
         assert!(state.config.read().agents.contains_key("to"));
         assert!(!state.config.read().agents.contains_key("from"));
     }
 
-    /// Committed-rename recovery, gateway surface. A workspace whose metadata
-    /// cannot be read is residue, not absence: reporting it as a clean rename
-    /// would leave the retired directory on disk, and recreating the old alias
-    /// would then resolve to the previous incarnation's files (ADR-011).
+    /// An uninspectable workspace cannot establish a committed rename either.
     #[tokio::test]
-    async fn agent_rename_retries_unreadable_workspace_before_alias_reuse() {
-        use axum::body::to_bytes;
-
+    async fn agent_rename_refuses_unproven_retry_with_unreadable_workspace() {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = zeroclaw_config::schema::Config {
             config_path: tmp.path().join("config.toml"),
@@ -8663,19 +8647,7 @@ mod tests {
             test_agent_rename_leases(&state, &body),
         )
         .await;
-        assert_eq!(blocked.status(), axum::http::StatusCode::OK);
-        let body_bytes = to_bytes(blocked.into_body(), 1024 * 1024).await.unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
-        assert!(
-            json["warnings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|warning| warning
-                    .as_str()
-                    .is_some_and(|warning| warning.contains("workspace inspection failed"))),
-            "the retry must surface unreadable workspace residue: {json}"
-        );
+        assert!(!blocked.status().is_success());
 
         std::fs::remove_file(&workspace_root).unwrap();
         std::fs::rename(&saved_workspace_root, &workspace_root).unwrap();
@@ -8691,18 +8663,9 @@ mod tests {
             test_agent_rename_leases(&state, &body),
         )
         .await;
-        assert_eq!(repaired.status(), axum::http::StatusCode::OK);
-        assert!(
-            new_ws.join("retired-marker.txt").exists(),
-            "the restored workspace must converge onto the new alias"
-        );
-        assert!(!old_ws.exists());
-
-        std::fs::create_dir_all(&old_ws).unwrap();
-        assert!(
-            !old_ws.join("retired-marker.txt").exists(),
-            "reusing the old alias must not expose the retired workspace"
-        );
+        assert!(!repaired.status().is_success());
+        assert!(old_ws.join("retired-marker.txt").exists());
+        assert!(!new_ws.exists());
     }
 
     #[tokio::test]
@@ -8752,8 +8715,7 @@ mod tests {
         )
         .await;
 
-        // No residue → NOT a resume → the normal branch runs `rename_with_cascade`
-        // with `gone` absent → NotFound → an error response, not a silent success.
+        // `gone` is absent, so normal cascade validation must refuse the rename.
         assert!(
             !resp.status().is_success(),
             "an unrelated `gone -> to` with no residue must surface an error, not be silently treated as a resume"

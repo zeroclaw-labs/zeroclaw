@@ -3737,20 +3737,6 @@ impl RpcDispatcher {
         .await
     }
 
-    async fn agent_rename_residue_exists(
-        &self,
-        config: &zeroclaw_config::schema::Config,
-        alias: &str,
-    ) -> bool {
-        crate::agent_owned_state::committed_rename_residue_exists(
-            config,
-            self.ctx.memory.as_ref(),
-            self.ctx.session_backend.as_ref(),
-            alias,
-        )
-        .await
-    }
-
     fn log_prompt_task_failure(result: Result<(), tokio::task::JoinError>) {
         if let Err(error) = result {
             ::zeroclaw_log::record!(
@@ -13578,38 +13564,25 @@ impl RpcDispatcher {
 
             let mut working = config_commit.current_config();
             let old_workspace = is_agent.then(|| working.agent_workspace_dir(&req.from));
-            // If a prior call saved config as `to` but crashed before side effects,
-            // re-running `from -> to` should converge lagging owned state instead
-            // of failing because `from` is no longer a config key.
-            let resume_committed_to = is_agent
-                && working.agent(&req.from).is_none()
-                && working.agent(&req.to).is_some()
-                && self.agent_rename_residue_exists(&working, &req.from).await;
-
-            // Cascade the prepared config WITHOUT persisting: the save moves
-            // into the retained transaction task below so request cancellation
-            // cannot land between the atomic config replacement and the
-            // generation commit.
-            let rewritten = if !resume_committed_to {
-                let report = zeroclaw_config::alias_refs::rename_with_cascade(
-                    &mut working,
-                    &kind,
-                    &req.from,
-                    &req.to,
-                )
-                .map_err(|e| rename_error_to_rpc(&req.path, &req.from, e))?;
-                for path in &report.dirty_paths {
-                    self.recheck_config_write_authority(
-                        Method::ConfigMapKeyRename,
-                        Some(path),
-                        &config_commit,
-                    )?;
-                    working.mark_dirty(path);
-                }
-                report.dirty_paths.len()
-            } else {
-                0
-            };
+            // A missing source and existing target cannot establish that a
+            // rename committed to this destination. Require normal cascade
+            // validation before moving any state (#10373).
+            let report = zeroclaw_config::alias_refs::rename_with_cascade(
+                &mut working,
+                &kind,
+                &req.from,
+                &req.to,
+            )
+            .map_err(|e| rename_error_to_rpc(&req.path, &req.from, e))?;
+            for path in &report.dirty_paths {
+                self.recheck_config_write_authority(
+                    Method::ConfigMapKeyRename,
+                    Some(path),
+                    &config_commit,
+                )?;
+                working.mark_dirty(path);
+            }
+            let rewritten = report.dirty_paths.len();
             let new_workspace = is_agent.then(|| working.agent_workspace_dir(&req.to));
 
             let warnings = if is_agent {
@@ -13632,35 +13605,26 @@ impl RpcDispatcher {
                 // config, channel maps, commit, both leases) and is
                 // constructed directly into its heap allocation off the 2 MiB
                 // worker's dispatcher frame.
-                let cleanup =
-                    crate::live_config_authority::spawn_agent_lifecycle_job(Box::pin(async move {
+                let cleanup = crate::live_config_authority::spawn_agent_lifecycle_job(Box::pin(
+                    async move {
                         // Save the prepared config and publish it under the
                         // commit's allocated revision; a true pre-commit save
                         // error ends the task with the reservations
                         // uncommitted, both generations unchanged, and the
-                        // previously published pair still visible. A resume
-                        // run (config already committed `from -> to` by a
-                        // prior crashed attempt) skips straight to the commit
-                        // below — its publication already landed.
-                        if !resume_committed_to {
-                            let revision = config_commit.next_revision().map_err(|e| {
-                                rpc_err(INTERNAL_ERROR, format!("Config revision unavailable: {e}"))
-                            })?;
-                            let refresh_fence = save_and_publish_config_detached(
-                                &config_commit,
-                                &cleanup_auth,
-                                revision,
-                                working.clone(),
-                            )
-                            .await?;
-                            let accepted = config_commit.current_config();
-                            if publish_accepted_config_policy(&cleanup_auth, &accepted) {
-                                finalize_device_refresh_fence(
-                                    &cleanup_auth,
-                                    refresh_fence,
-                                    &accepted,
-                                );
-                            }
+                        // previously published pair still visible.
+                        let revision = config_commit.next_revision().map_err(|e| {
+                            rpc_err(INTERNAL_ERROR, format!("Config revision unavailable: {e}"))
+                        })?;
+                        let refresh_fence = save_and_publish_config_detached(
+                            &config_commit,
+                            &cleanup_auth,
+                            revision,
+                            working.clone(),
+                        )
+                        .await?;
+                        let accepted = config_commit.current_config();
+                        if publish_accepted_config_policy(&cleanup_auth, &accepted) {
+                            finalize_device_refresh_fence(&cleanup_auth, refresh_fence, &accepted);
                         }
                         // Committed: advance both alias generations exactly
                         // once — synchronous, no await since the publication.
@@ -13698,10 +13662,14 @@ impl RpcDispatcher {
                         )
                         .await;
                         warnings.extend(owned.warnings);
+                        if !warnings.is_empty() {
+                            warnings.push("The config rename has committed. Automatic recovery of an incomplete committed rename is unsupported. Preserve the old state.".into());
+                        }
                         // Both committed leases release only when this future
                         // completes.
                         Ok(warnings)
-                    }));
+                    },
+                ));
 
                 cleanup.await.map_err(|error| {
                     rpc_err(
@@ -13714,23 +13682,21 @@ impl RpcDispatcher {
                     channel_generation: channel_generation_revocation,
                     ..RpcConfigCommitEffects::default()
                 };
-                if !resume_committed_to {
-                    if let Some(family) = model_provider_family {
-                        let scope = LiveSessionRefreshScope::ProviderAliasRename {
-                            old_ref: format!("{family}.{}", req.from),
-                            new_ref: format!("{family}.{}", req.to),
-                        };
-                        Box::pin(self.commit_config_with_live_session_refresh(
-                            working,
-                            config_commit,
-                            &scope,
-                            effects,
-                        ))
+                if let Some(family) = model_provider_family {
+                    let scope = LiveSessionRefreshScope::ProviderAliasRename {
+                        old_ref: format!("{family}.{}", req.from),
+                        new_ref: format!("{family}.{}", req.to),
+                    };
+                    Box::pin(self.commit_config_with_live_session_refresh(
+                        working,
+                        config_commit,
+                        &scope,
+                        effects,
+                    ))
+                    .await?;
+                } else {
+                    self.save_and_publish_config(config_commit, working, effects)
                         .await?;
-                    } else {
-                        self.save_and_publish_config(config_commit, working, effects)
-                            .await?;
-                    }
                 }
                 Vec::new()
             };
@@ -42096,20 +42062,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn config_map_key_rename_resumes_committed_agent_rename_side_effects() {
+    async fn config_map_key_rename_refuses_retired_source_knowledge_transfer() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut config = make_agent_rename_test_config(&tmp);
-        let old_workspace = config.agent_workspace_dir("alpha");
-        std::fs::create_dir_all(&old_workspace).unwrap();
-        std::fs::write(old_workspace.join("marker.txt"), "lagged workspace").unwrap();
-
-        zeroclaw_config::alias_refs::rename_with_cascade(
-            &mut config,
-            &zeroclaw_config::alias_refs::AliasKind::Agent,
-            "alpha",
-            "beta",
-        )
-        .expect("seed config already committed to beta");
+        let mut config = make_agent_delete_test_config(&tmp);
+        // Seed the source's retired knowledge after its config was removed
+        // independently of the already-configured destination.
+        config.agents.insert("beta".into(), Default::default());
+        config.agents.remove("alpha");
         let knowledge_path = config.knowledge.resolved_db_path();
         let knowledge_max_nodes = config.knowledge.max_nodes;
         let graph = zeroclaw_memory::knowledge_graph::KnowledgeGraph::new(
@@ -42125,49 +42084,38 @@ mod tests {
                 ),
                 zeroclaw_memory::knowledge_graph::NodeType::Pattern,
                 "Lagged knowledge",
-                "must converge on retry",
+                "must remain with the old owner",
                 &[],
                 None,
             )
             .unwrap();
         drop(graph);
-        let new_workspace = config.agent_workspace_dir("beta");
         let data_dir = config.data_dir.clone();
         let (dispatcher, _sessions, _chat_backend, _acp_store) =
             make_persistence_test_dispatcher(config, &data_dir);
 
-        let result = dispatcher
+        let error = dispatcher
             .handle_config_map_key_rename(&json!({
                 "path": "agents",
                 "from": "alpha",
                 "to": "beta"
             }))
             .await
-            .expect("re-issued rename must converge lagging side effects");
-
-        assert_eq!(result["renamed"], true);
-        assert_eq!(result["from"], "alpha");
-        assert_eq!(result["to"], "beta");
-        assert_eq!(result["rewritten"], 0);
-        assert!(
-            !old_workspace.exists(),
-            "old workspace should be moved on resume"
-        );
-        assert!(
-            new_workspace.join("marker.txt").exists(),
-            "workspace residue should converge onto the renamed alias"
-        );
+            .expect_err("retired knowledge cannot authorize a rename to an existing alias");
+        assert_eq!(error.code, INVALID_PARAMS);
+        assert!(!dispatcher.ctx.config.read().agents.contains_key("alpha"));
+        assert!(dispatcher.ctx.config.read().agents.contains_key("beta"));
         let graph = zeroclaw_memory::knowledge_graph::KnowledgeGraph::new(
             &knowledge_path,
             knowledge_max_nodes,
         )
         .unwrap();
-        assert_eq!(graph.count_owner("alpha").unwrap(), 0);
-        assert_eq!(graph.count_owner("beta").unwrap(), 1);
+        assert_eq!(graph.count_owner("alpha").unwrap(), 1);
+        assert_eq!(graph.count_owner("beta").unwrap(), 0);
     }
 
     #[tokio::test]
-    async fn config_map_key_rename_retries_unreadable_workspace_before_alias_reuse() {
+    async fn config_map_key_rename_refuses_unproven_retry_with_unreadable_workspace() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = make_agent_rename_test_config(&tmp);
         config.memory.backend = "none".to_string();
@@ -42214,18 +42162,8 @@ mod tests {
                 "to": "beta",
             }))
             .await
-            .expect("metadata failure must remain retryable");
-        assert_eq!(blocked_retry["renamed"], true);
-        assert!(
-            blocked_retry["warnings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|warning| warning
-                    .as_str()
-                    .is_some_and(|warning| warning.contains("workspace inspection failed"))),
-            "the retry must surface unreadable workspace residue: {blocked_retry:?}"
-        );
+            .expect_err("uninspectable state cannot prove a committed rename");
+        assert_eq!(blocked_retry.code, INVALID_PARAMS);
 
         std::fs::remove_file(&workspace_root).unwrap();
         std::fs::rename(&saved_workspace_root, &workspace_root).unwrap();
@@ -42238,20 +42176,14 @@ mod tests {
                 "to": "beta",
             }))
             .await
-            .expect("restored workspace must converge on retry");
-        assert_eq!(repaired_retry["renamed"], true);
-        assert!(new_workspace.join("retired-marker.txt").exists());
-        assert!(!old_workspace.exists());
-
-        std::fs::create_dir_all(&old_workspace).unwrap();
-        assert!(
-            !old_workspace.join("retired-marker.txt").exists(),
-            "reusing the old alias must not expose the retired workspace"
-        );
+            .expect_err("readable state still cannot prove a committed rename");
+        assert_eq!(repaired_retry.code, INVALID_PARAMS);
+        assert!(old_workspace.join("retired-marker.txt").exists());
+        assert!(!new_workspace.exists());
     }
 
     #[tokio::test]
-    async fn config_map_key_rename_retries_empty_memory_identity_row() {
+    async fn config_map_key_rename_preserves_empty_memory_identity_on_unproven_retry() {
         use zeroclaw_api::memory_traits::Memory;
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -42279,7 +42211,7 @@ mod tests {
                 "to": "beta"
             }))
             .await
-            .expect("config rename must commit while memory rename remains retryable");
+            .expect("initial config rename must commit and report the memory warning");
         assert_eq!(first["renamed"], true);
         assert!(
             first["warnings"]
@@ -42304,16 +42236,15 @@ mod tests {
                 "to": "beta"
             }))
             .await
-            .expect("retry must detect and rename the empty memory identity row");
-        assert_eq!(retry["renamed"], true);
-        assert!(retry.get("warnings").is_none(), "{retry:?}");
+            .expect_err("the old identity row cannot prove the destination of the rename");
+        assert_eq!(retry.code, INVALID_PARAMS);
 
         let committed = dispatcher.ctx.config.read().clone();
         let reopened: Arc<dyn Memory> =
             Arc::from(zeroclaw_memory::create_memory_from_config(&committed, None).unwrap());
-        assert_eq!(reopened.count_agent("alpha").await.unwrap(), 0);
-        assert_eq!(reopened.count_agent("beta").await.unwrap(), 1);
-        assert!(reopened.export_agent("beta").await.unwrap().is_empty());
+        assert_eq!(reopened.count_agent("alpha").await.unwrap(), 1);
+        assert_eq!(reopened.count_agent("beta").await.unwrap(), 0);
+        assert!(reopened.export_agent("alpha").await.unwrap().is_empty());
     }
 
     fn make_agent_delete_test_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
