@@ -1089,6 +1089,11 @@ pub enum EscalationViolation {
     /// write allowlist) while the parent's are confined. Unconfined writes
     /// add no listed root, so the per-root comparisons cannot see them.
     UnconfinedWritesNotGrantedByParent,
+    /// The parent lists a write-only root it cannot read, and the child can
+    /// read it. A write-only root is a read denial for the parent, so a
+    /// child that drops the root (or re-tiers it) must not regain reads
+    /// there.
+    WriteOnlyReadDenialDroppedByChild { path: PathBuf },
 }
 
 impl std::fmt::Display for EscalationViolation {
@@ -1177,6 +1182,10 @@ impl std::fmt::Display for EscalationViolation {
             } => write!(
                 f,
                 "subagent workspace_dir {child_workspace:?} is readable by the child but denied by the parent's effective policy (parent workspace {parent_workspace:?})"
+            ),
+            Self::WriteOnlyReadDenialDroppedByChild { path } => write!(
+                f,
+                "subagent can read {path:?}, which the parent lists as write-only and cannot read"
             ),
             Self::UnconfinedWritesNotGrantedByParent => write!(
                 f,
@@ -7228,11 +7237,13 @@ impl SecurityPolicy {
     /// explicit `allow_write` that excludes it cannot be undone by adding it
     /// back as a read-write root.
     ///
-    /// Relative denials (`deny_read` / `forbidden_paths`, `deny_write`)
-    /// resolve against the workspace, so the rebase moves them to the
-    /// session directory. Their resolutions under the previous workspace are
-    /// kept as absolute entries, so a retained grant on the previous
-    /// workspace never reopens a subtree it denied.
+    /// Relative entries resolve against the workspace, so the rebase moves
+    /// them to the session directory. Their resolutions under the previous
+    /// workspace are kept too: denials (`deny_read` / `forbidden_paths`,
+    /// `deny_write`) as absolute entries, so the retained grant on the
+    /// previous workspace never reopens a subtree it denied, and the
+    /// resolved grant tiers, so a deeper grant inside such a subtree keeps
+    /// its access.
     pub fn rebase_to_session_cwd(&mut self, session_cwd: PathBuf) {
         let previous = self.workspace_dir.clone();
         let readable = self.is_resolved_path_readable(&previous);
@@ -7246,7 +7257,25 @@ impl SecurityPolicy {
             .map(|entry| resolve_policy_entry(entry, &previous).display().to_string())
             .collect();
         let previous_deny_write = self.deny_write.clone();
+        let previous_rw = self.allowed_roots.clone();
+        let previous_ro = self.allowed_roots_read_only.clone();
+        let previous_wo = self.allowed_roots_write_only.clone();
         self.rebase_workspace(session_cwd);
+        // The previous workspace's resolved grants stay alongside its
+        // denials, so a deeper grant (`allow_read = ["private/public"]` under
+        // `deny_read = ["private"]`) keeps overriding the retained denial
+        // there instead of moving to the session directory alone.
+        for (tier, previous) in [
+            (&mut self.allowed_roots, previous_rw),
+            (&mut self.allowed_roots_read_only, previous_ro),
+            (&mut self.allowed_roots_write_only, previous_wo),
+        ] {
+            for root in previous {
+                if !tier.contains(&root) {
+                    tier.push(root);
+                }
+            }
+        }
         for entry in previous_forbidden {
             if !self.forbidden_paths.contains(&entry) {
                 self.forbidden_paths.push(entry);
@@ -7676,6 +7705,18 @@ impl SecurityPolicy {
         // walks above never see the difference.
         if self.writes_unconfined() && !parent.writes_unconfined() {
             return Err(EscalationViolation::UnconfinedWritesNotGrantedByParent);
+        }
+
+        // A parent write-only root is a read denial for the parent (the read
+        // guard refuses it before any unrestricted fallback). Like a
+        // forbidden entry it runs parent-to-child: the child may drop the
+        // root as a write grant, but must not be able to read there.
+        for root in &parent.allowed_roots_write_only {
+            if !parent.is_resolved_path_readable(root) && self.is_resolved_path_readable(root) {
+                return Err(EscalationViolation::WriteOnlyReadDenialDroppedByChild {
+                    path: root.clone(),
+                });
+            }
         }
 
         // Forbidden paths run the OPPOSITE direction from allowlists:
@@ -15493,6 +15534,60 @@ mod tests {
             matches!(
                 err,
                 EscalationViolation::WorkspaceReadNotGrantedByParent { .. }
+            ),
+            "unexpected violation: {err:?}"
+        );
+    }
+
+    #[test]
+    fn rebase_to_session_cwd_keeps_deeper_grants_under_previous_denials() {
+        let agent = tempfile::TempDir::new().unwrap();
+        let session = tempfile::TempDir::new().unwrap();
+        let agent_root = agent.path().canonicalize().unwrap();
+        let session_root = session.path().canonicalize().unwrap();
+        std::fs::create_dir_all(agent_root.join("private/public")).unwrap();
+
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.allow_read = Some(vec![".".into(), "private/public".into()]);
+        profile.sandbox_policy.deny_read = Some(vec!["private".into()]);
+        let mut policy = SecurityPolicy::from_risk_profile(&profile, &agent_root);
+        assert!(policy.is_resolved_path_readable(&agent_root.join("private/public/x.txt")));
+        policy.rebase_to_session_cwd(session_root);
+
+        assert!(
+            policy.is_resolved_path_readable(&agent_root.join("private/public/x.txt")),
+            "a deeper grant under the previous workspace must keep its access"
+        );
+        assert!(!policy.is_resolved_path_readable(&agent_root.join("private/secret.txt")));
+    }
+
+    #[test]
+    fn ensure_no_escalation_rejects_a_child_that_drops_a_parent_write_only_read_denial() {
+        let base = tempfile::TempDir::new().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("ws")).unwrap();
+        std::fs::create_dir(root.join("drop")).unwrap();
+        let drop_dir = root.join("drop").display().to_string();
+        let mut parent_profile = crate::schema::RiskProfileConfig {
+            workspace_only: false,
+            ..Default::default()
+        };
+        parent_profile.sandbox_policy.deny_read = Some(vec![]);
+        parent_profile.sandbox_policy.allow_write = Some(vec![".".into(), drop_dir]);
+        let parent = SecurityPolicy::from_risk_profile(&parent_profile, &root.join("ws"));
+        let mut child_profile = parent_profile.clone();
+        child_profile.sandbox_policy.allow_write = Some(vec![".".into()]);
+        let child = SecurityPolicy::from_risk_profile(&child_profile, &root.join("ws"));
+
+        assert!(!parent.is_resolved_path_readable(&root.join("drop/file.txt")));
+        assert!(child.is_resolved_path_readable(&root.join("drop/file.txt")));
+        let err = child
+            .ensure_no_escalation_beyond(&parent)
+            .expect_err("a child must not regain reads the parent's write-only root denies");
+        assert!(
+            matches!(
+                err,
+                EscalationViolation::WriteOnlyReadDenialDroppedByChild { .. }
             ),
             "unexpected violation: {err:?}"
         );
