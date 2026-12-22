@@ -178,7 +178,7 @@ model         = "Qwen/Qwen3-32B"
 reasoning_key = "reasoning"
 ```
 
-Honored on the chat-completions wire only (`custom`, generic openai-compatible, every compat slot). Aliases with `wire_api = "responses"` and branded slots with their own client (`openai`, `openrouter`, `anthropic`, `gemini`, …) ignore it silently.
+Honored when the selected compatible adapter sends Chat Completions. Actual Responses adapters and branded slots with their own client (`openai`, `openrouter`, `anthropic`, `gemini`, …) ignore it. Some compatible families retain Chat Completions even when `wire_api = "responses"` is configured. Choose a key dedicated to reasoning, such as `reasoning`. Reusing an existing message field such as `role`, `content`, or `tool_calls` overwrites that field.
 
 ## Wire protocol: `wire_api = "responses"`
 

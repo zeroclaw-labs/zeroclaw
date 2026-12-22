@@ -1018,10 +1018,10 @@ pub struct ModelProviderConfig {
     /// Override the wire field name for reasoning content on chat-completions
     /// requests. Unset (default) sends the canonical `reasoning_content`;
     /// set to `"reasoning"` for backends that only accept that alias (some
-    /// vLLM builds). Honored only by OpenAI-compatible families; branded
-    /// slots and `wire_api = "responses"` aliases ignore it silently. Affects
-    /// wire output only; stored assistant history stays under
-    /// `reasoning_content`.
+    /// vLLM builds). Honored by compatible adapters sending Chat Completions.
+    /// Actual Responses adapters and branded clients ignore it. Choose a key
+    /// dedicated to reasoning: reusing an existing message field overwrites
+    /// that field. Stored assistant history stays under `reasoning_content`.
     #[tab(Connection)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_key: Option<String>,
