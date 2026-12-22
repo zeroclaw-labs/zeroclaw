@@ -2458,6 +2458,7 @@ mod projected_entry_count_tests {
             tool_call_id: id.into(),
             content: "out".into(),
             tool_name: "shell".into(),
+            session_prompt_tool_result: false,
 
             success: None,
             attachments: Vec::new(),
