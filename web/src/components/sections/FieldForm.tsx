@@ -42,6 +42,7 @@ import {
   Type as TypeIcon,
   X,
 } from "lucide-react";
+import AgentAvatarField from "./AgentAvatarField";
 import DirectoryPicker from "./DirectoryPicker";
 import { SecretField } from "./SecretField";
 import ToolPicker from "@/components/ToolPicker";
@@ -2395,6 +2396,8 @@ function FieldRow({
             onChange={optionalNumber ? undefined : (e) => onChange(e.target.value)}
             className="input-electric w-full px-3 py-2 text-sm"
           />
+        ) : agentField === "avatar" ? (
+          <AgentAvatarField id={entry.path} value={value} onChange={onChange} />
         ) : showPicker ? (
           <div className="relative">
             <div className="flex items-center gap-2">

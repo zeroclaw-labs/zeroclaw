@@ -512,3 +512,68 @@ test("opening the selected chat again restores the updated split pair", async ()
   assert.equal(chatTab(restored, "cedar").props["aria-selected"], true);
   assertVisibleChats(restored, "apricot", "cedar");
 });
+
+const { default: AgentAvatar } = await import('../components/AgentAvatar.tsx');
+const png = btoa('\x89PNG\r\n\x1a\n');
+const pngResponse = () => Response.json({ size: 8, encoding: 'base64', content: png });
+const icon = (alias: string, path?: string) => createElement(AgentAvatar, { alias, path, className: 'h-5' });
+
+test('an operator avatar comes from the agent workspace and falls back on decode failure', async (ctx) => {
+  const calls: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url);
+    return url.includes('/config/prop') ? Response.json({ value: 'icons/a b.png' }) : pngResponse();
+  });
+  await act(async () => { renderer = create(icon('ops')); });
+  const root = renderer!.root;
+  assert.deepEqual(calls, ['/api/config/prop?path=agents.ops.avatar', '/api/agents/ops/workspace/read?path=icons%2Fa%20b.png']);
+  const image = root.findByType('img');
+  assert.equal(image.props.src, `data:image/png;base64,${png}`);
+  assert.equal(image.props.alt, '');
+  await act(async () => { image.props.onError(); });
+  assert.equal(root.findAllByType('img').length, 0);
+  assert.equal(root.findAllByType('svg').length, 1);
+});
+
+test('chat-only accounts never fetch avatars or their config', async () => {
+  setOidcSession(scoped);
+  await act(async () => { renderer = create(icon('support')); });
+  await act(async () => { renderer!.update(icon('support', 'image.png')); });
+  assert.deepEqual(requested, []);
+  assert.equal(renderer!.root.findAllByType('img').length, 0);
+});
+
+test('the dashboard never requests external or escaping paths and rejects non-raster and large content', async (ctx) => {
+  const replies = [
+    () => Response.json({ encoding: 'base64', size: 6, content: btoa('<svg/>') }),
+    () => Response.json({ encoding: 'base64', size: 262145, content: png }),
+    () => Response.json({ error: 'missing' }, { status: 404 }),
+  ];
+  const calls: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url);
+    return replies.shift()!();
+  });
+  await act(async () => { renderer = create(icon('ops', '')); });
+  for (const path of ['https://example.com/x.png', '/outside.png', '../outside.jpg', 'logo.svg', 'a\\b.png', '<unset>']) {
+    await act(async () => { renderer!.update(icon('ops', path)); });
+  }
+  assert.equal(calls.length, 0);
+  for (const path of ['fake.png', 'large.png', 'missing.png']) {
+    await act(async () => { renderer!.update(icon('ops', path)); });
+    assert.equal(renderer!.root.findAllByType('img').length, 0);
+  }
+  assert.equal(calls.length, 3);
+});
+
+test('an older avatar response cannot replace a new alias or survive a permission change', async (ctx) => {
+  let resolveOld!: (value: Response) => void;
+  const old = new Promise<Response>(resolve => { resolveOld = resolve; });
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => url.includes('/ops/') ? old : pngResponse());
+  await act(async () => { renderer = create(icon('ops', 'a.png')); });
+  await act(async () => { renderer!.update(icon('support', 'b.png')); });
+  await act(async () => { resolveOld(Response.json({ error: 'missing' }, { status: 404 })); });
+  assert.equal(renderer!.root.findByType('img').props.src, `data:image/png;base64,${png}`);
+  await act(async () => { setOidcSession(scoped); });
+  assert.equal(renderer!.root.findAllByType('img').length, 0);
+});

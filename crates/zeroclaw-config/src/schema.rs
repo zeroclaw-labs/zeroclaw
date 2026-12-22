@@ -4979,6 +4979,11 @@ pub struct AliasedAgentConfig {
     #[tab(General)]
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional operator dashboard avatar. Use a workspace-relative PNG, JPEG or
+    /// WebP path (up to 256 KiB), or leave empty for the default robot icon.
+    #[tab(General)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     /// Channel aliases this agent handles (e.g. `["telegram.<alias>", "discord.<alias>"]`).
     /// Each entry is a `ChannelRef` resolving through `[channels.<type>.<alias>]`;
     /// `Config::validate()` fails loud on dangling references.
@@ -5179,6 +5184,7 @@ impl Default for AliasedAgentConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            avatar: None,
             channels: Vec::new(),
             model_provider: crate::providers::ModelProviderRef::default(),
             risk_profile: crate::providers::RiskProfileRef::default(),
@@ -28212,6 +28218,22 @@ impl Config {
             }
         }
         for (alias, agent) in &self.agents {
+            if let Some(path) = agent.avatar.as_deref().filter(|p| !p.is_empty())
+                && (path.contains([':', '\\', '\0'])
+                    || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                    || !matches!(
+                        zeroclaw_api::media::image_mime_from_extension(
+                            path.rsplit_once('.').map_or("", |(_, ext)| ext)
+                        ),
+                        Some("image/png" | "image/jpeg" | "image/webp")
+                    ))
+            {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.avatar"),
+                    "agents.{alias}.avatar must be a workspace-relative PNG, JPEG or WebP path"
+                );
+            }
             if agent.precheck.timeout_secs == 0 {
                 validation_bail!(
                     InvalidNumericRange,
@@ -61145,6 +61167,37 @@ allowed_users = []
         config.agents.insert("alpha".to_string(), agent);
 
         config
+    }
+
+    #[test]
+    async fn agent_avatar_is_optional_and_scoped_to_a_workspace_image() {
+        let mut config = multi_agent_test_config();
+        assert_eq!(config.agents["alpha"].avatar, None);
+        let key = "agents.alpha.avatar";
+        for path in ["avatar.png", "icons/team.JPEG", "a.jpg", "icons/role.webp"] {
+            config.set_prop(key, path).unwrap();
+            config.validate().unwrap();
+            let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(restored.get_prop(key).unwrap(), path);
+        }
+        for path in [
+            "/abs.png",
+            "../other.png",
+            "nested/../other.png",
+            r"C:\avatar.png",
+            "https://example.com/b.jpg",
+            "a.svg",
+            "a.gif",
+            "data:image/png;base64,foo.png",
+        ] {
+            config.set_prop(key, path).unwrap();
+            assert!(
+                config.validate().unwrap_err().to_string().contains(key),
+                "{path}"
+            );
+        }
+        config.set_prop(key, "").unwrap();
+        config.validate().unwrap();
     }
 
     #[test]
