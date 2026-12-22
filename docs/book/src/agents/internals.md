@@ -62,7 +62,7 @@ An agent can recall a sibling’s shared notes. When automatic consolidation mer
 
 Cross-backend cross-agent memory is not supported: the schema validator at config load rejects `read_memory_from` entries that point at a sibling on a different backend. Category grants are exact-match and non-transitive; an unknown category matches no rows.
 
-SQLite and Postgres update an existing key for the same owner in place. SQLite checks `memory.policy.max_entries_per_namespace` and `memory.policy.max_entries_per_category` independently in the write transaction. If you lower a limit below the current count, you can still edit active entries in that scope. Adding an entry or moving one into a full or over-limit scope requires a free slot. Read-only namespaces still reject updates. Postgres reports zero entries per scope during preflight and does not enforce these limits.
+SQLite, Turso and Postgres update an existing key for the same owner in place. SQLite and Turso check `memory.policy.max_entries_per_namespace` and `memory.policy.max_entries_per_category` independently in the write transaction. If you lower a limit below the current count, you can still edit active entries in that scope. Adding an entry or moving one into a full or over-limit scope requires a free slot. Read-only namespaces still reject updates. Postgres reports zero entries per scope during preflight and does not enforce these limits.
 
 ## Rename and delete lifecycle
 

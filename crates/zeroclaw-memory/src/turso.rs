@@ -1,7 +1,8 @@
 //! Experimental native Turso memory for a separate, local store.
 pub(super) mod semantic;
 use crate::traits::{ExportFilter, PrincipalScope, is_recent_recall_query};
-use crate::{Memory, MemoryCategory, MemoryEntry};
+use crate::{Memory, MemoryCategory, MemoryEntry, PolicyEnforcer};
+use ::turso::transaction::{Transaction, TransactionBehavior};
 use ::turso::{Connection, Database, Row, Rows, Statement, Value, params};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -253,7 +254,7 @@ impl TursoMemory {
                     // another opener may have initialized the store since the read.
                     let tx = c
                         .transaction_with_behavior(
-                            ::turso::transaction::TransactionBehavior::Immediate,
+                            TransactionBehavior::Immediate,
                         )
                         .await?;
                     if !has_preview_schema(&tx, self.search.as_ref()).await? {
@@ -388,6 +389,93 @@ fn predicate(sql: &mut String, args: &mut Vec<Value>, fixed: &str, value: Option
     }
 }
 
+async fn scope_count(
+    conn: &Connection,
+    namespace: Option<&str>,
+    category: Option<&MemoryCategory>,
+) -> Result<u64> {
+    let mut args = Vec::new();
+    let mut shared = "SELECT count(*) FROM shared WHERE superseded_by IS NULL".to_string();
+    predicate(&mut shared, &mut args, "namespace=?", namespace);
+    predicate(
+        &mut shared,
+        &mut args,
+        "category=?",
+        category.map(ToString::to_string).as_deref(),
+    );
+    let private = shared.replacen("FROM shared", "FROM private", 1);
+    let sql = format!("SELECT ({shared}) + ({private})");
+    args.extend_from_within(..);
+    Ok(conn
+        .prepare(sql)
+        .await?
+        .query_row(args)
+        .await?
+        .get::<i64>(0)?
+        .try_into()?)
+}
+
+// The scanner's preflight can race another writer. Reserve the writer before
+// looking up the active row, even in MVCC: concurrent snapshots can both see
+// the last free slot. Only an unchanged scope keeps its slot if limits fell.
+async fn begin_limited_store<'a>(
+    conn: &'a mut Connection,
+    policy: &PolicyEnforcer,
+    agent: &str,
+    principal: Option<&PrincipalScope>,
+    key: &str,
+    namespace: &str,
+    category: &MemoryCategory,
+) -> Result<Transaction<'a>> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .await?;
+    // Match the upsert's UUID and uniqueness predicates, including NULL vs
+    // empty tenant. Shared and private rows consume the same quota, not the same key.
+    let mut rows = if let Some(scope) = principal {
+        tx.query(
+            "SELECT namespace,category FROM private WHERE owner=?1 AND agent=?2
+             AND namespace=?3 AND tenant IS ?4 AND key=?5 AND superseded_by IS NULL",
+            params![
+                scope.principal_id.as_str(),
+                agent,
+                namespace,
+                scope.tenant_id.as_deref(),
+                key
+            ],
+        )
+        .await?
+    } else {
+        tx.query(
+            "SELECT namespace,category FROM shared
+             WHERE agent=?1 AND key=?2 AND superseded_by IS NULL",
+            [agent, key],
+        )
+        .await?
+    };
+    let (same_namespace, same_category) = match rows.next().await? {
+        Some(row) => (
+            row.get::<Option<String>>(0)?.as_deref() == Some(namespace),
+            row.get::<String>(1)? == category.to_string(),
+        ),
+        None => (false, false),
+    };
+    drop(rows);
+    if policy.limits_namespaces() && !same_namespace {
+        let n = scope_count(&tx, Some(namespace), None).await?;
+        policy
+            .check_namespace_limit(n.try_into()?)
+            .map_err(|e| e.store_error(key, namespace))?;
+    }
+    if policy.limits_categories() && !same_category {
+        let n = scope_count(&tx, None, Some(category)).await?;
+        policy
+            .check_category_limit(n.try_into()?)
+            .map_err(|e| e.store_error(key, namespace))?;
+    }
+    Ok(tx)
+}
+
 // Match SQLite's inclusive time bounds before ranking or LIMIT. A timestamp
 // and its bound can use different offsets. Keep text ordering for legacy values
 // the engine cannot parse, reusing the same bound parameter in both comparisons.
@@ -496,6 +584,7 @@ impl Memory for TursoMemory {
             Some(id) => id.to_owned(),
             None => self.ensure_agent_uuid("default").await?,
         };
+        let namespace = namespace.unwrap_or("default");
         let now = chrono::Utc::now().to_rfc3339();
         let args = params![
             Uuid::new_v4().to_string(),
@@ -504,17 +593,20 @@ impl Memory for TursoMemory {
             category.to_string(),
             now,
             session_id,
-            namespace.unwrap_or("default"),
+            namespace,
             importance.unwrap_or(0.5),
             owner.as_str()
         ];
         let mut c = self.connection().await?;
-        let tx = c
-            .transaction_with_behavior(match self.journal_mode {
-                TursoJournalMode::Mvcc => ::turso::transaction::TransactionBehavior::Concurrent,
-                TursoJournalMode::Wal => ::turso::transaction::TransactionBehavior::Immediate,
+        let tx = if let Some(policy) = PolicyEnforcer::current_store() {
+            begin_limited_store(&mut c, &policy, &owner, None, key, namespace, &category).await?
+        } else {
+            c.transaction_with_behavior(match self.journal_mode {
+                TursoJournalMode::Mvcc => TransactionBehavior::Concurrent,
+                TursoJournalMode::Wal => TransactionBehavior::Immediate,
             })
-            .await?;
+            .await?
+        };
         // A retired key identifies history. Do not overwrite it with a new note
         // that would be invisible to both recall and embedding repair.
         let edit = if self.search.is_some() {
@@ -680,32 +772,20 @@ impl Memory for TursoMemory {
         let search = self.search.as_ref().context("embedding repair requires a Turso store configured with a local embedding provider; no full-text index rebuild is supported")?;
         search.repair_missing(self).await
     }
+    fn upserts_by_owner_and_key(&self) -> bool {
+        true
+    }
     async fn count_in_scope(
         &self,
         namespace: Option<&str>,
         category: Option<&MemoryCategory>,
     ) -> Result<u64> {
-        let mut args = Vec::new();
-        let mut shared = "SELECT count(*) FROM shared WHERE superseded_by IS NULL".to_string();
-        predicate(&mut shared, &mut args, "namespace=?", namespace);
-        predicate(
-            &mut shared,
-            &mut args,
-            "category=?",
-            category.map(ToString::to_string).as_deref(),
-        );
-        let private = shared.replacen("FROM shared", "FROM private", 1);
-        let sql = format!("SELECT ({shared}) + ({private})");
-        args.extend_from_within(..);
-        Ok(self
-            .connection()
-            .await?
-            .prepare(sql)
-            .await?
-            .query_row(args)
-            .await?
-            .get::<i64>(0)?
-            .try_into()?)
+        let conn = self.connection().await?;
+        let count = scope_count(&conn, namespace, category).await?;
+        drop(conn);
+        #[cfg(test)]
+        quota_tests::after_count(namespace, category).await;
+        Ok(count)
     }
     async fn count_for_principal(&self, s: &PrincipalScope) -> Result<usize> {
         let sql =
@@ -787,7 +867,7 @@ impl Memory for TursoMemory {
         // Serialize the winner check with retirement, even in MVCC: two disjoint
         // updates could otherwise each retire the other's winner and form a cycle.
         let tx = c
-            .transaction_with_behavior(::turso::transaction::TransactionBehavior::Immediate)
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
         let mut rows = tx
             .query(
@@ -841,10 +921,10 @@ impl Memory for TursoMemory {
         sid: Option<&str>,
     ) -> Result<()> {
         let mut args = scope_params(s);
-        args[1] = self
+        let agent = self
             .ensure_agent_uuid(s.agent_alias.as_deref().unwrap_or("default"))
-            .await?
-            .into();
+            .await?;
+        args[1] = agent.as_str().into();
         args.extend([
             key.into(),
             content.into(),
@@ -860,9 +940,25 @@ impl Memory for TursoMemory {
         } else {
             "(owner,agent,namespace,key) WHERE tenant IS NULL"
         };
-        self.connection().await?.execute(format!("INSERT INTO private(owner,agent,namespace,tenant,key,content,category,session_id,id,created_at,updated_at)
+        let sql = format!("INSERT INTO private(owner,agent,namespace,tenant,key,content,category,session_id,id,created_at,updated_at)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10) ON CONFLICT {target} DO UPDATE SET
-            content=excluded.content,category=excluded.category,session_id=excluded.session_id,updated_at=excluded.updated_at"),args).await?;
+            content=excluded.content,category=excluded.category,session_id=excluded.session_id,updated_at=excluded.updated_at
+            WHERE private.superseded_by IS NULL");
+        let mut c = self.connection().await?;
+        let changed = if let Some(policy) = PolicyEnforcer::current_store() {
+            let namespace = s.namespace.as_deref().unwrap_or("default");
+            let tx =
+                begin_limited_store(&mut c, &policy, &agent, Some(s), key, namespace, &cat).await?;
+            let changed = tx.execute(sql, args).await?;
+            tx.commit().await?;
+            changed
+        } else {
+            c.execute(sql, args).await?
+        };
+        ensure!(
+            changed == 1,
+            "cannot overwrite a superseded memory; use a new key"
+        );
         Ok(())
     }
     async fn recall_for_principal(
@@ -929,6 +1025,9 @@ impl Memory for TursoMemory {
 }
 
 #[cfg(test)]
+mod quota_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -966,7 +1065,7 @@ mod tests {
         // The warmed reader must take a fresh snapshot on each recall, not on each prepare.
         let mut writer = db.connection().await?;
         let tx = writer
-            .transaction_with_behavior(::turso::transaction::TransactionBehavior::Concurrent)
+            .transaction_with_behavior(TransactionBehavior::Concurrent)
             .await?;
         tx.execute("UPDATE shared SET content='birch' WHERE key='oak'", ())
             .await?;

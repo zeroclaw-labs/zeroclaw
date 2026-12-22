@@ -97,6 +97,9 @@ The same binary can create either Turso journal mode. Under `[memory]`, omit
 `"wal"` for a single writer at a time. Both use `synchronous=FULL`. To compare
 them, use separate fresh data directories. Reopen each store with its original
 mode: changing the setting does not convert a store or change SQLite's journal.
+When namespace or category quotas are enabled, both modes serialize quota-checked
+writes so two writers cannot claim the last slot. An active entry keeps its slot
+in each unchanged scope, even after a limit is lowered.
 
 This preview pins native Turso `0.9.0-pre.6`, enables native full-text
 search, and stores data under `<data_dir>/turso-memory/`. It is for one running
