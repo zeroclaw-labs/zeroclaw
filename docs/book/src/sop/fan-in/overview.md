@@ -28,7 +28,7 @@ Each source has a dedicated guide in the sidebar. Live sources (delivered by a r
 | **Webhook authentication** | Gateway pairing bearer authentication plus optional `gateway.webhook_secret`/`X-Webhook-Secret`; `/sop/*` and `/webhook` share the same rate limiter. At least one control must be configured for SOP dispatch, and every configured control must pass. The separate `[channels.webhook]` alias secrets never authorize these routes |
 | **Webhook replay protection** | Optional `X-Idempotency-Key`, namespaced per SOP path as well as separately between `/sop/*` and `/webhook`. Keys are reserved before dispatch and mean at-most-once attempt, not proof that a prior run started |
 | **MQTT transport** | `mqtts://` with `use_tls = true` for TLS transport |
-| **Filesystem roots** | Broad roots (`/`, `/home`, `/etc`, `/var`, `/proc`, `/sys`, `/dev`, `/tmp`) rejected at config validation unless `allow_broad_roots`; include/exclude globs scope events |
+| **Filesystem roots** | Broad roots are refused when the listener starts unless `allow_broad_roots`, whether a path names one or resolves to one on disk: `/`, `/home`, `/etc`, `/var`, `/proc`, `/sys`, `/dev`, `/tmp`; on macOS also `/Users`, `/Volumes`, `/private`, the home directories in `/Users`, each mounted volume, and the `/private` directories behind `/etc`, `/tmp`, and `/var`; on Windows also every drive, volume, and share root and the system, profile, and program directories ([Filesystem safety](../../channels/filesystem.md#safety)). Include/exclude globs scope events |
 | **Filesystem symlinks** | Symlink event paths are rejected before any metadata, hash, or content read by default; `follow_symlinks = true` opts in but still requires the canonical target to resolve inside a watched root |
 | **Untrusted trigger input** | Topic and payload text are capped, normalized, prompt-guard screened, and framed before model context |
 | **Unsafe trigger block** | `untrusted_input_guard = "block"` refuses unsafe untrusted events with `BlockedUnsafe`; default `warn` audits and allows |
@@ -51,6 +51,17 @@ Each source has a dedicated guide in the sidebar. Live sources (delivered by a r
 | Webhook trigger never fires | exact trigger path mismatch, SOP subsystem unavailable, or authentication rejected | Run `zeroclaw daemon` with `sop.sops_dir` configured, match the full request path exactly, and provide the configured bearer/secret headers |
 | Peripheral or calendar trigger never fires | event source not wired into the dispatcher | Use a live source ([Webhook](./webhook.md), [MQTT](./mqtt.md), [Filesystem](./filesystem.md), [AMQP](./amqp.md)) or start the run with [`sop_execute`](./manual.md) |
 | Cron trigger never fires | maintenance tick not running (no `zeroclaw daemon` or `zeroclaw channel start`; standalone `gateway start` does not run it), `sops_dir` unset/empty, or `maintenance_interval_secs = 0` | Run `zeroclaw daemon` (or `zeroclaw channel start`) with `sop.sops_dir` set to a non-empty value (unset by default; the documented value is `shared/sops`) and `sop.maintenance_interval_secs` non-zero (default `60`) |
+
+## Approve and observe
+
+An approval gate parks a run as `WaitingApproval`. A deterministic checkpoint
+parks it as `PausedCheckpoint`. Use `zeroclaw sop pending` to list both kinds on
+the running gateway. Submit an approval or denial with
+`zeroclaw sop approve <run-id>` or `zeroclaw sop deny <run-id>`.
+
+Clients can use the [gateway API](../../gateway/api.md) directly with
+`GET /admin/sop/pending`, `POST /admin/sop/approve`, or `POST /admin/sop/deny`.
+For run logs and audit records, see [SOP observability](../observability.md).
 
 ## See also
 
