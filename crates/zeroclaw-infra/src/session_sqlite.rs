@@ -1253,6 +1253,7 @@ impl SessionBackend for SqliteSessionBackend {
             Ok(SessionMetadata {
                 key,
                 name,
+                title: None,
                 created_at: created,
                 last_activity: activity,
                 message_count: count as usize,
@@ -1563,6 +1564,7 @@ impl SessionBackend for SqliteSessionBackend {
                 Ok(SessionMetadata {
                     key,
                     name,
+                    title: None,
                     created_at: created,
                     last_activity: activity,
                     message_count: count as usize,
@@ -1658,6 +1660,7 @@ impl SessionBackend for SqliteSessionBackend {
             Ok(SessionMetadata {
                 key,
                 name,
+                title: None,
                 created_at: created,
                 last_activity: activity,
                 message_count: count as usize,
@@ -1710,6 +1713,7 @@ impl SessionBackend for SqliteSessionBackend {
             Ok(SessionMetadata {
                 key,
                 name,
+                title: None,
                 created_at: created,
                 last_activity: activity,
                 message_count: count as usize,
@@ -1778,6 +1782,7 @@ impl SessionBackend for SqliteSessionBackend {
                         Ok(SessionMetadata {
                             key: key.clone(),
                             name,
+                            title: None,
                             created_at: DateTime::parse_from_rfc3339(&created_str)
                                 .map(|dt| dt.with_timezone(&Utc))
                                 .unwrap_or_else(|_| Utc::now()),

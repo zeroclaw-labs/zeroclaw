@@ -1129,8 +1129,7 @@ pub trait SessionBackend: Send + Sync {
         Ok(())
     }
 
-    /// Persist a turn's session state, logging failures and retrying a
-    /// terminal state (`idle`, `error`) once.
+    /// Persist a turn's session state and retry a terminal state (`idle`, `error`) once.
     ///
     /// The terminal write is the only thing that clears a `running` row. When
     /// it is lost — a SQLite connection that stays busy past its timeout, for
@@ -1148,7 +1147,6 @@ pub trait SessionBackend: Send + Sync {
         match self.set_session_state(session_key, state, turn_id) {
             Ok(()) => Ok(()),
             Err(first) => {
-                log_session_state_failure(session_key, state, &first, terminal);
                 if !terminal {
                     return Err(first);
                 }
@@ -1194,18 +1192,6 @@ pub trait SessionBackend: Send + Sync {
     fn list_stuck_sessions(&self, _threshold_secs: u64) -> Vec<SessionMetadata> {
         Vec::new()
     }
-}
-
-/// Report a failed session-state write. A lost terminal write leaves the row
-/// at `running`, so the state and whether a retry follows belong in the log.
-fn log_session_state_failure(session_key: &str, state: &str, error: &std::io::Error, retry: bool) {
-    tracing::warn!(
-        session_key,
-        state,
-        retry,
-        error = %error,
-        "session state write failed"
-    );
 }
 
 /// Session state information.
