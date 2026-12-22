@@ -7,6 +7,11 @@ connection failure is latched until the task ends; there is no reconnect or
 unmanaged TCP fallback. Idle retirement permits a new transport after the idle
 interval, but never expires an active lease.
 
+Each task admits up to 64 active or pending commands. Additional requests receive
+an immediate capacity error without starting their command, including requests
+for other hosts. Wait for a command to finish before retrying. Existing commands
+continue running; the broker does not queue excess requests for the client timeout.
+
 ## Requirements and installation
 
 Requires Linux, OpenSSH 8.7 or later, util-linux `setpriv`, and an operator-owned
@@ -53,6 +58,9 @@ Masters use a separate native supervisor/process group with a stdin lifetime
 lease. Task EOF, cancellation, setup failure and idle retirement stop the owned
 group; abrupt broker death closes the lease even when Rust Drop cannot run.
 Post-KILL waits are bounded to three seconds. Reaped group IDs are never signalled.
+Cleanup attempts every owned group before reporting failures. A failed cleanup
+worker, supervisor wait or state removal makes the helper exit unsuccessfully;
+idle retirement errors also end the broker after stopping the remaining masters.
 An external SIGKILL of the supervisor itself can strand a proxy; service-level
 containment is necessary for that failure mode. Processes deliberately leaving the
 owned group are outside this cleanup contract.
@@ -64,7 +72,7 @@ caller. Operator secrets and command fragments cannot be exposed as diagnostics.
 
 ## Migration, upgrade and rollback
 
-This PR replaces the Python runtime helper with this one native executable. Stop
+The native helper replaces the Python runtime helper with one executable. Stop
 accepting new turns, drain existing work, stop the daemon, install the feature-built
 binary and repoint both the helper setting and PATH symlink to it. Restart, run two
 commands to one disposable approved SSH alias, verify transport reuse, then close
@@ -91,8 +99,9 @@ cover separate alias/configuration reuse keys, argument boundaries, latched setu
 failure, bounded safe diagnostics, root/socket validation, fake sockets, real
 TERM-ignoring proxy descendants, abrupt broker death, EOF, idle retirement and
 bounded concurrent cleanup. #12518 tracks final parity/migration acceptance.
-#11869 must land before the native increment #12438. Its shared sandbox wrapper
-and turn ownership live in `zeroclaw-kernel`, beside the existing registrations.
+#11869 and the native replacement #12438 are merged. Their shared sandbox
+wrapper and turn ownership live in `zeroclaw-kernel`, beside the existing
+registrations.
 Following the kernel extraction, #12266 is no longer a runtime-placement
 prerequisite. No additional coding-CLI identity injection is introduced.
 

@@ -125,6 +125,7 @@ mod tests {
             debounce_ms: None,
 
             rich_messages: false,
+            send_transcript: false,
         };
 
         let discord = DiscordConfig {
@@ -152,6 +153,9 @@ mod tests {
         };
 
         let lark = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "app-id".into(),
             app_secret: "app-secret".into(),

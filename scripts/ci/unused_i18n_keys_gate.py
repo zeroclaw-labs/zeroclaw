@@ -20,6 +20,7 @@ DYNAMIC_PREFIXES = (
     "ssh_authorization.mode_",  # protocol authentication mode labels
     "http_credentials.setup_",  # credential source setup instructions
     "http_credentials.source_",  # credential source labels
+    "agent.codex_usage_p_",  # Codex usage panel problem states
     "plugins.filter.",  # Plugins page filter options
     "sops.kind_",  # SOP kind badges
     "sops.run_state.",  # SOP step run states
