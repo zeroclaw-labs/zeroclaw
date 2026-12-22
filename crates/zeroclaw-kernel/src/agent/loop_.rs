@@ -2409,12 +2409,12 @@ async fn run_inner(
             ));
         }
         tool_descs.push((
-        "cron_add",
-        "Create a cron job. Supports schedule kinds: cron, at, every; and job types: shell or agent.",
-    ));
+            "cron_add",
+            crate::i18n::get_tool_description("cron_add").unwrap_or_default(),
+        ));
         tool_descs.push((
             "cron_list",
-            "List all cron jobs with schedule, status, and metadata.",
+            crate::i18n::get_tool_description("cron_list").unwrap_or_default(),
         ));
         tool_descs.push(("cron_remove", "Remove a cron job by job_id."));
         tool_descs.push((
@@ -2423,7 +2423,7 @@ async fn run_inner(
     ));
         tool_descs.push((
             "cron_run",
-            "Force-run a cron job immediately and record a run history entry.",
+            crate::i18n::get_tool_description("cron_run").unwrap_or_default(),
         ));
         tool_descs.push(("cron_runs", "Show recent run history for a cron job."));
         tool_descs.push((
@@ -18463,6 +18463,7 @@ This is an example, not an invocation."#;
                     output_tokens: Some(200),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             }]))),
@@ -18576,6 +18577,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(5),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18587,6 +18589,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(7),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18793,6 +18796,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(4),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18804,6 +18808,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(7),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -19302,6 +19307,7 @@ This is an example, not an invocation."#;
                     output_tokens: Some(100),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             }]))),
@@ -21575,6 +21581,7 @@ This is an example, not an invocation."#;
                         output_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -22181,6 +22188,7 @@ This is an example, not an invocation."#;
                         output_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -23457,6 +23465,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(20),
                 cached_input_tokens: Some(0),
                 cache_creation_input_tokens: None,
+                ..Default::default()
             };
             let model_provider = ScriptedModelProvider::from_text_with_usage("done", usage);
             let tools_registry =

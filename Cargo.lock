@@ -14461,6 +14461,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "cap-fs-ext",
  "cap-std",
  "cbc 0.2.1",
  "chrono",
@@ -14903,6 +14904,8 @@ name = "zeroclaw-log"
 version = "0.9.1"
 dependencies = [
  "anyhow",
+ "cap-fs-ext",
+ "cap-std",
  "chrono",
  "log",
  "memchr",
@@ -14952,6 +14955,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "jsonschema",
  "libc",
  "parking_lot",
  "postgres",
@@ -15461,6 +15465,7 @@ dependencies = [
  "zeroclaw-memory",
  "zeroclaw-providers",
  "zeroclaw-spawn",
+ "zeroize",
 ]
 
 [[package]]

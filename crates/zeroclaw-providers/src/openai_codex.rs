@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use zeroclaw_api::tool::ToolSpec;
 
 mod catalog;
+pub mod search;
 pub mod usage;
 
 const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
@@ -865,6 +866,7 @@ pub(crate) fn parse_responses_usage(usage: Option<&Value>) -> Option<TokenUsage>
             output_tokens,
             cached_input_tokens,
             cache_creation_input_tokens: None,
+            ..Default::default()
         },
     )
 }
@@ -2754,6 +2756,7 @@ mod tests {
                 cached_input_tokens: Some(45),
                 cache_creation_input_tokens: None,
                 output_tokens: Some(30),
+                ..
             })]
         ));
         assert_eq!(

@@ -20382,18 +20382,18 @@ mod tests {
         let provider = DelegateCallThenFinalModelProvider::new("leaf");
         let middle_config = bounded_agent_config(&config, "middle");
         let outer_context = ToolExecutionContext::default().with_agent_alias(Some("caller"));
-        let result = outer_context
-            .run(tool.execute_agentic(
-                "middle",
-                &middle_config,
-                "custom.local",
-                "test-model",
-                &provider,
-                "descend",
-                None,
-            ))
-            .await
-            .unwrap();
+        // Production tool dispatch scopes a boxed future. Keep the large direct
+        // test future off the scope's inline state, too.
+        let execution = Box::pin(tool.execute_agentic(
+            "middle",
+            &middle_config,
+            "custom.local",
+            "test-model",
+            &provider,
+            "descend",
+            None,
+        ));
+        let result = outer_context.run(execution).await.unwrap();
         assert!(result.success, "got: {:?}", result.error);
         let bodies = captured.lock().unwrap();
         assert_eq!(bodies.len(), 2, "leaf requests: {bodies:?}");
@@ -24938,6 +24938,7 @@ command = "rm independent-delegate-marker"
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
             output_tokens: Some(200),
+            ..Default::default()
         };
 
         let parent_ctx =
@@ -26321,6 +26322,7 @@ command = "rm independent-delegate-marker"
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
                     output_tokens: Some(200),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -26440,6 +26442,7 @@ command = "rm independent-delegate-marker"
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
                     output_tokens: Some(200),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })

@@ -1,7 +1,8 @@
 use crate::security::SecurityPolicy;
 use anyhow::Result;
+use std::path::Path;
 use zeroclaw_api::runtime_traits::RuntimeAdapter;
-use zeroclaw_config::policy::{CommandShell, ShellTarget};
+use zeroclaw_config::policy::{CommandExecutionError, CommandShell, ShellTarget};
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
 pub use crate::tools;
@@ -61,11 +62,19 @@ pub fn validate_shell_command(
 ) -> Result<()> {
     let security = SecurityPolicy::for_agent(config, agent_alias)?;
     let runtime = crate::platform::create_runtime(&config.runtime)?;
-    validate_shell_command_with_security(runtime.as_ref(), &security, command, approved)
+    validate_shell_command_with_security(
+        runtime.as_ref(),
+        &security,
+        command,
+        approved,
+        &config.data_dir,
+    )
 }
 
 /// Validate a shell command using an existing `SecurityPolicy` instance.
 /// Preferred when the caller already holds a `SecurityPolicy`.
+/// `cwd` is the directory the job's shell starts in (the data directory), so a
+/// working-directory check probes the folder the command really runs in.
 ///
 /// This is the check made when a job is written, not run, so a POSIX command
 /// is read in the grammar every POSIX shell shares. The scheduler rechecks a
@@ -75,9 +84,15 @@ pub fn validate_shell_command_with_security(
     security: &SecurityPolicy,
     command: &str,
     approved: bool,
+    cwd: &Path,
 ) -> Result<()> {
     security
-        .validate_command_execution_for_shell(command, approved, runtime.shell_dialect())
+        .validate_command_execution_for_shell_in_dir(
+            command,
+            approved,
+            runtime.shell_dialect(),
+            cwd,
+        )
         .map(|_| ())
         .map_err(rejected_shell_command)
 }
@@ -91,15 +106,16 @@ pub(crate) fn validate_shell_command_for_run(
     security: &SecurityPolicy,
     command: &str,
     approved: bool,
+    cwd: &Path,
 ) -> Result<CommandShell> {
     let shell = security.command_shell(ShellTarget::of(runtime, None));
     security
-        .validate_command_execution_in(command, approved, shell)
+        .validate_command_execution_in_dir(command, approved, shell, cwd)
         .map(|_| shell)
         .map_err(rejected_shell_command)
 }
 
-fn rejected_shell_command(reason: String) -> anyhow::Error {
+fn rejected_shell_command(reason: CommandExecutionError) -> anyhow::Error {
     ::zeroclaw_log::record!(
         WARN,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -107,7 +123,9 @@ fn rejected_shell_command(reason: String) -> anyhow::Error {
             .with_attrs(::serde_json::json!({"reason": reason.to_string()})),
         "cron shell command rejected by security policy"
     );
-    anyhow::Error::msg(format!("blocked by security policy: {reason}"))
+    let message =
+        zeroclaw_kernel::tools::runtime_command_error::format_command_policy_error(reason);
+    anyhow::Error::msg(format!("blocked by security policy: {message}"))
 }
 
 pub(crate) fn add_shell_job_with_runtime(
@@ -121,7 +139,7 @@ pub(crate) fn add_shell_job_with_runtime(
     delivery: Option<DeliveryConfig>,
     approved: bool,
 ) -> Result<CronJob> {
-    validate_shell_command_with_security(runtime, security, command, approved)?;
+    validate_shell_command_with_security(runtime, security, command, approved, &config.data_dir)?;
     store::add_shell_job_with_format(
         config,
         agent_alias,
@@ -265,7 +283,13 @@ fn update_shell_job_with_approval_inner(
     if let Some(command) = patch.command.as_deref() {
         let security = SecurityPolicy::for_agent(config, agent_alias)?;
         let runtime = crate::platform::create_runtime(&config.runtime)?;
-        validate_shell_command_with_security(runtime.as_ref(), &security, command, approved)?;
+        validate_shell_command_with_security(
+            runtime.as_ref(),
+            &security,
+            command,
+            approved,
+            &config.data_dir,
+        )?;
     }
     // `owner: None` — this is the OPERATOR entry point, used by the gateway API
     // and the CLI. Its `agent_alias` names whose risk profile validates the
@@ -292,7 +316,13 @@ pub(crate) fn update_shell_job_with_runtime(
 ) -> Result<CronJob> {
     let patch = remap_agent_command_patch(config, job_id, patch)?;
     if let Some(command) = patch.command.as_deref() {
-        validate_shell_command_with_security(runtime, security, command, approved)?;
+        validate_shell_command_with_security(
+            runtime,
+            security,
+            command,
+            approved,
+            &config.data_dir,
+        )?;
     }
     match owner {
         // Scoped: the ownership test travels with the write rather than being a
@@ -553,6 +583,18 @@ mod security_validation_tests {
     }
 
     #[test]
+    fn rejected_shell_command_preserves_shadow_details() {
+        let error = rejected_shell_command(CommandExecutionError::CwdShadow {
+            command: "fixture-command".into(),
+            file: "fixture-command.bat".into(),
+        });
+        let message = error.to_string();
+        assert!(message.contains("blocked by security policy"));
+        assert!(message.contains("fixture-command"));
+        assert!(message.contains("fixture-command.bat"));
+    }
+
+    #[test]
     fn scheduler_path_validates_shell_command() {
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp);
@@ -578,6 +620,7 @@ mod security_validation_tests {
             &security,
             "curl https://example.com",
             false,
+            &config.data_dir,
         );
         assert!(result.is_err());
         assert!(
