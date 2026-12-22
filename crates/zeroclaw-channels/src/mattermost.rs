@@ -2530,6 +2530,7 @@ mod tests {
             arguments_summary: "[FILE:report.txt]".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: true,
         };
         assert!(
@@ -4998,6 +4999,7 @@ mod approval_tests {
             arguments_summary: "rm -rf /".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
         }
     }
 
@@ -5203,6 +5205,7 @@ mod approval_tests {
             arguments_summary: "rm -rf /".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
         };
 
         // `send` fails against the unreachable test host, which surfaces as an

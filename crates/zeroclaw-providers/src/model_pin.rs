@@ -221,6 +221,29 @@ impl ModelProvider for ModelPinnedProvider {
         .await
     }
 
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        mark_current_dispatch_composite();
+        let recovery = cap_forward(&self.cap_route_owner, model, &self.pinned_model, 0)?;
+        with_cap_recovery(
+            recovery,
+            ProviderDispatch::from_ref(&*self.inner).chat_with_attempt_budget(
+                request,
+                &self.pinned_model,
+                temperature,
+                policy,
+                budget,
+            ),
+        )
+        .await
+    }
+
     async fn chat_with_tools(
         &self,
         messages: &[ChatMessage],

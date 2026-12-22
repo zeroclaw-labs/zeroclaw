@@ -356,6 +356,39 @@ fn interactive_context_recovery_budget(
     context_limits.model_context_window.saturating_mul(9) / 10
 }
 
+/// An install prompt replaces the entire turn. Only offer it to a caller
+/// who can act on it, never on the strength of the prompt text or CLI output mode.
+fn install_suggestion_for_turn<'a>(
+    config: &Config,
+    origin: TurnOrigin,
+    prompt: &str,
+    skills: &[crate::ports::skills::Skill],
+    effective_tools: impl Iterator<Item = &'a str>,
+    channels: &tools::PerToolChannelHandle,
+) -> Option<String> {
+    if !config.skills.install_suggestions.enabled
+        || !matches!(origin, TurnOrigin::Interactive | TurnOrigin::Channel)
+    {
+        return None;
+    }
+
+    // seed_channel_handles always populates the reaction handle, even without
+    // the tool. Multi-instance maps may have no bare key; never match aliases.
+    crate::ports::skills::skill_port().render_install_suggestion_with_channels(
+        prompt,
+        skills,
+        &effective_tools.collect::<Vec<_>>(),
+        &config.data_dir,
+        &config.skills.extra_registries,
+        &|name| {
+            channels
+                .read()
+                .values()
+                .any(|channel| channel.name().eq_ignore_ascii_case(name))
+        },
+    )
+}
+
 /// The single autosave decision for a turn's user-side text, shared by both
 /// store sites in this file so the gates cannot drift apart.
 ///
@@ -1547,6 +1580,13 @@ pub struct AgentRunOverrides {
     /// and its own effort routing, stays inside this set. `None` for a run
     /// with no enclosing provider restriction.
     pub provider_allowlist: Option<Arc<HashSet<String>>>,
+    /// Prior messages of the conversation this internally initiated turn is
+    /// bound to, loaded by the caller through that conversation's owner and
+    /// already bounded by the owner's own history limit. A single-shot run
+    /// places them between the system prompt and its own message. The caller
+    /// records the completed exchange; the run itself never writes them back.
+    /// `None` for unbound runs.
+    pub bound_history: Option<Vec<ChatMessage>>,
 }
 
 /// Narrow a run's own provider allowlist by the one it inherited, so a child
@@ -1559,6 +1599,88 @@ fn narrow_provider_allowlist(
         Some(inherited) => Arc::new(own.intersection(inherited).cloned().collect()),
         None => own,
     }
+}
+
+/// The opening transcript of a single-shot run: the system prompt, any bound
+/// conversation history, then the run's own message. The history's owner has
+/// already applied its limit, so nothing is trimmed here; the turn's token
+/// budget still applies once the loop runs.
+///
+/// A bound history can end with a message nobody has answered yet: context a
+/// surface recorded without replying, or a turn still in progress. The run's
+/// message is then joined to it, as the surface itself joins consecutive user
+/// messages, so the request never carries two user messages in a row. The
+/// joined text is returned beside the transcript so [`own_turn_history`] can
+/// keep it out of what the run itself did.
+fn single_shot_history(
+    system_prompt: &str,
+    bound_history: Option<Vec<ChatMessage>>,
+    message: &str,
+) -> (Vec<ChatMessage>, Option<String>) {
+    let mut history = vec![ChatMessage::system(system_prompt)];
+    let Some(bound_history) = bound_history else {
+        history.push(ChatMessage::user(message));
+        return (history, None);
+    };
+    history.extend(bound_history.into_iter().filter(|m| m.role != "system"));
+    crate::agent::history_pruner::remove_orphaned_tool_messages(&mut history);
+    let mut joined_onto = None;
+    match history.last_mut() {
+        Some(unanswered) if unanswered.role == "user" => {
+            joined_onto = Some(unanswered.content.clone());
+            unanswered.content.push_str(JOINED_MESSAGE_SEPARATOR);
+            unanswered.content.push_str(message);
+        }
+        _ => history.push(ChatMessage::user(message)),
+    }
+    (history, joined_onto)
+}
+
+/// What [`single_shot_history`] puts between an unanswered bound message and
+/// the run's own message when it joins them.
+const JOINED_MESSAGE_SEPARATOR: &str = "\n\n";
+
+/// The part of a single-shot transcript that the run itself produced: the
+/// system prompt, then everything from the run's own message on. An unbound
+/// run's transcript is all its own. When the run's message can no longer be
+/// found, nothing but the system prompt is attributed to it.
+///
+/// `joined_onto` is the unanswered bound message [`single_shot_history`]
+/// joined the run's message to. That text belongs to an earlier turn, so it is
+/// cut out of the run's first message, keeping anything the turn itself put
+/// in front (the memory block). If the joined text can no longer be found,
+/// the run's first message is cut down to the run's own message.
+fn own_turn_history<'a>(
+    history: &'a [ChatMessage],
+    bound: bool,
+    message: &str,
+    joined_onto: Option<&str>,
+) -> std::borrow::Cow<'a, [ChatMessage]> {
+    if !bound {
+        return std::borrow::Cow::Borrowed(history);
+    }
+    let mut own: Vec<ChatMessage> = history
+        .iter()
+        .take_while(|m| m.role == "system")
+        .cloned()
+        .collect();
+    let first_run_message = own.len();
+    if let Some(start) = history
+        .iter()
+        .rposition(|m| m.role == "user" && m.content.contains(message))
+    {
+        own.extend_from_slice(&history[start..]);
+        if let (Some(earlier), Some(row)) = (joined_onto, own.get_mut(first_run_message)) {
+            let joined = format!("{earlier}{JOINED_MESSAGE_SEPARATOR}{message}");
+            if let Some(at) = row.content.rfind(&joined) {
+                let earlier_len = earlier.len() + JOINED_MESSAGE_SEPARATOR.len();
+                row.content.replace_range(at..at + earlier_len, "");
+            } else if let Some(at) = row.content.rfind(message) {
+                row.content = row.content.split_off(at);
+            }
+        }
+    }
+    std::borrow::Cow::Owned(own)
 }
 
 fn agent_provider_composite(
@@ -1691,8 +1813,11 @@ pub fn run(
 /// `capabilities`; `principal` reaches the provider source with each provider
 /// request. An `overrides.memory` handle still takes precedence over the
 /// memory source, as it does for [`run`].
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub async fn run_with_capabilities(
+///
+/// Like [`run`], return the turn future directly to keep the supplied-tools
+/// CLI path within the normal thread stack budget.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_capabilities(
     config: Config,
     capabilities: RuntimeCapabilities,
     principal: Option<PrincipalId>,
@@ -1707,7 +1832,7 @@ pub async fn run_with_capabilities(
     allowed_tools: Option<Vec<String>>,
     origin: TurnOrigin,
     overrides: AgentRunOverrides,
-) -> Result<String> {
+) -> impl std::future::Future<Output = Result<String>> + '_ {
     run_with_capability_source(
         config,
         AgentCapabilitySource::Supplied(capabilities),
@@ -1724,7 +1849,30 @@ pub async fn run_with_capabilities(
         origin,
         overrides,
     )
-    .await
+}
+
+fn config_for_run(
+    mut config: Config,
+    agent_alias: &str,
+    admission: Option<&AgentExecutionAdmission>,
+    overrides: &AgentRunOverrides,
+) -> Result<Config> {
+    if let Some(admission) = admission {
+        admission.revalidate()?;
+        anyhow::ensure!(
+            admission.alias() == agent_alias,
+            "agent execution admission alias changed during construction"
+        );
+        config = admission.config().as_ref().clone();
+    }
+    // Admission selects the authoritative snapshot; narrow it before building child tools.
+    if overrides.is_subagent {
+        config = crate::tools::config_for_delegated_agent(&config);
+    }
+    if overrides.suppress_memory_auto_save {
+        config.memory.auto_save = false;
+    }
+    Ok(config)
 }
 
 /// How to obtain capabilities for one agent run.
@@ -1777,7 +1925,7 @@ pub fn run_with_capability_source(
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run_inner(
-    mut config: Config,
+    config: Config,
     source: AgentCapabilitySource,
     principal: Option<PrincipalId>,
     agent_alias: &str,
@@ -1804,17 +1952,12 @@ async fn run_inner(
         .as_ref()
         .map(AgentExecutionAdmission::capability)
         .or_else(|| overrides.execution_capability.clone());
-    if let Some(admission) = execution_admission.as_ref() {
-        admission.revalidate()?;
-        anyhow::ensure!(
-            admission.alias() == agent_alias,
-            "agent execution admission alias changed during construction"
-        );
-        config = admission.config().as_ref().clone();
-    }
-    if overrides.suppress_memory_auto_save {
-        config.memory.auto_save = false;
-    }
+    let config = config_for_run(
+        config,
+        agent_alias,
+        execution_admission.as_ref(),
+        &overrides,
+    )?;
     let capabilities = match source {
         AgentCapabilitySource::Supplied(capabilities) => capabilities,
         AgentCapabilitySource::FromConfig(build) => build(&config),
@@ -1910,6 +2053,7 @@ async fn run_inner(
         let memory_free = overrides.memory_free;
         let internal_principal = overrides.internal_principal.clone();
         let sop_step_scope = overrides.sop_step_scope.clone();
+        let bound_history = overrides.bound_history;
         let security = match overrides.security {
             Some(sec) => sec,
             None => Arc::new(SecurityPolicy::for_agent(&config, agent_alias)?),
@@ -2013,7 +2157,9 @@ async fn run_inner(
         // (peripherals -> built-in filter -> MCP scope+gate -> skills), identical
         // to the behavior this path hand-rolled. `caller_allowed` carries the
         // run() per-run allowlist; connect_peripherals is true (execution path).
-        let assembled = scoped::ScopedToolRegistry::assemble_prepared(
+        // The assembly future owns the full MCP/skill construction pipeline.
+        // Keep it out of this already-deep turn future's stack state.
+        let assembled = Box::pin(scoped::ScopedToolRegistry::assemble_prepared(
             scoped::ScopedAssembly {
                 config: &config,
                 agent_alias,
@@ -2040,7 +2186,7 @@ async fn run_inner(
             },
             construction,
             supplied_tail,
-        )
+        ))
         .await;
         // run injects one combined MCP prompt block: deferred tool-search listing +
         // pinned resources, composed by the harness.
@@ -2263,12 +2409,12 @@ async fn run_inner(
             ));
         }
         tool_descs.push((
-        "cron_add",
-        "Create a cron job. Supports schedule kinds: cron, at, every; and job types: shell or agent.",
-    ));
+            "cron_add",
+            crate::i18n::get_tool_description("cron_add").unwrap_or_default(),
+        ));
         tool_descs.push((
             "cron_list",
-            "List all cron jobs with schedule, status, and metadata.",
+            crate::i18n::get_tool_description("cron_list").unwrap_or_default(),
         ));
         tool_descs.push(("cron_remove", "Remove a cron job by job_id."));
         tool_descs.push((
@@ -2277,7 +2423,7 @@ async fn run_inner(
     ));
         tool_descs.push((
             "cron_run",
-            "Force-run a cron job immediately and record a run history entry.",
+            crate::i18n::get_tool_description("cron_run").unwrap_or_default(),
         ));
         tool_descs.push(("cron_runs", "Show recent run history for a cron job."));
         tool_descs.push((
@@ -2510,21 +2656,17 @@ async fn run_inner(
 
             let excluded_tool_names: HashSet<&str> =
                 excluded_tools.iter().map(String::as_str).collect();
-            let runtime_capability_names = tools_registry
-                .iter()
-                .map(|tool| tool.name())
-                .filter(|name| !excluded_tool_names.contains(*name))
-                .collect::<Vec<_>>();
-            if let Some(suggestion) = crate::ports::skills::skill_port()
-                .render_missing_skill_install_suggestion(
-                    &effective_msg,
-                    &skills,
-                    &runtime_capability_names,
-                    &config.data_dir,
-                    &config.skills.extra_registries,
-                    config.skills.install_suggestions.enabled,
-                )
-            {
+            if let Some(suggestion) = install_suggestion_for_turn(
+                &config,
+                origin,
+                &effective_msg,
+                &skills,
+                tools_registry
+                    .iter()
+                    .map(|tool| tool.name())
+                    .filter(|name| !excluded_tool_names.contains(*name)),
+                &reaction_handle,
+            ) {
                 final_output = suggestion;
                 if interactive {
                     println!("{final_output}");
@@ -2561,7 +2703,8 @@ async fn run_inner(
             // ingress origin (agent::memory_inject). Hardware RAG context
             // stays site-built; the engine prepends the memory block above
             // it, preserving the legacy mem -> hw -> [now] msg order.
-            let rag_limit = if eff_compact_context { 2 } else { 5 };
+            let rag_limit =
+                crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
             let hw_context = hardware_rag
                 .as_ref()
                 .map(|r| {
@@ -2588,10 +2731,9 @@ async fn run_inner(
                 format!("{context}[{now}] {effective_msg}")
             };
 
-            let mut history = vec![
-                ChatMessage::system(&system_prompt),
-                ChatMessage::user(&enriched),
-            ];
+            let bound_run = bound_history.is_some();
+            let (mut history, joined_onto) =
+                single_shot_history(&system_prompt, bound_history, &enriched);
             let execution_tree_budget = ExecutionTreeBudget::current()
                 .map(|budget| budget.child())
                 .or_else(|| {
@@ -2798,6 +2940,12 @@ async fn run_inner(
             Ok::<(), anyhow::Error>(())
             })).await?;
 
+            // Post-run skill work looks at what this run did. In a bound run
+            // the conversation ahead of the run's own message belongs to
+            // other turns and must not be attributed to this one.
+            let own_history =
+                own_turn_history(&history, bound_run, &enriched, joined_onto.as_deref());
+
             // After successful multi-step execution, attempt autonomous skill creation.
             // Skills are native work: a supplied-only registry never writes them.
             if construction == crate::composition::RegistryConstruction::NativeCompat
@@ -2820,7 +2968,7 @@ async fn run_inner(
                                 agent_alias,
                                 message: &msg,
                                 response: &response,
-                                history: &history,
+                                history: &own_history,
                                 known_tool_names: &known_tool_names,
                                 provider_name: &provider_name,
                                 model_provider: model_provider.as_ref(),
@@ -2849,7 +2997,7 @@ async fn run_inner(
                             crate::ports::skills::SkillReviewRequest {
                                 config: &config,
                                 agent_alias,
-                                history: history.clone(),
+                                history: own_history.to_vec(),
                                 model_provider: model_provider.as_ref(),
                                 provider_name: &provider_name,
                                 model_name: &model_name,
@@ -3068,21 +3216,17 @@ async fn run_inner(
 
                 let excluded_tool_names: HashSet<&str> =
                     excluded_tools.iter().map(String::as_str).collect();
-                let runtime_capability_names = tools_registry
-                    .iter()
-                    .map(|tool| tool.name())
-                    .filter(|name| !excluded_tool_names.contains(*name))
-                    .collect::<Vec<_>>();
-                if let Some(suggestion) = crate::ports::skills::skill_port()
-                    .render_missing_skill_install_suggestion(
-                        &effective_input,
-                        &skills,
-                        &runtime_capability_names,
-                        &config.data_dir,
-                        &config.skills.extra_registries,
-                        config.skills.install_suggestions.enabled,
-                    )
-                {
+                if let Some(suggestion) = install_suggestion_for_turn(
+                    &config,
+                    origin,
+                    &effective_input,
+                    &skills,
+                    tools_registry
+                        .iter()
+                        .map(|tool| tool.name())
+                        .filter(|name| !excluded_tool_names.contains(*name)),
+                    &reaction_handle,
+                ) {
                     final_output = suggestion;
                     if let Err(e) = zeroclaw_api::channel::Channel::send(
                         &*cli,
@@ -3132,7 +3276,8 @@ async fn run_inner(
                 // the ingress origin (agent::memory_inject). Hardware RAG
                 // stays site-built; the engine prepends the memory block
                 // above it.
-                let rag_limit = if eff_compact_context { 2 } else { 5 };
+                let rag_limit =
+                    crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
                 let hw_context = hardware_rag
                     .as_ref()
                     .map(|r| {
@@ -4482,17 +4627,14 @@ async fn process_message_inner(
         );
 
         let effective_msg_ref = effective_message.as_str();
-        let runtime_capability_names: Vec<&str> = effective_tool_names.iter().copied().collect();
-        if let Some(suggestion) = crate::ports::skills::skill_port()
-            .render_missing_skill_install_suggestion(
-                effective_msg_ref,
-                &skills,
-                &runtime_capability_names,
-                &config.data_dir,
-                &config.skills.extra_registries,
-                config.skills.install_suggestions.enabled,
-            )
-        {
+        if let Some(suggestion) = install_suggestion_for_turn(
+            &config,
+            ingress.origin,
+            effective_msg_ref,
+            &skills,
+            effective_tool_names.iter().copied(),
+            &reaction_handle,
+        ) {
             return Ok(suggestion);
         }
 
@@ -4505,7 +4647,7 @@ async fn process_message_inner(
         // root span (it runs before AgentStart) but carries the matching
         // zeroclaw.turn_id attribute; nesting it is a tracked follow-up.
         let turn_id = uuid::Uuid::new_v4().to_string();
-        let rag_limit = if eff_compact_context { 2 } else { 5 };
+        let rag_limit = crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
         let hw_context = hardware_rag
             .as_ref()
             .map(|r| {
@@ -4642,6 +4784,49 @@ async fn process_message_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn admitted_subagent_uses_only_inheritable_mcp_servers() {
+        use zeroclaw_config::schema::McpServerConfig;
+
+        let mut authoritative = Config::default();
+        authoritative
+            .agents
+            .insert("alpha".into(), Default::default());
+        for (name, withheld) in [("ordinary", false), ("private", true)] {
+            authoritative.mcp.servers.push(McpServerConfig {
+                name: name.into(),
+                deny_delegate_inheritance: withheld,
+                ..Default::default()
+            });
+        }
+        let authority = crate::LiveConfigAuthority::new(authoritative);
+        let admission = authority.execution_capability().admit("alpha").unwrap();
+        for (is_subagent, expected) in [
+            (true, vec!["ordinary"]),
+            (false, vec!["ordinary", "private"]),
+        ] {
+            let effective = super::config_for_run(
+                Config::default(),
+                "alpha",
+                Some(&admission),
+                &super::AgentRunOverrides {
+                    is_subagent,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                effective
+                    .mcp
+                    .servers
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
     /// A run over an owner's plane re-assembles its SOP steps under that
     /// owner; a run over shared memory carries none.
     #[test]
@@ -4668,9 +4853,160 @@ mod tests {
     use super::{
         apply_text_tool_prompt_policy, effort_scoped_provider_config, effort_turn_route,
         estimate_history_tokens, load_interactive_session_history, make_query_summary,
-        maybe_inject_channel_delivery_defaults, save_interactive_session_history,
-        seed_channel_handles, truncate_tool_result,
+        maybe_inject_channel_delivery_defaults, own_turn_history, save_interactive_session_history,
+        seed_channel_handles, single_shot_history, truncate_tool_result,
     };
+
+    fn roles_and_contents(history: &[ChatMessage]) -> Vec<(String, String)> {
+        history
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn unbound_single_shot_history_is_system_then_message() {
+        let (history, joined_onto) = single_shot_history("sys", None, "run");
+        assert_eq!(joined_onto, None);
+        assert_eq!(
+            roles_and_contents(&history),
+            vec![
+                ("system".to_string(), "sys".to_string()),
+                ("user".to_string(), "run".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn bound_history_sits_between_system_prompt_and_the_runs_message() {
+        let bound = vec![
+            ChatMessage::system("a stale system message from the bound store"),
+            ChatMessage::user("remind me at five"),
+            ChatMessage::assistant("Scheduled."),
+        ];
+        let (history, _) = single_shot_history("sys", Some(bound), "run");
+        assert_eq!(
+            roles_and_contents(&history),
+            vec![
+                ("system".to_string(), "sys".to_string()),
+                ("user".to_string(), "remind me at five".to_string()),
+                ("assistant".to_string(), "Scheduled.".to_string()),
+                ("user".to_string(), "run".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn run_message_joins_an_unanswered_message_instead_of_following_it() {
+        let bound = vec![
+            ChatMessage::user("remind me at five"),
+            ChatMessage::assistant("Scheduled."),
+            ChatMessage::user("someone said something nobody answered"),
+        ];
+        let (history, _) = single_shot_history("sys", Some(bound), "run");
+        assert_eq!(
+            roles_and_contents(&history),
+            vec![
+                ("system".to_string(), "sys".to_string()),
+                ("user".to_string(), "remind me at five".to_string()),
+                ("assistant".to_string(), "Scheduled.".to_string()),
+                (
+                    "user".to_string(),
+                    "someone said something nobody answered\n\nrun".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn bound_history_is_kept_whole_whatever_the_agents_turn_limit() {
+        // The owner of the conversation already bounded it. A turn limit of
+        // zero means "use the default" to that owner, and must not be read
+        // here as "keep nothing".
+        let mut bound = Vec::new();
+        for i in 0..10 {
+            bound.push(ChatMessage::user(format!("q{i}")));
+            bound.push(ChatMessage::assistant(format!("a{i}")));
+        }
+        let (history, _) = single_shot_history("sys", Some(bound), "run");
+        assert_eq!(history.len(), 22);
+        assert_eq!(history[1].content, "q0");
+        assert_eq!(history.last().map(|m| m.content.as_str()), Some("run"));
+    }
+
+    #[test]
+    fn own_turn_history_excludes_the_bound_conversation() {
+        let history = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("an earlier question"),
+            ChatMessage::assistant("an earlier answer that used tools"),
+            ChatMessage::user("[memory context]\n[cron:job-1 reminder] Remind me"),
+            ChatMessage::assistant("Reminder: call Sam."),
+        ];
+
+        let own = own_turn_history(&history, true, "[cron:job-1 reminder] Remind me", None);
+        assert_eq!(
+            roles_and_contents(&own),
+            vec![
+                ("system".to_string(), "sys".to_string()),
+                (
+                    "user".to_string(),
+                    "[memory context]\n[cron:job-1 reminder] Remind me".to_string()
+                ),
+                ("assistant".to_string(), "Reminder: call Sam.".to_string()),
+            ]
+        );
+
+        // An unbound run's transcript is all its own.
+        let unbound = own_turn_history(&history, false, "[cron:job-1 reminder] Remind me", None);
+        assert_eq!(unbound.len(), history.len());
+
+        // The run's message is gone: nothing is attributed to the run.
+        let lost = own_turn_history(&history, true, "a message that is not there", None);
+        assert_eq!(
+            roles_and_contents(&lost),
+            vec![("system".to_string(), "sys".to_string())]
+        );
+    }
+
+    /// A run joined onto an unanswered bound message: the model sees one user
+    /// message, but post-turn skill work sees only the run's own text, with
+    /// what the turn put in front of it (the memory block) kept.
+    #[test]
+    fn a_joined_run_keeps_its_own_message_boundary_for_post_turn_work() {
+        let bound = vec![
+            ChatMessage::user("remind me at five"),
+            ChatMessage::assistant("Scheduled."),
+            ChatMessage::user("an earlier message nobody answered"),
+        ];
+        let run = "[cron:job-1 reminder] Remind me";
+        let (mut history, joined_onto) = single_shot_history("sys", Some(bound), run);
+        assert_eq!(
+            joined_onto.as_deref(),
+            Some("an earlier message nobody answered")
+        );
+        // The turn engine puts the memory block in front of the user message
+        // it answers, and the model replies.
+        let last = history.len() - 1;
+        history[last].content = format!("[memory context]\n{}", history[last].content);
+        history.push(ChatMessage::assistant("Reminder: call Sam."));
+
+        let own = own_turn_history(&history, true, run, joined_onto.as_deref());
+        assert_eq!(
+            roles_and_contents(&own),
+            vec![
+                ("system".to_string(), "sys".to_string()),
+                ("user".to_string(), format!("[memory context]\n{run}")),
+                ("assistant".to_string(), "Reminder: call Sam.".to_string()),
+            ]
+        );
+
+        // If the joined text can no longer be found, only the run's own
+        // message is attributed to it.
+        history[last].content = format!("reworded earlier text\n\n{run}");
+        let own = own_turn_history(&history, true, run, joined_onto.as_deref());
+        assert_eq!(own[1].content, run);
+    }
 
     #[test]
     fn effort_turn_route_limits_local_and_cloud_provider_attempts() {
@@ -8239,6 +8575,7 @@ mod tests {
             trust: zeroclaw_api::ingress::TrustClass::Untrusted,
             origin: zeroclaw_api::ingress::TurnOrigin::Channel,
             internal_principal: None,
+            thread_ts: None,
         })
         .await;
 
@@ -18126,6 +18463,7 @@ This is an example, not an invocation."#;
                     output_tokens: Some(200),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             }]))),
@@ -18239,6 +18577,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(5),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18250,6 +18589,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(7),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18456,6 +18796,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(4),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18467,6 +18808,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(7),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18965,6 +19307,7 @@ This is an example, not an invocation."#;
                     output_tokens: Some(100),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             }]))),
@@ -21238,6 +21581,7 @@ This is an example, not an invocation."#;
                         output_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -21844,6 +22188,7 @@ This is an example, not an invocation."#;
                         output_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -21925,6 +22270,12 @@ This is an example, not an invocation."#;
             HookBudgetScenario::PlainToNativeFloor | HookBudgetScenario::SummaryFloor
         );
         let floor = over_soft_budget && !allow_soft_floor;
+        // The fail-closed floor gate counts native tool schemas in the
+        // non-droppable floor, so the PlainToNative soft-floor shape — schema
+        // floor above the operator budget, budget below model capacity — is
+        // now refused before dispatch instead of reaching the provider.
+        let budget_refusal =
+            matches!(scenario, HookBudgetScenario::PlainToNativeFloor) && allow_soft_floor;
         let capacity = if floor { budget } else { 32_768 };
         let hook_calls = Arc::new(AtomicUsize::new(0));
         let mut hooks = HookRunner::new();
@@ -22047,6 +22398,23 @@ This is an example, not an invocation."#;
                 exceeded.raw_estimated_tokens <= exceeded.estimated_tokens,
                 "calibration only ever scales the total up"
             );
+        } else if budget_refusal {
+            let error = result.expect_err(
+                "a native-schema floor at the operator budget must fail closed \
+                 before the provider call",
+            );
+            let refusal = error
+                .chain()
+                .find_map(|source| {
+                    source.downcast_ref::<crate::agent::turn::SystemPromptFloorExceedsBudget>()
+                })
+                .expect("the budget refusal must retain its typed cause");
+            assert_eq!(refusal.context_token_budget, budget);
+            assert!(
+                refusal.system_floor_tokens >= budget,
+                "the reported floor must cover the native tool schemas, got {}",
+                refusal.system_floor_tokens
+            );
         } else {
             let text = result.expect("request must fit");
             if summary {
@@ -22061,7 +22429,11 @@ This is an example, not an invocation."#;
             "one hook per preparation"
         );
         let captured = requests.lock().unwrap();
-        assert_eq!(captured.len(), if floor { 1 } else { 2 });
+        assert_eq!(
+            captured.len(),
+            if floor || budget_refusal { 1 } else { 2 },
+            "a refused turn must not dispatch the schema-heavy follow-up request"
+        );
         assert_eq!(captured[0].model, first_model);
         for request in captured.iter() {
             let tokens = estimate_history_tokens(&request.messages) + request.schema_tokens;
@@ -22070,7 +22442,7 @@ This is an example, not an invocation."#;
                 "an oversized request reached the provider"
             );
         }
-        if !floor {
+        if !floor && !budget_refusal {
             let next = &captured[1];
             assert_eq!(next.model, next_model);
             assert!(
@@ -22158,13 +22530,16 @@ This is an example, not an invocation."#;
                 "failed summary must not append a synthetic user turn"
             );
         }
+        // A budget refusal happens at the pre-dispatch gate, before any whole-
+        // turn trim: the older turn stays and no crumb or trim event is
+        // written.
         assert_eq!(
             history
                 .iter()
                 .any(|m| m.content.starts_with("retained older turn")),
-            untrimmed,
+            untrimmed || budget_refusal,
         );
-        assert_eq!(crumb_present, !untrimmed);
+        assert_eq!(crumb_present, !untrimmed && !budget_refusal);
         let mut trims = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
             if let zeroclaw_api::agent::TurnEvent::HistoryTrimmed {
@@ -22177,7 +22552,7 @@ This is an example, not an invocation."#;
                 trims.push((tokens_after, tokens_after_source, unsatisfiable_floor));
             }
         }
-        assert_eq!(trims.len(), usize::from(!untrimmed));
+        assert_eq!(trims.len(), usize::from(!untrimmed && !budget_refusal));
         if let Some((tokens_after, source, unsatisfiable)) = trims.first() {
             assert_eq!(*unsatisfiable, floor.then_some(true));
             assert_eq!(tokens_after.unwrap() > budget as u64, over_soft_budget);
@@ -22237,7 +22612,12 @@ This is an example, not an invocation."#;
     }
 
     #[tokio::test]
-    async fn hook_selected_native_schema_soft_floor_still_dispatches() {
+    async fn hook_selected_native_schema_soft_floor_fails_closed_before_dispatch() {
+        // The hook switches the follow-up request to a native-tools model,
+        // pushing the schema-inclusive non-droppable floor over the operator
+        // budget. The pre-dispatch gate must refuse before that request is
+        // sent — the budget is binding (below capacity), so the refusal is
+        // the typed budget error, not the model-window one.
         assert_hook_selected_request_budget(HookBudgetScenario::PlainToNativeFloor, true).await;
     }
 
@@ -22615,10 +22995,14 @@ This is an example, not an invocation."#;
 
     #[tokio::test]
     async fn soft_context_floor_dispatches_the_complete_latest_turn() {
-        assert_context_floor_dispatch(100, 32_768, context_floor_history(), true, false).await;
+        // The budget stays above the non-droppable system floor (~1,007
+        // tokens) so the fail-closed floor gate does not refuse the turn
+        // outright; the newest turn alone still exceeds it, so the
+        // pre-dispatch gate cannot trim the turn away either.
+        assert_context_floor_dispatch(2_000, 32_768, context_floor_history(), true, false).await;
         let history = context_floor_history();
         let exact_capacity = estimate_history_tokens(&history);
-        assert_context_floor_dispatch(100, exact_capacity, history, true, false).await;
+        assert_context_floor_dispatch(2_000, exact_capacity, history, true, false).await;
     }
 
     #[tokio::test]
@@ -22656,7 +23040,9 @@ This is an example, not an invocation."#;
 
     #[tokio::test]
     async fn streaming_context_floor_uses_model_capacity_not_the_soft_budget() {
-        assert_context_floor_dispatch(100, 32_768, context_floor_history(), true, true).await;
+        // 2_000 stays above the system floor (~1,007 tokens), so the
+        // fail-closed floor gate leaves the turn to the capacity check.
+        assert_context_floor_dispatch(2_000, 32_768, context_floor_history(), true, true).await;
         assert_context_floor_dispatch(100, 100, context_floor_history(), false, true).await;
         assert_context_floor_dispatch(0, 100, context_floor_history(), false, true).await;
     }
@@ -23079,6 +23465,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(20),
                 cached_input_tokens: Some(0),
                 cache_creation_input_tokens: None,
+                ..Default::default()
             };
             let model_provider = ScriptedModelProvider::from_text_with_usage("done", usage);
             let tools_registry =
