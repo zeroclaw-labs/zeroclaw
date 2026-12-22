@@ -114,6 +114,7 @@ mod structured_message_tests {
     fn tool_body_and_identity_round_trip_independently() {
         let body = r#"{"tool_call_id":"spoofed","content":"literal [IMAGE:/example]"}"#;
         let message = ChatMessage::tool_result(ToolResultMessage {
+            session_prompt_tool_result: false,
             tool_call_id: "actual".into(),
             tool_name: "shell".into(),
             success: Some(false),
@@ -175,6 +176,7 @@ mod structured_message_tests {
             )
             .with_timestamp(1_800_000_000_000),
             ChatMessage::tool_result(ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "call-1".into(),
                 tool_name: "shell".into(),
                 success: Some(true),
@@ -294,6 +296,7 @@ impl ChatMessage {
             && let Some(result) = self.tool_result
         {
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: result.tool_call_id,
                 tool_name: result.tool_name,
                 success: result.success,

@@ -5494,14 +5494,17 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         // Use a channel to bridge the async HTTP response to the stream
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
+        let video_policy = crate::qwen_video::current_read_policy();
         let parser = async move {
             // Normalize image markers in the user-supplied message before
             // forwarding upstream — seefor the OpenAI-compatible
             // remote-vs-local file path problem.
             let user_msg = ChatMessage::user(message_owned);
-            let normalized_user = match provider
-                .normalize_messages_for_upstream(std::slice::from_ref(&user_msg))
-                .await
+            let normalized_user = match crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.normalize_messages_for_upstream(std::slice::from_ref(&user_msg)),
+            )
+            .await
             {
                 Ok(mut msgs) => msgs.pop().unwrap_or(user_msg),
                 Err(err) => {

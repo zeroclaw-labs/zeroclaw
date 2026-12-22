@@ -46,11 +46,14 @@ fn bounded_tool_output(output: &str) -> String {
     if output.len() <= MAX_PERSISTED_TOOL_OUTPUT_BYTES {
         return output.to_string();
     }
-    let mut end = MAX_PERSISTED_TOOL_OUTPUT_BYTES;
-    while end > 0 && !output.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…[truncated]", &output[..end])
+    let prefix: String = output
+        .char_indices()
+        .take_while(|(index, character)| {
+            index.saturating_add(character.len_utf8()) <= MAX_PERSISTED_TOOL_OUTPUT_BYTES
+        })
+        .map(|(_, character)| character)
+        .collect();
+    format!("{prefix}…[truncated]")
 }
 
 /// Internal discriminator for `acp_tool_calls.event_kind`. The 'in' row
@@ -934,6 +937,7 @@ impl LegacyAcpStore {
                         extra_content: None,
                     }),
                     "out" => outs.push(ToolResultMessage {
+                        session_prompt_tool_result: false,
                         success: None,
                         tool_call_id,
                         content: payload,

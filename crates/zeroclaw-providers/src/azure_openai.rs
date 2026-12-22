@@ -815,11 +815,9 @@ mod tests {
                 json!({"tool_calls": [{"id": "call_fixture", "name": "fixture", "arguments": "{}"}]})
                     .to_string(),
             ),
-            ChatMessage {
-                role: "tool".to_string(),
-                content: json!({"tool_call_id": "call_fixture", "content": tool_text}).to_string(),
-                ..ChatMessage::user("")
-            },
+            ChatMessage::tool(
+                json!({"tool_call_id": "call_fixture", "content": tool_text}).to_string(),
+            ),
             ChatMessage::user(&prompt_tool),
         ];
         let tools = [ToolSpec::new(

@@ -81,6 +81,8 @@ pub async fn gate_tool_approval(
                     arguments_summary: (ctx.render_arguments_summary)(&request.arguments),
                     raw_arguments: Some(request.arguments.clone()),
                     position: Some(position),
+                    thread_ts: None,
+                    strict_session_prompt_approval: false,
                 };
                 let recipient = ctx.channel_reply_target.unwrap_or_default();
                 // Narration rides the async delta queue to the draft updater,
