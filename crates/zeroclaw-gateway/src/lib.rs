@@ -6,6 +6,7 @@ pub mod acp;
 pub mod agent_owned_state;
 pub mod api;
 pub mod api_browse;
+mod api_codex_usage;
 pub mod api_config;
 pub mod api_logs;
 pub mod api_oidc;
@@ -31,6 +32,7 @@ pub mod api_webhook;
 pub mod auth_rate_limit;
 pub mod canvas;
 mod chat_core;
+mod codex_usage_route;
 pub mod core_rpc;
 pub mod dashboard_core;
 pub mod dashboard_session;
@@ -1283,6 +1285,20 @@ enum AcceptErrorAction {
     Fail,
 }
 
+/// The URL scheme the gateway announces for itself.
+///
+/// Read from the TLS setting rather than hardcoded: with `[gateway.tls]`
+/// enabled the listener answers https only, so printing `http://` tells the
+/// operator the opposite of what happened — the first line they see suggests
+/// TLS failed to come up while it is working.
+fn banner_scheme(tls: Option<&zeroclaw_config::schema::GatewayTlsConfig>) -> &'static str {
+    if tls.is_some_and(|t| t.enabled) {
+        "https"
+    } else {
+        "http"
+    }
+}
+
 fn accept_error_action(error: &std::io::Error, tls: bool) -> AcceptErrorAction {
     if tls {
         return if is_recoverable_accept_error(error) {
@@ -1490,6 +1506,7 @@ pub async fn run_gateway_with_plugin_webhooks(
     supervision: GatewaySupervision,
 ) -> Result<()> {
     zeroclaw_runtime::install_default_ports();
+    let scheme = banner_scheme(config.gateway.tls.as_ref());
     let GatewaySupervision {
         session_coordination,
         readiness,
@@ -1708,7 +1725,7 @@ pub async fn run_gateway_with_plugin_webhooks(
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                     .with_attrs(::serde_json::json!({"display_addr": display_addr})),
                 &format!(
-                    "Gateway booting without a configured model. Visit http://{display_addr}/quickstart to complete browser quickstart. Chat endpoints will return 503 needs_quickstart until at least one [providers.models.<type>.<alias>] model = \"...\" is set."
+                    "Gateway booting without a configured model. Visit {scheme}://{display_addr}/quickstart to complete browser quickstart. Chat endpoints will return 503 needs_quickstart until at least one [providers.models.<type>.<alias>] model = \"...\" is set."
                 )
             );
         }
@@ -1880,7 +1897,7 @@ pub async fn run_gateway_with_plugin_webhooks(
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({"display_addr": display_addr})),
                 &format!(
-                    "Gateway: no [agents.<alias>] configured — booting with empty tools registry. Visit http://{display_addr}/quickstart to add an agent."
+                    "Gateway: no [agents.<alias>] configured — booting with empty tools registry. Visit {scheme}://{display_addr}/quickstart to add an agent."
                 )
             );
             (Vec::new(), None)
@@ -2364,6 +2381,7 @@ pub async fn run_gateway_with_plugin_webhooks(
 
     // Embedded assets take serving priority when compiled in. Otherwise, use
     // the single resolved `web_dist_dir` snapshot stored in AppState.
+
     let availability: Option<WebDashboardAvailability> = {
         #[cfg(feature = "embedded-web")]
         {
@@ -2415,12 +2433,23 @@ pub async fn run_gateway_with_plugin_webhooks(
     }
 
     let pfx = path_prefix.unwrap_or("");
-    println!("🦀 ZeroClaw Gateway listening on http://{display_addr}{pfx}");
+    let gateway_url = format!("{scheme}://{display_addr}{pfx}");
+    println!(
+        "{}",
+        i18n::get_required_cli_string_with_args("cli-gateway-listening", &[("url", &gateway_url)])
+    );
     if let Some(ref url) = tunnel_url {
         println!("  🌐 Public URL: {url}");
     }
     if availability.is_some() {
-        println!("  🌐 Web Dashboard: http://{display_addr}{pfx}/");
+        let dashboard_url = format!("{gateway_url}/");
+        println!(
+            "{}",
+            i18n::get_required_cli_string_with_args(
+                "cli-gateway-dashboard",
+                &[("url", &dashboard_url)]
+            )
+        );
     } else {
         println!(
             "  ⚠️  Web Dashboard: not available — reinstall with the supported installer \
@@ -6274,6 +6303,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// The banner is the first thing an operator reads on a new machine. With
+    /// TLS enabled the listener answers https only, so announcing `http://`
+    /// reads as "TLS did not come up" while it did — and the operator starts
+    /// debugging a working setup.
+    #[test]
+    fn banner_scheme_follows_the_tls_setting() {
+        let enabled = zeroclaw_config::schema::GatewayTlsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let disabled = zeroclaw_config::schema::GatewayTlsConfig {
+            enabled: false,
+            ..Default::default()
+        };
+
+        assert_eq!(banner_scheme(Some(&enabled)), "https");
+        assert_eq!(banner_scheme(Some(&disabled)), "http");
+        assert_eq!(banner_scheme(None), "http");
+    }
+
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::http::{HeaderValue, Request, Uri};
@@ -16979,6 +17029,7 @@ backend = "markdown"
             explicitly_addressed: false,
             conversation_scope: Default::default(),
             references: Vec::new(),
+            merged_message_ids: Vec::new(),
             voice_origin: false,
         }
     }

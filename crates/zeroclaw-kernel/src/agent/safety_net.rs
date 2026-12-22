@@ -84,6 +84,7 @@ fn token_usage(input: u64, output: u64) -> TokenUsage {
         cached_input_tokens: None,
         cache_creation_input_tokens: None,
         output_tokens: Some(output),
+        ..Default::default()
     }
 }
 
@@ -1426,9 +1427,9 @@ async fn safety_net_agent_turn_agent_end_reports_token_totals() {
 async fn safety_net_turn_survives_in_loop_history_pruning() {
     let filler = "x".repeat(400);
     let runtime = zeroclaw_config::schema::ResolvedRuntime {
-        // ~40 seeded messages × (100 tokens content + 4 framing) ≫ 500.
-        // Explicit absolute budget keeps proactive trimming at 500.
-        max_context_tokens: Some(500),
+        // Fit the system prompt and tools, but force pruning of the roughly
+        // 4,000 tokens in the 40 seeded messages.
+        max_context_tokens: Some(1_500),
         ..zeroclaw_config::schema::ResolvedRuntime::default()
     };
 

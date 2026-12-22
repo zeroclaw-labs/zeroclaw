@@ -118,7 +118,7 @@ export class HttpError extends Error {
  * the behaviour that depends on the code.
  */
 export type ConfigApiCode = components["schemas"]["ConfigApiCode"];
-export type PluginCatalogEntry = components["schemas"]["PluginCatalogEntry"];
+export type PluginCatalogEntry = components["schemas"]["OriginPluginCatalogEntry"];
 export type PluginCatalogIssue = components["schemas"]["PluginCatalogIssue"];
 export type PluginsResponse = components["schemas"]["PluginsResponse"];
 export const ConfigApiCodes = {
@@ -1356,13 +1356,13 @@ export type HttpCredentialRow = {
   name: string;
   origin: string;
   kind: HttpCredentialKind;
-  header?: "bearer" | "x_api_key" | null;
+  header?: "bearer" | "x_api_key" | "token" | null;
   http_use_allowed: boolean;
   revision: string;
 };
 type HttpCredentialAuth =
   | { kind: "user_password"; username: string; password: string }
-  | { kind: "api_key"; value: string; header: "bearer" | "x_api_key" };
+  | { kind: "api_key"; value: string; header: "bearer" | "x_api_key" | "token" };
 
 const httpCredentialsPath = "/api/config/http-credentials";
 

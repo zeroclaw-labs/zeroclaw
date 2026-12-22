@@ -94,6 +94,7 @@ pub(crate) async fn gate_tool_approval(
                     arguments_summary,
                     raw_arguments: Some(request.arguments.clone()),
                     position: Some(position),
+                    thread_ts: ctx.channel_thread_ts.map(str::to_owned),
                     strict_session_prompt_approval: false,
                 };
                 let recipient = ctx.channel_reply_target.unwrap_or_default();
@@ -553,6 +554,7 @@ async fn gate_session_prompt_approval(
             // generic structured arguments that downstream event consumers log.
             raw_arguments: None,
             position: Some(position),
+            thread_ts: ctx.channel_thread_ts.map(str::to_owned),
             strict_session_prompt_approval: true,
         };
         let response = if let Some(cancel) = ctx.cancellation_token {
@@ -707,6 +709,7 @@ mod tests {
             turn_id: "trace-approval-gate",
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         }
     }
 
@@ -867,6 +870,7 @@ mod tests {
 
     struct ApprovingChannel {
         approval_requests: Arc<AtomicUsize>,
+        threads: Arc<std::sync::Mutex<Vec<Option<String>>>>,
     }
 
     impl Attributable for ApprovingChannel {
@@ -898,9 +902,10 @@ mod tests {
         async fn request_approval_attributed(
             &self,
             _recipient: &str,
-            _request: &ChannelApprovalRequest,
+            request: &ChannelApprovalRequest,
         ) -> anyhow::Result<Option<AttributedApprovalResponse>> {
             self.approval_requests.fetch_add(1, Ordering::SeqCst);
+            self.threads.lock().unwrap().push(request.thread_ts.clone());
             Ok(Some(AttributedApprovalResponse::operator(
                 ChannelApprovalResponse::Approve,
             )))
@@ -969,6 +974,7 @@ mod tests {
         let requests = Arc::new(AtomicUsize::new(0));
         let channel = ApprovingChannel {
             approval_requests: Arc::clone(&requests),
+            threads: Arc::default(),
         };
         let ctx = test_ctx(&observer, &pacing, Some(&approval), Some(&channel));
 
@@ -1021,6 +1027,41 @@ mod tests {
             requests.load(Ordering::SeqCst),
             1,
             "uncovered Full tool must not prompt the back-channel"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_approval_request_carries_the_turn_thread() {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let profile = full_always_ask_profile();
+        let approval = ApprovalManager::for_non_interactive_backchannel(&profile);
+        let threads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let channel = ApprovingChannel {
+            approval_requests: Arc::new(AtomicUsize::new(0)),
+            threads: Arc::clone(&threads),
+        };
+        for thread in [Some("$root:server"), None] {
+            let ctx = TurnCtx {
+                channel_thread_ts: thread,
+                ..test_ctx(&observer, &pacing, Some(&approval), Some(&channel))
+            };
+            let outcome = gate_tool_approval(
+                &ctx,
+                "shell",
+                &serde_json::json!({"command": "ls"}),
+                0,
+                zeroclaw_api::channel::ApprovalPosition { index: 1, total: 1 },
+            )
+            .await;
+            assert!(matches!(
+                outcome,
+                ApprovalGateOutcome::Proceed { approved: true }
+            ));
+        }
+        assert_eq!(
+            *threads.lock().unwrap(),
+            vec![Some("$root:server".to_string()), None]
         );
     }
 
@@ -1108,6 +1149,7 @@ mod tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let arguments = serde_json::json!({"command": "sleep 60"});
@@ -1419,6 +1461,7 @@ mod tests {
                 session_prompt_approval_required: false,
                 channel_name: "test-channel",
                 channel_reply_target: Some("operator"),
+                channel_thread_ts: None,
                 cancellation_token: None,
                 on_delta: None,
                 event_tx: None,
