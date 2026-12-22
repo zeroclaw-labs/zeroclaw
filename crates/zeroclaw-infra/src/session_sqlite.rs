@@ -343,11 +343,12 @@ impl SqliteSessionBackend {
         session_key: &str,
     ) -> std::io::Result<Option<String>> {
         conn.query_row(
-            "SELECT prompt_incarnation FROM session_metadata WHERE session_key = ?1",
+            "SELECT COALESCE(prompt_incarnation, '') FROM session_metadata WHERE session_key = ?1",
             params![session_key],
-            |row| row.get::<_, Option<String>>(0),
+            |row| row.get::<_, String>(0),
         )
         .optional()
+        .map(|value| value.filter(|value| !value.is_empty()))
         .map_err(std::io::Error::other)
     }
 
