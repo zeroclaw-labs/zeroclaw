@@ -138,6 +138,10 @@ jobs:
             archive="$(cygpath -u "$archive")"
           fi
           tar zxf "$archive" -C "$HOME/.cargo/bin"
+      - name: Build native registry argv recorder
+        if: needs.windows-test-scope.outputs.mode == 'full' || contains(fromJSON(needs.windows-test-scope.outputs.packages), 'zeroclaw-plugins')
+        shell: pwsh
+        run: ./scripts/ci/prepare_registry_windows_fixture.ps1
       - name: Run advisory Windows tests
         shell: bash
         env:

@@ -97,6 +97,10 @@ jobs:
           mkdir -p "$bin"
           tar zxf "$archive" -C "$bin"
           case ":$PATH:" in *":$bin:"*) ;; *) echo "$bin" >> "$GITHUB_PATH" ;; esac
+      - name: Build native registry argv recorder
+        if: matrix.name == 'Windows'
+        shell: pwsh
+        run: ./scripts/ci/prepare_registry_windows_fixture.ps1
       - name: Run tests
         shell: bash
         run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop --no-fail-fast

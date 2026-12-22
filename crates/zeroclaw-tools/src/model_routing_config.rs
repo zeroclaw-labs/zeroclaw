@@ -4614,8 +4614,26 @@ mod tests {
 
     /// When another writer sets the same model during the probe, that value
     /// is no longer this call's to undo.
-    #[tokio::test]
-    async fn set_default_rollback_keeps_another_writers_model_for_the_same_alias() {
+    #[test]
+    fn set_default_rollback_keeps_another_writers_model_for_the_same_alias() {
+        // Like the concurrent-write test above, this test polls config-loading
+        // futures alongside the probe and needs room for their debug frames.
+        std::thread::Builder::new()
+            .name("model-rollback-same-alias".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(set_default_rollback_keeps_another_writers_model());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn set_default_rollback_keeps_another_writers_model() {
         let _env_guard = env_override_test_lock().await;
         let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
         let tmp = TempDir::new().unwrap();
@@ -4626,7 +4644,8 @@ mod tests {
         let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
         let tool = ModelRoutingConfigTool::new(saved, test_security());
 
-        let other_writer = async {
+        // Keep the config-loading writer out of join!'s inline future state.
+        let other_writer = Box::pin(async {
             wait_for_probe_request(&server).await;
             set_prop_as_another_writer(
                 &tmp,
@@ -4634,7 +4653,7 @@ mod tests {
                 "gpt-operator",
             )
             .await;
-        };
+        });
         let (result, ()) = tokio::join!(
             tool.execute(json!({
                 "action": "set_default",
