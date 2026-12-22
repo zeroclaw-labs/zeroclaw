@@ -51,7 +51,7 @@ test('reload warning can be expanded, cancelled and dismissed; a fresh warning r
     assert.equal(toggle.getAttribute('aria-expanded'), 'true');
     await click('button[aria-expanded]');
     assert.equal(toggle.getAttribute('aria-expanded'), 'false');
-    // A desktop trigger remains visible if the window narrows mid-dialog.
+    // Opening the dialog expands the details. test:reload-resize checks actual viewport changes.
     await click('button[aria-haspopup="dialog"]');
     assert.equal(toggle.getAttribute('aria-expanded'), 'true');
     assert.ok(host.querySelector('dialog[open]'));
