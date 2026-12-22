@@ -9,6 +9,7 @@ pub(crate) fn upgrade_legacy_tool_carrier(message: &mut ChatMessage, ordinal: us
     if message.role == "user" {
         if let Some(body) = message.content.strip_prefix("[Tool results]\n") {
             *message = ChatMessage::tool_result(ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: format!("legacy-tool-{ordinal}"),
                 tool_name: String::new(),
                 success: None,
@@ -27,6 +28,7 @@ pub(crate) fn upgrade_legacy_tool_carrier(message: &mut ChatMessage, ordinal: us
     if message.role == "tool" {
         if let (Some(id), Some(body)) = (value["tool_call_id"].as_str(), value.get("content")) {
             *message = ChatMessage::tool_result(ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: id.into(),
                 content: body
                     .as_str()

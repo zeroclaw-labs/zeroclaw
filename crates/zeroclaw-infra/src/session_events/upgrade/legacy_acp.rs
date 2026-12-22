@@ -934,6 +934,7 @@ impl LegacyAcpStore {
                         extra_content: None,
                     }),
                     "out" => outs.push(ToolResultMessage {
+                        session_prompt_tool_result: false,
                         success: None,
                         tool_call_id,
                         content: payload,
