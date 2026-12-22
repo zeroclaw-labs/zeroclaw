@@ -28,6 +28,24 @@ pub struct SessionPromptOwner {
 }
 
 impl SessionPromptOwner {
+    /// Construct an owner proof returned by a concrete durable backend.
+    pub fn from_parts(session_key: String, incarnation: String) -> Self {
+        Self {
+            session_key,
+            incarnation,
+        }
+    }
+
+    /// The canonical session key covered by this owner proof.
+    pub fn session_key(&self) -> &str {
+        &self.session_key
+    }
+
+    /// The backend incarnation covered by this owner proof.
+    pub fn incarnation(&self) -> &str {
+        &self.incarnation
+    }
+
     /// Whether this owner was admitted for the caller's canonical session key.
     pub fn belongs_to(&self, session_key: &str) -> bool {
         self.session_key == session_key

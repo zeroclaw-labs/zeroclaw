@@ -1,5 +1,8 @@
 //! SQLite-backed session persistence with FTS5 search.
 
+use crate::session_prompts::{
+    MAX_SESSION_PROMPTS, MAX_SESSION_PROMPTS_BYTES, render_session_prompts, validate_prompt,
+};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
@@ -9,7 +12,8 @@ use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use zeroclaw_api::model_provider::ChatMessage;
 use zeroclaw_api::session_backend::{
-    SessionBackend, SessionContext, SessionMetadata, SessionQuery, SessionState,
+    SessionBackend, SessionContext, SessionMetadata, SessionPrompt, SessionPromptBudget,
+    SessionPromptOwner, SessionPromptSetOutcome, SessionQuery, SessionState,
 };
 
 /// How long opening the session store waits on another connection that holds
@@ -154,6 +158,16 @@ impl SqliteSessionBackend {
                 last_activity TEXT NOT NULL,
                 message_count INTEGER NOT NULL DEFAULT 0,
                 name         TEXT
+             );
+
+             CREATE TABLE IF NOT EXISTS session_prompts (
+                session_key TEXT NOT NULL REFERENCES session_metadata(session_key) ON DELETE CASCADE,
+                prompt_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                prompt_incarnation TEXT NOT NULL,
+                PRIMARY KEY (session_key, prompt_id)
              );
 
              CREATE TABLE IF NOT EXISTS jsonl_import_receipts (
@@ -304,6 +318,168 @@ impl SqliteSessionBackend {
                 .with_context(|| format!("Failed to add session metadata column {column}"))?;
         }
         Ok(())
+    }
+
+    fn ensure_prompt_incarnation(conn: &Connection, session_key: &str) -> std::io::Result<String> {
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count, prompt_incarnation)
+             VALUES (?1, ?2, ?2, 0, lower(hex(randomblob(16))))
+             ON CONFLICT(session_key) DO UPDATE SET
+                prompt_incarnation = COALESCE(session_metadata.prompt_incarnation, lower(hex(randomblob(16))))",
+            params![session_key, now],
+        )
+        .map_err(std::io::Error::other)?;
+        conn.query_row(
+            "SELECT prompt_incarnation FROM session_metadata WHERE session_key = ?1",
+            params![session_key],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(std::io::Error::other)
+    }
+
+    fn current_prompt_incarnation(
+        conn: &Connection,
+        session_key: &str,
+    ) -> std::io::Result<Option<String>> {
+        conn.query_row(
+            "SELECT prompt_incarnation FROM session_metadata WHERE session_key = ?1",
+            params![session_key],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(std::io::Error::other)
+    }
+
+    fn prompt_owner(&self, session_key: &str) -> std::io::Result<SessionPromptOwner> {
+        let conn = self.conn.lock();
+        let incarnation =
+            Self::current_prompt_incarnation(&conn, session_key)?.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "session not found")
+            })?;
+        Ok(SessionPromptOwner::from_parts(
+            session_key.to_owned(),
+            incarnation,
+        ))
+    }
+
+    fn list_prompts_on(
+        conn: &Connection,
+        session_key: &str,
+        incarnation: &str,
+    ) -> std::io::Result<Vec<SessionPrompt>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT prompt_id, content, updated_at FROM session_prompts
+                 WHERE session_key = ?1 AND prompt_incarnation = ?2 ORDER BY prompt_id ASC",
+            )
+            .map_err(std::io::Error::other)?;
+        let rows = stmt
+            .query_map(params![session_key, incarnation], |row| {
+                Ok(SessionPrompt {
+                    id: row.get(0)?,
+                    content: row.get(1)?,
+                    updated_at: row.get(2)?,
+                })
+            })
+            .map_err(std::io::Error::other)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(std::io::Error::other)
+    }
+
+    fn set_prompt_on(
+        conn: &mut Connection,
+        owner: &SessionPromptOwner,
+        id: &str,
+        content: &str,
+        budget: Option<SessionPromptBudget>,
+    ) -> std::io::Result<SessionPromptSetOutcome> {
+        let (id, content) = validate_prompt(id, content).map_err(std::io::Error::other)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT prompt_incarnation FROM session_metadata WHERE session_key = ?1",
+                params![owner.session_key()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(std::io::Error::other)?;
+        if current.as_deref() != Some(owner.incarnation()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "session prompt owner is no longer current",
+            ));
+        }
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_prompts WHERE session_key = ?1 AND prompt_id = ?2 AND prompt_incarnation = ?3)",
+                params![owner.session_key(), id, owner.incarnation()],
+                |row| row.get(0),
+            )
+            .map_err(std::io::Error::other)?;
+        if !exists {
+            let count: usize = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM session_prompts WHERE session_key = ?1 AND prompt_incarnation = ?2",
+                    params![owner.session_key(), owner.incarnation()],
+                    |row| row.get(0),
+                )
+                .map_err(std::io::Error::other)?;
+            if count >= MAX_SESSION_PROMPTS {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "session prompt limit reached",
+                ));
+            }
+        }
+        let bytes: usize = tx
+            .query_row(
+                "SELECT COALESCE(SUM(length(CAST(content AS BLOB))), 0) FROM session_prompts WHERE session_key = ?1 AND prompt_id <> ?2 AND prompt_incarnation = ?3",
+                params![owner.session_key(), id, owner.incarnation()],
+                |row| row.get(0),
+            )
+            .map_err(std::io::Error::other)?;
+        if bytes.saturating_add(content.len()) > MAX_SESSION_PROMPTS_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "session prompt aggregate limit reached",
+            ));
+        }
+        if let Some(budget) = budget {
+            let mut proposed =
+                Self::list_prompts_on(&tx, owner.session_key(), owner.incarnation())?;
+            match proposed.iter_mut().find(|prompt| prompt.id == id) {
+                Some(prompt) => prompt.content.clone_from(&content),
+                None => proposed.push(SessionPrompt {
+                    id: id.clone(),
+                    content: content.clone(),
+                    updated_at: String::new(),
+                }),
+            }
+            proposed.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+            if !budget.permits(&render_session_prompts(&proposed)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "session prompt collection exceeds the current prompt budget",
+                ));
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO session_prompts (session_key, prompt_id, content, created_at, updated_at, prompt_incarnation)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)
+             ON CONFLICT(session_key, prompt_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at, prompt_incarnation = excluded.prompt_incarnation",
+            params![owner.session_key(), id, content, now, owner.incarnation()],
+        )
+        .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(if exists {
+            SessionPromptSetOutcome::Updated
+        } else {
+            SessionPromptSetOutcome::Created
+        })
     }
 
     fn append_on(
@@ -934,6 +1110,141 @@ impl SqliteSessionBackend {
 }
 
 impl SessionBackend for SqliteSessionBackend {
+    fn admit_session_prompt_owner(&self, session_key: &str) -> std::io::Result<SessionPromptOwner> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count, prompt_incarnation)
+             VALUES (?1, ?2, ?2, 0, lower(hex(randomblob(16))))
+             ON CONFLICT(session_key) DO UPDATE SET prompt_incarnation = COALESCE(session_metadata.prompt_incarnation, lower(hex(randomblob(16))))",
+            params![session_key, now],
+        )
+        .map_err(std::io::Error::other)?;
+        let incarnation: String = tx
+            .query_row(
+                "SELECT prompt_incarnation FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get(0),
+            )
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(SessionPromptOwner::from_parts(
+            session_key.to_owned(),
+            incarnation,
+        ))
+    }
+
+    fn append_with_session_prompt_owner(
+        &self,
+        session_key: &str,
+        message: &ChatMessage,
+    ) -> std::io::Result<SessionPromptOwner> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        Self::append_on(&tx, session_key, message, &Utc::now().to_rfc3339())
+            .map_err(std::io::Error::other)?;
+        tx.execute(
+            "UPDATE session_metadata SET prompt_incarnation = COALESCE(prompt_incarnation, lower(hex(randomblob(16)))) WHERE session_key = ?1",
+            params![session_key],
+        )
+        .map_err(std::io::Error::other)?;
+        let incarnation: String = tx
+            .query_row(
+                "SELECT prompt_incarnation FROM session_metadata WHERE session_key = ?1",
+                params![session_key],
+                |row| row.get(0),
+            )
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(SessionPromptOwner::from_parts(
+            session_key.to_owned(),
+            incarnation,
+        ))
+    }
+
+    fn list_session_prompts_for_owner(
+        &self,
+        owner: &SessionPromptOwner,
+    ) -> std::io::Result<Vec<SessionPrompt>> {
+        let conn = self.conn.lock();
+        let current = Self::current_prompt_incarnation(&conn, owner.session_key())?;
+        if current.as_deref() != Some(owner.incarnation()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "session prompt owner is no longer current",
+            ));
+        }
+        Self::list_prompts_on(&conn, owner.session_key(), owner.incarnation())
+    }
+
+    fn set_session_prompt_for_owner(
+        &self,
+        owner: &SessionPromptOwner,
+        id: &str,
+        content: &str,
+        budget: Option<SessionPromptBudget>,
+    ) -> std::io::Result<SessionPromptSetOutcome> {
+        let mut conn = self.conn.lock();
+        Self::set_prompt_on(&mut conn, owner, id, content, budget)
+    }
+
+    fn delete_session_prompt_for_owner(
+        &self,
+        owner: &SessionPromptOwner,
+        id: &str,
+    ) -> std::io::Result<bool> {
+        let conn = self.conn.lock();
+        let current = Self::current_prompt_incarnation(&conn, owner.session_key())?;
+        if current.as_deref() != Some(owner.incarnation()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "session prompt owner is no longer current",
+            ));
+        }
+        conn.execute(
+            "DELETE FROM session_prompts WHERE session_key = ?1 AND prompt_id = ?2 AND prompt_incarnation = ?3",
+            params![owner.session_key(), id, owner.incarnation()],
+        )
+        .map(|count| count > 0)
+        .map_err(std::io::Error::other)
+    }
+
+    fn list_session_prompts(&self, session_key: &str) -> std::io::Result<Vec<SessionPrompt>> {
+        let owner = self.prompt_owner(session_key)?;
+        self.list_session_prompts_for_owner(&owner)
+    }
+
+    fn set_session_prompt(
+        &self,
+        session_key: &str,
+        id: &str,
+        content: &str,
+    ) -> std::io::Result<SessionPromptSetOutcome> {
+        let owner = self.admit_session_prompt_owner(session_key)?;
+        self.set_session_prompt_for_owner(&owner, id, content, None)
+    }
+
+    fn set_session_prompt_with_budget(
+        &self,
+        session_key: &str,
+        id: &str,
+        content: &str,
+        budget: Option<SessionPromptBudget>,
+    ) -> std::io::Result<SessionPromptSetOutcome> {
+        let owner = self.admit_session_prompt_owner(session_key)?;
+        self.set_session_prompt_for_owner(&owner, id, content, budget)
+    }
+
+    fn delete_session_prompt(&self, session_key: &str, id: &str) -> std::io::Result<bool> {
+        let owner = self.prompt_owner(session_key)?;
+        self.delete_session_prompt_for_owner(&owner, id)
+    }
+
     fn load(&self, session_key: &str) -> Vec<ChatMessage> {
         let conn = self.conn.lock();
         let mut stmt = match conn
