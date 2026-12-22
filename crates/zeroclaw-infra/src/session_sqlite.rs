@@ -237,6 +237,10 @@ impl SqliteSessionBackend {
                 "principal_id",
                 "ALTER TABLE session_metadata ADD COLUMN principal_id TEXT",
             ),
+            (
+                "prompt_incarnation",
+                "ALTER TABLE session_metadata ADD COLUMN prompt_incarnation TEXT",
+            ),
         ] {
             Self::ensure_metadata_column(&tx, column, ddl)?;
         }
@@ -318,24 +322,6 @@ impl SqliteSessionBackend {
                 .with_context(|| format!("Failed to add session metadata column {column}"))?;
         }
         Ok(())
-    }
-
-    fn ensure_prompt_incarnation(conn: &Connection, session_key: &str) -> std::io::Result<String> {
-        let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count, prompt_incarnation)
-             VALUES (?1, ?2, ?2, 0, lower(hex(randomblob(16))))
-             ON CONFLICT(session_key) DO UPDATE SET
-                prompt_incarnation = COALESCE(session_metadata.prompt_incarnation, lower(hex(randomblob(16))))",
-            params![session_key, now],
-        )
-        .map_err(std::io::Error::other)?;
-        conn.query_row(
-            "SELECT prompt_incarnation FROM session_metadata WHERE session_key = ?1",
-            params![session_key],
-            |row| row.get::<_, String>(0),
-        )
-        .map_err(std::io::Error::other)
     }
 
     fn current_prompt_incarnation(
@@ -1561,7 +1547,11 @@ impl SessionBackend for SqliteSessionBackend {
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
 
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            #[allow(
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                reason = "SQLite integer counts are bounded by usize on this platform"
+            )]
             Ok(SessionMetadata {
                 key,
                 name,
@@ -1872,7 +1862,7 @@ impl SessionBackend for SqliteSessionBackend {
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now());
 
-                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "SQLite integer counts are bounded by usize on this platform")]
                 Ok(SessionMetadata {
                     key,
                     name,
@@ -1968,7 +1958,11 @@ impl SessionBackend for SqliteSessionBackend {
             let activity = DateTime::parse_from_rfc3339(&activity_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            #[allow(
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                reason = "SQLite integer counts are bounded by usize on this platform"
+            )]
             Ok(SessionMetadata {
                 key,
                 name,
@@ -1992,7 +1986,10 @@ impl SessionBackend for SqliteSessionBackend {
 
     fn list_stuck_sessions(&self, threshold_secs: u64) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
-        #[allow(clippy::cast_possible_wrap)]
+        #[allow(
+            clippy::cast_possible_wrap,
+            reason = "threshold is bounded by the caller before converting to chrono seconds"
+        )]
         let cutoff = (Utc::now() - chrono::Duration::seconds(threshold_secs as i64)).to_rfc3339();
         let mut stmt = match conn.prepare(
             "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
@@ -2021,7 +2018,11 @@ impl SessionBackend for SqliteSessionBackend {
             let activity = DateTime::parse_from_rfc3339(&activity_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            #[allow(
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                reason = "SQLite integer counts are bounded by usize on this platform"
+            )]
             Ok(SessionMetadata {
                 key,
                 name,
@@ -2049,7 +2050,10 @@ impl SessionBackend for SqliteSessionBackend {
         };
 
         let conn = self.conn.lock();
-        #[allow(clippy::cast_possible_wrap)]
+        #[allow(
+            clippy::cast_possible_wrap,
+            reason = "threshold is bounded by the caller before converting to chrono seconds"
+        )]
         let limit = query.limit.unwrap_or(50) as i64;
 
         // FTS5 search
@@ -2101,7 +2105,7 @@ impl SessionBackend for SqliteSessionBackend {
                             last_activity: DateTime::parse_from_rfc3339(&activity_str)
                                 .map(|dt| dt.with_timezone(&Utc))
                                 .unwrap_or_else(|_| Utc::now()),
-                            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "SQLite integer counts are bounded by usize on this platform")]
                             message_count: count as usize,
                             agent_alias,
                             channel_id,
