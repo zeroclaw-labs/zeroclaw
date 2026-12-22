@@ -797,6 +797,18 @@ async fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
     Ok(())
 }
 
+fn transport_socket(
+    dir: &Path,
+    host: &str,
+    effective: &str,
+    alias: Option<&str>,
+    revision: Option<&str>,
+) -> Result<PathBuf> {
+    let fingerprint = serde_json::to_vec(&(host, effective, alias, revision))?;
+    let key = format!("{:x}", Sha256::digest(fingerprint));
+    Ok(dir.join(key.chars().take(24).collect::<String>()))
+}
+
 async fn lease(
     stream: &mut UnixStream,
     dir: &Path,
@@ -826,8 +838,6 @@ async fn lease(
         .map(|alias| record(alias, effective))
         .transpose()
         .context("tool-native-ssh-credential")?;
-    let fingerprint =
-        serde_json::to_vec(&(host, effective, &alias, credential.as_ref().map(|c| &c.0)))?;
     let recheck = || -> Result<()> {
         if let (Some(alias), Some((revision, _, _))) = (alias.as_deref(), credential.as_ref()) {
             ensure!(
@@ -837,28 +847,50 @@ async fn lease(
         }
         Ok(())
     };
-    let key = format!("{:x}", Sha256::digest(fingerprint));
-    let path = dir.join(key.chars().take(24).collect::<String>());
-    let entry = pool.lock().await.entry(path.clone()).or_default().clone();
+    let path = transport_socket(
+        dir,
+        host,
+        effective,
+        alias.as_deref(),
+        credential.as_ref().map(|record| record.0.as_str()),
+    )?;
+    let entry = lease_entry(
+        pool,
+        &path,
+        open(
+            &path,
+            options,
+            host,
+            credential
+                .as_ref()
+                .map(|(_, source, value)| (*source, value.clone())),
+            effective,
+            &recheck,
+        ),
+        &recheck,
+    )
+    .await?;
+    Ok((path, entry))
+}
+
+async fn lease_entry(
+    pool: &Pool,
+    path: &Path,
+    connect: impl std::future::Future<Output = Result<OwnedMaster>>,
+    recheck: &(impl Fn() -> Result<()> + Sync),
+) -> Result<Arc<Mutex<Entry>>> {
+    let entry = pool
+        .lock()
+        .await
+        .entry(path.to_path_buf())
+        .or_default()
+        .clone();
     let mut state = entry.lock().await;
     recheck().context("tool-native-ssh-credential")?;
     ensure!(!state.failed, "tool-native-ssh-latched");
     if state.master.is_none() {
         state.failed = true;
-        state.master = Some(
-            open(
-                &path,
-                options,
-                host,
-                credential
-                    .as_ref()
-                    .map(|(_, source, value)| (*source, value.clone())),
-                effective,
-                &recheck,
-            )
-            .await
-            .context("tool-native-ssh-connection")?,
-        );
+        state.master = Some(connect.await.context("tool-native-ssh-connection")?);
         state.failed = false;
     }
     if let Err(error) = recheck() {
@@ -879,7 +911,7 @@ async fn lease(
     );
     state.leases += 1;
     drop(state);
-    Ok((path, entry))
+    Ok(entry)
 }
 
 async fn serve(id: &str) -> Result<()> {
@@ -1041,7 +1073,7 @@ async fn serve_inner(
                         Err(error) => {
                             let key = error.chain()
                                 .map(|cause| cause.to_string())
-                                .find(|text| matches!(text.as_str(), "tool-native-ssh-credential" | "tool-native-ssh-connection"))
+                                .filter(|text| SAFE_PUBLIC_ERROR_KEYS.contains(&text.as_str())).last()
                                 .unwrap_or_else(|| "tool-native-ssh-denied".into());
                             let _ = write(&mut stream, &Reply {path:None, error:Some(key)}).await;
                         }
@@ -1223,6 +1255,96 @@ mod tests {
                 std::future::pending::<()>().await;
                 drop(master);
             });
+    }
+
+    #[test]
+    fn transport_reuse_requires_same_alias_configuration_and_credential_revision() {
+        let dir = std::path::Path::new("/tmp/task");
+        let effective = "hostname host\nuser svc\n";
+        let path = super::transport_socket(dir, "alias-a", effective, Some("key-a"), Some("rev-a"))
+            .unwrap();
+        assert_eq!(
+            path,
+            super::transport_socket(dir, "alias-a", effective, Some("key-a"), Some("rev-a"))
+                .unwrap()
+        );
+        for (host, config, alias, revision) in [
+            ("alias-b", effective, Some("key-a"), Some("rev-a")),
+            (
+                "alias-a",
+                "hostname host\nuser other\n",
+                Some("key-a"),
+                Some("rev-a"),
+            ),
+            ("alias-a", effective, Some("key-b"), Some("rev-a")),
+            ("alias-a", effective, Some("key-a"), Some("rev-b")),
+            ("alias-a", effective, None, None),
+        ] {
+            assert_ne!(
+                path,
+                super::transport_socket(dir, host, config, alias, revision).unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_leases_share_one_failed_connection_attempt() {
+        use std::{
+            cell::Cell,
+            future::{Future, poll_fn},
+            task::Poll,
+        };
+        let pool = Pool::default();
+        let path = std::path::Path::new("fixture-control-socket");
+        let attempts = Cell::new(0);
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        let recheck = || Ok(());
+        let mut first = std::pin::pin!(super::lease_entry(
+            &pool,
+            path,
+            async {
+                attempts.set(attempts.get() + 1);
+                wait_for_release.await.unwrap();
+                anyhow::bail!("fixture connection failed")
+            },
+            &recheck
+        ));
+        let mut second = std::pin::pin!(super::lease_entry(
+            &pool,
+            path,
+            async {
+                attempts.set(attempts.get() + 1);
+                anyhow::bail!("unexpected second connection attempt")
+            },
+            &recheck
+        ));
+        poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert_eq!(attempts.get(), 1);
+            assert!(second.as_mut().poll(cx).is_pending());
+            assert_eq!(attempts.get(), 1);
+            Poll::Ready(())
+        })
+        .await;
+        release.send(()).unwrap();
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(
+            first.err().expect("first attempt must fail").to_string(),
+            "tool-native-ssh-connection"
+        );
+        assert_eq!(
+            second
+                .err()
+                .expect("cached failure must be returned")
+                .to_string(),
+            "tool-native-ssh-latched"
+        );
+        assert_eq!(attempts.get(), 1);
+        let entry = pool.lock().await.get(path).unwrap().clone();
+        let state = entry.lock().await;
+        assert!(state.failed);
+        assert!(state.master.is_none());
+        assert_eq!(state.leases, 0);
     }
 
     #[tokio::test]
@@ -1668,6 +1790,8 @@ mod tests {
             dir.path(),
             "capacity-fixture",
             std::str::from_utf8(&effective).unwrap(),
+            None,
+            None,
         )
         .unwrap();
         let entry = Arc::new(Mutex::new(Entry {
@@ -1682,6 +1806,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             let request = super::Request {
+                credential: None,
                 argv: ["-p", "2222", "capacity-fixture", "true"]
                     .map(String::from)
                     .to_vec(),
@@ -1699,6 +1824,7 @@ mod tests {
             // Capacity is task-wide, including a request for a different host.
             let mut extra = tokio::net::UnixStream::connect(&socket).await.unwrap();
             let other = super::Request {
+                credential: None,
                 argv: ["-p", "2222", "other-host", "true"]
                     .map(String::from)
                     .to_vec(),
