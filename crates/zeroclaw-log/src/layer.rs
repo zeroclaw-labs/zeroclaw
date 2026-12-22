@@ -16,7 +16,7 @@ use crate::event::{
     ATTRIBUTION_FIELDS, COMPOSITE_PREFIXES, EventCategory, EventOutcome, LogEvent, Severity,
     ZeroclawAttribution,
 };
-use crate::writer::record_event;
+use crate::writer::{ToolLogPayload, record_event, record_tool_event};
 
 const TARGET_EVENT: &str = "zeroclaw_log_event";
 const TARGET_ATTRIBUTION_SPAN: &str = "zeroclaw_log_internal_attribution";
@@ -227,7 +227,11 @@ where
             log_event.trace_id = Some(tid.to_string());
         }
 
-        record_event(log_event);
+        if let Some(payload) = visitor.tool_io {
+            record_tool_event(log_event, payload);
+        } else {
+            record_event(log_event);
+        }
     }
 }
 
@@ -236,6 +240,7 @@ struct SpanCategory(EventCategory);
 
 #[derive(Default)]
 struct EventCollector {
+    tool_io: Option<ToolLogPayload>,
     name: Option<String>,
     action: Option<String>,
     outcome: Option<String>,
@@ -285,6 +290,10 @@ impl Visit for EventCollector {
     }
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        if field.name() == "zc_tool_io" {
+            self.tool_io = value.downcast_ref::<ToolLogPayload>().cloned();
+            return;
+        }
         let mut buf = String::new();
         let _ = write!(&mut buf, "{value}");
         let mut current = value.source();
