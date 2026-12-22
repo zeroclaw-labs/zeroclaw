@@ -7,14 +7,14 @@ use crate::protocol_detect::{
     starts_suspicious_tag_or_fence_prefix,
 };
 use crate::{
-    EXAMPLE_FRAMING_WINDOW, SPECIAL_TOKEN_TOOL_CALL_OPEN, TERMINAL_MARKERS,
+    EXAMPLE_FRAMING_WINDOW, ProseContext, SPECIAL_TOKEN_TOOL_CALL_OPEN, TERMINAL_MARKERS,
     ToolProtocolEnvelopeKind, classify_tool_protocol_envelope, contains_parseable_tool_call,
     contains_tool_call_opener, contains_tool_protocol_tag_call,
     embedded_tool_protocol_envelope_mentions_known_tool, has_reply_example_context,
-    is_code_quoted_bracket, looks_like_malformed_tool_protocol_envelope_for_known_tools,
-    looks_like_tool_protocol_envelope, looks_like_tool_protocol_example, names_known_tool,
+    looks_like_malformed_tool_protocol_envelope_for_known_tools, looks_like_tool_protocol_envelope,
+    looks_like_tool_protocol_example, looks_like_tool_protocol_example_after, names_known_tool,
     strip_trailing_terminal_markers, tool_protocol_envelope_mentions_known_tool,
-    unframed_embedded_protocol_mentions_known_tool,
+    unframed_embedded_protocol_after,
 };
 use std::collections::HashSet;
 
@@ -139,12 +139,13 @@ pub struct StreamTextGuard {
     /// introduced in an earlier delta must not be suppressed here and
     /// rejected later for no reason.
     recent_prose: String,
-    /// Where `recent_prose` begins relative to JSON structure. Its window is
-    /// cut by byte count, so the kept tail can start inside a quoted value
-    /// whose opener was dropped; the wording of that value would then read
-    /// as prose. Framing is judged only on the prose after the value closes,
-    /// as the completed check, which sees the whole reply, judges it.
-    recent_prose_start: JsonValueState,
+    /// What the prose dropped before `recent_prose` left open. The cut falls
+    /// at the start of a line where the parser has nothing open. Only when more
+    /// than [`MAX_RETAINED_PROSE`] offers no such line is it cut elsewhere, and
+    /// then no words on the rest of the cut line frame anything.
+    recent_prose_context: ProseContext,
+    /// How much of `recent_prose` is known to offer no line to cut at.
+    recent_prose_checked: usize,
     /// Whether any prose released so far carried the loose example wording
     /// the completed-response check judges a tagged or fenced example by,
     /// over the whole reply. Kept apart from `recent_prose`, whose window
@@ -462,56 +463,9 @@ fn quoted_result_fence_end(candidate: &str, finalizing: bool) -> Option<(usize, 
     Some((end, body.trim()))
 }
 
-/// Position within bracketed structure after scanning some text: how many
-/// brackets are left open, and whether a string literal is. Counts exactly
-/// what the parser's `scan_brackets` counts, so text whose opener has left
-/// the retained window is judged as the completed check judges it. Only the
-/// depth decides whether the window begins inside something: a lone quote that
-/// left it (an inch mark, an unpaired quotation) opens nothing, so it cannot
-/// cost a real example its framing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct JsonValueState {
-    depth: usize,
-    in_string: bool,
-    escaped: bool,
-}
-
-impl JsonValueState {
-    fn is_outside(self) -> bool {
-        self.depth == 0
-    }
-}
-
-/// Advance `state` over `text`, calling `at` with the byte offset just
-/// past each character and the state after it.
-fn scan_json_value_state(
-    mut state: JsonValueState,
-    text: &str,
-    mut at: impl FnMut(usize, JsonValueState),
-) -> JsonValueState {
-    let bytes = text.as_bytes();
-    for (offset, ch) in text.char_indices() {
-        if state.in_string {
-            if state.escaped {
-                state.escaped = false;
-            } else if ch == '\\' {
-                state.escaped = true;
-            } else if ch == '"' || ch == '\n' {
-                state.in_string = false;
-            }
-        } else {
-            match ch {
-                '"' => state.in_string = true,
-                '{' | '[' | '}' | ']' if is_code_quoted_bracket(bytes, offset) => {}
-                '{' | '[' => state.depth += 1,
-                '}' | ']' => state.depth = state.depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        at(offset + ch.len_utf8(), state);
-    }
-    state
-}
+/// How much forwarded prose the guard keeps when it finds no line start to cut
+/// at. Long enough for a paragraph; short enough to rescan for each delta.
+const MAX_RETAINED_PROSE: usize = 4 * 1024;
 
 impl StreamTextGuard {
     pub fn new(available_tools: Option<&[String]>) -> Self {
@@ -527,23 +481,6 @@ impl StreamTextGuard {
         }
     }
 
-    /// The retained prose a candidate is framed by. When the window begins
-    /// inside a quoted value, only the prose after that value closes counts:
-    /// wording quoted inside a value is not the model introducing an
-    /// example, and the dropped opener is what told that apart.
-    fn framing_prose(&self) -> &str {
-        if self.recent_prose_start.is_outside() {
-            return &self.recent_prose;
-        }
-        let mut closes_at = None;
-        scan_json_value_state(self.recent_prose_start, &self.recent_prose, |end, state| {
-            if closes_at.is_none() && state.is_outside() {
-                closes_at = Some(end);
-            }
-        });
-        closes_at.map_or("", |end| &self.recent_prose[end..])
-    }
-
     /// Prose immediately before the current candidate: what was already
     /// forwarded plus the held prefix of this chunk.
     fn prose_before_candidate(&self) -> String {
@@ -551,7 +488,7 @@ impl StreamTextGuard {
             .pending_candidate_start
             .and_then(|start| self.pending.get(..start))
             .unwrap_or("");
-        format!("{}{}", self.framing_prose(), prefix)
+        format!("{}{}", self.recent_prose, prefix)
     }
 
     /// The parser's teaching-example exemption, judged the way the
@@ -576,8 +513,12 @@ impl StreamTextGuard {
                 ));
         (reply_wide_example
             || looks_like_tool_protocol_example(candidate)
-            || looks_like_tool_protocol_example(&format!("{prose_before}{candidate}")))
-            && !unframed_embedded_protocol_mentions_known_tool(
+            || looks_like_tool_protocol_example_after(
+                self.recent_prose_context,
+                &format!("{prose_before}{candidate}"),
+            ))
+            && !unframed_embedded_protocol_after(
+                self.recent_prose_context,
                 &prose_before,
                 candidate,
                 &self.known_tool_names,
@@ -604,10 +545,11 @@ impl StreamTextGuard {
         {
             return false;
         }
-        let framing = self.framing_prose();
+        let framing = &self.recent_prose;
+        let context = self.recent_prose_context;
         !(looks_like_tool_protocol_example(text)
-            || looks_like_tool_protocol_example(&format!("{framing}{text}")))
-            || unframed_embedded_protocol_mentions_known_tool(framing, text, &self.known_tool_names)
+            || looks_like_tool_protocol_example_after(context, &format!("{framing}{text}")))
+            || unframed_embedded_protocol_after(context, framing, text, &self.known_tool_names)
     }
 
     pub fn for_strict_text() -> Self {
@@ -895,22 +837,39 @@ impl StreamTextGuard {
         self.released_prose |= !text.trim().is_empty();
         self.example_context_released |= has_reply_example_context(text);
         self.recent_prose.push_str(text);
-        let keep = EXAMPLE_FRAMING_WINDOW * 2;
-        if self.recent_prose.len() > keep {
-            let mut cut = self.recent_prose.len() - keep;
-            // A bracket is read together with the backticks around it, so the
-            // cut never falls right after either.
-            let after_bracket_or_tick =
-                |cut: usize| b"`{}[]".contains(&self.recent_prose.as_bytes()[cut - 1]);
-            while cut < self.recent_prose.len()
-                && (!self.recent_prose.is_char_boundary(cut) || after_bracket_or_tick(cut))
-            {
-                cut += 1;
-            }
-            let head = &self.recent_prose[..cut];
-            self.recent_prose_start =
-                scan_json_value_state(self.recent_prose_start, head, |_, _| {});
+        self.trim_recent_prose();
+    }
+
+    /// Drop released prose that can no longer frame a candidate, keeping at
+    /// least the last [`EXAMPLE_FRAMING_WINDOW`] bytes twice over.
+    fn trim_recent_prose(&mut self) {
+        let prose = &self.recent_prose;
+        let mut cut = prose.len().saturating_sub(EXAMPLE_FRAMING_WINDOW * 2);
+        // A bracket is read together with the backticks around it, and a
+        // character together with the backslash that escapes it, so the cut
+        // never falls right after one of those.
+        while cut > 0
+            && cut < prose.len()
+            && (!prose.is_char_boundary(cut) || b"`{}[]\\".contains(&prose.as_bytes()[cut - 1]))
+        {
+            cut += 1;
+        }
+        let too_long = prose.len() > MAX_RETAINED_PROSE;
+        let unchecked = prose.as_bytes().get(self.recent_prose_checked..cut);
+        if !too_long && !unchecked.is_some_and(|bytes| bytes.contains(&b'\n')) {
+            return;
+        }
+        let read = self.recent_prose_context.read(prose, cut);
+        if let Some(line_start) = read.last_line_start {
+            self.recent_prose_context = ProseContext::line_start();
+            self.recent_prose_checked = cut - line_start;
+            self.recent_prose.drain(..line_start);
+        } else if let Some(context) = read.after_mid_line_cut.filter(|_| too_long) {
+            self.recent_prose_context = context;
+            self.recent_prose_checked = 0;
             self.recent_prose.drain(..cut);
+        } else {
+            self.recent_prose_checked = cut;
         }
     }
 
@@ -1301,7 +1260,9 @@ impl StreamThinkTagStripper {
 
 #[cfg(test)]
 mod embedded_protocol_stream_tests {
-    use super::StreamTextGuard;
+    use super::{MAX_RETAINED_PROSE, StreamTextGuard};
+    use crate::protocol_detect::detect_tool_call_parse_issue_for_known_tools;
+    use std::collections::HashSet;
 
     fn shell_guard() -> StreamTextGuard {
         StreamTextGuard::new(Some(&["shell".to_string()]))
@@ -1547,15 +1508,19 @@ mod embedded_protocol_stream_tests {
         assert!(!guard.suppressed_protocol, "{forwarded:?}");
         assert_eq!(forwarded, format!("{record}{intro}{stub}"));
 
-        // A lone quote in prose opens no value: an example introduced long
-        // after an inch mark keeps its framing, as the completed check
-        // would read it, so the guard does not suppress a reply the
-        // completed check accepts.
-        let prose = format!("Use a 6\" pipe {}{intro}", "y".repeat(500));
+        // A lone quote opens no value, but on its own line there is no telling
+        // what it quotes, so the completed check rejects the reply however far
+        // back the mark is. The next line starts afresh.
+        let inch_mark = format!("Use a 6\" pipe {}", "y".repeat(500));
         let mut guard = shell_guard();
-        let forwarded = drive(&mut guard, &[&prose, stub]);
+        let forwarded = drive(&mut guard, &[&inch_mark, intro, stub]);
+        assert!(guard.suppressed_protocol, "{forwarded:?}");
+        assert!(!forwarded.contains("tool_code"));
+
+        let mut guard = shell_guard();
+        let forwarded = drive(&mut guard, &[&inch_mark, "\n", intro, stub]);
         assert!(!guard.suppressed_protocol, "{forwarded:?}");
-        assert_eq!(forwarded, format!("{prose}{stub}"));
+        assert_eq!(forwarded, format!("{inch_mark}\n{intro}{stub}"));
     }
 
     #[test]
@@ -1645,6 +1610,164 @@ mod embedded_protocol_stream_tests {
         let forwarded = drive(&mut guard, &followed);
         assert!(guard.suppressed_protocol, "{forwarded:?}");
         assert!(!forwarded.contains("Now run it"), "{forwarded:?}");
+    }
+
+    #[test]
+    fn a_quotation_spanning_the_window_is_judged_as_the_completed_check_judges_it() {
+        let envelope = r#"{"tool_calls":[{"name":"shell","arguments":{"command":"id"}}]}"#;
+        let known = HashSet::from(["shell".to_string()]);
+        let rejected =
+            |text: &str| detect_tool_call_parse_issue_for_known_tools(text, &[], &known).is_some();
+        let intro = "For example, a call looks like this: ";
+        // Around the retained window, and past the longest line kept whole.
+        for len in [100, 350, 400, 450, 900, MAX_RETAINED_PROSE + 500] {
+            let long = "lorem ipsum ".repeat(len / 12);
+            let kept_whole = len < MAX_RETAINED_PROSE;
+            // Still open at the call, or closed only after it.
+            let quoted = [
+                format!("The log says \"{long}. {intro}{envelope}\" and stops."),
+                format!("The log says “{long}. {intro}{envelope}” and stops."),
+                format!("The log says '{long}. {intro}{envelope}' and stops."),
+                format!("The log says «{long}. {intro}{envelope}» and stops."),
+                format!("The log says `{long}. {intro}{envelope}` and stops."),
+                format!("First.\nThe log says \"{long}. {intro}{envelope}\"."),
+                // Data closed by a bracket whose record began, with a mark of
+                // its own, on a line that has been dropped.
+                format!("A 5\" pipe.\n{long}}} {intro}{envelope}"),
+                // A bracket opened after a value that parsed inside a
+                // quotation, with and without a quoted closer after it.
+                format!("He said \"so {{\"a\":1}}[word\n{long}.\n{intro}{envelope}"),
+                format!("He said \"so {{\"a\":1}}[word \"]\" x\n{long}.\n{intro}{envelope}"),
+                // A value over several lines inside a quotation.
+                format!(
+                    "He said \"x {{\n\"a\":1,\n\"b\":\"{long}\",\n\"c\":{{\"d\":1}}}} {intro}{envelope}"
+                ),
+            ];
+            // The model's own words: the quotation closed, or its line ended.
+            let explained = [
+                format!("The log says \"{long}\". {intro}{envelope}"),
+                format!("The log says `{long}`. {intro}{envelope}"),
+                format!("{long}. {intro}{envelope}"),
+            ];
+            let next_line = [
+                // A json fence that a cut can leave at the front of the window.
+                format!(
+                    "{long}.\n```json\n{{\"a\":1}}\n```\n{}.\n{intro}{envelope}",
+                    "x ".repeat(180)
+                ),
+                format!("The log says \"{long}\n{intro}{envelope}"),
+                format!("The log says \"{long}\".\n\n{intro}{envelope}"),
+            ];
+            for size in [1, 7, 64, usize::MAX] {
+                let stream = |text: &str| {
+                    let chars: Vec<char> = text.chars().collect();
+                    let parts: Vec<String> = chars
+                        .chunks(size.min(chars.len()))
+                        .map(|part| part.iter().collect())
+                        .collect();
+                    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+                    let mut guard = shell_guard();
+                    let forwarded = drive(&mut guard, &parts);
+                    (guard.suppressed_protocol, forwarded)
+                };
+                for text in &quoted {
+                    assert!(rejected(text), "{text:?}");
+                    let (suppressed, forwarded) = stream(text);
+                    assert!(suppressed, "size {size}, len {len}: {text:?}");
+                    assert!(!forwarded.contains("tool_calls"), "{forwarded:?}");
+                }
+                for text in explained.iter().filter(|_| kept_whole).chain(&next_line) {
+                    assert!(!rejected(text), "{text:?}");
+                    let (suppressed, forwarded) = stream(text);
+                    assert!(!suppressed, "size {size}, len {len}: {text:?}");
+                    assert_eq!(&forwarded, text);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_starting_at_a_json_fence_does_not_frame_a_later_call() {
+        // A reply that opens with a json fence and explains it as an example is
+        // documentation. A window cut in front of a quoted result reads like
+        // one, but a bare call further on is still judged by its own clause.
+        let envelope = r#"{"tool_calls":[{"name":"shell","arguments":{}}]}"#;
+        let result = r#"{"tool_call_id":"c1","content":"ok"}"#;
+        let known = HashSet::from(["shell".to_string()]);
+        for pad in 0..=16 {
+            let quoted = format!("It returned:\n```json\n{result}\n```\n");
+            let filler = format!(
+                "That is what a result looks like, for example. {}{}",
+                "lorem ipsum ".repeat(26),
+                "x".repeat(pad)
+            );
+            let mut chunks = vec![quoted.as_str()];
+            chunks.extend(filler.split_inclusive(' '));
+            chunks.extend(["\nNow run: ", envelope]);
+            let text = chunks.concat();
+            assert!(detect_tool_call_parse_issue_for_known_tools(&text, &[], &known).is_some());
+            let mut guard = shell_guard();
+            let forwarded = drive(&mut guard, &chunks);
+            assert!(guard.suppressed_protocol, "pad {pad}: {forwarded:?}");
+            assert!(forwarded.starts_with(&quoted), "{forwarded:?}");
+            assert!(!forwarded.contains("tool_calls"), "{forwarded:?}");
+        }
+    }
+
+    #[test]
+    fn a_finished_value_longer_than_the_window_leaves_nothing_open() {
+        // The value goes out whole, and the first cuts after it fall inside it.
+        // It ended, so it says nothing against an example further on.
+        let envelope = r#"{"tool_calls":[{"name":"shell","arguments":{}}]}"#;
+        let intro = "For example, a call looks like this: ";
+        let known = HashSet::from(["shell".to_string()]);
+        for len in [900, MAX_RETAINED_PROSE - 200, MAX_RETAINED_PROSE * 2] {
+            let value = format!("{{\"note\":[\"{}\"]}}", "lorem ipsum ".repeat(len / 12));
+            for before in ["The config:\n", "Config: "] {
+                for after in ["short", &"x ".repeat(100), &"x ".repeat(300)] {
+                    let after = format!(" {after}.\n{intro}");
+                    let mut chunks = vec![before, &value];
+                    chunks.extend(after.split_inclusive(' '));
+                    chunks.push(envelope);
+                    let text = chunks.concat();
+                    assert!(
+                        detect_tool_call_parse_issue_for_known_tools(&text, &[], &known).is_none()
+                    );
+                    let mut guard = shell_guard();
+                    let forwarded = drive(&mut guard, &chunks);
+                    assert!(
+                        !guard.suppressed_protocol,
+                        "len {len}, {before:?}, {after:?}"
+                    );
+                    assert_eq!(forwarded, text);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_too_long_to_keep_frames_nothing_until_it_ends() {
+        // What the dropped part of the line left open is unknown, so a call is
+        // withheld rather than shown; brackets it left open still count on the
+        // lines after it.
+        let envelope = r#"{"tool_calls":[{"name":"shell","arguments":{}}]}"#;
+        let intro = "For example, a call looks like this: ";
+        let long = "lorem ipsum ".repeat(MAX_RETAINED_PROSE / 6);
+        for (text, withheld) in [
+            (format!("{long}. {intro}{envelope}"), true),
+            (format!("{long}.\n{intro}{envelope}"), false),
+            (format!("Notes: [{long}.\n{intro}{envelope}]"), true),
+            (format!("Notes: [{long}].\n{intro}{envelope}"), false),
+            (format!("Notes: [\"{long} ]\".\n{intro}{envelope}]"), true),
+        ] {
+            let chars: Vec<char> = text.chars().collect();
+            let parts: Vec<String> = chars.chunks(9).map(|part| part.iter().collect()).collect();
+            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+            let mut guard = shell_guard();
+            let forwarded = drive(&mut guard, &parts);
+            assert_eq!(guard.suppressed_protocol, withheld, "{text:?}");
+            assert_eq!(forwarded.contains("tool_calls"), !withheld);
+        }
     }
 
     #[test]
