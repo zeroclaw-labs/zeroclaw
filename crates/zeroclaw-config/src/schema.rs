@@ -22817,8 +22817,9 @@ pub struct EstopConfig {
     /// `config.toml`; the default, `estop-state.json`, is kept there. While
     /// that default file does not exist and one does at the earlier default
     /// location (`estop-state.json` under `ZEROCLAW_CONFIG_DIR`, or under
-    /// `~/.zeroclaw`), the earlier file is used. Its directory must already
-    /// exist: the daemon does not create it.
+    /// `~/.zeroclaw`), the earlier file is used; one whose existence cannot be
+    /// told counts as present, so the start fails closed on it. Its directory must
+    /// already exist: the daemon does not create it.
     /// Read once when the process starts; it is not the live authority.
     #[serde(default = "default_estop_state_file")]
     pub state_file: String,

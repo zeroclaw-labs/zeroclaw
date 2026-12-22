@@ -729,13 +729,21 @@ fn state_path_with_earlier_default(
     earlier_default: Option<&Path>,
 ) -> PathBuf {
     let resolved = resolve_state_file_path(config_dir, state_file);
-    if state_file != zeroclaw_config::schema::DEFAULT_ESTOP_STATE_FILE || resolved.exists() {
+    if state_file != zeroclaw_config::schema::DEFAULT_ESTOP_STATE_FILE || may_exist(&resolved) {
         return resolved;
     }
     match earlier_default {
-        Some(earlier) if earlier != resolved && earlier.exists() => earlier.to_path_buf(),
+        Some(earlier) if earlier != resolved && may_exist(earlier) => earlier.to_path_buf(),
         _ => resolved,
     }
+}
+
+/// Whether a record may be at `path`: false only when it is known to be absent.
+/// A path whose existence cannot be told, because the filesystem refused the
+/// lookup, counts as present, so the startup read of it fails and the stop starts
+/// engaged instead of the record being taken for "never engaged".
+fn may_exist(path: &Path) -> bool {
+    !matches!(path.try_exists(), Ok(false))
 }
 
 pub fn resolve_state_file_path(config_dir: &Path, state_file: &str) -> PathBuf {
@@ -1677,6 +1685,40 @@ mod tests {
                 Some(&earlier)
             ),
             configured
+        );
+    }
+
+    /// A record whose existence cannot be told is not taken for an absent one: the
+    /// path is kept, so the startup read of it fails and the stop starts engaged.
+    /// A path with an interior NUL stands for a lookup the filesystem refuses, the
+    /// same on every platform.
+    #[test]
+    fn an_earlier_default_that_cannot_be_looked_up_is_kept_not_skipped() {
+        let config_dir = tempdir().unwrap();
+        let default_name = zeroclaw_config::schema::DEFAULT_ESTOP_STATE_FILE;
+        let unknown = Path::new("earlier\0estop-state.json");
+        assert!(
+            unknown.try_exists().is_err(),
+            "the fixture must be a lookup that fails, not one that finds nothing"
+        );
+
+        let chosen =
+            state_path_with_earlier_default(config_dir.path(), default_name, Some(unknown));
+        assert_eq!(chosen, unknown, "an unknown record is kept as the path");
+        assert_ne!(
+            fs::read(&chosen).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "reading it must fail in a way that starts the stop engaged"
+        );
+
+        // A record known to be absent is still skipped.
+        let absent = config_dir
+            .path()
+            .join("no-such-dir")
+            .join("estop-state.json");
+        assert_eq!(
+            state_path_with_earlier_default(config_dir.path(), default_name, Some(&absent)),
+            config_dir.path().join(default_name)
         );
     }
 
