@@ -305,11 +305,7 @@ Key code entry points:
 - Tool receipts: `crates/zeroclaw-runtime/src/agent/tool_receipts.rs`
 - Result collection/history append: `crates/zeroclaw-runtime/src/agent/turn/results_collect.rs`
   and `crates/zeroclaw-runtime/src/agent/turn/history_append.rs`
-<<<<<<< HEAD
-- Approval manager: `crates/zeroclaw-security/src/approval/mod.rs`
-=======
 - Approval policy and decision state: `crates/zeroclaw-kernel/src/approval.rs`
 - Approval bridge and terminal prompts: `crates/zeroclaw-runtime/src/approval/mod.rs`
->>>>>>> 2dc4f3bcc (refactor(kernel): extract approval policy from runtime)
 - Scoped tool assembly and deferred MCP activation:
   `crates/zeroclaw-runtime/src/tools/scoped.rs`
