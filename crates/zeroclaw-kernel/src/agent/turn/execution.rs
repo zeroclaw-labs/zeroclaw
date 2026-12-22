@@ -114,7 +114,7 @@ pub struct SettledAttemptSummary {
     pub estimated_input_tokens: Option<u64>,
 }
 
-/// Append summaries for the billable subset of `attempts` as rejected
+/// Append summaries for the usage-bearing subset of `attempts` as rejected
 /// (`accepted: false`) leaves. Costs are computed without touching the
 /// accumulators — the caller already settled them.
 fn extend_rejected_summaries(out: &mut Vec<SettledAttemptSummary>, attempts: &[AccountedAttempt]) {

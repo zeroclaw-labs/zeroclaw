@@ -406,14 +406,15 @@ fn unfinished_observation(outcome: AttemptUsageOutcome) -> AttemptUsageOutcome {
     }
 }
 
-/// Project one transport leaf into its reported model attempts. `None` is an
-/// unknown model, distinct from a real model named `(unattributed)`.
+/// One usage outcome and its attribution from an expanded transport leaf.
 struct ExpandedOutcome {
     model: Option<String>,
     outcome: AttemptUsageOutcome,
     chargeability: AttemptChargeability,
 }
 
+/// Project one transport leaf into its reported model attempts. `None` is an
+/// unknown model, distinct from a real model named `(unattributed)`.
 fn expanded_outcomes(node: &Node) -> Vec<ExpandedOutcome> {
     let Some(chain) = &node.chain else {
         return vec![ExpandedOutcome {

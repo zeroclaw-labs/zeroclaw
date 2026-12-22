@@ -11202,6 +11202,15 @@ data: {\"type\":\"message_stop\"}\n\n";
                 .iter()
                 .all(|entry| entry.chargeability == AttemptChargeability::Unknown)
         );
+        // The requested alias may identify only the first hop, not a later one.
+        let mut later_alias = body.clone();
+        later_alias["content"][1]["from"]["model"] = serde_json::json!("alias-a");
+        assert!(
+            fixture_chain(later_alias, "alias-a")
+                .prior
+                .iter()
+                .all(|entry| entry.chargeability == AttemptChargeability::Unknown)
+        );
         body["content"][1]["from"]["model"] = serde_json::json!("wrong");
         let invalid = fixture_chain(body.clone(), "model-a");
         assert!(

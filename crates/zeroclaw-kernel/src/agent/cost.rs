@@ -13,7 +13,7 @@ pub type ModelProviderPricing = HashMap<String, HashMap<String, f64>>;
 /// Per-scope token/cost accumulator derived from the usage events emitted
 /// during a single task-local runtime invocation.
 ///
-/// `input_tokens`/`output_tokens`/`cost_usd` accumulate every billable
+/// `input_tokens`/`output_tokens`/`cost_usd` accumulate every usage-bearing
 /// attempt (accepted + rejected) for budgets, persistence, and peer scopes.
 /// `last_input_tokens` is the accepted-only context-window fill: only the
 /// accepted attempt may set it (see `settle_provider_attempts` and the

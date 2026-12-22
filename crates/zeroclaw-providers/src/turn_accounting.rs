@@ -154,7 +154,7 @@ impl UsageFold {
         entries
     }
 
-    /// Turn-wide cost total over the sorted breakdown; `None` when nothing
+    /// Turn-wide cost total over the sorted breakdown; `None` when no
     /// positive cost was recorded.
     pub fn total_cost_usd(entries: &[ProviderUsageEntry]) -> Option<f64> {
         let sum: f64 = entries.iter().map(|e| e.cost_usd).sum();
