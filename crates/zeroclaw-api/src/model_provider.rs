@@ -771,6 +771,8 @@ pub struct ChatRequest<'a> {
     /// support extended thinking should send a dedicated thinking budget
     /// in the API request and force `temperature = 1.0`.
     pub thinking: Option<NativeThinkingParams>,
+    /// Neutral reasoning level independent of token-budget thinking.
+    pub thinking_level: Option<ThinkingLevel>,
 }
 
 impl<'a> ChatRequest<'a> {
@@ -779,6 +781,7 @@ impl<'a> ChatRequest<'a> {
             messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         }
     }
 
@@ -848,6 +851,8 @@ impl From<Option<f64>> for CallSampling {
 }
 
 /// A tool result to feed back to the LLM.
+pub const SESSION_PROMPT_HISTORY_RESULT_KEY: &str = "session_prompt_tool_result";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResultMessage {
     pub tool_call_id: String,
@@ -1154,6 +1159,63 @@ pub struct ModelRefusalError {
     pub attempted_candidate_index: Option<usize>,
 }
 
+/// Why a native Anthropic attempt could not complete a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AnthropicIncompleteReason {
+    #[error("Anthropic output limit reached before response completion")]
+    OutputLimit,
+    #[error("Anthropic stream ended with invalid terminal metadata")]
+    InvalidTerminal,
+}
+
+/// A rejected native Anthropic attempt. Usage is independent of replay permission.
+#[derive(Clone, thiserror::Error)]
+#[error("{reason}")]
+pub struct AnthropicIncompleteError {
+    pub reason: AnthropicIncompleteReason,
+    pub usage: Option<TokenUsage>,
+    pub recovery_eligible: bool,
+    buffered_text: Option<String>,
+}
+
+impl AnthropicIncompleteError {
+    pub fn new(
+        reason: AnthropicIncompleteReason,
+        usage: Option<TokenUsage>,
+        recovery_eligible: bool,
+        buffered_text: Option<String>,
+    ) -> Self {
+        Self {
+            reason,
+            usage,
+            recovery_eligible,
+            buffered_text,
+        }
+    }
+
+    pub fn buffered_text(&self) -> Option<&str> {
+        self.buffered_text.as_deref()
+    }
+
+    pub fn output_limit_usage(&self) -> Option<&TokenUsage> {
+        if self.reason == AnthropicIncompleteReason::OutputLimit {
+            self.usage.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Debug for AnthropicIncompleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicIncompleteError")
+            .field("reason", &self.reason)
+            .field("usage", &self.usage)
+            .field("recovery_eligible", &self.recovery_eligible)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Errors that can occur during streaming.
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
@@ -1200,6 +1262,9 @@ pub enum StreamError {
 
     #[error(transparent)]
     ModelRefusal(#[from] Box<ModelRefusalError>),
+
+    #[error("{0}")]
+    AnthropicIncomplete(#[from] Box<AnthropicIncompleteError>),
 
     /// The provider already exhausted its own retry/fallback budget producing
     /// this error; consumers must not retry or fall back. Produced only when a
@@ -1490,6 +1555,10 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         false
     }
 
+    fn supports_forced_tool_choice(&self, _model: &str) -> bool {
+        false
+    }
+
     /// Explicit per-request policy. Unsupported adapters retain their batch path.
     async fn chat_with_tool_round_policy(
         &self,
@@ -1499,6 +1568,17 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         _policy: ToolRoundPolicy,
     ) -> anyhow::Result<ChatResponse> {
         self.chat(request, model, temperature).await
+    }
+
+    async fn chat_with_attempt_budget(
+        &self,
+        _request: ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+        _policy: ToolRoundPolicy,
+        _budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        Err(BoundedChatUnsupported.into())
     }
 
     fn stream_chat_with_tool_round_policy(
@@ -1834,6 +1914,10 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
         self.as_ref().supports_single_tool_rounds(model)
     }
 
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        self.as_ref().supports_forced_tool_choice(model)
+    }
+
     async fn chat_with_tool_round_policy(
         &self,
         request: ChatRequest<'_>,
@@ -1843,6 +1927,19 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
     ) -> anyhow::Result<ChatResponse> {
         self.as_ref()
             .chat_with_tool_round_policy(request, model, temperature, policy)
+            .await
+    }
+
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: ToolRoundPolicy,
+        budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        self.as_ref()
+            .chat_with_attempt_budget(request, model, temperature, policy, budget)
             .await
     }
 
