@@ -574,6 +574,12 @@ fn contains_tool_protocol_tag_marker(text: &str) -> bool {
 }
 
 pub fn looks_like_tool_protocol_example(text: &str) -> bool {
+    looks_like_tool_protocol_example_after(ProseContext::default(), text)
+}
+
+/// [`looks_like_tool_protocol_example`] for text that follows prose which left
+/// `context` open.
+fn looks_like_tool_protocol_example_after(context: ProseContext, text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
@@ -604,7 +610,7 @@ pub fn looks_like_tool_protocol_example(text: &str) -> bool {
 
     // Bare protocol objects embedded in prose: every one must be framed by
     // the clause immediately before it.
-    embedded_protocol_objects_framing(trimmed, &[]) == Some(true)
+    embedded_protocol_objects_framing(context, trimmed, &[]) == Some(true)
 }
 
 /// How much text before an embedded protocol object can frame it as an
@@ -625,20 +631,93 @@ pub fn example_framing_precedes(prose_before: &str) -> bool {
 /// What the prose of a reply has left open so far, carried from one stretch of
 /// prose to the next. An embedded value that parsed ends a stretch, but not a
 /// record, a quotation or inline code that began before that value.
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct ProseContext {
     brackets: usize,
+    /// Whether the next stretch begins inside a string literal.
+    in_string: bool,
     line: LineMarks,
+    /// Whether the prose before the next stretch was dropped. A closer without
+    /// an opener then ends data whose start, and whose marks, are gone.
+    after_cut: bool,
 }
 
 impl ProseContext {
+    /// Read `prose`, which this context precedes, the way the embedded-object
+    /// checks read it, and say where its first `cut` bytes can be dropped.
+    fn read(mut self, prose: &str, cut: usize) -> ProseRead {
+        let mut line_starts = Vec::new();
+        let mut previous_end = 0usize;
+        let mut read_stretch = |context: &mut Self, start: usize, end: usize| {
+            let (brackets, enclosing) = context.read_brackets(&prose[start..end]);
+            line_starts.extend(
+                brackets
+                    .line_starts
+                    .iter()
+                    .filter(|line| line.closers_before >= enclosing.before)
+                    .map(|line| start + line.offset),
+            );
+            brackets.in_string
+        };
+        let unfinished = visit_embedded_json_values(prose, &mut |_, start, end| {
+            if start < cut {
+                read_stretch(&mut self, previous_end.min(start), start);
+                previous_end = previous_end.max(end);
+            }
+        })
+        .filter(|&value_start| value_start < cut);
+        let in_string = (previous_end <= cut).then(|| read_stretch(&mut self, previous_end, cut));
+        if let Some(value_start) = unfinished {
+            line_starts.retain(|&line_start| line_start <= value_start);
+        }
+        ProseRead {
+            last_line_start: line_starts.last().copied(),
+            after_mid_line_cut: in_string.map(|in_string| Self {
+                brackets: if unfinished.is_some() {
+                    NEVER_CLOSED
+                } else {
+                    self.brackets
+                },
+                in_string,
+                line: LineMarks {
+                    unpaired: true,
+                    ..LineMarks::default()
+                },
+                after_cut: true,
+            }),
+        }
+    }
+
+    /// The context after dropping prose up to [`ProseRead::last_line_start`].
+    fn line_start() -> Self {
+        Self {
+            after_cut: true,
+            ..Self::default()
+        }
+    }
+
+    /// Count the brackets of the next stretch of prose, and how many of the
+    /// earlier ones it leaves open around it.
+    fn read_brackets(&mut self, prose: &str) -> (BracketScan, Enclosing) {
+        let brackets = scan_brackets(prose, std::mem::take(&mut self.in_string));
+        let before = self.brackets;
+        let after = before.saturating_sub(brackets.closers_unmatched);
+        self.brackets = after + brackets.open.len();
+        (brackets, Enclosing { before, after })
+    }
+
     /// Take in the next stretch of prose and report whether it frames the
     /// object right after it.
     fn frames_after(&mut self, prose: &str) -> bool {
-        let brackets = scan_brackets(prose);
-        let enclosing = self.brackets.saturating_sub(brackets.closers_unmatched);
-        self.brackets = enclosing + brackets.open.len();
+        let (brackets, enclosing) = self.read_brackets(prose);
+        let enclosing = enclosing.after;
         let mut data = bracketed_data_regions(prose);
+        if std::mem::take(&mut self.after_cut)
+            && let Some(end) = last_unmatched_closer_end(prose)
+        {
+            data.push((0, end));
+            self.line.unpaired = true;
+        }
         // Regions count brackets inside strings too, so a record with one in a
         // string can seem to start late. The pair that ends with it does not.
         let ends: Vec<usize> = data.iter().map(|&(_, end)| end).collect();
@@ -663,13 +742,36 @@ impl ProseContext {
     }
 }
 
+/// What reading a piece of prose says about dropping it.
+struct ProseRead {
+    /// The last start of a line where nothing before it is still open: no
+    /// bracket, and no JSON value that later text could complete.
+    last_line_start: Option<usize>,
+    /// What is open when the piece is dropped although it ends inside a line.
+    /// What that line left open is taken as unknown, so nothing on the rest of
+    /// it frames an object. If a value in the piece has not ended yet, there is
+    /// no telling where it will, so nothing after it does either. `None` when
+    /// the piece ends inside a value that is complete: the cut can wait until
+    /// it falls after that value.
+    after_mid_line_cut: Option<ProseContext>,
+}
+
+/// The brackets open around a stretch of prose, before and after it.
+struct Enclosing {
+    before: usize,
+    after: usize,
+}
+
+/// A count of open brackets that no text closes.
+const NEVER_CLOSED: usize = usize::MAX / 2;
+
 /// Stands for the end of a value or a record when judging the mark after it.
 const DATA_END: char = '}';
 
 /// Which quotation marks, by kind, and whether inline code are open on the
 /// current line. Neither is taken to span a line break, so a stray mark
 /// matters only on its own line.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct LineMarks {
     quotes: [bool; QUOTE_KINDS],
     code: bool,
@@ -853,20 +955,38 @@ struct BracketScan {
     pairs: Vec<(usize, usize)>,
     /// How many closers had no opener: they close something earlier.
     closers_unmatched: usize,
+    /// Where lines start with every opener so far matched.
+    line_starts: Vec<LineStart>,
+    /// Whether the text ends inside a string literal.
+    in_string: bool,
+}
+
+struct LineStart {
+    offset: usize,
+    /// How many of the closers without an opener come before it.
+    closers_before: usize,
 }
 
 /// Match the brackets of `text`. Openers and closers inside string literals do
 /// not count; a JSON string cannot span a line, so a quote left open in prose
 /// stops mattering at the next line break. A bracket named on its own in
-/// inline code does not count either.
-fn scan_brackets(text: &str) -> BracketScan {
+/// inline code does not count either. `in_string` says whether `text` begins
+/// inside a string literal.
+fn scan_brackets(text: &str, mut in_string: bool) -> BracketScan {
     let bytes = text.as_bytes();
     let mut open: Vec<OpenBracket> = Vec::new();
     let mut pairs = Vec::new();
     let mut closers_unmatched = 0usize;
-    let mut in_string = false;
+    let mut line_starts = Vec::new();
     let mut escaped = false;
     for (offset, ch) in text.char_indices() {
+        // An escaped line break does not end a string.
+        if ch == '\n' && !escaped && open.is_empty() {
+            line_starts.push(LineStart {
+                offset: offset + 1,
+                closers_before: closers_unmatched,
+            });
+        }
         if in_string {
             if escaped {
                 escaped = false;
@@ -895,18 +1015,20 @@ fn scan_brackets(text: &str) -> BracketScan {
         open,
         pairs,
         closers_unmatched,
+        line_starts,
+        in_string,
     }
 }
 
 /// Whether the bracket at `offset` stands alone in inline code (`` `{` ``):
 /// the text names the character, it does not open or close anything.
-pub(crate) fn is_code_quoted_bracket(bytes: &[u8], offset: usize) -> bool {
+fn is_code_quoted_bracket(bytes: &[u8], offset: usize) -> bool {
     offset > 0 && bytes[offset - 1] == b'`' && bytes.get(offset + 1) == Some(&b'`')
 }
 
 /// Where the outermost JSON-like value that `text` leaves open starts.
 fn open_json_value_start(text: &str) -> Option<usize> {
-    scan_brackets(text)
+    scan_brackets(text, false)
         .open
         .iter()
         .find(|opener| opener.starts_value)
@@ -1115,6 +1237,22 @@ fn bracketed_data_regions(text: &str) -> Vec<(usize, usize)> {
         }
     }
     regions
+}
+
+/// Where the last closer in `text` without an opener ends, counting brackets
+/// as [`bracketed_data_regions`] does.
+fn last_unmatched_closer_end(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut last = None;
+    for (offset, byte) in text.bytes().enumerate() {
+        match byte {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' if depth == 0 => last = Some(offset + 1),
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+    }
+    last
 }
 
 /// Whether the text after a leading ```json fence explains that fence as an
@@ -3505,22 +3643,32 @@ fn for_each_embedded_json_value(
     {
         return;
     }
+    visit_embedded_json_values(response, visit);
+}
 
+/// [`for_each_embedded_json_value`] whatever the text holds. Returns where the
+/// first value starts that is cut off by the end of `response`, so that more
+/// text could complete it.
+fn visit_embedded_json_values(
+    response: &str,
+    visit: &mut dyn FnMut(&serde_json::Value, usize, usize),
+) -> Option<usize> {
     if let Some((repaired, breakpoints)) = repair_python_escaped_quotes(response) {
+        let original = |offset: usize| offset + breakpoints.partition_point(|&b| b < offset);
         scan_embedded_json_values(&repaired, &mut |value, start, end| {
-            let orig_start = start + breakpoints.partition_point(|&b| b < start);
-            let orig_end = end + breakpoints.partition_point(|&b| b < end);
-            visit(value, orig_start, orig_end);
-        });
+            visit(value, original(start), original(end));
+        })
+        .map(original)
     } else {
-        scan_embedded_json_values(response, visit);
+        scan_embedded_json_values(response, visit)
     }
 }
 
 fn scan_embedded_json_values(
     response: &str,
     visit: &mut dyn FnMut(&serde_json::Value, usize, usize),
-) {
+) -> Option<usize> {
+    let mut unfinished = None;
     let char_positions: Vec<(usize, char)> = response.char_indices().collect();
     let mut idx = 0;
     while idx < char_positions.len() {
@@ -3531,19 +3679,26 @@ fn scan_embedded_json_values(
         }
         let slice = &response[byte_idx..];
         let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
-        if let Some(Ok(value)) = stream.next() {
-            let consumed = stream.byte_offset();
-            if consumed > 0 {
-                let end = byte_idx + consumed;
-                visit(&value, byte_idx, end);
-                while idx < char_positions.len() && char_positions[idx].0 < end {
-                    idx += 1;
+        match stream.next() {
+            Some(Ok(value)) => {
+                let consumed = stream.byte_offset();
+                if consumed > 0 {
+                    let end = byte_idx + consumed;
+                    visit(&value, byte_idx, end);
+                    while idx < char_positions.len() && char_positions[idx].0 < end {
+                        idx += 1;
+                    }
+                    continue;
                 }
-                continue;
             }
+            Some(Err(error)) if error.is_eof() => {
+                unfinished.get_or_insert(byte_idx);
+            }
+            _ => {}
         }
         idx += 1;
     }
+    unfinished
 }
 
 /// Whether `value` or any value nested inside it satisfies `predicate`.
@@ -3616,8 +3771,13 @@ fn protocol_object_mentions_known_tool(
 /// `None` when the text embeds no protocol object outside `excluded`;
 /// otherwise whether every such object is framed as an example by the clause
 /// immediately before it. Values starting inside an `excluded` span (a tag
-/// body) are judged by the tag rule instead.
-fn embedded_protocol_objects_framing(text: &str, excluded: &[(usize, usize)]) -> Option<bool> {
+/// body) are judged by the tag rule instead. `context` is what the prose before
+/// `text` left open.
+fn embedded_protocol_objects_framing(
+    mut context: ProseContext,
+    text: &str,
+    excluded: &[(usize, usize)],
+) -> Option<bool> {
     let mut found = false;
     let mut all_framed = true;
     // Only the PROSE between the previous embedded value and this one can
@@ -3628,7 +3788,6 @@ fn embedded_protocol_objects_framing(text: &str, excluded: &[(usize, usize)]) ->
     // follows it. A framing phrase before an earlier object must not carry
     // over to a later one either.
     let mut previous_end = 0usize;
-    let mut context = ProseContext::default();
     for_each_embedded_json_value(text, &mut |value, start, end| {
         let framed = context.frames_after(&text[previous_end.min(start)..start]);
         let in_tag = excluded
@@ -3720,6 +3879,22 @@ pub fn unframed_embedded_protocol_mentions_known_tool(
     text: &str,
     known_tool_names: &HashSet<String>,
 ) -> bool {
+    unframed_embedded_protocol_after(
+        ProseContext::default(),
+        prose_before,
+        text,
+        known_tool_names,
+    )
+}
+
+/// [`unframed_embedded_protocol_mentions_known_tool`] when `prose_before` is
+/// itself the tail of longer prose, which left `context` open.
+fn unframed_embedded_protocol_after(
+    mut context: ProseContext,
+    prose_before: &str,
+    text: &str,
+    known_tool_names: &HashSet<String>,
+) -> bool {
     if known_tool_names.is_empty() {
         return false;
     }
@@ -3734,7 +3909,6 @@ pub fn unframed_embedded_protocol_mentions_known_tool(
     }
     let mut found = false;
     let mut previous_end = 0usize;
-    let mut context = ProseContext::default();
     for_each_embedded_json_value(&combined, &mut |value, start, end| {
         let framed = context.frames_after(&combined[previous_end.min(start)..start]);
         previous_end = previous_end.max(end);
