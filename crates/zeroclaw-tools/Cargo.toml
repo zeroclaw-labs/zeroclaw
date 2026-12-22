@@ -9,6 +9,7 @@ homepage.workspace = true
 publish = true
 
 [dependencies]
+zeroize = { workspace = true, optional = true }
 zeroclaw-log.workspace = true
 zeroclaw-api.workspace = true
 zeroclaw-a2a.workspace = true
@@ -78,6 +79,7 @@ windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_F
 libc = "0.2"
 
 [features]
+task-ssh-broker = ["tokio/signal", "dep:zeroize"]
 default = []
 session-messages = ["zeroclaw-infra/session-messages"]
 browser-native = ["tools-external", "dep:fantoccini"]
@@ -109,7 +111,7 @@ test-helpers = []
 [dev-dependencies]
 zeroclaw-infra.workspace = true
 zeroclaw-providers = { workspace = true, features = ["test-helpers"] }
-rcgen = "0.13"
+rcgen = "0.14"
 tempfile = "3.26"
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 wiremock = "0.6"
@@ -120,6 +122,11 @@ tokio-test = "0.4"
 serial_test = "3"
 # flate2 / brotli are regular dependencies (see `http_decode`); the tests reuse
 # them to produce deterministic gzip/deflate/brotli fixtures.
+
+[[bin]]
+name = "zeroclaw-ssh-task"
+path = "src/bin/zeroclaw-ssh-task.rs"
+required-features = ["task-ssh-broker"]
 
 [lints.clippy]
 allow_attributes = "deny"

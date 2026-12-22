@@ -675,6 +675,7 @@ mod argument_preservation_tests {
             turn_id: "argument-preservation",
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
         let name = spec.name.clone();
         let specs = IterationToolSpecs {
@@ -734,6 +735,7 @@ mod argument_preservation_tests {
             session_prompt_approval_required: true,
             channel_name: "",
             channel_reply_target: None,
+            channel_thread_ts: None,
             cancellation_token: None,
             on_delta: None,
             event_tx: None,
@@ -1241,6 +1243,7 @@ mod cost_usd_regression_tests {
             turn_id: "turn-cost-regression",
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
 
         let specs = IterationToolSpecs {
@@ -1258,6 +1261,7 @@ mod cost_usd_regression_tests {
                 output_tokens: Some(output_tokens),
                 cached_input_tokens: Some(0),
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -1389,6 +1393,7 @@ mod cost_usd_regression_tests {
             turn_id: "malformed-protocol-usage",
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         };
         let specs = IterationToolSpecs {
             exposed_tool_specs: None,
@@ -1405,6 +1410,7 @@ mod cost_usd_regression_tests {
             output_tokens: Some(5),
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
         let interpreted = interpret_chat_response(
             &ctx,
@@ -1470,6 +1476,7 @@ mod cost_usd_regression_tests {
             turn_id,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         }
     }
 
@@ -1560,6 +1567,7 @@ mod cost_usd_regression_tests {
             output_tokens: Some(7),
             cached_input_tokens: Some(80_000),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
 
         record_accepted_chat_response(
@@ -1618,6 +1626,7 @@ mod cost_usd_regression_tests {
             output_tokens: Some(7),
             cached_input_tokens: Some(3),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
         assert!(raw_estimate > 3, "fixture must exceed the cached subset");
 
@@ -1664,6 +1673,7 @@ mod cost_usd_regression_tests {
             output_tokens: Some(56),
             cached_input_tokens: Some(10),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
 
         record_accepted_chat_response(

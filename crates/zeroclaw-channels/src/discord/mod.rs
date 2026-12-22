@@ -4383,6 +4383,7 @@ mod tests {
             arguments_summary: "[FILE:report.txt]".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: true,
         };
         assert!(
@@ -5108,8 +5109,10 @@ mod tests {
             cancellation_token: None,
             attachments: Vec::new(),
             in_reply_to: None,
+            merged_in_reply_to: Vec::new(),
             references: Vec::new(),
             force_voice: false,
+            error_notice: false,
             suppress_voice: false,
             unfurl: Default::default(),
         };

@@ -82,6 +82,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "channel.lark",
     "channel.matrix",
     "channel.mattermost",
+    "channel.msteams",
     "channel.zulip",
     "channel.nextcloud_talk",
     "channel.qq",
@@ -1381,6 +1382,27 @@ impl ModelEndpoint for AzureEndpoint {
     }
 }
 
+/// Authentication selected independently for each Azure OpenAI alias.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AzureOpenAiAuthMethod {
+    #[default]
+    ApiKey,
+    ManagedIdentity,
+    WorkloadIdentity,
+    AzureCli,
+}
+
+impl AzureOpenAiAuthMethod {
+    #[must_use]
+    pub fn is_api_key(&self) -> bool {
+        *self == Self::ApiKey
+    }
+}
+
 /// Azure OpenAI model model_provider config. Carries the Azure-specific connection
 /// fields (`resource`, `deployment`, `api_version`) — the URI template
 /// substitutes `{resource}` and `{deployment}` at runtime. Operators can
@@ -1413,6 +1435,50 @@ pub struct AzureModelProviderConfig {
         alias = "azure_openai_api_version"
     )]
     pub api_version: Option<String>,
+    /// Credential source for this Azure OpenAI alias.
+    #[serde(default, skip_serializing_if = "AzureOpenAiAuthMethod::is_api_key")]
+    pub auth_method: AzureOpenAiAuthMethod,
+    /// Client ID of a user-assigned managed identity. Omit for system-assigned identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_identity_client_id: Option<String>,
+}
+
+impl AzureModelProviderConfig {
+    pub fn validate_auth(&self, alias: &str) -> Result<()> {
+        let prefix = format!("providers.models.azure.{alias}");
+        if let Some(client_id) = &self.managed_identity_client_id {
+            anyhow::ensure!(
+                self.auth_method == AzureOpenAiAuthMethod::ManagedIdentity
+                    && !client_id.trim().is_empty(),
+                "{prefix}.managed_identity_client_id requires managed_identity and a nonblank client ID"
+            );
+        }
+        if !self.auth_method.is_api_key() {
+            anyhow::ensure!(
+                self.base
+                    .api_key
+                    .as_deref()
+                    .is_none_or(|key| key.trim().is_empty()),
+                "{prefix}.api_key cannot be combined with Azure identity authentication"
+            );
+            anyhow::ensure!(
+                self.resource.as_deref().is_some_and(|resource| {
+                    !resource.is_empty()
+                        && resource
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }),
+                "{prefix}.resource must be an Azure resource name"
+            );
+            anyhow::ensure!(
+                self.deployment
+                    .as_deref()
+                    .is_some_and(|deployment| !deployment.trim().is_empty()),
+                "{prefix}.deployment must name an Azure deployment"
+            );
+        }
+        Ok(())
+    }
 }
 
 // ── Anthropic ──
@@ -3133,6 +3199,42 @@ pub struct MartllmModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── AtmoRouter ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AtmorouterEndpoint {
+    #[default]
+    Default,
+}
+
+impl AtmorouterEndpoint {
+    /// Canonical AtmoRouter endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `AtmorouterModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://atmorouter.dev/v1";
+}
+
+impl ModelEndpoint for AtmorouterEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.atmorouter"]
+pub struct AtmorouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── OVH ──
 
 #[derive(
@@ -3468,6 +3570,22 @@ impl ModelEndpoint for GeminiEndpoint {
         }
     }
 }
+/// Wire API surface for a `[providers.models.gemini.<alias>]` entry.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiApiMode {
+    /// Classic Gemini `generateContent` / `streamGenerateContent` REST surface.
+    #[default]
+    GenerateContent,
+    /// Modern Gemini Interactions API (`/v1beta/interactions` and
+    /// `/v1beta/interactions:createPerUserQuota`), supporting structured step
+    /// streaming and per-user quota OAuth.
+    Interactions,
+}
+
 /// OAuth mode for `[providers.models.gemini.<alias>]` when `auth_mode = "o_auth"`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
@@ -3496,6 +3614,11 @@ pub struct GeminiModelProviderConfig {
     /// OAuth integration instead of the `api_key` field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_mode: Option<AuthMode>,
+    /// Wire API surface: `generate_content` (default) or `interactions`.
+    /// When `oauth_mode = "per_user_quota"`, the provider routes through the
+    /// Interactions API `interactions:createPerUserQuota` endpoint automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_mode: Option<GeminiApiMode>,
     /// OAuth flow mode when `auth_mode = "o_auth"`:
     /// - `code_assist` (default when `oauth_client_secret` is set): Cloud Code
     ///   Assist Enterprise (`cloud-platform`).
@@ -4425,6 +4548,7 @@ impl_default_family_endpoint! {
     ObscurifyModelProviderConfig,
     InferenceNetModelProviderConfig,
     MartllmModelProviderConfig,
+    AtmorouterModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -7073,8 +7197,9 @@ pub struct TtsProviderConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub api_key: Option<String>,
-    /// Model name. OpenAI uses this for `tts-1`/`tts-1-hd`; elevenlabs uses
-    /// it as the model_id (e.g. `eleven_monolingual_v1`).
+    /// Model name. Required for OpenAI TTS: set the model your configured
+    /// endpoint expects (`tts-1` on OpenAI is retired on 2027-01-06).
+    /// ElevenLabs uses it as the model_id (e.g. `eleven_multilingual_v2`).
     pub model: Option<String>,
     /// Voice override for this instance. When empty, falls back to
     /// `[tts].default_voice`.
@@ -10046,6 +10171,7 @@ pub enum ScopedApiKeyHeader {
     #[default]
     Bearer,
     XApiKey,
+    Token,
 }
 
 impl ScopedHttpCredential {
@@ -10429,9 +10555,16 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "perplexity" (requires API key), "deepseek" (requires API key), or "contextdev" (keyless, rate limited). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "specstream" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), "searchapi" (Google web results, requires API key), "perplexity" (requires API key), "deepseek" (requires API key), "contextdev" (keyless, rate limited), or "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
+    /// Subscription model to use only for the explicit "codex" search backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_model: Option<String>,
+    /// Explicit native Codex OAuth profile to charge for search. Does not switch the chat's account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[credential_class = "external_auth_store"]
+    pub codex_auth_profile: Option<String>,
     /// Brave Search API key (required if search_provider is "brave")
     #[serde(default)]
     #[secret]
@@ -10554,6 +10687,8 @@ impl Default for WebSearchConfig {
         Self {
             enabled: true,
             search_provider: default_web_search_provider(),
+            codex_model: None,
+            codex_auth_profile: None,
             brave_api_key: None,
             tavily_api_key: None,
             jina_api_key: None,
@@ -13454,6 +13589,33 @@ pub fn build_runtime_proxy_client_with_timeouts(
     });
     set_runtime_proxy_cached_client(cache_key, generation, client.clone());
     client
+}
+
+/// Cached client for requests that carry a bearer token: it never follows a
+/// redirect, and an invalid proxy config is an error instead of a fallback to
+/// an unproxied client.
+pub fn try_build_runtime_proxy_client_without_redirects(
+    service_key: &str,
+    timeout_secs: u64,
+    connect_timeout_secs: u64,
+) -> Result<reqwest::Client> {
+    let cache_key = format!(
+        "{}|redirect=none",
+        runtime_proxy_cache_key(service_key, Some(timeout_secs), Some(connect_timeout_secs))
+    );
+    if let Some(client) = runtime_proxy_cached_client(&cache_key) {
+        return Ok(client);
+    }
+
+    // Read before the config so a client built from a newer config is not cached as older.
+    let generation = runtime_proxy_config_generation();
+    let builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .connect_timeout(std::time::Duration::from_secs(connect_timeout_secs))
+        .redirect(reqwest::redirect::Policy::none());
+    let client = try_apply_runtime_proxy_to_builder(builder, service_key)?.build()?;
+    set_runtime_proxy_cached_client(cache_key, generation, client.clone());
+    Ok(client)
 }
 
 pub fn build_runtime_proxy_client_with_read_timeout(
@@ -17216,6 +17378,10 @@ pub struct SchedulerConfig {
     /// due jobs only in free slots, so one long job holds one slot.
     #[serde(default = "default_scheduler_max_concurrent")]
     pub max_concurrent: usize,
+    /// Maximum scheduled dispatch delay in seconds (0..=300). Zero disables
+    /// jitter. Applies to cron starts and the daemon heartbeat's first wake.
+    #[serde(default)]
+    pub jitter_secs: u32,
     /// Run all overdue jobs at scheduler startup. Default: `true`.
     ///
     /// When the daemon restarts late, jobs whose `next_run` is in the past
@@ -17246,6 +17412,7 @@ impl Default for SchedulerConfig {
             enabled: default_scheduler_enabled(),
             max_tasks: default_scheduler_max_tasks(),
             max_concurrent: default_scheduler_max_concurrent(),
+            jitter_secs: 0,
             catch_up_on_startup: true,
             max_run_history: default_max_run_history(),
         }
@@ -17983,6 +18150,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub mattermost: HashMap<String, MattermostConfig>,
+    /// Microsoft Teams bot channel instances (`[channels.msteams.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub msteams: HashMap<String, MSTeamsConfig>,
     /// Zulip bot channel instances (`[channels.zulip.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -18253,6 +18424,13 @@ impl ChannelsConfig {
                 name: "Mattermost",
                 desc: "connect to your bot",
                 configured: !self.mattermost.is_empty(),
+            },
+            ChannelInfo {
+                kind: "msteams",
+                config_key: "msteams",
+                name: "Microsoft Teams",
+                desc: "Azure Bot Service bot",
+                configured: !self.msteams.is_empty(),
             },
             ChannelInfo {
                 kind: "zulip",
@@ -18527,6 +18705,7 @@ impl ChannelsConfig {
             "discord" => excluded!(discord),
             "slack" => excluded!(slack),
             "mattermost" => excluded!(mattermost),
+            "msteams" => excluded!(msteams),
             "zulip" => excluded!(zulip),
             "webhook" => excluded!(webhook),
             "imessage" => excluded!(imessage),
@@ -18573,6 +18752,7 @@ impl ChannelsConfig {
             || self.discord.values().any(|c| c.enabled)
             || self.slack.values().any(|c| c.enabled)
             || self.mattermost.values().any(|c| c.enabled)
+            || self.msteams.values().any(|c| c.enabled)
             || self.zulip.values().any(|c| c.enabled)
             || self.webhook.values().any(|c| c.enabled)
             || self.imessage.values().any(|c| c.enabled)
@@ -18613,12 +18793,13 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 35] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 36] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
             ("slack", !self.slack.is_empty(), true),
             ("mattermost", !self.mattermost.is_empty(), true),
+            ("msteams", !self.msteams.is_empty(), true),
             ("zulip", !self.zulip.is_empty(), true),
             ("webhook", !self.webhook.is_empty(), true),
             ("imessage", !self.imessage.is_empty(), true),
@@ -18717,6 +18898,7 @@ impl Default for ChannelsConfig {
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            msteams: HashMap::new(),
             zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::new(),
@@ -19998,6 +20180,15 @@ pub struct MattermostConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub purpose_as_instructions: bool,
+    /// Inbound file budget per post in MiB (0 disables downloads, maximum 20).
+    /// Voice transcription has its own limits.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub max_file_size_mb: u64,
+    /// Days to keep downloaded files in the agent workspace (minimum 1).
+    #[tab(Behavior)]
+    #[serde(default = "default_channel_file_retention_days")]
+    pub file_retention_days: u32,
 }
 
 impl Default for MattermostConfig {
@@ -20021,6 +20212,8 @@ impl Default for MattermostConfig {
             reply_queue_depth_max: 0,
             approval_timeout_secs: default_channel_approval_timeout_secs(),
             purpose_as_instructions: false,
+            max_file_size_mb: 0,
+            file_retention_days: default_channel_file_retention_days(),
         }
     }
 }
@@ -20031,6 +20224,128 @@ impl ChannelConfig for MattermostConfig {
     }
     fn desc() -> &'static str {
         "connect to your bot"
+    }
+}
+
+fn default_msteams_port() -> u16 {
+    3978
+}
+
+fn default_msteams_path() -> String {
+    "/api/messages".to_string()
+}
+
+/// Microsoft Teams bot channel configuration (Azure Bot Service /
+/// Bot Framework). Inbound activities arrive on a channel-hosted HTTP
+/// listener whose public URL is registered as the Azure Bot messaging
+/// endpoint; outbound replies go to the Bot Connector API.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.msteams"]
+pub struct MSTeamsConfig {
+    /// Whether this channel is active. The runtime only loads channels whose
+    /// `enabled = true`. Default: `false` so an operator who pastes a partial
+    /// `[channels.<type>.<alias>]` block doesn't accidentally bring a channel
+    /// live before the rest of its config is filled in.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub enabled: bool,
+    /// Azure Bot application (client) ID from the Entra app registration.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub app_id: String,
+    /// Azure Bot client secret for the Entra app registration.
+    #[secret]
+    #[tab(Connection)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[serde(default)]
+    pub app_password: String,
+    /// Entra (Azure AD) tenant ID. Single-tenant bots only.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub tenant_id: String,
+    /// Port the inbound activity listener binds to. The operator points a
+    /// public HTTPS domain/reverse proxy at this port and registers
+    /// `https://<domain><path>` as the Azure Bot messaging endpoint.
+    /// Default: `3978`.
+    #[tab(Connection)]
+    #[serde(default = "default_msteams_port")]
+    pub port: u16,
+    /// URL path for the inbound activity route. Default: `/api/messages`.
+    #[tab(Advanced)]
+    #[serde(default = "default_msteams_path")]
+    pub path: String,
+    /// Whether the bot responds in personal (1:1) chats. When `false`,
+    /// inbound personal-chat activities are dropped. Default: `true`.
+    #[tab(Behavior)]
+    #[serde(default = "default_true")]
+    pub allow_dms: bool,
+    /// When true (default when unset), only respond to team-channel and
+    /// group-chat messages that @-mention the bot. Personal chats always
+    /// bypass this filter (a DM is definitionally addressed to the bot)
+    /// and are gated by `allow_dms` instead.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub mention_only: Option<bool>,
+    /// When true, a newer Teams message from the same sender in the same
+    /// conversation cancels the in-flight request and starts a fresh
+    /// response with preserved history. Resolved per alias: only messages
+    /// arriving through an alias that enables it are interrupted.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub interrupt_on_new_message: bool,
+    /// Per-channel proxy URL (http, https, socks5, socks5h).
+    /// Overrides the global `[proxy]` setting for this channel only.
+    #[tab(Advanced)]
+    #[serde(default)]
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub proxy_url: Option<String>,
+
+    /// Tools excluded from this channel's tool spec. When set, these tools
+    /// are not exposed to the model when responding via this channel.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
+    /// Per-(channel, recipient) outbound pacing floor in seconds.
+    /// Range: `0..=REPLY_MIN_INTERVAL_MAX_SECS` (0 disables).
+    #[serde(default)]
+    pub reply_min_interval_secs: u64,
+    /// Per-(channel, recipient) outbound pacing queue depth.
+    /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
+    /// and this value is `0`, the pacing wrapper substitutes
+    /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
+    /// newest send is dropped and a `WARN` is logged.
+    #[serde(default)]
+    pub reply_queue_depth_max: u16,
+}
+
+impl Default for MSTeamsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            app_id: String::new(),
+            app_password: String::new(),
+            tenant_id: String::new(),
+            port: default_msteams_port(),
+            path: default_msteams_path(),
+            allow_dms: true,
+            mention_only: None,
+            interrupt_on_new_message: false,
+            proxy_url: None,
+            excluded_tools: Vec::new(),
+            reply_min_interval_secs: 0,
+            reply_queue_depth_max: 0,
+        }
+    }
+}
+
+impl ChannelConfig for MSTeamsConfig {
+    fn name() -> &'static str {
+        "Microsoft Teams"
+    }
+    fn desc() -> &'static str {
+        "Azure Bot Service bot"
     }
 }
 
@@ -21028,6 +21343,7 @@ impl_reply_pacing!(
     DiscordConfig,
     SlackConfig,
     MattermostConfig,
+    MSTeamsConfig,
     ZulipConfig,
     WebhookConfig,
     IMessageConfig,
@@ -22897,7 +23213,7 @@ impl ChannelConfig for WeComConfig {
     }
 }
 
-fn default_wecom_ws_file_retention_days() -> u32 {
+fn default_channel_file_retention_days() -> u32 {
     7
 }
 
@@ -22950,7 +23266,7 @@ pub struct WeComWsConfig {
     #[serde(default)]
     pub bot_name: Option<String>,
     /// File retention days for downloaded WeCom attachments under the workspace cache.
-    #[serde(default = "default_wecom_ws_file_retention_days")]
+    #[serde(default = "default_channel_file_retention_days")]
     pub file_retention_days: u32,
     /// Maximum accepted file size in MiB for WeCom attachment download attempts.
     #[serde(default = "default_wecom_ws_max_file_size_mb")]
@@ -22976,7 +23292,7 @@ impl Default for WeComWsConfig {
             allowed_users: Vec::new(),
             allowed_groups: Vec::new(),
             bot_name: None,
-            file_retention_days: default_wecom_ws_file_retention_days(),
+            file_retention_days: default_channel_file_retention_days(),
             max_file_size_mb: default_wecom_ws_max_file_size_mb(),
             stream_mode: default_wecom_ws_stream_mode(),
             proxy_url: None,
@@ -23587,6 +23903,13 @@ pub struct NostrConfig {
     #[tab(Advanced)]
     #[serde(default = "default_nostr_relays")]
     pub relays: Vec<String>,
+    /// Relay URLs to advertise publicly as the bot's DM inbox (NIP-17 kind
+    /// 10050), signed by the bot key and sent to every relay in `relays`.
+    /// NIP-17 clients send DMs only to advertised relays, so list relays the
+    /// bot also reads through `relays`. Default: empty, advertises nothing.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub inbox_relays: Vec<String>,
 
     /// React to each NIP-17 DM on receipt with one gift-wrapped NIP-25
     /// reaction picked at random, like Telegram's ack. NIP-04 DMs get none.
@@ -26667,6 +26990,24 @@ impl Config {
         for (alias, em) in &self.channels.email {
             warnings.extend(validate_email_smtp_semantics(alias, em));
         }
+        for (alias, entry) in &self.providers.tts.openai {
+            if entry
+                .base
+                .model
+                .as_deref()
+                .is_none_or(|model| model.trim().is_empty())
+            {
+                warnings.push(crate::validation_warnings::ValidationWarning::new(
+                    crate::validation_warnings::OPENAI_TTS_MODEL_MISSING,
+                    format!(
+                        "providers.tts.openai.{alias}.model is not set, so this OpenAI TTS \
+                         provider entry is skipped. Set `model` to the model name the configured \
+                         endpoint expects."
+                    ),
+                    format!("providers.tts.openai.{alias}.model"),
+                ));
+            }
+        }
         for (alias, mx) in &self.channels.matrix {
             if mx.enabled && !matrix_has_auth(mx) {
                 warnings.push(crate::validation_warnings::ValidationWarning::new(
@@ -27277,6 +27618,7 @@ impl Config {
             .chain(rows("discord", &c.discord))
             .chain(rows("slack", &c.slack))
             .chain(rows("mattermost", &c.mattermost))
+            .chain(rows("msteams", &c.msteams))
             .chain(rows("zulip", &c.zulip))
             .chain(rows("webhook", &c.webhook))
             .chain(rows("imessage", &c.imessage))
@@ -28350,6 +28692,27 @@ impl Config {
         }
 
         // Scheduler
+        let jitter = self.scheduler.jitter_secs;
+        if jitter > 300 {
+            validation_bail!(
+                InvalidNumericRange,
+                "scheduler.jitter_secs",
+                "scheduler.jitter_secs must be between 0 and 300 seconds"
+            );
+        }
+        if jitter > 0 && self.heartbeat.enabled {
+            let mut minutes = self.heartbeat.interval_minutes;
+            if self.heartbeat.adaptive {
+                minutes = minutes.min(self.heartbeat.min_interval_minutes);
+            }
+            if u64::from(jitter) >= u64::from(minutes) * 60 {
+                validation_bail!(
+                    InvalidNumericRange,
+                    "scheduler.jitter_secs",
+                    "scheduler.jitter_secs must be shorter than the heartbeat interval and its adaptive minimum when enabled"
+                );
+            }
+        }
         if self.scheduler.max_concurrent == 0 {
             validation_bail!(
                 InvalidNumericRange,
@@ -28613,6 +28976,9 @@ impl Config {
             );
         }
 
+        for (alias, cfg) in &self.providers.models.azure {
+            cfg.validate_auth(alias)?;
+        }
         // Ollama cloud-routing safety checks
         for (alias, cfg) in &self.providers.models.ollama {
             let entry = &cfg.base;
@@ -39051,6 +39417,7 @@ recipient = "42"
         let s = SchedulerConfig::default();
         assert!(s.enabled);
         assert!(s.catch_up_on_startup);
+        assert_eq!(s.jitter_secs, 0);
         assert_eq!(s.max_run_history, 50);
     }
 
@@ -39060,6 +39427,7 @@ recipient = "42"
             enabled: false,
             max_tasks: 16,
             max_concurrent: 2,
+            jitter_secs: 30,
             catch_up_on_startup: false,
             max_run_history: 100,
         };
@@ -39068,6 +39436,75 @@ recipient = "42"
         assert!(!parsed.enabled);
         assert!(!parsed.catch_up_on_startup);
         assert_eq!(parsed.max_run_history, 100);
+        assert_eq!(parsed.jitter_secs, 30);
+    }
+
+    #[test]
+    async fn scheduler_jitter_limits_and_compatibility() {
+        let old: SchedulerConfig = toml::from_str("enabled = true").unwrap();
+        assert_eq!(old.jitter_secs, 0);
+        for invalid in ["-1", "0.5", "true", "'30'", "4294967296"] {
+            assert!(
+                toml::from_str::<SchedulerConfig>(&format!("jitter_secs = {invalid}")).is_err()
+            );
+        }
+        let mut config = Config::default();
+        config.scheduler.jitter_secs = 300;
+        config.validate().unwrap();
+        config.scheduler.jitter_secs = 301;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("scheduler.jitter_secs")
+        );
+        config.heartbeat.enabled = true;
+        config.heartbeat.agent = "test".into();
+        config.agents.insert(
+            "test".into(),
+            AliasedAgentConfig {
+                risk_profile: "default".into(),
+                runtime_profile: "default".into(),
+                model_provider: "openrouter.default".into(),
+                ..Default::default()
+            },
+        );
+        config
+            .risk_profiles
+            .insert("default".into(), RiskProfileConfig::default());
+        config
+            .runtime_profiles
+            .insert("default".into(), RuntimeProfileConfig::default());
+        config
+            .providers
+            .models
+            .openrouter
+            .insert("default".into(), OpenRouterModelProviderConfig::default());
+        config.heartbeat.interval_minutes = 1;
+        config.scheduler.jitter_secs = 59;
+        config.validate().unwrap();
+        config.scheduler.jitter_secs = 60;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("scheduler.jitter_secs")
+        );
+        config.heartbeat.interval_minutes = 10;
+        config.heartbeat.min_interval_minutes = 1;
+        config.validate().unwrap();
+        config.heartbeat.adaptive = true;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("scheduler.jitter_secs")
+        );
+        config.scheduler.jitter_secs = 0;
+        config.validate().unwrap();
     }
 
     #[test]
@@ -39081,6 +39518,7 @@ default_temperature = 0.7
         let parsed = parse_test_config(toml_str);
         assert!(parsed.scheduler.enabled);
         assert!(parsed.scheduler.catch_up_on_startup);
+        assert_eq!(parsed.scheduler.jitter_secs, 0);
         assert_eq!(parsed.scheduler.max_run_history, 50);
         assert!(parsed.cron.is_empty());
     }
@@ -39479,18 +39917,21 @@ auto_save = true
     async fn gemini_alias_parses_oauth_mode() {
         let minimal: GeminiModelProviderConfig =
             toml::from_str(r#"model = "gemini-2.5-flash""#).expect("minimal Gemini alias");
+        assert_eq!(minimal.api_mode, None);
         assert_eq!(minimal.oauth_mode, None);
 
         let full: GeminiModelProviderConfig = toml::from_str(
             r#"
                 model = "gemini-4-hydrogen"
                 auth_mode = "o_auth"
+                api_mode = "interactions"
                 oauth_mode = "per_user_quota"
                 oauth_client_id = "desktop-client.apps.googleusercontent.com"
             "#,
         )
-        .expect("Gemini alias with oauth_mode");
+        .expect("Gemini alias with api_mode and oauth_mode");
         assert_eq!(full.auth_mode, Some(AuthMode::OAuth));
+        assert_eq!(full.api_mode, Some(GeminiApiMode::Interactions));
         assert_eq!(full.oauth_mode, Some(GeminiOAuthMode::PerUserQuota));
     }
 
@@ -39834,6 +40275,7 @@ auto_save = true
                 discord: HashMap::new(),
                 slack: HashMap::new(),
                 mattermost: HashMap::new(),
+                msteams: HashMap::new(),
                 zulip: HashMap::new(),
                 webhook: HashMap::new(),
                 imessage: HashMap::new(),
@@ -42946,6 +43388,7 @@ access_token = "tok"
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            msteams: HashMap::new(),
             zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::from([(
@@ -43295,6 +43738,19 @@ bot_token = "xoxb-tok"
     }
 
     #[test]
+    async fn mattermost_file_downloads_are_opt_in() {
+        let parsed: MattermostConfig = toml::from_str("url = 'https://mm.example.com'").unwrap();
+        assert_eq!(parsed.max_file_size_mb, 0);
+        assert_eq!(parsed.file_retention_days, 7);
+        let configured: MattermostConfig = toml::from_str(
+            "url = 'https://mm.example.com'\nmax_file_size_mb = 10\nfile_retention_days = 3",
+        )
+        .unwrap();
+        assert_eq!(configured.max_file_size_mb, 10);
+        assert_eq!(configured.file_retention_days, 3);
+    }
+
+    #[test]
     async fn mattermost_config_default_interrupt_on_new_message_is_false() {
         let json = r#"{"url":"https://mm.example.com","bot_token":"tok"}"#;
         let parsed: MattermostConfig = serde_json::from_str(json).unwrap();
@@ -43634,6 +44090,7 @@ allowed_numbers = ["+1", "+2"]
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            msteams: HashMap::new(),
             zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::new(),
@@ -44653,6 +45110,65 @@ model = "primary-model"
                 .contains("refusing to overwrite existing config"),
         );
         assert_eq!(written, original);
+    }
+
+    #[test]
+    async fn azure_identity_aliases_validate_without_persisted_credentials() {
+        let raw = r#"
+schema_version = 4
+[providers.models.azure.work]
+model = "gpt-4o"
+resource = "example-resource"
+deployment = "example-deployment"
+auth_method = "managed_identity"
+managed_identity_client_id = "example-client"
+
+[providers.models.azure.legacy]
+api_key = "synthetic-key"
+resource = "example-resource"
+deployment = "example-deployment"
+"#;
+        let mut config = crate::migration::migrate_to_current(raw).unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.providers.models.azure["legacy"].auth_method,
+            AzureOpenAiAuthMethod::ApiKey
+        );
+        let serialized = toml::to_string(&config.providers.models.azure["work"]).unwrap();
+        assert!(serialized.contains("managed_identity"));
+        assert!(!serialized.contains("api_key"));
+
+        let old = crate::migration::migrate_to_current(
+            r#"
+schema_version = 2
+[providers.models.azure]
+api_key = "synthetic-legacy-key"
+azure_openai_resource = "example-resource"
+azure_openai_deployment = "example-deployment"
+"#,
+        )
+        .unwrap();
+        let legacy = &old.providers.models.azure["default"];
+        assert!(legacy.auth_method.is_api_key());
+        assert_eq!(legacy.base.api_key.as_deref(), Some("synthetic-legacy-key"));
+
+        let work = config.providers.models.azure.get_mut("work").unwrap();
+        work.base.api_key = Some("synthetic-identity-conflict".into());
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("providers.models.azure.work.api_key"));
+        assert!(!error.contains("synthetic-identity-conflict"));
+
+        let work = config.providers.models.azure.get_mut("work").unwrap();
+        work.base.api_key = None;
+        work.auth_method = AzureOpenAiAuthMethod::WorkloadIdentity;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("providers.models.azure.work.managed_identity_client_id"));
+
+        let work = config.providers.models.azure.get_mut("work").unwrap();
+        work.managed_identity_client_id = None;
+        work.resource = Some("example.invalid/".into());
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("providers.models.azure.work.resource"));
     }
 
     #[test]
@@ -54579,6 +55095,18 @@ channel = "notion"
     }
 
     #[test]
+    async fn nostr_config_inbox_relays_are_opt_in() {
+        let cfg: NostrConfig = toml::from_str(
+            r#"
+            private_key = "nsec1test"
+            relays = ["wss://private.example"]
+        "#,
+        )
+        .unwrap();
+        assert!(cfg.inbox_relays.is_empty());
+    }
+
+    #[test]
     async fn nostr_config_ack_reactions_true_deserializes() {
         let toml_str = r#"
             private_key = "nsec1test"
@@ -63511,6 +64039,24 @@ group_policy = "all"
             .insert("primary".to_string(), entry);
 
         assert!(config.collect_warnings().is_empty());
+    }
+
+    #[test]
+    async fn openai_tts_model_missing_warns() {
+        let mut config = Config::default();
+        suppress_semantic_memory_warning(&mut config);
+        config
+            .providers
+            .tts
+            .openai
+            .insert("work".to_string(), OpenAITtsProviderConfig::default());
+
+        let warnings = warnings_with_code(
+            &config,
+            crate::validation_warnings::OPENAI_TTS_MODEL_MISSING,
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].path, "providers.tts.openai.work.model");
     }
 
     #[test]

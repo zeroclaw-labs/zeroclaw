@@ -2771,10 +2771,9 @@ fn all_tools_with_runtime_on_thread(
         // blocked.
         register_tool!(
             "web_search_tool",
-            Arc::new(RateLimitedTool::new(
-                WebSearchTool::from_config(root_config),
-                security.clone(),
-            ))
+            WebSearchTool::from_config(root_config)
+                .with_codex_config(&root_config.web_search, live_config.clone())
+                .rate_limited(security.clone())
         );
     }
 
@@ -4739,12 +4738,12 @@ x-secret = true
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["test-ca".into()]).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = params.self_signed(&ca_key).unwrap();
+        let ca = rcgen::CertifiedIssuer::self_signed(params, &ca_key).unwrap();
         let client = |name: &str| {
             let key = rcgen::KeyPair::generate().unwrap();
             let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
             params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-            let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+            let cert = params.signed_by(&key, &ca).unwrap();
             (cert, key)
         };
         let (cert_a, key_a) = client("identity-a");
@@ -4753,7 +4752,7 @@ x-secret = true
         let server_cert =
             rcgen::CertificateParams::new(vec!["a.example".into(), "b.example".into()])
                 .unwrap()
-                .signed_by(&server_key, &ca, &ca_key)
+                .signed_by(&server_key, &ca)
                 .unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = rustls::RootCertStore::empty();
