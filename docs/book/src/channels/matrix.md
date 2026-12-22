@@ -128,6 +128,25 @@ rooms the bot answers in. Authorize senders with a [peer group](#who-can-talk-to
 
 {{#thread-context channel="Matrix" prop="reply_in_thread" path="channels.matrix.<alias>.reply_in_thread"}}
 
+### Session scope
+
+On Matrix, `reply_in_thread` only decides where replies go. Whether each thread is a separate conversation is set by `channels.matrix.<alias>.session_scope`, and by default threads share one history per sender and room:
+
+```toml
+[channels.matrix.default]
+session_scope = "room_sender"          # default
+# session_scope = "room_sender_thread" # one conversation per Matrix thread
+```
+
+- **`room_sender` (default):** each sender gets one history per room. Matrix threads only decide where replies go, so the agent remembers context across every thread that sender opens in that room. Use this for ordinary chat rooms. Existing installations keep this behavior.
+- **`room_sender_thread`:** each Matrix thread root gets its own history, so one sender can keep several independent conversations going in the same room without creating new rooms. Use this when a client presents threads as separate conversations or tabs. The thread root and every follow-up in that thread share one session, keyed by the root's event id and never by a follow-up's own id. Interrupts, `/stop`, and `/new` act on the thread you send them in.
+  - With `reply_in_thread = true`, every top-level message opens its own thread, so it starts a new conversation. Send follow-ups inside that thread to continue it. `/stop` and `/new` also have to be sent inside the thread they should affect.
+  - With `reply_in_thread = false`, top-level messages keep sharing one room+sender history, and only real Matrix threads get their own history. A thread someone opens under a top-level message starts a new conversation: the agent sees the root message as context, but the room+sender history it was answered in stays separate.
+
+Edited messages belong to the conversation of the message they replace. ZeroClaw ignores an edit when it cannot fetch the replaced message, or when Matrix would treat the edit as invalid (another sender's message, an edit of an edit, or a redacted message), rather than guess its conversation. Slash commands keep working as the first message ZeroClaw sees in a thread, including after a restart: commands such as `/new` and `/stop` arrive without the root preamble, and a leading `/think:<level>` directive stays in front of it.
+
+The setting is read from live config for each message, so a change applies without a restart. Change it while the alias is idle: messages already queued or running when the change lands can finish under the previous scope, and `/stop` may not reach them. Changing the scope does not move or merge stored histories: messages land in the scope configured when they are processed, and earlier sessions stay in the session store. Switching back to `room_sender` returns thread messages to the room+sender history. Thread-scoped sessions are keyed only by room, sender, and thread root, so they rehydrate normally after a daemon restart. Their session keys are a hash of those values (`matrix_<alias>_thread_<digest>`), so two senders can never share one even when their IDs differ only in punctuation; the session's metadata records the thread root and sender.
+
 ## 3. Token path (alternative): obtaining `access_token` and `device_id`
 
 > [!IMPORTANT]
@@ -445,7 +464,7 @@ RUST_LOG=zeroclaw::channels::matrix=debug,matrix_sdk_crypto=debug zeroclaw daemo
 - Keep Matrix tokens out of logs and screenshots.
 - Start with permissive `external_peers = ["*"]`, tighten to explicit user IDs once verified.
 - Always use canonical room IDs in `allowed_rooms`: aliases are not resolved for the inbound allowlist (they are resolved only for outbound `delivery.to`).
-- **Threading:** when `channels.matrix.reply_in_thread` is `true` (default), every bot reply lives in a thread rooted at the user's message. Top-level user messages open a fresh thread; existing threads are continued. The main room timeline only carries the user-initiated messages.
+- **Threading:** when `channels.matrix.reply_in_thread` is `true` (default), every bot reply lives in a thread rooted at the user's message. Top-level user messages open a fresh thread; existing threads are continued. The main room timeline only carries the user-initiated messages. Tool approval prompts go in the same thread as the turn's replies, including the thread a top-level message opens.
 - **Thread root context:** the first inbound message ZeroClaw sees in any given thread is prefixed with `[Thread root from @sender]: <root body>` so the agent has the conversation that triggered the reply. Threads the bot itself started skip the preamble. Tracking is in-memory only; after a daemon restart, the next message in each active thread re-injects the preamble exactly once.
 - **Inline-reply media:** `channels.matrix.mention_only = true` makes the bot ignore naked media uploads (no text body to mention against). When the user inline-replies to such a dropped event with a question (`@bot can you see this?`), ZeroClaw walks the reply's `m.relates_to.m.in_reply_to.event_id`, fetches the parent event, and pulls its media into the current message: the agent's vision pipeline sees the image even though the original upload was filtered out.
 - **Attachments thread alongside text:** `room.send_attachment` calls carry an `AttachmentConfig::reply(...)` with `EnforceThread::Threaded` when a thread anchor is present, so PDFs / images / voice notes land inside the bot's thread instead of the main timeline.
@@ -456,7 +475,7 @@ RUST_LOG=zeroclaw::channels::matrix=debug,matrix_sdk_crypto=debug zeroclaw daemo
   - Proactive delivery (cron `delivery.to`, announcements) has no sender to consult, so a target room is voiced when one of its joined members belongs to such a group.
   - `output_modality = "mirror"`, the default, replies in kind: a voice message gets the text reply plus a voice note, a text message gets text only. The choice is made per message from the inbound event's voice flag (`org.matrix.msc3245.voice`), never from the transcript or from earlier messages in the room, so one sender's voice note cannot voice another sender's reply. With `[channels] debounce_ms` set, messages combined into one turn are answered in the modality of the first of them. A `text` group is always text-only. Because `mirror` is the default, a group that never set `output_modality` answers voice messages with a voice note alongside the text as soon as TTS is configured; set `output_modality = "text"` to keep text-only replies.
 - **Outbound voice markers:** the agent can also emit `[voice:<url|path>]` explicitly, which uploads that file as a voice note whatever the peer group says.
-- **Acknowledgement reactions:** controlled by `channels.matrix.ack_reactions` (default `true`). When on, the bot reacts with 👀 while processing and ✅ when done. Set to `false` to keep rooms reaction-free.
+- **Acknowledgement reactions:** controlled by `channels.matrix.ack_reactions` (default `true`). When on, the bot reacts with 👀 while processing and ✅ when done. Set to `false` to keep rooms reaction-free. The emoji themselves are configurable globally under `[channels]` and per alias under `[channels.matrix.<alias>]`; see [Acknowledgement reactions](./overview.md#acknowledgement-reactions).
 - **Persistent sessions:** on first successful login, ZeroClaw writes `~/.zeroclaw/state/matrix/session.json` (user_id + device_id + access_token + optional refresh_token). Subsequent restarts call `restore_session()` from that blob: no re-login. The matrix-rust-sdk SQLite crypto store lives alongside it at `~/.zeroclaw/state/matrix/store/`. **Once `session.json` exists, rotating `access_token` in config has no effect until the file is deleted**: the saved token wins. Delete `session.json` to force a re-login from config values.
 - **Cross-signing:** when `recovery_key` matches what is sealed in your account's server-side secret storage, ZeroClaw runs `recovery().recover(key)` on every startup, the SDK imports your existing master / self-signing / user-signing keys, and the freshly registered device is automatically signed. **No bootstrap, no UIA, no key rotation.** If your account doesn't yet have cross-signing set up, generate the recovery key in Element (Settings → Security & Privacy → Secure Backup) before configuring `recovery_key`.
 - **Cron delivery:** `delivery.to` should be a plain room id (`!abc:server`) or alias (`#room:server`). Older configs that wrote `<sender>||<room>` are tolerated: ZeroClaw extracts the last `!`/`#`-prefixed segment and warns about the malformed value.

@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use zeroclaw_api::conversation_binding::ConversationBinding;
 use zeroclaw_api::runtime_traits::RuntimeAdapter;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::schema::Config;
@@ -184,16 +185,7 @@ impl Tool for CronAddTool {
     }
 
     fn description(&self) -> &str {
-        "Create a scheduled cron job (shell or agent) with cron/at/after/every schedules. \
-         Use job_type='agent' with a prompt to run the AI agent on schedule. \
-         For relative one-shot reminders such as 'in 10 minutes' or 'after 2 hours', \
-         use schedule={\"kind\":\"after\",\"after_seconds\":...}; the runtime resolves it \
-         with the live clock when the tool executes. \
-         To deliver output to a configured channel, set \
-         delivery={\"mode\":\"announce\",\"channel\":\"discord\",\"to\":\"<channel_id_or_chat_id>\"}. \
-         For webhook deliveries that must thread through the originating conversation, also set \
-         delivery.thread_id=\"<reply_target>\". \
-         This is the preferred tool for sending scheduled/delayed messages to users via channels."
+        crate::i18n::get_tool_description("cron_add").unwrap_or_default()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -266,7 +258,7 @@ impl Tool for CronAddTool {
                 "session_target": {
                     "type": "string",
                     "enum": ["isolated", "main"],
-                    "description": "Agent session context: 'isolated' starts a fresh session each run, 'main' reuses the primary session"
+                    "description": crate::i18n::get_required_cli_string("tool-cron-add-param-session-target")
                 },
                 "model": {
                     "type": "string",
@@ -279,7 +271,7 @@ impl Tool for CronAddTool {
                 },
                 "delivery": {
                     "type": "object",
-                    "description": "Optional delivery config to send job output to a channel after each run. When created from a chat turn, omitted fields default to announcing back to that conversation.",
+                    "description": crate::i18n::get_required_tool_string("tool-cron-add-param-delivery"),
                     "properties": {
                         "mode": {
                             "type": "string",
@@ -289,7 +281,7 @@ impl Tool for CronAddTool {
                         "channel": {
                             "type": "string",
                             "pattern": cron::cron_delivery_channel_pattern(),
-                            "description": "Channel to deliver output to: either a channel type ('telegram') or a configured instance's composite key ('telegram.work'). Supported types: telegram, discord, slack, mattermost, matrix, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email. From a chat turn this resolves to that conversation's own channel instance; pass the composite key to deliver elsewhere."
+                            "description": "Channel to deliver output to: either a channel type ('telegram') or a configured instance's composite key ('telegram.work'). Supported types: telegram, discord, slack, mattermost, matrix, xmpp, qq, whatsapp, webhook, lark, feishu, dingtalk, wechat, signal, email. From a chat turn this resolves to that conversation's own channel instance; pass the composite key to deliver elsewhere."
                         },
                         "to": {
                             "type": "string",
@@ -441,6 +433,7 @@ impl Tool for CronAddTool {
                     &self.security,
                     command,
                     approved,
+                    &self.config.data_dir,
                 ) {
                     return Ok(ToolResult {
                         success: false,
@@ -533,7 +526,16 @@ impl Tool for CronAddTool {
                     Err(error) => return Ok(schedule_error_result(error)),
                 };
 
-                cron::add_agent_job(
+                // Only a `main` job is tied to a conversation, and only to
+                // the one this call is being served in. That comes from state
+                // the serving surface scoped around the turn; no argument to
+                // this tool can select it.
+                let conversation_binding = match session_target {
+                    SessionTarget::Main => ConversationBinding::of_current_turn(&self.agent_alias),
+                    SessionTarget::Isolated => None,
+                };
+
+                cron::add_agent_job_bound(
                     &self.config,
                     &self.agent_alias,
                     name,
@@ -545,6 +547,7 @@ impl Tool for CronAddTool {
                     delete_after_run,
                     allowed_tools,
                     uses_memory,
+                    conversation_binding.as_ref(),
                 )
             }
         };
@@ -633,6 +636,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn output_marks_missing_delivery_as_not_configured() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        let result = tool
+            .execute(json!({
+                "schedule": { "kind": "cron", "expr": "*/5 * * * *" },
+                "job_type": "agent",
+                "prompt": "remind me to take vitamin D"
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(output["delivery"]["mode"], "none");
+        assert_eq!(output["delivery_configured"], false);
+    }
+
+    #[tokio::test]
+    async fn model_facing_contract_explains_missing_delivery() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        assert!(
+            tool.description()
+                .contains("only in supported channel turns with a reply target"),
+            "cron_add description must preserve the supported-channel delivery default"
+        );
+        assert!(
+            tool.description()
+                .contains("no channel delivery is attempted"),
+            "cron_add description must say undelivered output attempts no channel delivery"
+        );
+        assert!(
+            tool.description().contains("delivery_configured=true"),
+            "cron_add description must name the created-job evidence required before delivery claims"
+        );
+        assert_eq!(
+            tool.description(),
+            crate::i18n::get_tool_description("cron_add").unwrap_or_default(),
+            "native cron_add specs must use the localized tool catalog"
+        );
+        let schema = tool.parameters_schema();
+        let delivery_description = schema["properties"]["delivery"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            delivery_description.contains("no channel delivery is attempted"),
+            "delivery schema must explain the no-destination fallback: {delivery_description}"
+        );
+        assert_eq!(
+            delivery_description,
+            crate::i18n::get_required_tool_string("tool-cron-add-param-delivery"),
+            "delivery schema text must come from the localized tool catalog"
+        );
+    }
+
+    #[tokio::test]
     async fn output_includes_timezone_confirmation_fields_for_explicit_cron_timezone() {
         let tmp = TempDir::new().unwrap();
         let cfg = test_config(&tmp).await;
@@ -704,6 +767,9 @@ mod tests {
             .unwrap();
 
         assert!(result.success, "{:?}", result.error);
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(output["delivery"]["mode"], "announce");
+        assert_eq!(output["delivery_configured"], true);
 
         let jobs = cron::list_jobs(&cfg).unwrap();
         assert_eq!(jobs.len(), 1);
@@ -1287,6 +1353,130 @@ mod tests {
         );
     }
 
+    fn channel_conversation(
+        agent: &str,
+        key: &str,
+    ) -> Option<zeroclaw_api::conversation_binding::ActiveConversation> {
+        Some(zeroclaw_api::conversation_binding::ActiveConversation {
+            surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+            route: "telegram".to_string(),
+            key: key.to_string(),
+            agent_alias: agent.to_string(),
+        })
+    }
+
+    /// Run `cron_add` for an agent job as a surface serving `conversation`
+    /// would, and return the tool result with the binding stored for the job.
+    async fn add_agent_job_in(
+        cfg: &Arc<Config>,
+        conversation: Option<zeroclaw_api::conversation_binding::ActiveConversation>,
+        mut args: serde_json::Value,
+    ) -> (ToolResult, Option<ConversationBinding>) {
+        args["schedule"] = json!({ "kind": "cron", "expr": "*/5 * * * *" });
+        args["job_type"] = json!("agent");
+        args["prompt"] = json!("remind me to call Sam");
+        let tool = CronAddTool::new(cfg.clone(), test_security(cfg), TEST_AGENT);
+        let result = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
+            .scope(conversation, tool.execute(args))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        let jobs = cron::list_jobs(cfg).unwrap();
+        assert_eq!(jobs.len(), 1);
+        let binding = cron::job_conversation_binding(cfg, &jobs[0].id).unwrap();
+        (result, binding)
+    }
+
+    #[tokio::test]
+    async fn main_job_records_the_conversation_it_is_created_from() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+
+        let (result, binding) = add_agent_job_in(
+            &cfg,
+            channel_conversation(TEST_AGENT, "telegram_42_42"),
+            json!({ "session_target": "main" }),
+        )
+        .await;
+
+        assert_eq!(
+            binding,
+            Some(ConversationBinding {
+                surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+                route: "telegram".to_string(),
+                key: "telegram_42_42".to_string(),
+            })
+        );
+        // The binding is runtime-internal: neither the tool's answer nor the
+        // job as listed carries the conversation key.
+        assert!(!result.output.contains("telegram_42_42"));
+        let listed = serde_json::to_string(&cron::list_jobs(&cfg).unwrap()).unwrap();
+        assert!(!listed.contains("telegram_42_42"));
+    }
+
+    #[tokio::test]
+    async fn isolated_job_records_no_conversation() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+
+        let (_, binding) = add_agent_job_in(
+            &cfg,
+            channel_conversation(TEST_AGENT, "telegram_42_42"),
+            json!({ "session_target": "isolated" }),
+        )
+        .await;
+
+        assert_eq!(binding, None);
+    }
+
+    #[tokio::test]
+    async fn main_job_created_outside_a_conversation_is_unbound() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+
+        let (_, binding) = add_agent_job_in(&cfg, None, json!({ "session_target": "main" })).await;
+
+        assert_eq!(binding, None);
+    }
+
+    #[tokio::test]
+    async fn main_job_does_not_bind_another_agents_conversation() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+
+        let (_, binding) = add_agent_job_in(
+            &cfg,
+            channel_conversation("another-agent", "telegram_42_42"),
+            json!({ "session_target": "main" }),
+        )
+        .await;
+
+        assert_eq!(binding, None);
+    }
+
+    #[tokio::test]
+    async fn tool_arguments_cannot_choose_the_bound_conversation() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+
+        let (_, binding) = add_agent_job_in(
+            &cfg,
+            channel_conversation(TEST_AGENT, "telegram_42_42"),
+            json!({
+                "session_target": "main",
+                "conversation_binding": { "surface": "channel", "key": "telegram_99_99" },
+                "conversation": "telegram_99_99",
+                "session_key": "telegram_99_99"
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            binding.map(|binding| binding.key).as_deref(),
+            Some("telegram_42_42")
+        );
+    }
+
     #[tokio::test]
     async fn allowed_tools_schema_documents_scheduler_mutation_default() {
         let tmp = TempDir::new().unwrap();
@@ -1327,6 +1517,12 @@ mod tests {
         assert!(channel.is_match("wechat"));
         assert!(channel.is_match("signal"));
         assert!(channel.is_match("email"));
+        assert!(channel.is_match("xmpp"));
+        assert!(channel.is_match("xmpp.work"));
+        assert!(channel.is_match("zulip"));
+        assert!(channel.is_match("zulip.work"));
+        assert!(!channel.is_match("xmpp."));
+        assert!(!channel.is_match("xmpp.work.extra"));
 
         // ... and so is the composite key the description tells the model to use.
         assert!(
