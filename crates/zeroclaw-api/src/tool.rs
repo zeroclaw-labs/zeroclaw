@@ -19,6 +19,7 @@ tokio::task_local! {
 pub struct ToolExecutionContext {
     cancellation_token: Option<CancellationToken>,
     agent_alias: Option<std::sync::Arc<str>>,
+    native_file_read: bool,
     interactive_authorization: bool,
 }
 
@@ -32,6 +33,7 @@ impl ToolExecutionContext {
         Self {
             cancellation_token,
             agent_alias: None,
+            native_file_read: false,
             interactive_authorization: false,
         }
     }
@@ -44,6 +46,18 @@ impl ToolExecutionContext {
             .filter(|alias| !alias.trim().is_empty())
             .map(Into::into);
         self
+    }
+
+    /// Set by the dispatcher only when the effective turn can use native
+    /// file_read without another approval. Path checks still apply.
+    #[must_use]
+    pub fn with_native_file_read(mut self, permitted: bool) -> Self {
+        self.native_file_read = permitted;
+        self
+    }
+
+    pub fn native_file_read(&self) -> bool {
+        self.native_file_read
     }
 
     /// Permit interactive authorization only when the host establishes that
@@ -794,6 +808,64 @@ mod tests {
         assert!(ToolExecutionContext::current().is_none());
         token.cancel();
         assert!(observed.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn tool_context_permissions_are_independent() {
+        for context in [
+            ToolExecutionContext::default(),
+            ToolExecutionContext::new(None),
+        ] {
+            assert!(!context.native_file_read());
+            assert!(!context.allows_interactive_authorization());
+        }
+        let permissions = |context: &ToolExecutionContext| {
+            (
+                context.native_file_read(),
+                context.allows_interactive_authorization(),
+            )
+        };
+        for (native_read, interactive) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let expected = (native_read, interactive);
+            let context = ToolExecutionContext::new(None)
+                .with_native_file_read(native_read)
+                .with_interactive_authorization(interactive);
+            assert_eq!(permissions(&context), expected);
+            assert_eq!(
+                permissions(
+                    &ToolExecutionContext::default()
+                        .with_interactive_authorization(interactive)
+                        .with_native_file_read(native_read)
+                ),
+                expected
+            );
+            context
+                .run(async {
+                    assert_eq!(
+                        permissions(&ToolExecutionContext::current().unwrap()),
+                        expected
+                    );
+                    ToolExecutionContext::default()
+                        .run(async {
+                            assert_eq!(
+                                permissions(&ToolExecutionContext::current().unwrap()),
+                                (false, false)
+                            );
+                            Ok(())
+                        })
+                        .await?;
+                    assert_eq!(
+                        permissions(&ToolExecutionContext::current().unwrap()),
+                        expected
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert!(ToolExecutionContext::current().is_none());
+        }
     }
 
     #[tokio::test]

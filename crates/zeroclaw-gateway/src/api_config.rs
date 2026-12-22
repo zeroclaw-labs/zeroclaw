@@ -1158,6 +1158,18 @@ pub async fn compute_drift(in_memory: &zeroclaw_config::schema::Config) -> Vec<D
 pub(crate) async fn try_compute_drift(
     in_memory: &zeroclaw_config::schema::Config,
 ) -> Result<Vec<DriftEntry>, ConfigApiError> {
+    compare_drift(in_memory, DriftPurpose::Reload).await
+}
+
+enum DriftPurpose {
+    Reload,
+    ProtectWrite,
+}
+
+async fn compare_drift(
+    in_memory: &zeroclaw_config::schema::Config,
+    purpose: DriftPurpose,
+) -> Result<Vec<DriftEntry>, ConfigApiError> {
     let path = &in_memory.config_path;
     let raw = match tokio::fs::read_to_string(path).await {
         Ok(s) => s,
@@ -1213,6 +1225,20 @@ pub(crate) async fn try_compute_drift(
             .unwrap_or(zeroclaw_config::traits::UNSET_DISPLAY);
         if mem_display == disk_display {
             continue;
+        }
+        // Boot fills in built-ins on an existing default profile only. Suppress
+        // just that difference for reload notices. Keep the original disk
+        // values for real differences and the PATCH conflict check. List order
+        // matters here: a reload must reproduce the exact live list.
+        if matches!(purpose, DriftPurpose::Reload)
+            && name == "risk_profiles.default.auto_approve"
+            && let Some(disk_profile) = on_disk.risk_profiles.get_mut("default")
+            && let Some(live_profile) = in_memory.risk_profiles.get("default")
+        {
+            disk_profile.ensure_default_auto_approve();
+            if disk_profile.auto_approve == live_profile.auto_approve {
+                continue;
+            }
         }
         let is_sensitive = mem
             .or(disk)
@@ -2241,11 +2267,24 @@ pub struct DriftResponse {
     pub drifted: Vec<DriftEntry>,
 }
 
-/// `GET /api/config/drift` — explicit drift summary for clients that want just
-/// the diff. Same `DriftEntry` shape used in `ListResponse.drifted`.
-pub async fn handle_drift(State(state): State<AppState>) -> Response {
+#[derive(Debug, Default, Deserialize)]
+pub struct DriftQuery {
+    #[serde(default)]
+    pub for_write: bool,
+}
+
+/// `GET /api/config/drift` — reload notices by default. For inspecting a
+/// PATCH conflict, compare the stored list before boot fills in defaults.
+pub async fn handle_drift(State(state): State<AppState>, Query(q): Query<DriftQuery>) -> Response {
     let config = state.config.read().clone();
-    let drifted = compute_drift(&config).await;
+    let drifted = if q.for_write {
+        match compare_drift(&config, DriftPurpose::ProtectWrite).await {
+            Ok(entries) => entries,
+            Err(error) => return error_response(error),
+        }
+    } else {
+        compute_drift(&config).await
+    };
     axum::Json(DriftResponse { drifted }).into_response()
 }
 
@@ -3540,7 +3579,10 @@ pub async fn handle_patch(
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     if !override_drift {
-        let drifted = compute_drift(&working).await;
+        let drifted = match compare_drift(&working, DriftPurpose::ProtectWrite).await {
+            Ok(entries) => entries,
+            Err(error) => return error_response(error),
+        };
         if !drifted.is_empty() {
             let touched: std::collections::HashSet<String> = ops
                 .iter()
@@ -3558,7 +3600,7 @@ pub async fn handle_patch(
                     format!(
                         "on-disk config has drifted from in-memory state on \
                          {} path(s) being patched: {}. Send `X-ZeroClaw-Override-Drift: true` \
-                         to overwrite, or GET /api/config/drift to inspect first.",
+                         to overwrite, or GET /api/config/drift?for_write=true to inspect first.",
                         conflicts.len(),
                         conflict_paths.join(", "),
                     ),
@@ -8339,6 +8381,212 @@ mod tests {
             drift.is_empty(),
             "expected no drift right after save, got {drift:?}"
         );
+    }
+
+    fn drift_test_router(state: &AppState) -> axum::Router {
+        let auth = Arc::new(
+            crate::principal_gate::GatewayInboundAuth::from_config(
+                &state.config.read(),
+                Arc::clone(&state.pairing),
+            )
+            .unwrap(),
+        );
+        crate::config_admin_router(crate::principal_gate::ConfigRouteAuth::new(
+            &auth,
+            &state.config,
+        ))
+        .with_state(state.clone())
+    }
+
+    #[tokio::test]
+    async fn drift_comparison_error_blocks_patch_and_inspection_but_not_reload_notices() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config = temp_config(&tmp);
+        let path = config.config_path.clone();
+        let state = test_state(config);
+        let router = drift_test_router(&state);
+        let revision = state.config.revision();
+        let raw = "[gateway]\nhost = \"unterminated-sentinel\n";
+        tokio::fs::write(&path, raw).await.unwrap();
+
+        let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+        let reload = router
+            .clone()
+            .oneshot(get("/api/config/drift"))
+            .await
+            .unwrap();
+        let (status, body) = response_json(reload).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["drifted"], serde_json::json!([]));
+        let invalid = router
+            .clone()
+            .oneshot(get("/api/config/drift?for_write=bad"))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            invalid.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain")
+        );
+
+        let patch = Request::patch("/api/config")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"[{"op":"replace","path":"/gateway/port","value":8181}]"#,
+            ))
+            .unwrap();
+        for request in [get("/api/config/drift?for_write=true"), patch] {
+            let (status, body) =
+                response_json(router.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["code"], "config_changed_externally");
+            assert!(body["message"].as_str().unwrap().contains("malformed"));
+            assert!(!body.to_string().contains("unterminated-sentinel"));
+        }
+        assert_eq!(state.config.revision(), revision);
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn drift_reports_effective_defaults_but_patch_protects_external_edits() {
+        use tower::ServiceExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let setup = temp_config(&tmp);
+        let path = setup.config_path;
+        let raw = format!(
+            "schema_version = {}\n[risk_profiles.default]\nauto_approve = [\"custom_tool\"]\n",
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
+        tokio::fs::write(&path, &raw).await.unwrap();
+        let config = Box::pin(zeroclaw_config::schema::Config::prepare_from_migrated_toml(
+            &raw,
+            &path,
+            &setup.data_dir,
+        ))
+        .await
+        .unwrap();
+        let tools = &config.risk_profiles["default"].auto_approve;
+        assert!(tools.iter().any(|tool| tool == "custom_tool"));
+        assert!(tools.iter().any(|tool| tool == "read_image"));
+        let state = test_state(config.clone());
+        let router = drift_test_router(&state);
+        for uri in [
+            "/api/config/drift",
+            "/api/config/list?prefix=risk_profiles.default",
+        ] {
+            let request = axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) =
+                response_json(router.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK);
+            if uri == "/api/config/drift" {
+                assert_eq!(body["drifted"], serde_json::json!([]));
+            } else {
+                assert!(body.get("drifted").is_none(), "{:?}", body["drifted"]);
+            }
+        }
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), raw);
+
+        // PATCH remains conservative both before and after a real external
+        // edit that doesn't change the list after the boot merge.
+        let edited = raw.replace("\"custom_tool\"", "\"custom_tool\", \"file_read\"");
+        for saved in [&raw, &edited] {
+            if saved == &edited {
+                tokio::fs::write(&path, saved).await.unwrap();
+            }
+            assert!(compute_drift(&config).await.is_empty());
+            let patch = axum::http::Request::builder()
+                .method("PATCH")
+                .uri("/api/config")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    r#"[{"op":"replace","path":"/risk_profiles/default/auto_approve","value":[]}]"#,
+                ))
+                .unwrap();
+            let (status, body) = response_json(router.clone().oneshot(patch).await.unwrap()).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["code"], "config_changed_externally");
+            let inspect = "/api/config/drift?for_write=true";
+            assert!(body["message"].as_str().unwrap().contains(inspect));
+            let request = axum::http::Request::builder()
+                .uri(inspect)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) =
+                response_json(router.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK);
+            let rows = body["drifted"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["path"], "risk_profiles.default.auto_approve");
+            let disk = rows[0]["on_disk_value"].as_str().unwrap();
+            assert!(disk.contains("custom_tool"));
+            assert_eq!(disk.contains("file_read"), saved == &edited);
+            assert!(!disk.contains("read_image"));
+            assert!(
+                rows[0]["in_memory_value"]
+                    .as_str()
+                    .unwrap()
+                    .contains("read_image")
+            );
+            assert_eq!(&tokio::fs::read_to_string(&path).await.unwrap(), saved);
+            assert_eq!(
+                state.config.read().risk_profiles["default"].auto_approve,
+                *tools
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_drift_still_reports_custom_approvals_always_ask_and_named_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = temp_config(&tmp).config_path;
+        let raw = format!(
+            "schema_version = {}\n[risk_profiles.default]\nauto_approve = [\"custom_tool\"]\n\
+             [risk_profiles.worker]\nauto_approve = []\n",
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
+        let mut config = zeroclaw_config::migration::migrate_to_current(&raw).unwrap();
+        config.config_path = path.clone();
+        config
+            .risk_profiles
+            .get_mut("default")
+            .unwrap()
+            .ensure_default_auto_approve();
+        for (edited, expected) in [
+            (
+                raw.replace("\"custom_tool\"", ""),
+                "risk_profiles.default.auto_approve",
+            ),
+            (
+                raw.replace("\"custom_tool\"", "\"custom_tool\", \"extra_tool\""),
+                "risk_profiles.default.auto_approve",
+            ),
+            (
+                raw.replace(
+                    "[risk_profiles.worker]",
+                    "always_ask = [\"read_image\"]\n[risk_profiles.worker]",
+                ),
+                "risk_profiles.default.always_ask",
+            ),
+            (
+                raw.replace("auto_approve = []", "auto_approve = [\"file_read\"]"),
+                "risk_profiles.worker.auto_approve",
+            ),
+        ] {
+            tokio::fs::write(&path, edited).await.unwrap();
+            let drift = try_compute_drift(&config).await.unwrap();
+            assert_eq!(
+                drift.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(),
+                [expected]
+            );
+        }
     }
 
     #[tokio::test]
