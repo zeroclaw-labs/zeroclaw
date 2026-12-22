@@ -4432,6 +4432,23 @@ mod tests {
                 .store("k", "updated content", MemoryCategory::Core, None)
                 .await
                 .unwrap();
+            assert_eq!(
+                memory.reindex().await.unwrap(),
+                0,
+                "reindex cannot rebuild while the embedding column is unwritable"
+            );
+        });
+
+        // Restore the column before testing recall: the old vector is readable
+        // again, so only the stale marker can keep it out of vector results.
+        schema
+            .admin
+            .batch_execute(&format!(
+                "ALTER TABLE {} RENAME COLUMN embedding_old TO embedding",
+                memory.qualified_table
+            ))
+            .unwrap();
+        runtime.block_on(async {
             let stale_hits = memory.recall("teal", 5, None, None, None).await.unwrap();
             assert!(
                 stale_hits.is_empty(),
@@ -4442,21 +4459,6 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(keyword_hits.len(), 1);
-            assert_eq!(
-                memory.reindex().await.unwrap(),
-                0,
-                "reindex cannot rebuild while the embedding column is unwritable"
-            );
-        });
-
-        schema
-            .admin
-            .batch_execute(&format!(
-                "ALTER TABLE {} RENAME COLUMN embedding_old TO embedding",
-                memory.qualified_table
-            ))
-            .unwrap();
-        runtime.block_on(async {
             assert_eq!(memory.reindex().await.unwrap(), 1);
             let hits = memory
                 .recall("updated content", 5, None, None, None)
