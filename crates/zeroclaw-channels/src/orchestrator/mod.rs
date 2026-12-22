@@ -1954,10 +1954,8 @@ struct PendingSteeringEntry {
 
 enum SteeringSendFailure {
     NotRunning(Option<PendingSteeringEntry>),
-    Channel(
-        tokio::sync::mpsc::error::TrySendError<zeroclaw_runtime::agent::SteeringInput>,
-        Option<PendingSteeringEntry>,
-    ),
+    QueueFull(Option<PendingSteeringEntry>),
+    Closed(Option<PendingSteeringEntry>),
 }
 
 struct SteeringSession {
@@ -2036,7 +2034,14 @@ impl SteeringSession {
             Ok(()) => Ok(()),
             Err(err) => {
                 let returned = if pushed { guard.pop() } else { None };
-                Err(SteeringSendFailure::Channel(err, returned))
+                match err {
+                    tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                        Err(SteeringSendFailure::QueueFull(returned))
+                    }
+                    tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                        Err(SteeringSendFailure::Closed(returned))
+                    }
+                }
             }
         }
     }
@@ -2124,14 +2129,14 @@ fn try_send_to_running_steering_sessions(
     mut fallback: Option<PendingSteeringEntry>,
 ) -> Result<(), SteeringSendFailure> {
     for session in sessions {
-        match session.try_send_if_running(|s, id| make_input(s, id), fallback) {
+        match session.try_send_if_running(&make_input, fallback) {
             Ok(()) => return Ok(()),
             Err(SteeringSendFailure::NotRunning(returned)) => {
                 fallback = returned;
                 continue;
             }
-            Err(SteeringSendFailure::Channel(err, returned)) => {
-                return Err(SteeringSendFailure::Channel(err, returned));
+            Err(other @ (SteeringSendFailure::QueueFull(_) | SteeringSendFailure::Closed(_))) => {
+                return Err(other);
             }
         }
     }
@@ -2265,10 +2270,7 @@ fn try_steer_running_turn(
             );
             Ok(())
         }
-        Err(SteeringSendFailure::Channel(
-            tokio::sync::mpsc::error::TrySendError::Full(_),
-            Some(returned),
-        )) => {
+        Err(SteeringSendFailure::QueueFull(Some(returned))) => {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -2283,9 +2285,13 @@ fn try_steer_running_turn(
         }
         Err(
             SteeringSendFailure::NotRunning(Some(returned))
-            | SteeringSendFailure::Channel(_, Some(returned)),
+            | SteeringSendFailure::Closed(Some(returned)),
         ) => Err(returned.turn),
-        Err(SteeringSendFailure::NotRunning(None) | SteeringSendFailure::Channel(_, None)) => {
+        Err(
+            SteeringSendFailure::NotRunning(None)
+            | SteeringSendFailure::QueueFull(None)
+            | SteeringSendFailure::Closed(None),
+        ) => {
             unreachable!("try_steer_running_turn always provides a fallback entry")
         }
     }
@@ -63891,10 +63897,7 @@ This is an example JSON object for profile settings."#;
                 |_, _| zeroclaw_runtime::agent::SteeringInput::new("overflow"),
                 None,
             ),
-            Err(SteeringSendFailure::Channel(
-                tokio::sync::mpsc::error::TrySendError::Full(_),
-                None,
-            ))
+            Err(SteeringSendFailure::QueueFull(None))
         ));
     }
 
@@ -64219,7 +64222,7 @@ This is an example JSON object for profile settings."#;
             2,
             "queued steering must be settled into a normal turn after provider timeout"
         );
-        let prompts = seen_prompts.lock().unwrap();
+        let prompts = seen_prompts.lock().unwrap().clone();
         assert!(
             prompts
                 .get(1)
