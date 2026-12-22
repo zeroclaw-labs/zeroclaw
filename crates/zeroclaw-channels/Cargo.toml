@@ -210,6 +210,7 @@ channels-full = [
   "channel-mattermost",
   "channel-zulip",
   "channel-mochat",
+  "channel-msteams",
   "channel-mqtt",
   "channel-amqp",
   "channel-nextcloud",
@@ -265,6 +266,10 @@ channel-discord = ["ws-transport"]
 channel-slack = ["ws-transport"]
 channel-signal = ["dep:mime_guess"]
 channel-mattermost = ["ws-transport", "dep:cap-fs-ext"]
+# Microsoft Teams (Azure Bot Service). jsonwebtoken validates the Bot
+# Framework JWT on inbound activities (same aws-lc-rs backend note as the
+# GitHub App channel above).
+channel-msteams = ["dep:axum", "dep:jsonwebtoken", "dep:thiserror"]
 channel-xmpp = [
   "tokio-util/codec",
   "dep:jid",
@@ -344,7 +349,7 @@ matrix-sdk = { version = "0.20", default-features = false, features = [
 ] }
 matrix-sdk-base = { version = "0.20", default-features = false, features = ["e2e-encryption"] }
 matrix-sdk-test = "0.20"
-rcgen = "0.13"
+rcgen = "0.14"
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 toml = "1.0"
 wiremock = "0.6"

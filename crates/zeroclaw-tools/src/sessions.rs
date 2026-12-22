@@ -5,15 +5,14 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
-use zeroclaw_api::session_backend::SessionBackend;
+use zeroclaw_api::session_backend::{SessionBackend, SessionPromptSetOutcome};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
 use zeroclaw_infra::acp_session_store::{
     AcpSessionAccess, AcpSessionData, AcpSessionStore, AcpSessionSummary,
 };
-use zeroclaw_infra::session_backend::SessionBackend;
-use zeroclaw_infra::session_prompts::{SessionPromptSetOutcome, validate_prompt};
+use zeroclaw_infra::session_prompts::validate_prompt;
 
 static SESSION_PROMPT_LIST_DESCRIPTION: OnceLock<String> = OnceLock::new();
 static SESSION_PROMPT_SET_DESCRIPTION: OnceLock<String> = OnceLock::new();
