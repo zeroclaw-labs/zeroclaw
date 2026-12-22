@@ -11,6 +11,7 @@ const readableMessage = (message: ChatMessage) => speechText(displayMessageText(
 type BrowserVoiceControlsProps = {
   messages: ChatMessage[]; hydrated: boolean; typing: boolean; onTranscript: (text: string) => void;
   captureRef?: Ref<() => void>;
+  autoSendCancelRef?: Ref<() => void>;
   onSilence?: () => void;
 };
 
@@ -21,7 +22,7 @@ export default function BrowserVoiceControls(props: BrowserVoiceControlsProps) {
   return <VoiceControls key={session ? `oidc:${session.principal_id}:${!!usable}` : 'paired'} {...props} />;
 }
 
-function VoiceControls({ messages, hydrated, typing, onTranscript, onSilence, captureRef }: BrowserVoiceControlsProps) {
+function VoiceControls({ messages, hydrated, typing, onTranscript, onSilence, captureRef, autoSendCancelRef }: BrowserVoiceControlsProps) {
   const { preferences: prefs, ready } = useVoicePreferences();
   const voices = useBrowserVoices();
   const { seconds: silenceSeconds } = useGlobalVoiceTimeout(ready && prefs.dictation);
@@ -71,6 +72,14 @@ function VoiceControls({ messages, hydrated, typing, onTranscript, onSilence, ca
     setListening(false);
   };
   useImperativeHandle(captureRef, () => stopCapture);
+  // The person edited the draft, so it is no longer only what they dictated:
+  // cancel the automatic send. A live capture keeps listening and still stops
+  // after the silence timeout, but this dictation no longer sends on its own.
+  const cancelAutoSend = () => {
+    submitCancellation.current++;
+    if (!recognition.current) clearSilence();
+  };
+  useImperativeHandle(autoSendCancelRef, () => cancelAutoSend);
   const stopAll = () => { stopCapture(); stopSpeech(); };
   const speak = (message: ChatMessage) => {
     if (!ready || !prefs.reading || !visible() || recognition.current) return false;
@@ -150,6 +159,8 @@ function VoiceControls({ messages, hydrated, typing, onTranscript, onSilence, ca
     captureLease.current = beginVoiceCapture();
     if (!captureLease.current) { setError(t('voice.playback_busy')); return; }
     const version = ++generation.current;
+    // Taken before the first await: an edit while the mic starts cancels this dictation's send.
+    const submissionEpoch = submitCancellation.current;
     setListening(true);
     if (prefs.recognition === 'local') {
       const status = await localRecognitionStatus(prefs.language);
@@ -170,7 +181,6 @@ function VoiceControls({ messages, hydrated, typing, onTranscript, onSilence, ca
       releaseCapture(); setListening(false); setError(t('voice.local_unavailable')); return;
     }
     capture.lang = prefs.language; capture.continuous = true; capture.interimResults = true;
-    const submissionEpoch = submitCancellation.current;
     const submitAfterRevalidation = async () => {
       try {
         const currentTimeout = await readGlobalVoiceTimeout();

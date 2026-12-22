@@ -1972,7 +1972,7 @@ impl DelegateTool {
         } else {
             crate::composition::RegistryConstruction::SuppliedOnly
         };
-        let built = match selected_recipe {
+        let mut built = match selected_recipe {
             Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
                 request: &tool_request,
                 workspace_dir: &target_policy.workspace_dir,
@@ -1987,6 +1987,11 @@ impl DelegateTool {
             })?,
             None => crate::tools::supplied_registry_base()?,
         };
+        // Delegates use a fixed route. Remove the switch from the indirect
+        // tool list before pipelines and elevated skill tools capture it.
+        built
+            .unfiltered_tool_arcs
+            .retain(|tool| tool.name() != super::ModelSwitchTool::NAME);
         let crate::composition::PreparedRegistry {
             built: all_tools_result,
             construction,
@@ -2040,10 +2045,9 @@ impl DelegateTool {
             activated_handle,
             ..
         } = assembled;
-        // Strip the delegate tool from the ALREADY-sealed registry via the
-        // `retain` mutator - no unseal/reseal round-trip through a raw `Vec`.
-        // Same set removed as before (`tool.name() != Self::NAME`).
-        registry.retain(|tool| tool.name() != Self::NAME);
+        // Narrow the sealed registry so tools added by a ToolSource obey the
+        // same fixed-route restriction as native tools.
+        registry.retain(|tool| !matches!(tool.name(), Self::NAME | super::ModelSwitchTool::NAME));
         if self.withholds_unrestricted_tools() {
             // Tools that cannot carry the caller's principal, and the skill
             // aliases and builders that would restore them, must not be
@@ -5733,7 +5737,9 @@ impl DelegateTool {
                 };
                 let inherited = snapshot
                     .into_iter()
-                    .filter(|(tool, _)| tool.name() != Self::NAME)
+                    .filter(|(tool, _)| {
+                        !matches!(tool.name(), Self::NAME | super::ModelSwitchTool::NAME)
+                    })
                     .filter(|(tool, _)| {
                         !Self::config_withholds_delegate_tool(
                             target_config.or(self.root_config.as_deref()),
@@ -11899,11 +11905,19 @@ mod tests {
     #[tokio::test]
     async fn execute_agentic_runs_tool_call_loop_with_filtered_tools() {
         let config = agentic_agent_config();
+        let model_switch = super::super::ModelSwitchTool::NAME;
         let tool = DelegateTool::new(HashMap::new(), None, test_security())
             .with_runtime_profiles(agentic_runtime_profiles(10))
-            .with_risk_profiles(agentic_risk_profiles(vec!["echo_tool".to_string()]))
+            .with_risk_profiles(agentic_risk_profiles(vec![
+                "echo_tool".to_string(),
+                model_switch.to_string(),
+            ]))
             .with_parent_tools(Arc::new(RwLock::new(vec![
                 Arc::new(EchoTool),
+                Arc::new(super::super::ModelSwitchTool::new(
+                    test_security(),
+                    Arc::new(Config::default()),
+                )),
                 Arc::new(DelegateTool::new(HashMap::new(), None, test_security())),
             ])));
 
@@ -20368,18 +20382,18 @@ mod tests {
         let provider = DelegateCallThenFinalModelProvider::new("leaf");
         let middle_config = bounded_agent_config(&config, "middle");
         let outer_context = ToolExecutionContext::default().with_agent_alias(Some("caller"));
-        let result = outer_context
-            .run(tool.execute_agentic(
-                "middle",
-                &middle_config,
-                "custom.local",
-                "test-model",
-                &provider,
-                "descend",
-                None,
-            ))
-            .await
-            .unwrap();
+        // Production tool dispatch scopes a boxed future. Keep the large direct
+        // test future off the scope's inline state, too.
+        let execution = Box::pin(tool.execute_agentic(
+            "middle",
+            &middle_config,
+            "custom.local",
+            "test-model",
+            &provider,
+            "descend",
+            None,
+        ));
+        let result = outer_context.run(execution).await.unwrap();
         assert!(result.success, "got: {:?}", result.error);
         let bodies = captured.lock().unwrap();
         assert_eq!(bodies.len(), 2, "leaf requests: {bodies:?}");
@@ -21316,22 +21330,22 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn independent_agentic_tools_use_target_registry_not_parent_registry() {
-        // Parent registry intentionally contains only EchoTool. Independent
-        // agentic delegation must ignore that parent ceiling and build the
-        // child loop from the target agent's own allowed tool registry.
+    fn independent_agentic_registry_fixture(tmp: &TempDir) -> DelegateTool {
         use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
         use zeroclaw_config::schema::{
             AliasedAgentConfig, Config, RiskProfileConfig, RuntimeProfileConfig,
         };
 
-        let tmp = TempDir::new().unwrap();
         let mut config = Config {
             data_dir: tmp.path().join("data"),
             config_path: tmp.path().join("config.toml"),
             ..Config::default()
         };
+        let pipeline = super::super::PipelineTool::NAME;
+        let model_switch = super::super::ModelSwitchTool::NAME;
+        config.tools.optional.push(pipeline.into());
+        config.pipeline.enabled = true;
+        config.pipeline.allowed_tools = vec![model_switch.into()];
         config.risk_profiles.insert(
             "caller".to_string(),
             RiskProfileConfig {
@@ -21345,7 +21359,12 @@ mod tests {
         config.risk_profiles.insert(
             "target".to_string(),
             RiskProfileConfig {
-                allowed_tools: vec!["shell".to_string()],
+                allowed_tools: vec![
+                    "shell".into(),
+                    "echo_tool".into(),
+                    pipeline.into(),
+                    model_switch.into(),
+                ],
                 ..RiskProfileConfig::default()
             },
         );
@@ -21380,11 +21399,17 @@ mod tests {
         let config = Arc::new(config);
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
-        let tool = DelegateTool::new(config.agents.clone(), None, Arc::clone(&caller_policy))
+        DelegateTool::new(config.agents.clone(), None, caller_policy)
             .with_root_config(Arc::clone(&config))
             .with_caller_alias("caller")
             .with_runtime(Arc::new(DelegateTestRuntime))
-            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])));
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])))
+    }
+
+    #[tokio::test]
+    async fn independent_agentic_tools_use_target_registry_not_parent_registry() {
+        let tmp = TempDir::new().unwrap();
+        let tool = independent_agentic_registry_fixture(&tmp);
         let target_policy = tool
             .policy_for_target("target")
             .expect("independent target policy resolves");
@@ -21405,9 +21430,65 @@ mod tests {
             "independent agentic delegates must still strip delegate recursion"
         );
         assert!(
+            !tool_names.contains(&super::super::ModelSwitchTool::NAME),
+            "independent agentic delegates cannot apply a runtime model switch"
+        );
+        assert!(
             !tool_names.contains(&"echo_tool"),
             "independent target must not inherit parent-only tools"
         );
+
+        let model_switch = super::super::ModelSwitchTool::NAME;
+        let pipeline = tools
+            .iter()
+            .find(|tool| tool.name() == super::super::PipelineTool::NAME)
+            .expect("the target permits the pipeline");
+        let result = pipeline
+            .execute(json!({"steps": [{"tool": model_switch, "args": {"action": "get"}}]}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.error,
+            Some(format!(
+                "Unknown tool '{model_switch}' is not on the allowed list"
+            )),
+            "the pipeline must reject the switch before invoking it"
+        );
+    }
+
+    struct SuppliedModelSwitchTools;
+
+    impl crate::composition::ToolSource for SuppliedModelSwitchTools {
+        fn tools(
+            &self,
+            request: &crate::composition::ToolRequest<'_>,
+        ) -> anyhow::Result<Vec<Box<dyn Tool>>> {
+            Ok(vec![
+                Box::new(super::super::ModelSwitchTool::new(
+                    Arc::clone(request.security),
+                    Arc::clone(request.config),
+                )),
+                Box::new(EchoTool),
+            ])
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_agentic_tools_reject_source_supplied_model_switch() {
+        let tmp = TempDir::new().unwrap();
+        let mut capabilities = crate::composition::RuntimeCapabilities::config_backed_unobserved();
+        capabilities.tools = Arc::new(SuppliedModelSwitchTools);
+        let tool = independent_agentic_registry_fixture(&tmp).with_capabilities(capabilities, None);
+        let target_policy = tool.policy_for_target("target").unwrap();
+
+        let tools = tool
+            .independent_agentic_tools_for_target("target", target_policy)
+            .await
+            .unwrap()
+            .tools;
+        let tool_names: Vec<_> = tools.iter().map(|tool| tool.name()).collect();
+        assert_eq!(tool_names, ["echo_tool"]);
     }
 
     /// A parent build-list entry. With `nested` it stands in for a tool that
@@ -24857,6 +24938,7 @@ command = "rm independent-delegate-marker"
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
             output_tokens: Some(200),
+            ..Default::default()
         };
 
         let parent_ctx =
@@ -26240,6 +26322,7 @@ command = "rm independent-delegate-marker"
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
                     output_tokens: Some(200),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -26359,6 +26442,7 @@ command = "rm independent-delegate-marker"
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
                     output_tokens: Some(200),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })

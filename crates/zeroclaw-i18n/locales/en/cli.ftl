@@ -722,6 +722,9 @@ cli-memory-none-to-clear = No entries to clear.
 cli-memory-found-in-scope = Found {$count} entries in '{$scope}'.
 cli-memory-aborted = Aborted.
 cli-memory-deleted-key = Deleted key: {$key}
+cli-memory-key-ambiguous = Key '{$key}' exists for {$n} agents; refusing to delete it without an agent selector. Nothing was deleted.
+cli-memory-entry-unattributed = Cannot clear memory entry '{$key}': it has no agent attribution.
+cli-memory-key-hidden = Key '{$key}' exists but has no active rows; refusing to match a prefix. Nothing was deleted.
 
 # ── cron (zeroclaw cron) ──
 cli-cron-none = No scheduled tasks yet.
@@ -1793,6 +1796,8 @@ cli-enroll-confirm-sas-line-1 = this one-time pairing code and confirm the short
 cli-enroll-confirm-sas-line-2 = matches on both ends before trusting the daemon:
 cli-enroll-pairing-code = {"    "}pairing code : {$code}
 cli-enroll-sas = {"    "}SAS          : {$sas}
+cli-gateway-listening = 🦀 ZeroClaw Gateway listening on {$url}
+cli-gateway-dashboard = {"  "}🌐 Web Dashboard: {$url}
 cli-tunnel-tcp-service-published = {"  "}🔒 Tunnel {$service} (TLS passthrough): {$endpoint}
 
 # ── Supplied capabilities (CLI session channel, delegate tool preparation) ──
@@ -1852,6 +1857,7 @@ cli-doctor-degraded-section = config section `{$path}` is malformed and was rese
 cli-doctor-verifiable-intent-tool-withheld = verifiable_intent.enabled is set, but the vi_verify tool is withheld from the model-visible registry until a credential chain verifier exists. Enabling the section does not enable credential verification on commerce tool calls. The issuance and verification library paths are unaffected.
 cli-doctor-security-audit-disabled-drops-certificate-record = security.audit.enabled=false: certificates are issued and renewed with no audit record. Command execution is not audited either way, because no production path records tool commands. Leave the section enabled to keep the certificate trail, and use an external supervisor or logging wrapper that observes the ZeroClaw process, or OS-level process accounting, if you need a record of what ran.
 cli-doctor-dead-delegate-grants = Delegate grants at {$path} can never run: the agent's risk profile forbids delegation (delegation_policy.mode) or blocks the `delegate` tool (allowed_tools, deny_all_tools or excluded_tools). Allow delegation in that profile or remove the grants.
+cli-doctor-openai-tts-model-missing = {$path} is not set, so this OpenAI TTS provider entry is skipped. Set `model` to the model name the configured endpoint expects.
 sop-approval-deferred-at-capacity = Approval could not resume run {$run_id}: execution slots are full. The gate remains waiting; retry after a slot frees.
 sop-approval-policy-unavailable = Approval failed because the parked SOP step is unavailable: {$reason}. The run remains waiting.
 sop-rpc-decision-invalid-state = Run {$run_id} cannot be resolved in its current state.
@@ -1865,6 +1871,8 @@ tool-runtime-command-build-failed = Failed to build runtime command: {$error}
 tool-runtime-command-wait-failed = Failed to wait for runtime command: {$error}
 tool-runtime-command-docker-workspace-path = Failed to build runtime command: Failed to canonicalize Docker workspace path {$path}: {$cause}
 tool-runtime-command-docker-allowed-root = Failed to build runtime command: Failed to canonicalize Docker workspace root {$path}: {$cause}
+tool-shell-cwd-shadow = Command blocked: working directory shadows command '{$command}' with '{$file}'; cmd.exe would run that file instead of the PATH command. Invoke it explicitly as '.\{$file}' with a matching allowlist entry, or remove the file
+tool-shell-cwd-shadow-probe-failed = Command blocked: could not check the working directory for a file that shadows command '{$command}': {$cause}
 tool-file-read-error-pattern-not-allowed = Path not allowed by file_read allowed patterns: '{ $path }'
 tool-file-read-error-image = Binary image file detected ({ $kind }): { $path }. Use the read_image tool to view png, jpeg, webp, gif, and tiff, or image_info for metadata. Use encoding="base64" to read the raw bytes.
 
@@ -1873,6 +1881,12 @@ tool-shell-exit-status = exit status { $code }
 tool-shell-killed-by-signal = killed by signal { $signal }
 tool-shell-exited-unsuccessfully = exited unsuccessfully
 tool-shell-failure-with-detail = { $status }: { $detail }
+tool-shell-cleanup-prepare-failed = Failed to prepare runtime cleanup: { $error }
+tool-shell-worker-failed = Shell execution task failed: { $error }
+tool-shell-cancelled = Command was cancelled
+tool-shell-cleanup-timed-out = Runtime cleanup did not finish within { $seconds } seconds
+tool-shell-cleanup-failed = Shell command ended without confirmed runtime cleanup; its resource may still be running: { $error }
+tool-shell-cleanup-sandbox-unsupported = This host sandbox cannot preserve runtime cleanup authority; shell execution was refused.
 tool-shell-verification-missing-tests = No passing or failing tests were reported. Check the test runner's discovery configuration and test paths, then rerun a command that executes tests before claiming completion.
 tool-shell-verification-conflicting-result = The process exited successfully but its test summary reports failures. Investigate the discrepancy before claiming completion.
 tool-shell-verification-missing-proof = The Throng report did not establish independent proof. Inspect the local report and configure appropriate acceptance tests if needed.
@@ -2050,7 +2064,10 @@ turn-repeated-failure-retry-skipped = Skipped an additional identical call in th
 
 rpc-scoped-credentials-managed = Use the operator credential-management API to change credential records; no RPC configuration change was saved.
 
+# Task-owned SSH sandbox compatibility
 tool-shell-ssh-broker-sandbox-unsupported = OS-sandboxed commands are unavailable in a runtime configured for host task SSH. Use a separate isolated runtime without host-broker access.
+
+# Codex subscription usage
 cli-auth-usage-heading = Codex subscription usage (times in UTC)
 cli-auth-usage-window-five-hour = 5-hour
 cli-auth-usage-window-weekly = Weekly

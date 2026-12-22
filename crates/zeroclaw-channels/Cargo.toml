@@ -27,6 +27,7 @@ zeroclaw-runtime.workspace = true
 zeroclaw-tool-call-parser.workspace = true
 zeroclaw-tools = { workspace = true, optional = true }
 anyhow = "1.0"
+cap-fs-ext = { version = "4", optional = true }
 cap-std = "4"
 lru = "0.18.2"
 rumqttc = { package = "rumqttc-v4-next", version = "0.34", optional = true }
@@ -279,7 +280,7 @@ simplex-native-call = [
   "dep:rubato", "dep:turn-client-proto", "dep:tokio-rustls", "dep:webpki-roots", "dep:rustls", "tokio/io-std",
 ]
 channel-signal = ["dep:mime_guess"]
-channel-mattermost = ["ws-transport"]
+channel-mattermost = ["ws-transport", "dep:cap-fs-ext"]
 channel-xmpp = [
   "tokio-util/codec",
   "dep:jid",
@@ -368,6 +369,8 @@ wiremock = "0.6"
 # waits without the suite sleeping for it. Dev-only, and the same feature
 # zeroclaw-providers already carries for the same reason.
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "test-util"] }
+# Server side of the in-process NIP-42 relay in the Nostr channel tests.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 
 [[example]]
 name = "simplex_rtc_probe"
