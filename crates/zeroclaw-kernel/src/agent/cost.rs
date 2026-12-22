@@ -17,7 +17,7 @@ pub type ModelProviderPricing = HashMap<String, HashMap<String, f64>>;
 /// Per-scope token/cost accumulator derived from the usage events emitted
 /// during a single task-local runtime invocation.
 ///
-/// `input_tokens`/`output_tokens`/`cost_usd` accumulate every billable
+/// `input_tokens`/`output_tokens`/`cost_usd` accumulate every usage-bearing
 /// attempt (accepted + rejected) for budgets, persistence, and peer scopes.
 /// `last_input_tokens` is the accepted-only context-window fill: only the
 /// accepted attempt may set it (see `settle_provider_attempts` and the
@@ -638,32 +638,52 @@ pub fn compute_cost_usd(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ModelAttribution {
-    Attributed,
+enum AttemptPricing {
+    RateSheet,
     Unattributed,
+    ChargeUnknown,
+    NotBilled,
 }
 
-impl ModelAttribution {
+impl AttemptPricing {
     fn for_attempt(attempt: Option<&zeroclaw_providers::dispatch::AccountedAttempt>) -> Self {
-        if attempt.is_some_and(|attempt| !attempt.is_model_attributed()) {
-            Self::Unattributed
-        } else {
-            Self::Attributed
+        match attempt {
+            Some(attempt) => {
+                Self::from_evidence(attempt.is_model_attributed(), attempt.chargeability())
+            }
+            None => Self::RateSheet,
+        }
+    }
+
+    fn from_evidence(
+        attributed: bool,
+        chargeability: zeroclaw_providers::dispatch::AttemptChargeability,
+    ) -> Self {
+        if !attributed {
+            return Self::Unattributed;
+        }
+        match chargeability {
+            zeroclaw_providers::dispatch::AttemptChargeability::Unknown => Self::ChargeUnknown,
+            zeroclaw_providers::dispatch::AttemptChargeability::NotBilled => Self::NotBilled,
+            zeroclaw_providers::dispatch::AttemptChargeability::Billable => Self::RateSheet,
         }
     }
 }
 
-/// Project an attempt's cost without pricing an unidentified model.
+/// Project an attempt's cost without assigning a price to unknown chargeability.
 pub(crate) fn compute_attempt_cost_usd(
     attempt: &zeroclaw_providers::dispatch::AccountedAttempt,
     usage: &zeroclaw_providers::traits::TokenUsage,
 ) -> Option<f64> {
+    if AttemptPricing::for_attempt(Some(attempt)) == AttemptPricing::ChargeUnknown {
+        return None;
+    }
     price_usage_with_attribution(
         attempt.provider_ref(),
         attempt.model(),
         usage,
         None,
-        ModelAttribution::for_attempt(Some(attempt)),
+        AttemptPricing::for_attempt(Some(attempt)),
     )
     .map(|(cost_usage, _)| cost_usage.cost_usd)
 }
@@ -684,7 +704,7 @@ pub(crate) fn record_accepted_attempt_cost_usage(
         usage,
         true,
         None,
-        ModelAttribution::for_attempt(attempt),
+        AttemptPricing::for_attempt(attempt),
     )
 }
 
@@ -705,7 +725,7 @@ fn price_usage(
         model,
         usage,
         live_override,
-        ModelAttribution::Attributed,
+        AttemptPricing::RateSheet,
     )
 }
 
@@ -714,7 +734,7 @@ fn price_usage_with_attribution(
     model: &str,
     usage: &zeroclaw_providers::traits::TokenUsage,
     live_override: Option<ModelRates>,
-    attribution: ModelAttribution,
+    disposition: AttemptPricing,
 ) -> Option<(CostTokenUsage, UnpricedUsage)> {
     let input_tokens = usage.input_tokens.unwrap_or(0);
     let output_tokens = usage.output_tokens.unwrap_or(0);
@@ -728,7 +748,7 @@ fn price_usage_with_attribution(
         .try_with(Clone::clone)
         .ok()
         .flatten()?;
-    if attribution == ModelAttribution::Unattributed {
+    if disposition != AttemptPricing::RateSheet {
         let cache_creation_input_tokens = usage
             .cache_creation_input_tokens
             .unwrap_or(0)
@@ -750,7 +770,11 @@ fn price_usage_with_attribution(
         return Some((
             cost_usage,
             UnpricedUsage {
-                tokens: total_tokens,
+                tokens: if disposition == AttemptPricing::NotBilled {
+                    0
+                } else {
+                    total_tokens
+                },
                 dimensions: Vec::new(),
             },
         ));
@@ -779,8 +803,8 @@ fn price_usage_with_attribution(
 
 /// Settle the immutable physical-attempt report exactly once.  Only complete
 /// usage (or a valid lower-bound observation preserved after interruption) is
-/// billable; accepted context-window fill remains a property of the selected
-/// final leaf rather than the aggregate.
+/// recorded, regardless of chargeability. Accepted context-window fill remains
+/// a property of the selected final leaf rather than the aggregate.
 pub(crate) struct BillableProviderAttempt<'a> {
     pub index: usize,
     pub attempt: &'a zeroclaw_providers::dispatch::AccountedAttempt,
@@ -824,7 +848,7 @@ fn project_goal_attempts(
             event.usage,
             accepted_attempt == Some(event.index),
             None,
-            ModelAttribution::for_attempt(Some(event.attempt)),
+            AttemptPricing::for_attempt(Some(event.attempt)),
         );
     }
 }
@@ -857,7 +881,7 @@ pub(crate) fn settle_ordinary_provider_attempts(
             event.usage,
             updates_context_window_fill,
             None,
-            ModelAttribution::for_attempt(Some(event.attempt)),
+            AttemptPricing::for_attempt(Some(event.attempt)),
         );
     }
 }
@@ -1036,7 +1060,7 @@ fn record_tool_loop_cost_usage_inner_with_live(
         usage,
         updates_context_window_fill,
         live_override,
-        ModelAttribution::Attributed,
+        AttemptPricing::RateSheet,
     )
 }
 
@@ -1046,7 +1070,7 @@ fn record_tool_loop_cost_usage_with_attribution(
     usage: &zeroclaw_providers::traits::TokenUsage,
     updates_context_window_fill: bool,
     live_override: Option<ModelRates>,
-    attribution: ModelAttribution,
+    disposition: AttemptPricing,
 ) -> Option<(u64, f64)> {
     let (ctx, cost_usage, unpriced) = price_and_accumulate_tool_loop_cost_usage(
         model_provider_name,
@@ -1054,10 +1078,10 @@ fn record_tool_loop_cost_usage_with_attribution(
         usage,
         updates_context_window_fill,
         live_override,
-        attribution,
+        disposition,
     )?;
 
-    if attribution == ModelAttribution::Attributed && ctx.tracker.is_some() && unpriced.tokens > 0 {
+    if disposition == AttemptPricing::RateSheet && ctx.tracker.is_some() && unpriced.tokens > 0 {
         warn_once_missing_pricing(model_provider_name, model, &unpriced.dimensions);
     }
 
@@ -1097,7 +1121,7 @@ fn price_and_accumulate_tool_loop_cost_usage(
     usage: &zeroclaw_providers::traits::TokenUsage,
     updates_context_window_fill: bool,
     live_override: Option<ModelRates>,
-    attribution: ModelAttribution,
+    disposition: AttemptPricing,
 ) -> Option<(ToolLoopCostTrackingContext, CostTokenUsage, UnpricedUsage)> {
     let input_tokens = usage.input_tokens.unwrap_or(0);
     let output_tokens = usage.output_tokens.unwrap_or(0);
@@ -1106,7 +1130,7 @@ fn price_and_accumulate_tool_loop_cost_usage(
         model,
         usage,
         live_override,
-        attribution,
+        disposition,
     )?;
     let ctx = TOOL_LOOP_COST_TRACKING_CONTEXT
         .try_with(Clone::clone)
@@ -3356,7 +3380,9 @@ mod tests {
             output_tokens: Some(10),
             cached_input_tokens: Some(20),
             cache_creation_input_tokens: None,
-            ..Default::default()
+            reasoning_tokens: Some(0),
+            provider_total_tokens: Some(110),
+            provider_cost_usd: Some(0.0123),
         };
         let live = ModelRates {
             input_per_mtok: Some(4.0),
@@ -3372,10 +3398,13 @@ mod tests {
                         model,
                         &usage,
                         Some(live),
-                        ModelAttribution::Unattributed,
+                        AttemptPricing::Unattributed,
                     )
                     .expect("scoped usage");
                     assert_eq!(record.cost_usd, 0.0);
+                    assert_eq!(record.reasoning_tokens, Some(0));
+                    assert_eq!(record.provider_total_tokens, Some(110));
+                    assert_eq!(record.provider_cost_usd, Some(0.0123));
                     assert_eq!(unpriced.tokens, 110);
                     assert!(unpriced.dimensions.is_empty());
                     let (priced, priced_gap) = price_usage_with_attribution(
@@ -3383,12 +3412,109 @@ mod tests {
                         model,
                         &usage,
                         Some(live),
-                        ModelAttribution::Attributed,
+                        AttemptPricing::RateSheet,
                     )
                     .expect("attributed usage");
                     assert!(priced.cost_usd > 0.0);
                     assert_eq!(priced_gap.tokens, 0);
                 }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn chargeability_without_rates_keeps_all_usage_and_cost_provenance() {
+        use zeroclaw_providers::dispatch::AttemptChargeability;
+        assert!(matches!(
+            AttemptPricing::from_evidence(false, AttemptChargeability::NotBilled),
+            AttemptPricing::Unattributed
+        ));
+        assert!(matches!(
+            AttemptPricing::from_evidence(true, AttemptChargeability::NotBilled),
+            AttemptPricing::NotBilled
+        ));
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            cached_input_tokens: Some(20),
+            cache_creation_input_tokens: Some(30),
+            ..Default::default()
+        };
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ToolLoopCostTrackingContext::usage_only()), async {
+                for (disposition, expected_unpriced) in [
+                    (AttemptPricing::NotBilled, 0),
+                    (AttemptPricing::ChargeUnknown, 110),
+                    (AttemptPricing::Unattributed, 110),
+                ] {
+                    let (priced, gap) = price_usage_with_attribution(
+                        "provider.test",
+                        "uncatalogued-model",
+                        &usage,
+                        None,
+                        disposition,
+                    )
+                    .expect("scoped usage");
+                    assert_eq!(priced.total_tokens, 110);
+                    assert_eq!(priced.cached_input_tokens, 20);
+                    assert_eq!(priced.cache_creation_input_tokens, 30);
+                    assert_eq!(priced.cost_usd, 0.0);
+                    assert_eq!(gap.tokens, expected_unpriced);
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn chargeability_prices_billed_cache_bands_and_keeps_unbilled_usage() {
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            cached_input_tokens: Some(20),
+            cache_creation_input_tokens: Some(30),
+            ..Default::default()
+        };
+        let rates = ModelRates {
+            input_per_mtok: Some(2.0),
+            cached_input_per_mtok: Some(1.0),
+            cache_write_per_mtok: Some(3.0),
+            output_per_mtok: Some(4.0),
+        };
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ToolLoopCostTrackingContext::usage_only()), async {
+                let (billed, billed_gap) = price_usage_with_attribution(
+                    "provider.test",
+                    "uncatalogued-model",
+                    &usage,
+                    Some(rates),
+                    AttemptPricing::RateSheet,
+                )
+                .unwrap();
+                let (unbilled, unbilled_gap) = price_usage_with_attribution(
+                    "provider.test",
+                    "uncatalogued-model",
+                    &usage,
+                    Some(rates),
+                    AttemptPricing::NotBilled,
+                )
+                .unwrap();
+                assert!((billed.cost_usd - 0.000250).abs() < 1e-12);
+                assert_eq!(unbilled.cost_usd, 0.0);
+                assert_eq!(
+                    (
+                        billed.cached_input_tokens,
+                        billed.cache_creation_input_tokens
+                    ),
+                    (20, 30)
+                );
+                assert_eq!(
+                    (
+                        unbilled.cached_input_tokens,
+                        unbilled.cache_creation_input_tokens
+                    ),
+                    (20, 30)
+                );
+                assert_eq!((billed_gap.tokens, unbilled_gap.tokens), (0, 0));
             })
             .await;
     }
@@ -3611,6 +3737,206 @@ mod tests {
             serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
         assert_eq!(record.usage.cached_input_tokens, 4_000);
         assert_eq!(record.usage.billable_input_tokens(), 1_000);
+    }
+
+    #[tokio::test]
+    async fn unattributed_ledger_preserves_optional_carriers_without_pricing() {
+        // The logging subscriber and warning deduplication are process-global.
+        // Isolate this test so parallel tests cannot hide or create a warning.
+        const CHILD: &str = "ZEROCLAW_TEST_UNATTRIBUTED_COST_WARNING";
+        const TEST: &str =
+            "agent::cost::tests::unattributed_ledger_preserves_optional_carriers_without_pricing";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .output()
+                .await
+                .expect("run isolated cost-warning test");
+            assert!(
+                output.status.success(),
+                "isolated cost-warning test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated cost-warning test did not run exactly one test"
+            );
+            return;
+        }
+        zeroclaw_log::try_install_capture_subscriber();
+        assert!(zeroclaw_log::__private_test_capture_layer_active());
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let catalog = serde_json::from_str(
+            r#"{"models":{"(unattributed)":{"input_usd_per_mtok":1.0,"output_usd_per_mtok":1.0}}}"#,
+        )
+        .expect("pricing catalog");
+        crate::agent::pricing_catalog::set_global_pricing_catalog(catalog);
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(
+            CostTracker::new(
+                zeroclaw_config::schema::CostConfig::default(),
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let ctx = ToolLoopCostTrackingContext::new(
+            Arc::clone(&tracker),
+            Arc::new(HashMap::from([(
+                "provider".to_string(),
+                pricing_with_cache("(unattributed)", 1.0, 1.0, 1.0),
+            )])),
+        );
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(5_000),
+            output_tokens: Some(200),
+            cached_input_tokens: Some(4_000),
+            cache_creation_input_tokens: Some(1_000),
+            reasoning_tokens: Some(0),
+            provider_total_tokens: Some(5_350),
+            provider_cost_usd: Some(0.0123),
+        };
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                record_tool_loop_cost_usage_with_attribution(
+                    "provider",
+                    "(unattributed)",
+                    &usage,
+                    true,
+                    Some(ModelRates {
+                        input_per_mtok: Some(1.0),
+                        output_per_mtok: Some(1.0),
+                        cached_input_per_mtok: Some(1.0),
+                        cache_write_per_mtok: Some(1.0),
+                    }),
+                    AttemptPricing::Unattributed,
+                )
+                .expect("recorded usage");
+            })
+            .await;
+        let is_pricing_warning = |event: &serde_json::Value| {
+            event["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Cost tracking: pricing is incomplete"))
+        };
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_pricing_warning(&event)),
+            "unattributed usage must not emit a missing-pricing warning"
+        );
+        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
+            .expect("cost ledger");
+        let mut lines = stored.lines();
+        let record: zeroclaw_config::cost::types::CostRecord =
+            serde_json::from_str(lines.next().expect("one record")).unwrap();
+        assert!(lines.next().is_none());
+        assert_eq!(record.usage.cost_usd, 0.0);
+        assert!(!record.usage.pricing_available);
+        assert_eq!(record.usage.unpriced_tokens, 5_200);
+        assert_eq!(record.usage.reasoning_tokens, Some(0));
+        assert_eq!(record.usage.provider_total_tokens, Some(5_350));
+        assert_eq!(record.usage.provider_cost_usd, Some(0.0123));
+
+        // A matching attributed, unpriced attempt must still warn. This also
+        // proves the negative assertion above observed a working log pipeline.
+        crate::agent::pricing_catalog::set_global_pricing_catalog(
+            crate::agent::pricing_catalog::GlobalPricingCatalog::default(),
+        );
+        let unpriced_ctx = ToolLoopCostTrackingContext::new(tracker, Arc::new(HashMap::new()));
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(unpriced_ctx), async {
+                record_tool_loop_cost_usage_with_attribution(
+                    "provider",
+                    "(unattributed)",
+                    &usage,
+                    true,
+                    None,
+                    AttemptPricing::RateSheet,
+                )
+                .expect("recorded attributed usage");
+            })
+            .await;
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_pricing_warning(&event)),
+            "attributed unpriced usage must emit a missing-pricing warning"
+        );
+    }
+
+    #[tokio::test]
+    async fn unbilled_usage_without_rates_does_not_warn() {
+        const CHILD: &str = "ZEROCLAW_TEST_UNBILLED_COST_WARNING";
+        const TEST: &str = "agent::cost::tests::unbilled_usage_without_rates_does_not_warn";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .output()
+                .await
+                .expect("run isolated warning test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        zeroclaw_log::try_install_capture_subscriber();
+        assert!(zeroclaw_log::__private_test_capture_layer_active());
+        let mut events = zeroclaw_log::subscribe_or_install();
+        crate::agent::pricing_catalog::set_global_pricing_catalog(
+            crate::agent::pricing_catalog::GlobalPricingCatalog::default(),
+        );
+        let workspace = tempfile::TempDir::new().unwrap();
+        let tracker = Arc::new(CostTracker::new(Default::default(), workspace.path()).unwrap());
+        let usage = zeroclaw_providers::traits::TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(0),
+            ..Default::default()
+        };
+        let ctx = ToolLoopCostTrackingContext::new(tracker.clone(), Arc::new(HashMap::new()));
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                record_tool_loop_cost_usage_with_attribution(
+                    "provider",
+                    "unpriced-model",
+                    &usage,
+                    true,
+                    None,
+                    AttemptPricing::NotBilled,
+                )
+                .expect("record unbilled usage");
+            })
+            .await;
+        let is_warning = |event: &serde_json::Value| {
+            event["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Cost tracking: pricing is incomplete"))
+        };
+        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_warning(&event)));
+        let ledger = std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
+        let row: zeroclaw_config::cost::types::CostRecord =
+            serde_json::from_str(ledger.lines().next().unwrap()).unwrap();
+        assert!(row.usage.pricing_available);
+        assert_eq!((row.usage.cost_usd, row.usage.unpriced_tokens), (0.0, 0));
+        let ctx = ToolLoopCostTrackingContext::new(tracker, Arc::new(HashMap::new()));
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(ctx), async {
+                record_tool_loop_cost_usage_with_attribution(
+                    "provider",
+                    "unpriced-model",
+                    &usage,
+                    true,
+                    None,
+                    AttemptPricing::RateSheet,
+                )
+                .expect("record billed usage");
+            })
+            .await;
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_warning(&event)));
     }
 
     #[test]

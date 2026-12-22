@@ -688,7 +688,8 @@ pub enum AnthropicIncompleteReason {
 #[error("{reason}")]
 pub struct AnthropicIncompleteError {
     pub reason: AnthropicIncompleteReason,
-    /// Measurements from this attempt, not an accepted response or a price.
+    /// Measurements from the returned attempt, not an accepted response or a
+    /// price. Earlier server-side attempts are accounted for separately.
     pub usage: Option<TokenUsage>,
     /// Whether the adapter proved that a bounded recovery may be considered.
     /// The caller must still enforce its own delivery and candidate constraints.

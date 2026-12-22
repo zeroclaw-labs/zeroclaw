@@ -1976,7 +1976,7 @@ rpc_type! {
 }
 
 rpc_type! {
-    /// Per-(provider, model) usage for one turn. Counts every billable
+    /// Per-(provider, model) usage for one turn. Counts every usage-bearing
     /// attempt, including rejected fallback attempts.
     #[derive(Default, PartialEq)]
     pub struct ProviderUsageTotals {
@@ -1992,7 +1992,7 @@ rpc_type! {
 rpc_type! {
     /// Turn-wide usage totals on `TurnComplete`, the RPC counterpart of the
     /// gateway chat socket's `done` frame. Totals and `usage_by_provider`
-    /// include recorded usage for billable attempts and may be incomplete.
+    /// include recorded usage for usage-bearing attempts and may be incomplete.
     /// The `model` and `last_*` fields describe the accepted attempt; an
     /// unknown model can be labelled `(unattributed)`. Context limits follow
     /// the route used to dispatch that call, which can differ from the

@@ -78,6 +78,17 @@ impl AttemptUsageOutcome {
     }
 }
 
+/// Whether the provider bills a reported attempt, independently of its usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptChargeability {
+    /// Apply the ordinary rate sheet to this attempt.
+    Billable,
+    /// Provider evidence establishes that the attempt is not billed.
+    NotBilled,
+    /// The available provider evidence does not establish chargeability.
+    Unknown,
+}
+
 /// One provider/model attempt, in dispatch order. A provider may report more
 /// than one attempt within a single physical request.
 #[derive(Debug, Clone)]
@@ -86,6 +97,7 @@ pub struct AccountedAttempt {
     model: String,
     model_attributed: bool,
     outcome: AttemptUsageOutcome,
+    chargeability: AttemptChargeability,
 }
 
 impl AccountedAttempt {
@@ -94,12 +106,14 @@ impl AccountedAttempt {
         model: String,
         model_attributed: bool,
         outcome: AttemptUsageOutcome,
+        chargeability: AttemptChargeability,
     ) -> Self {
         Self {
             provider_ref,
             model,
             model_attributed,
             outcome,
+            chargeability,
         }
     }
 
@@ -124,6 +138,12 @@ impl AccountedAttempt {
     pub fn outcome(&self) -> &AttemptUsageOutcome {
         &self.outcome
     }
+
+    /// Provider billing classification, independent of usage completeness.
+    #[must_use]
+    pub fn chargeability(&self) -> AttemptChargeability {
+        self.chargeability
+    }
 }
 
 /// Immutable billing identity for one rejected attempt.
@@ -136,6 +156,7 @@ pub struct RejectedAttempt {
     model: String,
     model_attributed: bool,
     usage: crate::traits::TokenUsage,
+    chargeability: AttemptChargeability,
 }
 
 impl RejectedAttempt {
@@ -144,12 +165,14 @@ impl RejectedAttempt {
         model: String,
         model_attributed: bool,
         usage: crate::traits::TokenUsage,
+        chargeability: AttemptChargeability,
     ) -> Self {
         Self {
             provider_ref,
             model,
             model_attributed,
             usage,
+            chargeability,
         }
     }
 
@@ -175,6 +198,12 @@ impl RejectedAttempt {
     /// Final cumulative usage snapshot for this rejected model attempt.
     pub fn usage(&self) -> &crate::traits::TokenUsage {
         &self.usage
+    }
+
+    /// Provider billing classification, independent of usage completeness.
+    #[must_use]
+    pub fn chargeability(&self) -> AttemptChargeability {
+        self.chargeability
     }
 
     #[must_use]
@@ -293,6 +322,7 @@ impl AccountedCallReport {
                     attempt.model().to_string(),
                     attempt.is_model_attributed(),
                     usage.clone(),
+                    attempt.chargeability(),
                 )),
                 _ => None,
             })

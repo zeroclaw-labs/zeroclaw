@@ -2688,7 +2688,7 @@ fn is_observability_telemetry(event: &serde_json::Value) -> bool {
 /// Scalar inputs to build a done-frame JSON.
 /// `usage_by_provider` is kept as a separate arg (different concern).
 /// `cost_usd` is derived as the sum of `usage_by_provider[*].cost_usd`,
-/// which includes ALL billable attempts (accepted + rejected).
+/// which includes usage-bearing attempts (accepted + rejected).
 #[derive(Debug, Clone)]
 struct DoneFrameMeta<'a> {
     full_response: &'a str,
@@ -3087,7 +3087,7 @@ async fn process_chat_message(
     // Aggregate token usage across all LLM calls in this turn.
     // The agent emits TurnEvent::Usage once per LLM call when the provider
     // surfaces usage; we sum to produce a single done-frame total.
-    // `UsageFold` holds both the billing aggregation (every billable attempt,
+    // `UsageFold` holds both the usage aggregation (every usage-bearing attempt,
     // including rejected ones) and the accepted-serving snapshot (accepted
     // events only) that the done/cancel frames render.
     let mut usage_fold = UsageFold::default();
@@ -3320,7 +3320,7 @@ async fn process_chat_message(
             usage_event @ TurnEvent::Usage { .. } => {
                                         // The fold below is the production event path under
                                         // test (see UsageFold regression tests): billing
-                                        // aggregates every billable attempt while the
+                                        // aggregates every usage-bearing attempt while the
                                         // accepted-serving snapshot advances on accepted
                                         // events only.
                                         usage_fold.apply(usage_event);
@@ -3587,7 +3587,7 @@ async fn process_chat_message(
             // summed over this sorted vector — never over the HashMap directly —
             // so float accumulation order (and the emitted total) is stable.
             let usage_by_provider_vec = usage_fold.take_sorted_entries();
-            // cost_usd is the sum of all billable attempts' cost_usd from
+            // cost_usd is the sum of recorded attempts' cost_usd from
             // usage_by_provider (which now includes rejected attempts). This makes
             // the breakdown the single source of truth.
             let cost_usd = UsageFold::total_cost_usd(&usage_by_provider_vec);

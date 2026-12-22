@@ -1981,9 +1981,9 @@ impl<'a> TurnState<'a> {
     }
 }
 
-/// Emit `TurnEvent::Usage` for each billable attempt in `attempts` as a
+/// Emit `TurnEvent::Usage` for each usage-bearing attempt in `attempts` as a
 /// rejected (`accepted: false`) event, so the gateway's `usage_by_provider`
-/// breakdown includes all billable attempts (accepted + rejected). Callers
+/// breakdown includes usage-bearing attempts (accepted + rejected). Callers
 /// pass the attempts settled for an iteration that will not reach an
 /// accepted response: each iteration's `attempts` vec is fresh from its own
 /// `call_provider`, so projecting here cannot double-emit.
@@ -2006,7 +2006,7 @@ async fn emit_rejected_attempt_usage(
                     provider_ref: billable.attempt.provider_ref().to_string(),
                     model: billable.attempt.model().to_string(),
                     accepted: false,
-                    // Rejected billing telemetry never feeds the context
+                    // Rejected attempt telemetry never feeds the context
                     // meter, so it carries no display estimate.
                     estimated_input_tokens: None,
                 })
@@ -8429,6 +8429,68 @@ vision_model_provider = "custom.vision"
         );
     }
     #[tokio::test]
+    async fn unknown_fallback_chargeability_emits_usage_without_cost() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_api::model_provider::ChatRequest;
+        use zeroclaw_providers::anthropic::AnthropicModelProvider;
+        use zeroclaw_providers::dispatch::{AccountedChatScope, ProviderDispatch};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "model-b", "stop_reason": "end_turn",
+                "content": [{"type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}}, {"type": "text", "text": "done"}],
+                "usage": {"input_tokens": 20, "output_tokens": 2, "iterations": [
+                    {"type": "message", "model": "model-a", "input_tokens": 10, "output_tokens": 0},
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 20, "output_tokens": 2}
+                ]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&server.uri())
+            .server_fallback_models(vec!["model-b".into()])
+            .build();
+        let messages = [ChatMessage::user("hello")];
+        let scope = AccountedChatScope::new();
+        let result = scope
+            .scope(ProviderDispatch::from_ref(&provider).chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                    thinking_level: None,
+                },
+                "model-a",
+                None,
+            ))
+            .await;
+        result.expect("fallback succeeds");
+        scope.mark_logical_success();
+        let report = scope.take();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        super::emit_rejected_attempt_usage(Some(&tx), &report.attempts()[..1]).await;
+        match rx.recv().await.expect("usage event") {
+            TurnEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                accepted,
+                ..
+            } => {
+                assert_eq!(
+                    (input_tokens, output_tokens, cost_usd, accepted),
+                    (Some(10), Some(0), None, false)
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn anthropic_fallback_turn_events_keep_route_limits_and_attempt_identity() {
         if super::run_anthropic_test_in_fresh_process(
             "agent::turn::active_route_context_tests::anthropic_fallback_turn_events_keep_route_limits_and_attempt_identity",
@@ -8443,13 +8505,13 @@ vision_model_provider = "custom.vision"
         use zeroclaw_api::model_provider::{ChatRequest, ModelProvider};
         use zeroclaw_providers::anthropic::AnthropicModelProvider;
 
-        struct NonStreamingAnthropic(AnthropicModelProvider);
+        struct NonStreamingAnthropic(AnthropicModelProvider, bool);
         impl Attributable for NonStreamingAnthropic {
             fn role(&self) -> Role {
                 Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
             }
             fn alias(&self) -> &str {
-                "test"
+                "anthropic.test"
             }
         }
         #[async_trait::async_trait]
@@ -8472,6 +8534,31 @@ vision_model_provider = "custom.vision"
                 temperature: Option<f64>,
             ) -> Result<ChatResponse> {
                 self.0.chat(request, model, temperature).await
+            }
+
+            fn supports_streaming(&self) -> bool {
+                self.1
+            }
+
+            fn stream_chat(
+                &self,
+                _request: ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+                _options: zeroclaw_providers::traits::StreamOptions,
+            ) -> futures_util::stream::BoxStream<
+                'static,
+                zeroclaw_providers::traits::StreamResult<zeroclaw_api::model_provider::StreamEvent>,
+            > {
+                use zeroclaw_api::model_provider::{StreamError, StreamEvent};
+                Box::pin(futures_util::stream::iter(vec![
+                    Ok(StreamEvent::Usage(zeroclaw_providers::traits::TokenUsage {
+                        input_tokens: Some(8),
+                        output_tokens: Some(1),
+                        ..Default::default()
+                    })),
+                    Err(StreamError::Http("fixture stream interrupted".into())),
+                ]))
             }
         }
 
@@ -8566,13 +8653,43 @@ vision_model_provider = "custom.vision"
                 expected_cost: 170.0 / 1_000_000.0,
             },
         ];
-        for case in cases {
+        let semantic_empty_case = Case {
+            requested: "model-a",
+            terminal_model: Some("model-b"),
+            top_model: Some("model-b"),
+            prior: true,
+            handoff: false,
+            poison_sink: false,
+            expected_model: "model-b",
+            expected_route: "model-b",
+            expected_cost: 170.0 / 1_000_000.0,
+        };
+        let stream_recovery_case = Case {
+            requested: "model-a",
+            terminal_model: Some("model-b"),
+            top_model: Some("model-b"),
+            prior: true,
+            handoff: false,
+            poison_sink: false,
+            expected_model: "model-b",
+            expected_route: "model-b",
+            expected_cost: 170.0 / 1_000_000.0,
+        };
+        for (case, semantic_empty, stream_recovery) in cases
+            .into_iter()
+            .map(|case| (case, false, false))
+            .chain(std::iter::once((semantic_empty_case, true, false)))
+            .chain(std::iter::once((stream_recovery_case, false, true)))
+        {
             let server = MockServer::start().await;
             let route = Arc::new(Mutex::new(None));
             let mut body = serde_json::json!({
                 "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn",
                 "usage": {"input_tokens": 50, "output_tokens": 5}
             });
+            if semantic_empty {
+                body["content"] = serde_json::json!([]);
+            }
             if case.prior {
                 let mut terminal = serde_json::json!({"type": "fallback_message", "input_tokens": 50, "output_tokens": 5});
                 if let Some(model) = case.terminal_model {
@@ -8611,6 +8728,7 @@ vision_model_provider = "custom.vision"
                     .base_url(&server.uri())
                     .server_fallback_models(vec!["model-b".to_string()])
                     .build(),
+                stream_recovery,
             );
             let workspace = tempfile::TempDir::new().unwrap();
             let tracker = Arc::new(
@@ -8706,7 +8824,36 @@ vision_model_provider = "custom.vision"
                     }),
                 )
                 .await;
-            if case.poison_sink {
+            if semantic_empty {
+                assert!(result.is_err(), "empty fallback response must be rejected");
+                let usage: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok())
+                    .filter_map(|event| match event {
+                        TurnEvent::Usage {
+                            model,
+                            accepted,
+                            cost_usd,
+                            ..
+                        } => Some((model, accepted, cost_usd)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(usage.len(), 2);
+                assert_eq!((&*usage[0].0, usage[0].1), ("model-a", false));
+                assert_eq!((&*usage[1].0, usage[1].1), ("model-b", false));
+                assert!((usage[0].2.unwrap() - 120.0 / 1_000_000.0).abs() < 1e-12);
+                assert!((usage[1].2.unwrap() - 170.0 / 1_000_000.0).abs() < 1e-12);
+                let ledger =
+                    std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
+                        .unwrap();
+                let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].usage.model, "model-a");
+                assert_eq!(rows[1].usage.model, "model-b");
+                continue;
+            } else if case.poison_sink {
                 let error = result.expect_err("poisoned route sink must fail the turn");
                 assert!(
                     error
@@ -8725,6 +8872,7 @@ vision_model_provider = "custom.vision"
                         output_tokens,
                         cost_usd,
                         accepted,
+                        provider_ref,
                         context_token_budget,
                         model_context_window,
                         ..
@@ -8736,16 +8884,39 @@ vision_model_provider = "custom.vision"
                         accepted,
                         context_token_budget,
                         model_context_window,
+                        provider_ref,
                     )),
                     _ => None,
                 })
                 .collect();
-            assert_eq!(usage.len(), usize::from(case.prior) + 1, "case: {case:?}");
-            if case.prior {
+            assert_eq!(
+                usage.len(),
+                usize::from(case.prior) + 1 + usize::from(stream_recovery),
+                "case: {case:?}"
+            );
+            let prior_index = usize::from(stream_recovery);
+            if stream_recovery {
                 assert_eq!(
                     (&*usage[0].0, usage[0].1, usage[0].2, usage[0].4),
+                    ("model-a", Some(8), Some(1), false)
+                );
+                assert!(
+                    (usage[0].3.unwrap() - 10.0 / 1_000_000.0).abs() < 1e-12,
+                    "stream usage: {:?}",
+                    usage[0]
+                );
+            }
+            if case.prior {
+                assert_eq!(
+                    (
+                        &*usage[prior_index].0,
+                        usage[prior_index].1,
+                        usage[prior_index].2,
+                        usage[prior_index].4
+                    ),
                     ("model-a", Some(100), Some(10), false)
                 );
+                assert!((usage[prior_index].3.unwrap() - 120.0 / 1_000_000.0).abs() < 1e-12);
             }
             let accepted = usage.last().unwrap();
             assert_eq!(
@@ -8780,11 +8951,29 @@ vision_model_provider = "custom.vision"
             let ledger =
                 std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
                     .unwrap();
+            for line in ledger.lines() {
+                let json: serde_json::Value = serde_json::from_str(line).unwrap();
+                let usage = json["usage"].as_object().expect("ledger usage object");
+                for field in [
+                    "reasoning_tokens",
+                    "provider_total_tokens",
+                    "provider_cost_usd",
+                ] {
+                    assert!(
+                        !usage.contains_key(field),
+                        "Anthropic does not report {field}: {case:?}"
+                    );
+                }
+            }
             let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
-            assert_eq!(rows.len(), usize::from(case.prior) + 1, "case: {case:?}");
+            assert_eq!(
+                rows.len(),
+                usize::from(case.prior) + 1 + usize::from(stream_recovery),
+                "case: {case:?}"
+            );
             let row = &rows.last().unwrap().usage;
             assert_eq!(row.model, case.expected_model);
             assert_eq!(row.total_tokens, 55);
