@@ -16,9 +16,45 @@ The `[scheduler]` section controls the loop itself:
 |---|---:|---|
 | `enabled` | `true` | When `false`, the scheduler does not start, so no job fires on schedule. The daemon reads this when it starts or reloads, so changing it on a running daemon takes effect at the next reload or restart. A job can still be [run by hand](#running-a-job-by-hand). |
 | `max_tasks` | `64` | Maximum stored jobs taken in one polling cycle. |
-| `max_concurrent` | `4` | Maximum jobs executed in parallel within one polling cycle. |
+| `max_concurrent` | `4` | Maximum jobs running at once across polling cycles. |
+| `jitter_secs` | `0` | Maximum extra delay in seconds for scheduled cron starts and the first daemon heartbeat. See [Spread scheduled starts](#spread-scheduled-starts). |
 | `catch_up_on_startup` | `true` | Jobs whose next run passed while the daemon was down fire once at startup. Set `false` to skip the missed run instead: a recurring job waits for its next scheduled occurrence, and a one-time job whose time has passed is disabled and marked skipped. |
 | `max_run_history` | `50` | Number of run records retained for each job. At least one is kept, even at `0`. |
+
+## Spread scheduled starts
+
+When jobs across several agents are due together, give them a small window in
+which to start. Set it in seconds and restart the daemon to apply it to both
+workers. For example, to spread hourly jobs over the first 30 seconds after
+the scheduler sees them due, use the following setting.
+
+```toml
+[scheduler]
+jitter_secs = 30
+```
+
+Omit the setting or use `0` to keep the original timing. Choose a whole number
+from 0 to 300, smaller than your shortest cron cadence. The scheduler does not
+infer a minimum interval from cron expressions. With heartbeat enabled the
+window must be shorter than its interval and, in adaptive mode, shorter than
+its configured minimum too.
+
+Each job gets a stable offset from the installation's data directory, agent
+alias and job id. Installations with identical inputs can pick the same offset.
+A job waits before claiming a running slot. Polls during the wait do not reset
+its deadline. Startup catch-up spreads eligible missed jobs over one window
+before normal polling begins. Cron parsing, next-run calculation, retry backoff
+and manual runs keep their existing behavior.
+
+The daemon shifts only the first heartbeat wake. Subsequent waits use the
+usual fixed or adaptive interval. The setting also applies to heartbeat when
+cron is disabled. It does not apply to interactive turns or SOP triggers.
+
+At debug level, look for `Scheduled cron dispatch` and
+`First daemon heartbeat dispatch`. The field `jitter_ms` gives the selected
+offset. The field `elapsed_ms` gives the observed delay since the job was
+selected or the first heartbeat was due. A busy scheduler can start a job
+later than the window if all slots are occupied.
 
 ## Declarative jobs in config
 

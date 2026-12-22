@@ -413,8 +413,8 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
               >
                 <AgentChatInner
                   agentAlias={tab.alias}
-                  visible={visible}
                   onStatus={onStatusFor(tab.key)}
+                  visible={visible}
                   urlRequest={tab.key === promptPaneKey ? urlRequest : undefined}
                 />
               </AgentProvider>

@@ -623,6 +623,28 @@ pub enum MigrateCommands {
         #[arg(long)]
         reindex: bool,
     },
+
+    /// Backfill session ownership metadata for pre-migration sessions
+    SessionOwnership {
+        /// List unowned sessions without claiming any
+        #[arg(long)]
+        list: bool,
+
+        /// Session key to claim ownership of. Requires
+        /// `--agent-alias` to record a target owner — without it,
+        /// the session would be permanently inaccessible, so the
+        /// CLI refuses the write.
+        #[arg(long, requires = "agent_alias")]
+        claim: Option<String>,
+
+        /// Agent alias to assign ownership to
+        #[arg(long)]
+        agent_alias: Option<String>,
+
+        /// Skip the confirmation prompt and proceed
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
 }
 
 /// Reject a `--to` value that is shaped like a flag.
@@ -722,6 +744,15 @@ impl CronDeliveryArgs {
 pub enum CronCommands {
     /// List all scheduled tasks
     List,
+    /// Show recent cron run history
+    Runs {
+        /// Filter by job ID (shows runs for all jobs when omitted)
+        #[arg(long)]
+        job: Option<String>,
+        /// Maximum number of runs to show (1-50, default 10)
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=50))]
+        limit: u64,
+    },
     /// Add a new scheduled task
     // i18n-exempt: clap derive help — framework requires a compile-time literal
     #[command(long_about = "\

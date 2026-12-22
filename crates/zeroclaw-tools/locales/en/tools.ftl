@@ -211,6 +211,7 @@ tool-model-routing-config-error-shared-runtime-profile = runtime profile `{$prof
 tool-model-routing-config-error-runtime-profile-collision = runtime profile `{$profile}` already exists; refusing to overwrite it while isolating agent `{$agent}`
 
 tool-notion = Interact with Notion: query databases, read/create/update pages, and search the workspace.
+tool-notion-error-response-too-large = Notion { $operation } response exceeded the { $limit } byte limit
 
 
 tool-project-intel = Project delivery intelligence: generate status reports, detect risks, draft client updates, summarize sprints, and estimate effort. Read-only analysis tool.
@@ -394,6 +395,18 @@ tool-a2a-cancel-desc-peer = Configured peer name hosting the task.
 tool-a2a-cancel-desc-task-id = The task id to cancel.
 tool-a2a-cancel-desc-agent = Optional agent alias or tenant that created the task (from a2a_send). Helps route the cancel to the correct interface when discovery is re-run (the cached route is used first).
 
+# Scoped HTTP credentials
+tool-http-credential-store = Credential store unavailable
+tool-http-credential-missing = Scoped HTTP credential unavailable
+tool-http-credential-invalid = Invalid stored HTTP credential
+tool-http-credential-origin = Scoped HTTP credential does not allow this HTTPS origin
+tool-http-credential-argument = 'credential' must be a string
+tool-http-credential-host = A custom Host header is forbidden when using a scoped credential.
+tool-http-credential-alias = Credential alias must contain 1 to 64 ASCII letters, numbers, underscores, or hyphens.
+tool-http-credential-not-granted = HTTP Request is not authorized to use this credential
+tool-http-request-authenticated-response-truncated = [Truncated authenticated response omitted]
+tool-http-credential-exclusive = Choose credential or auth_secret, not both
+
 # Task-owned SSH transport lifecycle
 tool-ssh-task-start-failed = Cannot start the task SSH owner
 tool-ssh-task-stderr-pipe = Task SSH owner has no diagnostic pipe
@@ -402,6 +415,16 @@ tool-ssh-task-readiness-timeout = Task SSH owner readiness timed out
 tool-ssh-task-readiness-invalid = Invalid task SSH readiness
 tool-ssh-task-readiness-failed = Task SSH owner exited without readiness
 tool-ssh-task-state-directory = Task SSH owner omitted state directory
+tool-native-ssh-arguments = Use a configured SSH destination and an explicit noninteractive command.
+tool-native-ssh-denied = Task SSH could not authorize or open the requested transport.
+tool-native-ssh-capacity = Task SSH is at capacity (64 active or pending commands). Wait for a command to finish before retrying; this command was not started.
+tool-native-ssh-cleanup = Task SSH cleanup failed. Verify that the task's SSH processes have stopped before continuing.
+tool-ssh-task-unsupported = The task SSH broker requires Linux.
+tool-native-ssh-connection = The managed SSH connection could not be established.
+tool-native-ssh-exit-255 = SSH returned status 255; this may be a remote command status or a transport failure. Verify the remote result before retrying.
+tool-native-ssh-latched = This SSH transport already failed in this task and will not reconnect.
+tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-managed known-hosts configuration.
+tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
 
 tool-send-via-error-no-active-reply = No active channel reply to redirect. To start or resume a conversation, call send_via with both `target` and a non-empty `body`.
 
@@ -441,3 +464,5 @@ tool-send-via-param-background-target =
 
 tool-send-via-param-background-body =
     Required non-empty message content to send immediately.
+
+tool-http-credential-param-description = Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, Authorization: Token, and HTTP Basic. Pass only the alias.
