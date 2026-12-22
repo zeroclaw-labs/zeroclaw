@@ -152,7 +152,10 @@ pub fn compute_adaptive_interval(
         return min_minutes.max(5); // never go below 5 minutes
     }
 
-    base_minutes.clamp(min_minutes, max_minutes)
+    // Not `clamp`: it panics when an operator sets min above max. This chain
+    // equals `clamp` for an ordered pair and lets min win otherwise, as the
+    // failure branch above does.
+    base_minutes.min(max_minutes).max(min_minutes)
 }
 
 // ── Engine ───────────────────────────────────────────────────────
@@ -653,9 +656,8 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_heartbeat_file_creates_file() {
-        let dir = std::env::temp_dir().join("zeroclaw_test_heartbeat");
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
 
         HeartbeatEngine::ensure_heartbeat_file(&dir).await.unwrap();
 
@@ -664,15 +666,12 @@ mod tests {
         let content = tokio::fs::read_to_string(&path).await.unwrap();
         assert!(content.contains("Periodic Tasks"));
         assert!(content.contains("[high]"));
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]
     async fn ensure_heartbeat_file_does_not_overwrite() {
-        let dir = std::env::temp_dir().join("zeroclaw_test_heartbeat_no_overwrite");
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
 
         let path = dir.join("HEARTBEAT.md");
         tokio::fs::write(&path, "- My custom task").await.unwrap();
@@ -681,15 +680,12 @@ mod tests {
 
         let content = tokio::fs::read_to_string(&path).await.unwrap();
         assert_eq!(content, "- My custom task");
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]
     async fn tick_returns_zero_when_no_file() {
-        let dir = std::env::temp_dir().join("zeroclaw_test_tick_no_file");
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
 
         let observer: Arc<dyn Observer> = Arc::new(crate::observability::NoopObserver);
         let engine = HeartbeatEngine::new(
@@ -703,15 +699,12 @@ mod tests {
         );
         let count = engine.tick().await.unwrap();
         assert_eq!(count, 0);
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]
     async fn tick_counts_tasks_from_file() {
-        let dir = std::env::temp_dir().join("zeroclaw_test_tick_count");
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
 
         tokio::fs::write(dir.join("HEARTBEAT.md"), "- A\n- B\n- C")
             .await
@@ -729,8 +722,6 @@ mod tests {
         );
         let count = engine.tick().await.unwrap();
         assert_eq!(count, 3);
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     #[tokio::test]
@@ -752,9 +743,8 @@ mod tests {
 
     #[tokio::test]
     async fn collect_runnable_tasks_sorts_by_priority() {
-        let dir = std::env::temp_dir().join("zeroclaw_test_runnable_sort");
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
 
         tokio::fs::write(
             dir.join("HEARTBEAT.md"),
@@ -779,8 +769,6 @@ mod tests {
         assert_eq!(tasks[0].priority, TaskPriority::High);
         assert_eq!(tasks[1].priority, TaskPriority::Medium);
         assert_eq!(tasks[2].priority, TaskPriority::Low);
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
     // ── HeartbeatMetrics tests ───────────────────────────────────
@@ -845,6 +833,28 @@ mod tests {
     fn adaptive_backoff_respects_min() {
         // Even with failures, must be >= min
         assert!(compute_adaptive_interval(5, 10, 120, 0, false) >= 10);
+    }
+
+    #[test]
+    fn adaptive_with_min_above_max_lets_min_win_without_panicking() {
+        // min_interval_minutes = 60, max_interval_minutes = 30: the same
+        // result the failure backoff branch already gives for this pair.
+        assert_eq!(compute_adaptive_interval(30, 60, 30, 0, false), 60);
+        assert_eq!(compute_adaptive_interval(90, 60, 30, 0, false), 60);
+        assert_eq!(compute_adaptive_interval(30, 60, 30, 1, false), 60);
+    }
+
+    #[test]
+    fn adaptive_with_ordered_min_max_still_clamps_base() {
+        for base in [0, 5, 30, 120, 500] {
+            for (min, max) in [(5, 120), (10, 10), (0, 0), (30, 60)] {
+                assert_eq!(
+                    compute_adaptive_interval(base, min, max, 0, false),
+                    base.clamp(min, max),
+                    "base={base} min={min} max={max}"
+                );
+            }
+        }
     }
 
     // ── Engine metrics accessor ─────────────────────────────────

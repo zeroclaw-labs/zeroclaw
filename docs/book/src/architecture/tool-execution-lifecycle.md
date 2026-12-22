@@ -115,6 +115,20 @@ Preparation happens before the executor runs a tool:
 6. Duplicate-call guards remove repeated identical calls unless the tool is
    exempt.
 
+Direct `session_prompt_list`, `session_prompt_set`, and `session_prompt_delete`
+calls bypass `before_tool_call` hooks: their opaque content and exact approval
+binding must not be exposed or rewritten through that extension point. Ordinary
+calls rewritten into a session-prompt tool are still checked at dispatch; the
+rewrite does not grant access to an unsupported or stale session context.
+Alternative hook policies require a separate architectural decision rather than
+an implicit exception to this feature's contract.
+Unsupported prompt-tool calls are rejected before approval and excluded from
+SOP step audit capture; see [Persistent session prompts](../agents/session-prompts.md).
+
+Likewise, `before_llm_call` is skipped for requests carrying attached prompt
+text or prompt-tool exchanges, including graceful summaries. The prepared
+request reaches the provider unchanged; `on_llm_input` keeps its masked view.
+
 Approval has different front doors:
 
 - CLI managers prompt the operator and support `yes`, `no`, and `always`.
@@ -159,6 +173,16 @@ fills slots for cancelled, denied, replaced, or deduplicated calls; execution
 fills the remaining slots. This preserves provider history ordering even when
 some calls never execute or when parallel calls finish out of order.
 
+### Cooperative execution context
+
+`Tool::execute_with_context(args, &ToolExecutionContext)` is the cancellation-aware Rust entrypoint. Its default implementation runs the existing `execute(args)` inside the context, so existing tool implementations remain compatible. The runtime supplies the current turn's optional cancellation token and preserves interrupted-result ownership. A cancelled context returns `ToolExecutionCancelled`, which runtime dispatch converts to its normal turn-cancellation outcome. A context without a token does not inherit another call's cancellation signal.
+
+A tool may override the context-aware method when it needs explicit execution inputs. Transparent wrappers forward that method while retaining their approval, path, rate-limit, audit, and locked-argument behavior. Legacy implementations can read `ToolExecutionContext::current()` while their future runs. Tools that spawn work must capture the context or derive a child token before spawning; Tokio task-local values do not automatically follow a new task. Sequential and parallel pipeline steps forward the same context to their children.
+
+Cancellation can drop the tool future promptly. Resources owned by that future need drop guards; work that outlives it must observe the captured token. The built-in shell retains its existing child and Unix process-group guards, and HTTP cancellation drops its local request future. Cancellation does not undo an HTTP action already received by a server, await asynchronous cleanup, or add cancellation messages to MCP, WASM, or remote-node protocols. Separately implemented shell-like tools do not acquire the built-in shell's process-tree guarantees from the context alone.
+
+In-turn parallel and agentic delegates derive child tokens from this context. Explicit background delegates keep their separate tool-owned cancellation token and remain cancellable through `cancel_task`.
+
 ## Results, receipts, and history
 
 Successful tool executions normalize empty output to `(no output)`. When
@@ -191,6 +215,25 @@ Tool results are not long-term memory unless a memory write occurs. They may be
 current-turn context, persisted session history, a streamed UI event, an
 observer/log record, or a receipt-bearing result. Name the surface precisely in
 PRs and reviews.
+
+[Persistent session prompts](../agents/session-prompts.md) are an explicit
+privacy exception to the generic result path above. Their opaque arguments and
+results do not enter generic tool events, receipts, progress, or observer
+records. Direct prompt calls also bypass `after_tool_call` hooks; an ordinary
+call rewritten into a prompt tool exposes only redacted metadata to that hook.
+The provider request, explicit list result, and dedicated operator confirmation
+remain content-bearing surfaces. Retained transcripts replace the prompt-tool
+exchange with a redaction marker; the owning SQLite attachment rows, not that
+hidden exchange, supply continuity on later turns.
+The host result envelope carries sensitivity from the final executed tool
+identity, so export redaction also covers a hook-rewritten prompt call whose
+original model envelope named an ordinary tool. Provider history retains its
+explicit result; retained and generic export copies do not.
+Text-mode results retain the existing `[Tool results]` prefix for whole-turn
+selection and carry a reserved sensitivity marker inside that host carrier.
+Redaction does not require the preceding call to remain in a sliced history.
+Redacted transcript carriers keep that prefix too, so replay and later trimming
+still treat the hidden result as part of its original turn.
 
 ## What this page does not own
 
@@ -262,6 +305,6 @@ Key code entry points:
 - Tool receipts: `crates/zeroclaw-runtime/src/agent/tool_receipts.rs`
 - Result collection/history append: `crates/zeroclaw-runtime/src/agent/turn/results_collect.rs`
   and `crates/zeroclaw-runtime/src/agent/turn/history_append.rs`
-- Approval manager: `crates/zeroclaw-runtime/src/approval/mod.rs`
+- Approval manager: `crates/zeroclaw-security/src/approval/mod.rs`
 - Scoped tool assembly and deferred MCP activation:
   `crates/zeroclaw-runtime/src/tools/scoped.rs`
