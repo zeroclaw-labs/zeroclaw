@@ -13566,7 +13566,7 @@ impl RpcDispatcher {
             let old_workspace = is_agent.then(|| working.agent_workspace_dir(&req.from));
             // A missing source and existing target cannot establish that a
             // rename committed to this destination. Require normal cascade
-            // validation before moving any state (#10373).
+            // validation before moving any state.
             let report = zeroclaw_config::alias_refs::rename_with_cascade(
                 &mut working,
                 &kind,

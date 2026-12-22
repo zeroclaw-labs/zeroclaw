@@ -3333,7 +3333,7 @@ async fn rename_agent_cascade(
 
     // A missing source and old owned state cannot establish that a rename
     // ever committed to this destination. Require the configured source and
-    // use the normal cascade validation before moving any state (#10373).
+    // use the normal cascade validation before moving any state.
     let (dirty_count, authorization) =
         match alias_refs::rename_with_cascade(&mut working, &AliasKind::Agent, from, to) {
             Ok(report) => {
