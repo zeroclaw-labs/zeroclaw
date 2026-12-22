@@ -2409,12 +2409,12 @@ async fn run_inner(
             ));
         }
         tool_descs.push((
-        "cron_add",
-        "Create a cron job. Supports schedule kinds: cron, at, every; and job types: shell or agent.",
-    ));
+            "cron_add",
+            crate::i18n::get_tool_description("cron_add").unwrap_or_default(),
+        ));
         tool_descs.push((
             "cron_list",
-            "List all cron jobs with schedule, status, and metadata.",
+            crate::i18n::get_tool_description("cron_list").unwrap_or_default(),
         ));
         tool_descs.push(("cron_remove", "Remove a cron job by job_id."));
         tool_descs.push((
@@ -2423,7 +2423,7 @@ async fn run_inner(
     ));
         tool_descs.push((
             "cron_run",
-            "Force-run a cron job immediately and record a run history entry.",
+            crate::i18n::get_tool_description("cron_run").unwrap_or_default(),
         ));
         tool_descs.push(("cron_runs", "Show recent run history for a cron job."));
         tool_descs.push((

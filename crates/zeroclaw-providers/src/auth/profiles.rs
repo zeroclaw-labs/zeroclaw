@@ -183,9 +183,10 @@ pub(crate) enum AccessSecretPolicy {
 }
 
 impl AccessSecretPolicy {
-    fn decode(self, store: &SecretStore, stored: &str) -> Result<String> {
+    // `None` identifies a rejected external reference; other failures stay errors.
+    fn decode(self, store: &SecretStore, stored: &str) -> Result<Option<String>> {
         match self {
-            Self::AllowExternal => store.decrypt(stored),
+            Self::AllowExternal => store.decrypt(stored).map(Some),
             Self::LocalOnly => {
                 // Only local ciphertext may enter decrypt(), which also dispatches
                 // external references to `op read`. Never resolve plaintext here.
@@ -197,11 +198,10 @@ impl AccessSecretPolicy {
                     stored.to_owned()
                 };
                 // Also keep a padded or locally encrypted reference out of the bearer header.
-                anyhow::ensure!(
-                    !SecretStore::is_onepassword_ref(token.trim()),
-                    "external access credential is not available locally"
-                );
-                Ok(token)
+                if SecretStore::is_onepassword_ref(token.trim()) {
+                    return Ok(None);
+                }
+                Ok(Some(token))
             }
         }
     }
@@ -211,6 +211,7 @@ impl AccessSecretPolicy {
 pub(crate) enum OAuthAccessSnapshot {
     NotOAuth,
     MissingAccessToken,
+    ExternalReference,
     Access {
         account_id: Option<String>,
         tokens: Box<TokenSet>,
@@ -279,9 +280,12 @@ impl AuthProfilesStore {
         let Some(stored_access) = p.access_token.as_deref().filter(|v| !v.trim().is_empty()) else {
             return Ok(Some(OAuthAccessSnapshot::MissingAccessToken));
         };
-        let access_token = policy
+        let Some(access_token) = policy
             .decode(&self.secret_store, stored_access)
-            .map_err(|_| anyhow::Error::msg("failed to decode the selected access credential"))?;
+            .map_err(|_| anyhow::Error::msg("failed to decode the selected access credential"))?
+        else {
+            return Ok(Some(OAuthAccessSnapshot::ExternalReference));
+        };
         if access_token.trim().is_empty() {
             return Ok(Some(OAuthAccessSnapshot::MissingAccessToken));
         }

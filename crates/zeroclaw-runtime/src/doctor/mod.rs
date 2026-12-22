@@ -1551,6 +1551,12 @@ fn localized_validation_warning_message(
                 &[("path", warning.path.as_str())],
             )
         }
+        zeroclaw_config::validation_warnings::OPENAI_TTS_MODEL_MISSING => {
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-doctor-openai-tts-model-missing",
+                &[("path", warning.path.as_str())],
+            )
+        }
         _ => warning.message.clone(),
     }
 }
@@ -2316,6 +2322,7 @@ mod tests {
             zeroclaw_config::schema::OpenAITtsProviderConfig {
                 base: zeroclaw_config::schema::TtsProviderConfig {
                     api_key: Some("sk-test".to_string()),
+                    model: Some("tts-1".to_string()),
                     ..Default::default()
                 },
             },
@@ -3778,6 +3785,27 @@ mod tests {
         );
         assert!(
             localized.contains("agents.projects_assistant.delegates"),
+            "the localized line must name the config path: {localized}"
+        );
+    }
+
+    #[test]
+    fn openai_tts_model_missing_warning_uses_fluent() {
+        let structured_message = "structured API fallback";
+        let warning = zeroclaw_config::validation_warnings::ValidationWarning::new(
+            zeroclaw_config::validation_warnings::OPENAI_TTS_MODEL_MISSING,
+            structured_message,
+            "providers.tts.openai.work.model",
+        );
+
+        let localized = localized_validation_warning_message(&warning);
+        assert_ne!(localized, structured_message);
+        assert!(
+            !localized.starts_with("{cli-doctor-openai-tts-model-missing"),
+            "the Fluent key must resolve: {localized}"
+        );
+        assert!(
+            localized.contains("providers.tts.openai.work.model"),
             "the localized line must name the config path: {localized}"
         );
     }
