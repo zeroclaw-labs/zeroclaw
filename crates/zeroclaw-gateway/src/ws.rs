@@ -1534,6 +1534,34 @@ async fn handle_socket(
         state.config.clone(),
         state.agent_lifecycle.clone(),
     );
+    // The connection keeps this agent, and its MCP connections, for every turn it
+    // carries. The emergency stop refuses to start a stdio server, so a connection
+    // opened now would stay without those tools after `resume`: refuse it, and the
+    // client can reconnect once the stop is lifted.
+    if let Err(e) =
+        zeroclaw_runtime::tools::scoped::refuse_mcp_assembly_during_stop(&config, &agent_alias)
+    {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"error": format!("{e:#}")})),
+            "WebSocket agent not built while the emergency stop is engaged"
+        );
+        let err = serde_json::json!({
+            "type": "error",
+            "message": format!("Failed to initialise agent: {e:#}"),
+            "code": "AGENT_INIT_FAILED"
+        });
+        let _ = sender.send(Message::Text(err.to_string().into())).await;
+        let _ = sender
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1011,
+                reason: axum::extract::ws::Utf8Bytes::from_static("Agent initialization failed"),
+            })))
+            .await;
+        return;
+    }
     let mut agent =
         match zeroclaw_runtime::agent::Agent::from_live_config_with_session_cwd_and_mcp_backchannel_with_capability(
             state.config.clone(),

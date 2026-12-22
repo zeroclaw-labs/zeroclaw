@@ -6046,6 +6046,13 @@ impl RpcDispatcher {
         } else {
             None
         };
+        // A session keeps the MCP connections made here, and the emergency stop
+        // refuses to start a stdio server: refuse now, with the stop's reason,
+        // rather than build a session that stays without those tools.
+        if initialize_mcp {
+            crate::tools::scoped::refuse_mcp_assembly_during_stop(&config, &req.agent_alias)
+                .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Failed to create agent: {e:#}")))?;
+        }
         let execution_capability =
             crate::live_config_authority::AgentExecutionCapability::from_parts(
                 self.ctx.config.clone(),
@@ -31637,6 +31644,60 @@ mod tests {
             names.contains(&"remote__domains.list"),
             "Chat session with eager MCP must expose `remote__domains.list`; tools: {names:?}"
         );
+    }
+
+    /// A Chat session keeps its MCP connections for its whole life, and the stop
+    /// refuses to start a stdio server, so `session/new` is refused while the
+    /// stop refuses work and no session is registered. A grant that starts no
+    /// process is not refused.
+    #[tokio::test]
+    async fn chat_session_new_with_stdio_mcp_is_refused_while_the_stop_refuses_work() {
+        use zeroclaw_config::schema::McpTransport;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let server = start_mock_mcp_http_server("domains.list").await;
+        let http_config = make_mcp_granting_config(&tmp, server.uri(), false);
+        let mut stdio_config = http_config.clone();
+        for entry in &mut stdio_config.mcp.servers {
+            entry.transport = McpTransport::Stdio;
+            entry.url = None;
+            entry.command = "true".into();
+        }
+
+        let (dispatcher, sessions) = make_acp_test_dispatcher(stdio_config);
+        let refused = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::all(),
+            dispatcher.handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "chat_mode": "chat",
+                "session_id": "chat-stdio-stop-001"
+            })),
+        )
+        .await
+        .expect_err("a stdio grant is refused while the stop refuses work");
+        assert!(
+            refused.message.contains("emergency stop"),
+            "the stop's reason reaches the caller: {}",
+            refused.message
+        );
+        assert!(
+            sessions.get_agent("chat-stdio-stop-001").await.is_none(),
+            "a refused session/new registers nothing"
+        );
+
+        // Nothing here would be refused at spawn, so the session is built.
+        let (dispatcher, sessions) = make_acp_test_dispatcher(http_config);
+        zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::all(),
+            dispatcher.handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "chat_mode": "chat",
+                "session_id": "chat-http-stop-001"
+            })),
+        )
+        .await
+        .expect("an HTTP-only grant starts no process");
+        assert!(sessions.get_agent("chat-http-stop-001").await.is_some());
     }
 
     #[tokio::test]

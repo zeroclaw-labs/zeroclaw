@@ -491,6 +491,12 @@ impl AcpServer {
         policy: AcpSessionPolicy,
     ) -> Result<(Agent, Option<Arc<dyn Memory>>)> {
         use zeroclaw_runtime::composition::{MemoryRequest, RuntimeCapabilities};
+        // An ACP session keeps its agent, and its MCP connections, across turns.
+        // The emergency stop refuses to start a stdio server, so building it now
+        // would leave it without those tools after `resume`.
+        if policy.resolved_enable_mcp(config, agent_alias) {
+            zeroclaw_runtime::tools::scoped::refuse_mcp_assembly_during_stop(config, agent_alias)?;
+        }
         let capabilities = RuntimeCapabilities::config_backed(config);
         let memory = capabilities
             .memory

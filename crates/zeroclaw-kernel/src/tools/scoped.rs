@@ -743,16 +743,20 @@ fn mcp_tool_reaches_delegated_agents(
         .any(|server| tools::mcp_tool_name_belongs_to_server(name, server, registry))
 }
 
-/// Refuse to assemble a long-lived session whose stdio MCP servers the emergency
-/// stop would refuse to start.
+/// Refuse to build a session that keeps its stdio MCP servers across turns
+/// while the emergency stop would refuse to start them.
 ///
-/// Assembly connects each granted server once and keeps the result for the life
-/// of the session. A server whose start the stop refuses is logged and left out,
-/// and nothing brings it back after `resume`, so the session would run without
-/// those tools for good. Refusing the assembly instead leaves the caller with an
-/// error it can retry once the stop is lifted. Only stdio servers count: they are
-/// the ones the stop refuses to start, and an agent that grants none is not
-/// affected. A session that already exists is not touched.
+/// Assembly connects each granted server once. A server whose start the stop
+/// refuses is logged and left out, and a session that lives across turns keeps
+/// that registry, so nothing brings the server back after `resume`: the session
+/// would run without those tools for good. Refusing the build instead leaves the
+/// caller with an error it can retry once the stop is lifted. The callers that
+/// keep an `Agent` across turns ask this before building it; a build that lasts
+/// one request is not asked, because the next request connects again. Only
+/// stdio servers count: they are the ones the stop refuses to start, and an
+/// agent that grants none is not affected. A session that already exists is not
+/// touched. A stop engaged after this check and before the connection is not
+/// seen.
 pub fn refuse_mcp_assembly_during_stop(config: &Config, agent_alias: &str) -> anyhow::Result<()> {
     use anyhow::Context as _;
     use zeroclaw_config::schema::McpTransport;
