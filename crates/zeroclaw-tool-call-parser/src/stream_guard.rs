@@ -466,9 +466,9 @@ fn quoted_result_fence_end(candidate: &str, finalizing: bool) -> Option<(usize, 
 /// brackets are left open, and whether a string literal is. Counts exactly
 /// what the parser's `scan_brackets` counts, so text whose opener has left
 /// the retained window is judged as the completed check judges it. Only the
-/// depth decides whether text is inside something: a lone quote in prose (an
-/// inch mark, an unpaired quotation) opens nothing, so it cannot cost a real
-/// example its framing.
+/// depth decides whether the window begins inside something: a lone quote that
+/// left it (an inch mark, an unpaired quotation) opens nothing, so it cannot
+/// cost a real example its framing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct JsonValueState {
     depth: usize,
@@ -1598,6 +1598,9 @@ mod embedded_protocol_stream_tests {
                 r#"Record: {{args: {{"a":1}}, hint: Done. For example this, call: {envelope}}}"#
             ),
             format!("<note>for example</note> Now run: {envelope}"),
+            format!(r#"He wrote "Done. For example this" and then "run: {envelope}"#),
+            format!(r#"He wrote "Args {{"a":1}} done. For example this, run: {envelope}""#),
+            format!("Record: {{note: '}}', x: Done. For example this, call: {envelope}}}"),
         ] {
             let (suppressed, forwarded) = stream(&text);
             assert!(suppressed, "{text:?}");
