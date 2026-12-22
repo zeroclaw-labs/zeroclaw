@@ -198,6 +198,7 @@ async fn skill_review_fork_records_cost_usage_under_parent_scope() {
                 output_tokens: Some(120),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         }]))),
@@ -272,6 +273,7 @@ async fn skill_review_fork_respects_budget_under_parent_scope() {
                 output_tokens: Some(120),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         }]))),
@@ -396,6 +398,7 @@ async fn skill_review_fork_survives_history_trim_without_panic() {
                     output_tokens: Some(10),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             },
@@ -468,6 +471,7 @@ async fn reflected_skill_creation_records_cost_usage_under_parent_scope() {
                 output_tokens: Some(120),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         }]))),
