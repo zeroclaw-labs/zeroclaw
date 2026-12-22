@@ -379,8 +379,19 @@ pub(crate) async fn read_response_body_truncated(
 #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
 pub(crate) async fn read_response_body_limited(
     response: reqwest::Response,
-    max_bytes: u64,
+    mut max_bytes: u64,
 ) -> anyhow::Result<Vec<u8>> {
+    read_response_body_with_budget(response, &mut max_bytes).await
+}
+
+/// A declared oversize costs nothing. Once streaming starts, reserve the
+/// remaining budget and refund unused bytes only after a complete read.
+#[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
+pub(crate) async fn read_response_body_with_budget(
+    response: reqwest::Response,
+    budget: &mut u64,
+) -> anyhow::Result<Vec<u8>> {
+    let max_bytes = *budget;
     if let Some(content_length) = response.content_length()
         && content_length > max_bytes
     {
@@ -389,11 +400,13 @@ pub(crate) async fn read_response_body_limited(
         );
     }
 
+    *budget = 0;
     let (body, truncated) = read_response_body_capped(response, max_bytes).await?;
     if truncated {
         anyhow::bail!("response body exceeds {max_bytes}-byte limit");
     }
 
+    *budget = max_bytes - body.len() as u64;
     Ok(body)
 }
 
@@ -480,6 +493,31 @@ pub(crate) fn parse_attachment_markers_of_kinds(
     cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
+}
+
+/// Longest caption WhatsApp and Telegram accept on an outbound media message.
+/// Both APIs reject a longer caption rather than truncating it, so a message
+/// above the limit keeps its text in a separate message instead of losing the
+/// media message to a rejection.
+#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
+pub(crate) const MAX_MEDIA_CAPTION_CHARS: usize = 1024;
+
+/// The caption `text` can be sent as on a media message, or `None` when it
+/// cannot ride as one.
+///
+/// Surrounding blank lines belong to the message layout rather than to the
+/// caption the recipient reads, so the returned caption is trimmed.
+///
+/// The limit is measured in UTF-16 code units: Telegram counts astral
+/// characters (emoji) as two units, so a scalar-value count would let a
+/// caption just under the limit be rejected after upload. Markdown formatting
+/// is stripped by Telegram's entity parsing, so the raw text is an upper bound
+/// on the caption Telegram actually counts.
+#[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
+pub(crate) fn media_caption(text: &str) -> Option<&str> {
+    let caption = text.trim();
+    (!caption.is_empty() && caption.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS)
+        .then_some(caption)
 }
 
 /// Minimum reply size, in bytes, that earns a voice note. Byte-measured, so a
@@ -640,6 +678,7 @@ pub(crate) fn format_location_content(lat: f64, lng: f64, name: Option<&str>) ->
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
@@ -692,6 +731,7 @@ pub fn parse_approval_reply(
     test,
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-whatsapp-cloud",
     feature = "whatsapp-web"
 ))]
@@ -715,6 +755,7 @@ pub(crate) fn build_yesno_approval_prompt(
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
@@ -766,6 +807,7 @@ pub(crate) fn build_yesno_approval_prompt_with_policy(
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-mattermost",
+    feature = "channel-zulip",
     feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-whatsapp-cloud",
@@ -1180,9 +1222,10 @@ mod tests {
         )
         .await;
 
+        let mut budget = 5;
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            read_response_body_limited(response, 5),
+            read_response_body_with_budget(response, &mut budget),
         )
         .await
         .expect("chunked oversize must be rejected before the response ends")
@@ -1190,6 +1233,7 @@ mod tests {
         server.abort();
 
         assert!(error.to_string().contains("exceeds 5-byte limit"));
+        assert_eq!(budget, 0, "a second file cannot reuse the streamed bytes");
     }
 
     #[cfg(any(feature = "channel-slack", feature = "channel-telegram"))]
@@ -1895,6 +1939,7 @@ mod tests {
             arguments_summary: "action: deactivate".to_string(),
             raw_arguments: None,
             position: Some(ApprovalPosition { index: 2, total: 3 }),
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -1910,6 +1955,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 

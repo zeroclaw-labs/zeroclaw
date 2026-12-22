@@ -14369,6 +14369,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-a2a"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "futures-util",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wiremock",
+ "zeroclaw-infra",
+]
+
+[[package]]
 name = "zeroclaw-api"
 version = "0.9.1"
 dependencies = [
@@ -14439,6 +14461,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "cap-fs-ext",
  "cap-std",
  "cbc 0.2.1",
  "chrono",
@@ -14683,6 +14706,7 @@ dependencies = [
  "tower-http",
  "uuid",
  "wiremock",
+ "zeroclaw-a2a",
  "zeroclaw-api",
  "zeroclaw-channels",
  "zeroclaw-config",
@@ -14841,6 +14865,8 @@ name = "zeroclaw-log"
 version = "0.9.1"
 dependencies = [
  "anyhow",
+ "cap-fs-ext",
+ "cap-std",
  "chrono",
  "log",
  "memchr",
@@ -15390,6 +15416,7 @@ dependencies = [
  "which",
  "windows-sys 0.61.2",
  "wiremock",
+ "zeroclaw-a2a",
  "zeroclaw-api",
  "zeroclaw-config",
  "zeroclaw-infra",

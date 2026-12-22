@@ -19,15 +19,15 @@ use crate::tools::ActivatedToolSet;
 use crate::tools::scoped::ScopedToolRegistry;
 
 /// Normal exits hand all attempts to the settlement owner. If an outer
-/// timeout drops this call instead, settle only the already-known native
-/// truncations, using the cost context captured before polling the provider.
-pub(crate) struct NativeIncompleteHandoff<'a> {
+/// timeout drops this call, settle finished attempts and observed usage
+/// with the cost context captured before polling the provider.
+pub(crate) struct ProviderCallHandoff<'a> {
     scope: &'a AccountedChatScope,
     cost_context: Option<crate::agent::cost::ToolLoopCostTrackingContext>,
     session_key: Option<String>,
 }
 
-impl<'a> NativeIncompleteHandoff<'a> {
+impl<'a> ProviderCallHandoff<'a> {
     pub(crate) fn new(scope: &'a AccountedChatScope) -> Self {
         use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE};
         let cost_context = TOOL_LOOP_COST_TRACKING_CONTEXT
@@ -56,7 +56,7 @@ impl<'a> NativeIncompleteHandoff<'a> {
     }
 }
 
-impl Drop for NativeIncompleteHandoff<'_> {
+impl Drop for ProviderCallHandoff<'_> {
     fn drop(&mut self) {
         use crate::agent::cost::{
             TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE, settle_provider_attempts,
@@ -64,14 +64,15 @@ impl Drop for NativeIncompleteHandoff<'_> {
         let Some(context) = self.cost_context.take() else {
             return;
         };
-        let attempts = self.scope.take_abandoned_anthropic_incomplete();
+        let report = self.scope.take();
+        let attempts = report.attempts();
         if attempts.is_empty() {
             return;
         }
         TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(context), || {
             TOOL_LOOP_TURN_USAGE.sync_scope(None, || {
                 zeroclaw_api::TOOL_LOOP_SESSION_KEY.sync_scope(self.session_key.take(), || {
-                    settle_provider_attempts(&attempts, None);
+                    settle_provider_attempts(attempts, None);
                 });
             });
         });
@@ -443,6 +444,7 @@ mod run_model_query_tests {
                     output_tokens: Some(20),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -491,6 +493,7 @@ mod run_model_query_tests {
                     output_tokens: Some(if rejected { 5 } else { 7 }),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -542,6 +545,7 @@ mod run_model_query_tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..TokenUsage::default()
                 }),
                 reasoning_content: None,
             })
@@ -947,6 +951,7 @@ mod run_model_query_tests {
                     output_tokens: Some(200),
                     cached_input_tokens: Some(4_000),
                     cache_creation_input_tokens: Some(1_000),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             },
@@ -1014,6 +1019,7 @@ mod run_model_query_tests {
                         output_tokens: Some(5),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 },
@@ -1065,6 +1071,7 @@ mod run_model_query_tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             },
