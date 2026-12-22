@@ -51,7 +51,16 @@ impl GitCommandBoundary for DirectGitCommandBoundary {
 pub struct GitOperationsTool {
     security: Arc<SecurityPolicy>,
     git_command_boundary: Arc<dyn GitCommandBoundary>,
+    /// Test-only observer run after each read-path Git command completes,
+    /// so a test can race a reference update between two reads of one
+    /// operation.
+    #[cfg(test)]
+    read_observer: Option<Arc<ReadObserver>>,
 }
+
+/// Test-only callback receiving a completed read command's arguments.
+#[cfg(test)]
+type ReadObserver = dyn Fn(&[&str]) + Send + Sync;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum RepositoryAuthorization {
@@ -215,6 +224,8 @@ impl GitOperationsTool {
         Self {
             security,
             git_command_boundary,
+            #[cfg(test)]
+            read_observer: None,
         }
     }
 
@@ -1112,6 +1123,10 @@ impl GitOperationsTool {
         command.args(args);
         self.configure_git_environment(command.as_std_mut(), working_dir, false)?;
         let output = command.output().await?;
+        #[cfg(test)]
+        if let Some(observer) = &self.read_observer {
+            observer(args);
+        }
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1797,11 +1812,10 @@ impl GitOperationsTool {
             Err(_) => String::new(),
         };
         if current != pinned {
-            anyhow::bail!(
-                "branch '{refname}' moved or vanished between resolution and execution; \
-                 HEAD can no longer be attached to the pinned commit '{pinned}' — \
-                 the working tree stays detached at the authorized commit"
-            );
+            anyhow::bail!(crate::i18n::get_required_tool_string_with_args(
+                "tool-git-operations-error-branch-moved",
+                &[("branch", refname), ("pinned", pinned)],
+            ));
         }
         // Occupied-branch guard: `git checkout <branch>` and
         // `git worktree add <path> <branch>` both refuse a branch already
@@ -1813,11 +1827,14 @@ impl GitOperationsTool {
             .worktree_other_than_working_dir_holding(refname, working_dir)
             .await
         {
-            anyhow::bail!(
-                "branch '{refname}' is already checked out in worktree at '{holder}'; \
-                 refusing to attach HEAD — the working tree stays detached at the \
-                 pinned commit '{pinned}'"
-            );
+            anyhow::bail!(crate::i18n::get_required_tool_string_with_args(
+                "tool-git-operations-error-branch-occupied",
+                &[
+                    ("branch", refname),
+                    ("holder", holder.as_str()),
+                    ("pinned", pinned),
+                ],
+            ));
         }
         self.run_git_command(&["symbolic-ref", "HEAD", refname], working_dir)
             .await?;
@@ -1825,13 +1842,27 @@ impl GitOperationsTool {
     }
 
     /// The worktree root of the first entry in `git worktree list
-    /// --porcelain` whose `branch` is exactly `refname`, excluding the
-    /// worktree containing `working_dir`. `Ok(())` when the branch is free.
+    /// --porcelain` whose `branch` is exactly `refname`, excluding only the
+    /// worktree Git acts on from `working_dir` (its `--show-toplevel`).
+    /// `Ok(())` when the branch is free.
+    ///
+    /// Path containment would be the wrong test: a linked worktree nested
+    /// inside the main checkout is contained by both roots, and excluding
+    /// the enclosing main checkout would let the branch it holds be attached
+    /// a second time.
     async fn worktree_other_than_working_dir_holding(
         &self,
         refname: &str,
         working_dir: &std::path::Path,
     ) -> Result<(), String> {
+        let toplevel = self
+            .run_git_read_command(
+                &["--no-optional-locks", "rev-parse", "--show-toplevel"],
+                working_dir,
+            )
+            .await
+            .map_err(|e| format!("<unavailable: {e}>"))?;
+        let here = zeroclaw_config::policy::canonicalize_best_effort(Path::new(toplevel.trim()));
         let listing = self
             .run_git_read_command(
                 &["--no-optional-locks", "worktree", "list", "--porcelain"],
@@ -1839,20 +1870,18 @@ impl GitOperationsTool {
             )
             .await
             .map_err(|e| format!("<unavailable: {e}>"))?;
-        let here = zeroclaw_config::policy::canonicalize_best_effort(working_dir);
         let mut current_worktree: Option<String> = None;
-        let mut here_seen = false;
+        let mut is_here = false;
         for line in listing.lines() {
             if let Some(dir) = line.strip_prefix("worktree ") {
                 current_worktree = Some(dir.to_string());
-                let dir_canon = zeroclaw_config::policy::canonicalize_best_effort(Path::new(dir));
-                here_seen = here == dir_canon || here.starts_with(&dir_canon);
+                is_here = zeroclaw_config::policy::canonicalize_best_effort(Path::new(dir)) == here;
                 continue;
             }
             if let Some(branch) = line.strip_prefix("branch ")
                 && branch == refname
                 && let Some(dir) = &current_worktree
-                && !here_seen
+                && !is_here
             {
                 return Err(dir.clone());
             }
@@ -1864,10 +1893,13 @@ impl GitOperationsTool {
     /// remote-tracking ref still designates the pinned commit, then create
     /// `new_branch` directly AT the pinned id — a ref write naming the tree
     /// the preflight authorized — and wire its upstream from the
-    /// remote-tracking spelling. No live reference is dereferenced when the
-    /// checkout materializes the tree, so a concurrent fetch cannot
-    /// substitute a tree the preflight never listed. `Err` carries the
-    /// operator-facing message; the caller shapes its tool result.
+    /// remote-tracking spelling. The caller then materializes the pinned id
+    /// detached and attaches the new branch with
+    /// [`Self::attach_head_if_still_pinned`], so no live reference (neither
+    /// the remote-tracking ref nor the new local branch) is dereferenced when
+    /// the tree is written, and a concurrent ref update cannot substitute a
+    /// tree the preflight never listed. `Err` carries the operator-facing
+    /// message; the caller shapes its tool result.
     async fn materialize_dwim_branch_at_pinned(
         &self,
         refname: &str,
@@ -1882,10 +1914,15 @@ impl GitOperationsTool {
             .map_err(|e| format!("{op_label} failed: {e}"))?;
         let remote_tip = remote_tip.trim();
         if remote_tip != pinned {
-            return Err(format!(
-                "{op_label} failed: remote-tracking ref '{refname}' moved between resolution \
-                 and execution ('{remote_tip}' is not the pinned commit '{pinned}'); refusing \
-                 to create '{new_branch}' anywhere but at the pinned commit"
+            return Err(crate::i18n::get_required_tool_string_with_args(
+                "tool-git-operations-error-remote-ref-moved",
+                &[
+                    ("operation", op_label),
+                    ("refname", refname),
+                    ("tip", remote_tip),
+                    ("pinned", pinned),
+                    ("branch", new_branch),
+                ],
             ));
         }
         if let Err(e) = self
@@ -2866,8 +2903,13 @@ impl GitOperationsTool {
                         error: Some(message),
                     });
                 }
+                // Write the pinned tree detached, then attach the branch
+                // just created there: the local name is mutable, so naming
+                // it to Git would materialize whatever it points at by then.
                 checkout_args.push("--no-guess".to_string());
-                checkout_args.push(new_branch.clone());
+                checkout_args.push("--detach".to_string());
+                checkout_args.push(commit.clone());
+                attach_refname = Some(format!("refs/heads/{new_branch}"));
                 expected_branch = Some(new_branch.clone());
             }
         }
@@ -3207,13 +3249,36 @@ impl GitOperationsTool {
                             .await?,
                     )
                 };
+                // The omitted-reference create-from-HEAD case pins HEAD
+                // here, once: the preflight lists this id and `-b` receives
+                // it, so a commit landing on the current worktree between
+                // the two cannot substitute a tree the preflight never saw.
+                let pinned_head = if resolved.is_none() {
+                    Some(
+                        self.run_git_read_command(
+                            &[
+                                "--no-optional-locks",
+                                "rev-parse",
+                                "--verify",
+                                "HEAD^{commit}",
+                            ],
+                            working_dir,
+                        )
+                        .await?
+                        .trim()
+                        .to_string(),
+                    )
+                } else {
+                    None
+                };
                 // The preflight lists the pinned commit id, not the live
                 // refname, so the tree that gets checked is the tree the
                 // resolution selected even if the reference moves afterward.
                 let listing_ref = resolved
                     .as_ref()
                     .map(|resolved| resolved.commit.as_str())
-                    .unwrap_or("HEAD");
+                    .or(pinned_head.as_deref())
+                    .unwrap_or_default();
                 if let Some(refused) = preflight_outcome(
                     self.preflight_worktree_add(&worktree_path, listing_ref, working_dir)
                         .await,
@@ -3281,25 +3346,22 @@ impl GitOperationsTool {
                                 error: Some(message),
                             });
                         }
+                        // Add the pinned tree detached, then attach the
+                        // branch just created there (see the checkout
+                        // counterpart): the local name is mutable.
                         git_args.push("--no-guess-remote".to_string());
-                        positional = Some(new_branch.clone());
+                        git_args.push("--detach".to_string());
+                        positional = Some(commit.clone());
+                        attach_refname = Some(format!("refs/heads/{new_branch}"));
                         expected_branch = Some(new_branch.clone());
                     }
                     None => {
-                        // Create the basename branch from HEAD — the pinned
-                        // HEAD id, so a concurrent commit on the current
-                        // worktree cannot substitute a newer tree. Pinning
-                        // --no-guess-remote keeps execution on this
+                        // Create the basename branch from HEAD — the id the
+                        // preflight listed, so a concurrent commit on the
+                        // current worktree cannot substitute a newer tree.
+                        // Pinning --no-guess-remote keeps execution on this
                         // resolution even if a remote-tracking branch of
                         // the same name exists.
-                        let head = self
-                            .run_git_read_command(
-                                &["--no-optional-locks", "rev-parse", "HEAD"],
-                                working_dir,
-                            )
-                            .await?
-                            .trim()
-                            .to_string();
                         let Some(basename) = Path::new(git_worktree_path)
                             .file_name()
                             .and_then(std::ffi::OsStr::to_str)
@@ -3314,7 +3376,9 @@ impl GitOperationsTool {
                         git_args.push("--no-guess-remote".to_string());
                         git_args.push("-b".to_string());
                         git_args.push(basename.clone());
-                        positional = Some(head);
+                        // `pinned_head` is always set on this arm: it is
+                        // resolved above exactly when `resolved` is `None`.
+                        positional = pinned_head.clone();
                         expected_branch = Some(basename);
                     }
                 }
@@ -7565,19 +7629,21 @@ mod tests {
     // ── Resolution-to-execution drift fails loudly ──
 
     /// Simulates an actor with repository write access racing the tool: on
-    /// the FIRST mutating command the boundary wraps (the resolver and
-    /// preflight use the read path, so that command is the checkout or
-    /// worktree add under test), it runs `action` against the repository
-    /// before letting the wrapped command proceed.
+    /// the `fire_at`-th mutating command the boundary wraps (1 = the first;
+    /// the resolver and preflight use the read path, so for a plain branch
+    /// that command is the checkout or worktree add under test), it runs
+    /// `action` against the repository before letting the wrapped command
+    /// proceed.
     struct RacingActorBoundary {
         root: std::path::PathBuf,
         action: Vec<String>,
-        fired: std::sync::atomic::AtomicBool,
+        fire_at: usize,
+        seen: std::sync::atomic::AtomicUsize,
     }
 
     impl GitCommandBoundary for RacingActorBoundary {
         fn wrap_command(&self, _command: &mut std::process::Command) -> anyhow::Result<()> {
-            if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.fire_at {
                 let args: Vec<&str> = self.action.iter().map(String::as_str).collect();
                 let output = std::process::Command::new("git")
                     .arg("-C")
@@ -7596,6 +7662,14 @@ mod tests {
     }
 
     fn racing_tool(root: &std::path::Path, action: &[&str]) -> GitOperationsTool {
+        racing_tool_at(root, 1, action)
+    }
+
+    fn racing_tool_at(
+        root: &std::path::Path,
+        fire_at: usize,
+        action: &[&str],
+    ) -> GitOperationsTool {
         let security = Arc::new(SecurityPolicy {
             autonomy: AutonomyLevel::Supervised,
             workspace_dir: root.to_path_buf(),
@@ -7606,7 +7680,8 @@ mod tests {
             Arc::new(RacingActorBoundary {
                 root: root.to_path_buf(),
                 action: action.iter().map(|s| s.to_string()).collect(),
-                fired: std::sync::atomic::AtomicBool::new(false),
+                fire_at,
+                seen: std::sync::atomic::AtomicUsize::new(0),
             }),
         )
     }
@@ -7946,6 +8021,225 @@ mod tests {
             std::fs::read_to_string(wt_b.join("notes.txt")).unwrap_or_default(),
             "topic tip",
             "the new worktree must hold the pinned tree, detached"
+        );
+    }
+
+    /// Remote-tracking `origin/topic` at a commit adding `remote-note.txt`,
+    /// with no local `topic` branch, for the dwim selections. Returns the
+    /// pinned remote commit.
+    fn dwim_remote_topic_fixture(root: &std::path::Path) -> String {
+        run_git(root, &["checkout", "-b", "carrier-topic"]);
+        std::fs::write(root.join("remote-note.txt"), "from remote tip").unwrap();
+        run_git(root, &["add", "remote-note.txt"]);
+        run_git(
+            root,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-m",
+                "remote note",
+            ],
+        );
+        run_git(
+            root,
+            &[
+                "update-ref",
+                "refs/remotes/origin/topic",
+                "refs/heads/carrier-topic",
+            ],
+        );
+        let pinned = run_git(root, &["rev-parse", "refs/remotes/origin/topic"])
+            .trim()
+            .to_string();
+        run_git(root, &["checkout", "master"]);
+        run_git(root, &["branch", "-D", "carrier-topic"]);
+        run_git(
+            root,
+            &["remote", "add", "origin", "https://.invalid/nowhere.git"],
+        );
+        pinned
+    }
+
+    #[tokio::test]
+    async fn checkout_dwim_writes_the_pinned_tree_when_the_new_local_branch_moves() {
+        // The dwim helper creates the local branch at the pinned commit; if
+        // that mutable name moves before the checkout runs (third mutating
+        // command: branch create, upstream wiring, checkout), naming it to
+        // Git would write a tree the preflight never listed.
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        let pinned = dwim_remote_topic_fixture(&root);
+
+        let tool = racing_tool_at(&root, 3, &["branch", "-f", "topic", "master"]);
+        let result = tool
+            .execute(json!({"operation": "checkout", "branch": "topic"}))
+            .await
+            .unwrap();
+        assert!(
+            !result.success,
+            "a moved local branch must fail the attach, not pass silently"
+        );
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("pinned"),
+            "the failure must come from the pin verification: {:?}",
+            result.error
+        );
+        assert!(
+            root.join("remote-note.txt").exists(),
+            "the working tree must hold the pinned remote tree, not the moved branch's"
+        );
+        assert_eq!(run_git(&root, &["rev-parse", "HEAD"]).trim(), pinned);
+        assert_eq!(
+            run_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+            "HEAD",
+            "HEAD must stay detached at the pinned commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_add_dwim_writes_the_pinned_tree_when_the_new_local_branch_moves() {
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        let pinned = dwim_remote_topic_fixture(&root);
+
+        let tool = racing_tool_at(&root, 3, &["branch", "-f", "topic", "master"]);
+        let wt = root.join("wt-topic");
+        let result = tool
+            .execute(json!({
+                "operation": "worktree",
+                "subcommand": "add",
+                "worktree_path": wt.to_str().unwrap(),
+                "branch": "topic",
+            }))
+            .await
+            .unwrap();
+        assert!(
+            !result.success,
+            "a moved local branch must fail the attach in the new worktree"
+        );
+        assert!(
+            wt.join("remote-note.txt").exists(),
+            "the new worktree must hold the pinned remote tree, not the moved branch's"
+        );
+        assert_eq!(run_git(&wt, &["rev-parse", "HEAD"]).trim(), pinned);
+        assert_eq!(
+            run_git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+            "HEAD",
+            "the new worktree must stay detached at the pinned commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_add_from_head_writes_the_tree_its_preflight_listed() {
+        // With the branch omitted and no basename or remote match, the add
+        // creates its branch from HEAD. A commit landing on the current
+        // worktree after the preflight listed HEAD must not change the tree
+        // the new worktree receives.
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        let listed = run_git(&root, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let mut tool = test_tool(&root);
+        let actor_root = root.clone();
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        // Commit right after the preflight's listing completes.
+        tool.read_observer = Some(Arc::new(move |args: &[&str]| {
+            if args.contains(&"ls-tree") && !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::fs::write(actor_root.join("late.txt"), "unlisted").unwrap();
+                run_git(&actor_root, &["add", "late.txt"]);
+                run_git(
+                    &actor_root,
+                    &[
+                        "-c",
+                        "user.email=t@t",
+                        "-c",
+                        "user.name=t",
+                        "commit",
+                        "-m",
+                        "late",
+                    ],
+                );
+            }
+        }));
+        let wt = root.join("wt-new");
+        let result = tool
+            .execute(json!({
+                "operation": "worktree",
+                "subcommand": "add",
+                "worktree_path": wt.to_str().unwrap(),
+            }))
+            .await
+            .unwrap();
+        assert!(result.success, "worktree add failed: {:?}", result.error);
+        assert_ne!(
+            run_git(&root, &["rev-parse", "HEAD"]).trim(),
+            listed,
+            "the racing commit must have landed for the test to mean anything"
+        );
+        assert_eq!(
+            run_git(&wt, &["rev-parse", "HEAD"]).trim(),
+            listed,
+            "the new worktree must sit at the HEAD the preflight listed"
+        );
+        assert!(
+            !wt.join("late.txt").exists(),
+            "a file the preflight never listed must not be written"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_add_refuses_a_branch_held_by_the_enclosing_main_checkout() {
+        // A linked worktree created inside the main checkout is contained by
+        // both roots; the occupancy check must exclude only the new
+        // worktree, so the branch the main checkout holds stays refused.
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        run_git(&root, &["checkout", "-b", "topic"]);
+
+        let tool = test_tool(&root);
+        let wt = root.join("wt-nested");
+        let result = tool
+            .execute(json!({
+                "operation": "worktree",
+                "subcommand": "add",
+                "worktree_path": wt.to_str().unwrap(),
+                "branch": "topic",
+            }))
+            .await
+            .unwrap();
+        assert!(
+            !result.success,
+            "a branch held by the enclosing main checkout must not be attached"
+        );
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("already checked out"),
+            "the refusal must name the holding worktree: {:?}",
+            result.error
+        );
+        assert_eq!(
+            run_git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+            "HEAD",
+            "the new worktree must stay detached on refusal"
+        );
+        assert_eq!(
+            run_git(&root, &["symbolic-ref", "HEAD"]).trim(),
+            "refs/heads/topic",
+            "the main checkout keeps its branch"
         );
     }
 

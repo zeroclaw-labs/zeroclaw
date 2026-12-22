@@ -160,6 +160,9 @@ tool-git-operations-error-pathset-empty-entry = { $operation } blocked: prefligh
 tool-git-operations-error-pathset-non-utf8 = { $operation } blocked: preflight could not prove the affected pathset (repository path is not valid UTF-8: { $path }); refusing to authorize a pathname that cannot be matched exactly against the policy
 tool-git-operations-error-worktree-remove-unlisted = Worktree remove blocked: cannot enumerate '{ $path }': { $error }
 tool-git-operations-error-worktree-remove-uninspectable = Worktree remove blocked: cannot inspect '{ $path }': { $error }
+tool-git-operations-error-branch-moved = branch '{ $branch }' moved or vanished between resolution and execution; HEAD can no longer be attached to the pinned commit '{ $pinned }' — the working tree stays detached at the authorized commit
+tool-git-operations-error-branch-occupied = branch '{ $branch }' is already checked out in worktree at '{ $holder }'; refusing to attach HEAD — the working tree stays detached at the pinned commit '{ $pinned }'
+tool-git-operations-error-remote-ref-moved = { $operation } failed: remote-tracking ref '{ $refname }' moved between resolution and execution ('{ $tip }' is not the pinned commit '{ $pinned }'); refusing to create '{ $branch }' anywhere but at the pinned commit
 
 tool-git-forge-error-requires-field = { $resource }.{ $action } requires '{ $field }'.
 tool-git-forge-error-requires-number = { $resource }.{ $action } requires 'number'.
