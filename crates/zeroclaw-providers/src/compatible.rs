@@ -5396,10 +5396,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             // Normalize image markers in the user-supplied message before
             // forwarding upstream — seefor the OpenAI-compatible
             // remote-vs-local file path problem.
-            let user_msg = ChatMessage {
-                role: "user".to_string(),
-                content: message_owned,
-            };
+            let user_msg = ChatMessage::user(message_owned);
             let normalized_user = match crate::qwen_video::with_video_read_policy(
                 video_policy.clone(),
                 provider.normalize_messages_for_upstream(std::slice::from_ref(&user_msg)),
