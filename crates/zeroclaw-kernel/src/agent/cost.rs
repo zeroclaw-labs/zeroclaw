@@ -2072,6 +2072,39 @@ mod tests {
 
     #[tokio::test]
     async fn unattributed_ledger_preserves_optional_carriers_without_pricing() {
+        // The logging subscriber and warning deduplication are process-global.
+        // Isolate this test so parallel tests cannot hide or create a warning.
+        const CHILD: &str = "ZEROCLAW_TEST_UNATTRIBUTED_COST_WARNING";
+        const TEST: &str =
+            "agent::cost::tests::unattributed_ledger_preserves_optional_carriers_without_pricing";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .output()
+                .await
+                .expect("run isolated cost-warning test");
+            assert!(
+                output.status.success(),
+                "isolated cost-warning test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated cost-warning test did not run exactly one test"
+            );
+            return;
+        }
+        zeroclaw_log::try_install_capture_subscriber();
+        assert!(zeroclaw_log::__private_test_capture_layer_active());
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let catalog = serde_json::from_str(
+            r#"{"models":{"(unattributed)":{"input_usd_per_mtok":1.0,"output_usd_per_mtok":1.0}}}"#,
+        )
+        .expect("pricing catalog");
+        crate::agent::pricing_catalog::set_global_pricing_catalog(catalog);
         let workspace = tempfile::TempDir::new().unwrap();
         let tracker = Arc::new(
             CostTracker::new(
@@ -2081,7 +2114,7 @@ mod tests {
             .unwrap(),
         );
         let ctx = ToolLoopCostTrackingContext::new(
-            tracker,
+            Arc::clone(&tracker),
             Arc::new(HashMap::from([(
                 "provider".to_string(),
                 pricing_with_cache("(unattributed)", 1.0, 1.0, 1.0),
@@ -2103,12 +2136,26 @@ mod tests {
                     "(unattributed)",
                     &usage,
                     true,
-                    None,
+                    Some(ModelRates {
+                        input_per_mtok: Some(1.0),
+                        output_per_mtok: Some(1.0),
+                        cached_input_per_mtok: Some(1.0),
+                        cache_write_per_mtok: Some(1.0),
+                    }),
                     ModelAttribution::Unattributed,
                 )
                 .expect("recorded usage");
             })
             .await;
+        let is_pricing_warning = |event: &serde_json::Value| {
+            event["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Cost tracking: pricing is incomplete"))
+        };
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_pricing_warning(&event)),
+            "unattributed usage must not emit a missing-pricing warning"
+        );
         let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
             .expect("cost ledger");
         let mut lines = stored.lines();
@@ -2121,6 +2168,30 @@ mod tests {
         assert_eq!(record.usage.reasoning_tokens, Some(0));
         assert_eq!(record.usage.provider_total_tokens, Some(5_350));
         assert_eq!(record.usage.provider_cost_usd, Some(0.0123));
+
+        // A matching attributed, unpriced attempt must still warn. This also
+        // proves the negative assertion above observed a working log pipeline.
+        crate::agent::pricing_catalog::set_global_pricing_catalog(
+            crate::agent::pricing_catalog::GlobalPricingCatalog::default(),
+        );
+        let unpriced_ctx = ToolLoopCostTrackingContext::new(tracker, Arc::new(HashMap::new()));
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(Some(unpriced_ctx), async {
+                record_tool_loop_cost_usage_with_attribution(
+                    "provider",
+                    "(unattributed)",
+                    &usage,
+                    true,
+                    None,
+                    ModelAttribution::Attributed,
+                )
+                .expect("recorded attributed usage");
+            })
+            .await;
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|event| is_pricing_warning(&event)),
+            "attributed unpriced usage must emit a missing-pricing warning"
+        );
     }
 
     #[test]
