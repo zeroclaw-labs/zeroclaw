@@ -5964,15 +5964,15 @@ impl OpenAiCompatibleModelProvider {
         let url = self.chat_completions_url();
         let mut previous_error = None;
         let response = loop {
-            let request = self.apply_opencode_session_header(self.apply_auth_header(
+            let request_builder = self.apply_opencode_session_header(self.apply_auth_header(
                 self.http_client().post(&url).json(&payload),
                 credential.as_deref(),
             )?);
             let response = match budget {
                 Some(budget) => {
-                    crate::bounded::send(request, Some(budget), previous_error.take()).await
+                    crate::bounded::send(request_builder, Some(budget), previous_error.take()).await
                 }
-                None => request.send().await.map_err(anyhow::Error::from),
+                None => request_builder.send().await.map_err(anyhow::Error::from),
             };
             let response = match response {
                 Ok(response) => response,
