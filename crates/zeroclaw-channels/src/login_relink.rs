@@ -74,14 +74,7 @@ pub fn relink(
     match channel {
         #[cfg(feature = "channel-wechat")]
         QrPairingChannel::WeChat => {
-            let state_dir = crate::wechat::WeChatChannel::resolve_state_dir(
-                _config
-                    .channels
-                    .wechat
-                    .get(_alias)
-                    .and_then(|wechat| wechat.state_dir.as_deref()),
-            );
-            let removed = crate::wechat::WeChatChannel::clear_persisted_login(&state_dir)?;
+            let removed = crate::wechat::WeChatChannel::prepare_relink(_config, _alias)?;
             if removed.is_empty() {
                 Ok(RelinkOutcome::NothingToClear)
             } else {
@@ -141,7 +134,10 @@ mod tests {
     #[test]
     fn wechat_relink_clears_state_dir_files() {
         let temp = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
+        let mut config = Config {
+            config_path: temp.path().join("config.toml"),
+            ..Config::default()
+        };
         config.channels.wechat.insert(
             "admin".to_string(),
             zeroclaw_config::schema::WeChatConfig {
