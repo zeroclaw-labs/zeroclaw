@@ -601,7 +601,9 @@ fn trim_webhook_transcript(transcript: &mut Vec<zeroclaw_providers::ChatMessage>
         transcript.remove(0);
     }
     let cap = zeroclaw_channels::orchestrator::MAX_CHANNEL_HISTORY;
-    let turns = transcript.len() / 2;
+    // Rounded up: another writer's row leaves an odd count, which must still
+    // fit the budget.
+    let turns = transcript.len().div_ceil(2);
     // A breadcrumb consumes one message slot, so the turn budget is one lower
     // when a crumb is (or will become) present. Without a crumb the body may
     // use the full `cap`.
@@ -638,8 +640,7 @@ fn trim_webhook_transcript(transcript: &mut Vec<zeroclaw_providers::ChatMessage>
 ///
 /// A read error (transcript or provenance) is surfaced as `Err` so the caller
 /// can fail closed: an unreadable transcript must not be treated as empty, or
-/// the next `replace_conversation_state` would overwrite durable state it could
-/// not see.
+/// the agent would answer without the room's history.
 fn load_webhook_history(
     backend: Option<&dyn zeroclaw_infra::session_backend::SessionBackend>,
     history_key: &str,
@@ -684,6 +685,17 @@ fn load_webhook_history(
             return Err(error);
         }
     };
+    normalize_webhook_history(&mut messages, flag);
+    Ok(messages)
+}
+
+/// Turn a stored transcript into what the model is given: the leading marker
+/// agrees with the recorded flag, only `user`/`assistant` rows remain, the body
+/// opens on a user turn and the history budget holds.
+fn normalize_webhook_history(
+    messages: &mut Vec<zeroclaw_providers::ChatMessage>,
+    flag: Option<bool>,
+) {
     let leading_is_crumb = messages.first().is_some_and(is_trim_breadcrumb);
     match flag {
         Some(true) if !leading_is_crumb && !messages.is_empty() => {
@@ -709,37 +721,65 @@ fn load_webhook_history(
         messages.remove(0);
     }
 
-    trim_webhook_transcript(&mut messages);
-    Ok(messages)
+    trim_webhook_transcript(messages);
+    // Another writer's row shifts the pairing the trim counts on, so a reply
+    // can end up first again.
+    let body_start = usize::from(messages.first().is_some_and(is_trim_breadcrumb));
+    while messages
+        .get(body_start)
+        .is_some_and(|message| message.role == "assistant")
+    {
+        messages.remove(body_start);
+    }
 }
 
-/// Persist a completed turn (inbound user message + the agent's reply) as the
-/// session's authoritative, trimmed transcript, so the next message reloads it
-/// as history. Uses [`zeroclaw_infra::session_backend::SessionBackend::replace_conversation_state`] rather than
-/// appending so the durable transcript never grows past the cap and the
-/// breadcrumb provenance stays in sync with the trimmed content.
+/// Persist a completed turn (inbound user message + the agent's reply): append
+/// the two rows, then normalise and cap what storage holds in one step. Nothing
+/// is rewritten from an earlier read, so a row another writer appended while
+/// the agent ran is kept.
 fn persist_webhook_turn(
     backend: Option<&dyn zeroclaw_infra::session_backend::SessionBackend>,
     history_key: &str,
-    prior_history: &[zeroclaw_providers::ChatMessage],
     user: &str,
     assistant: &str,
 ) {
+    use zeroclaw_infra::session_backend::ConversationReconciliation;
     let Some(backend) = backend else {
         return;
     };
-    let mut transcript = Vec::with_capacity(prior_history.len() + 2);
-    transcript.extend_from_slice(prior_history);
-    transcript.push(zeroclaw_providers::ChatMessage::user(user));
-    transcript.push(zeroclaw_providers::ChatMessage::assistant(assistant));
-
-    trim_webhook_transcript(&mut transcript);
-    // The durable flag is derived from the (reconciled) leading message so it
-    // always agrees with the transcript content written alongside it.
-    let crumb_present = transcript.first().is_some_and(is_trim_breadcrumb);
-
-    if let Err(error) = backend.replace_conversation_state(history_key, &transcript, crumb_present)
-    {
+    let exchange = [
+        zeroclaw_providers::ChatMessage::user(user),
+        zeroclaw_providers::ChatMessage::assistant(assistant),
+    ];
+    let written = backend
+        .append_exchange(history_key, &exchange)
+        .and_then(|()| {
+            backend.reconcile_conversation_state(history_key, &mut |stored, flag| {
+                let mut messages = stored.clone();
+                normalize_webhook_history(&mut messages, flag);
+                // Derived from the leading row, so flag and content agree.
+                let breadcrumb_present = messages.first().is_some_and(is_trim_breadcrumb);
+                let unchanged = messages.len() == stored.len()
+                    && messages
+                        .iter()
+                        .zip(&stored)
+                        .all(|(a, b)| a.role == b.role && a.content == b.content);
+                if !unchanged {
+                    ConversationReconciliation::Replace {
+                        messages,
+                        breadcrumb_present,
+                    }
+                } else if flag != Some(breadcrumb_present) {
+                    ConversationReconciliation::Amend {
+                        append: None,
+                        breadcrumb_present: Some(breadcrumb_present),
+                    }
+                } else {
+                    ConversationReconciliation::Unchanged
+                }
+            })
+        });
+    if let Err(error) = written {
         ::zeroclaw_log::record!(
             ERROR,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -753,11 +793,10 @@ fn persist_webhook_turn(
     }
 }
 
-/// Persist a completed turn under the session-actor lock, re-reading the latest
-/// transcript first so a concurrent turn for the same room/sender is never
-/// overwritten. The agent run itself stays outside the lock, so a slow turn
-/// does not block a sibling message's queue slot; only the (fast) durable
-/// read-modify-write is serialized.
+/// Persist a completed turn under the session-actor lock, so two turns for the
+/// same room/sender do not interleave their rows. The agent run itself stays
+/// outside the lock, so a slow turn does not block a sibling message's queue
+/// slot; only the (fast) durable write is serialized.
 async fn persist_webhook_turn_serialized(
     state: &AppState,
     history_key: &str,
@@ -788,15 +827,9 @@ async fn persist_webhook_turn_serialized(
             return;
         }
     };
-    let latest = match load_webhook_history(state.session_backend.as_deref(), history_key) {
-        Ok(loaded) => loaded,
-        // load already logged; fail closed rather than overwrite unseen state
-        Err(_) => return,
-    };
     persist_webhook_turn(
         state.session_backend.as_deref(),
         history_key,
-        &latest,
         user,
         assistant,
     );
@@ -1103,7 +1136,6 @@ mod tests {
         persist_webhook_turn(
             Some(backend.as_ref()),
             key,
-            &[],
             "List SOPs",
             "Only one SOP: update-triage",
         );
@@ -1119,7 +1151,6 @@ mod tests {
         persist_webhook_turn(
             Some(backend.as_ref()),
             key,
-            &prior,
             "Can you run it",
             "Running update-triage",
         );
@@ -1138,6 +1169,121 @@ mod tests {
         assert_eq!(loaded[3].content, "Running update-triage");
     }
 
+    /// Appends through a second handle right after the exchange lands, before
+    /// the transcript is capped, the way `sessions_send` does.
+    struct SendsAfterExchange {
+        inner: zeroclaw_infra::session_sqlite::SqliteSessionBackend,
+        other: zeroclaw_infra::session_sqlite::SqliteSessionBackend,
+    }
+
+    impl zeroclaw_infra::session_backend::SessionBackend for SendsAfterExchange {
+        fn load(&self, key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+            zeroclaw_infra::session_backend::SessionBackend::load(&self.inner, key)
+        }
+        fn append(
+            &self,
+            key: &str,
+            message: &zeroclaw_providers::ChatMessage,
+        ) -> std::io::Result<()> {
+            zeroclaw_infra::session_backend::SessionBackend::append(&self.inner, key, message)
+        }
+        fn remove_last(&self, key: &str) -> std::io::Result<bool> {
+            zeroclaw_infra::session_backend::SessionBackend::remove_last(&self.inner, key)
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn append_exchange(
+            &self,
+            key: &str,
+            messages: &[zeroclaw_providers::ChatMessage],
+        ) -> std::io::Result<()> {
+            self.inner.append_exchange(key, messages)?;
+            self.other.append(
+                key,
+                &zeroclaw_providers::ChatMessage::user("sent after the exchange"),
+            )
+        }
+        fn reconcile_conversation_state(
+            &self,
+            key: &str,
+            decide: &mut zeroclaw_infra::session_backend::ConversationDecision<'_>,
+        ) -> std::io::Result<()> {
+            zeroclaw_infra::session_backend::SessionBackend::reconcile_conversation_state(
+                &self.inner,
+                key,
+                decide,
+            )
+        }
+    }
+
+    #[test]
+    fn a_webhook_turn_keeps_rows_another_writer_appended() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+        let dir = tempfile::tempdir().expect("webhook history temp dir");
+        let open = || {
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(dir.path())
+                .expect("sqlite session backend")
+        };
+        let backend = SendsAfterExchange {
+            inner: open(),
+            other: open(),
+        };
+        let key = "webhook_kept";
+        // Lands while the agent is still running, before the turn is persisted.
+        backend
+            .append(
+                key,
+                &zeroclaw_providers::ChatMessage::user("sent during the run"),
+            )
+            .unwrap();
+
+        persist_webhook_turn(Some(&backend), key, "asked", "answered");
+
+        let stored: Vec<String> = SessionBackend::load(&backend, key)
+            .into_iter()
+            .map(|message| message.content)
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                "sent during the run",
+                "asked",
+                "answered",
+                "sent after the exchange"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_capped_webhook_transcript_never_opens_on_a_reply() {
+        let dir = tempfile::tempdir().expect("webhook history temp dir");
+        let backend = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(dir.path())
+            .expect("sqlite session backend");
+        let cap = zeroclaw_channels::orchestrator::MAX_CHANNEL_HISTORY;
+        let key = "webhook_odd";
+        // One extra row from another writer breaks the pairing the cap counts.
+        zeroclaw_infra::session_backend::SessionBackend::append(
+            &backend,
+            key,
+            &zeroclaw_providers::ChatMessage::user("sent by another agent"),
+        )
+        .unwrap();
+
+        for i in 0..(cap + 4) {
+            persist_webhook_turn(
+                Some(&backend),
+                key,
+                &format!("turn {i}"),
+                &format!("reply {i}"),
+            );
+            let loaded = load_webhook_history(Some(&backend), key).expect("load webhook history");
+            let first = usize::from(loaded.first().is_some_and(is_trim_breadcrumb));
+            assert_eq!(loaded[first].role, "user", "after turn {i}");
+            assert!(loaded.len() <= cap, "after turn {i}");
+        }
+    }
+
     #[test]
     fn webhook_history_caps_growth_and_records_a_breadcrumb() {
         let dir = tempfile::tempdir().expect("webhook history temp dir");
@@ -1149,12 +1295,9 @@ mod tests {
         let cap = zeroclaw_channels::orchestrator::MAX_CHANNEL_HISTORY;
 
         for i in 0..(cap + 10) {
-            let prior =
-                load_webhook_history(Some(backend.as_ref()), key).expect("load webhook history");
             persist_webhook_turn(
                 Some(backend.as_ref()),
                 key,
-                &prior,
                 &format!("turn {i}"),
                 &format!("reply {i}"),
             );
