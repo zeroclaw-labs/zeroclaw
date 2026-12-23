@@ -19,6 +19,9 @@ tool-backup = Create, list, verify, and restore shared data directory backups
 tool-browser = Web/browser automation with pluggable backends (agent-browser, rust-native, computer_use). Supports DOM actions plus optional OS-level actions (mouse_move, mouse_click, mouse_drag, key_type, key_press, screen_capture) through a computer-use sidecar. Use 'snapshot' to map interactive elements to refs (@e1, @e2). Enforces browser.allowed_domains for open actions.
 tool-browser-error-zero-timeout = browser.timeout_secs must be > 0
 tool-browser-error-action-timeout = agent-browser '{ $action }' timed out after { $seconds }s (browser.timeout_secs); the subprocess was killed
+tool-browser-error-probe-timeout = browser.backend='{ $backend }': agent-browser did not answer '--version' within { $seconds }s, so it was treated as unavailable. Check that `agent-browser --version` returns promptly on this host.
+tool-browser-error-auto-probe-timeout = browser.backend='auto' found no usable backend: agent-browser did not answer '--version' within { $seconds }s, and neither rust-native nor computer-use is available. Check that `agent-browser --version` returns promptly on this host.
+tool-browser-error-auto-probe-timeout-computer-use = browser.backend='auto' found no usable backend: agent-browser did not answer '--version' within { $seconds }s, rust-native is unavailable and computer-use is invalid ({ $error }). Check that `agent-browser --version` returns promptly on this host.
 
 tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI for interacting with web applications like Teams, Outlook, Jira, Confluence
 

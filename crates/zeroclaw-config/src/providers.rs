@@ -32,9 +32,9 @@ use super::schema::{
     SambanovaModelProviderConfig, SglangModelProviderConfig, SiliconflowModelProviderConfig,
     StandardComputeModelProviderConfig, StepfunModelProviderConfig, Synap402ModelProviderConfig,
     SyntheticModelProviderConfig, TelnyxModelProviderConfig, TogetherModelProviderConfig,
-    UpstageModelProviderConfig, VeniceModelProviderConfig, VercelModelProviderConfig,
-    VllmModelProviderConfig, XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
-    ZerorouterModelProviderConfig,
+    TrustedRouterModelProviderConfig, UpstageModelProviderConfig, VeniceModelProviderConfig,
+    VercelModelProviderConfig, VllmModelProviderConfig, XaiModelProviderConfig,
+    YiModelProviderConfig, ZaiModelProviderConfig, ZerorouterModelProviderConfig,
 };
 use super::schema::{
     AssemblyAiTranscriptionProviderConfig, DeepgramTranscriptionProviderConfig,
@@ -213,6 +213,7 @@ macro_rules! for_each_model_provider_slot {
             (lowrefusal, "lowrefusal", LowRefusalModelProviderConfig),
             (hopscotch, "hopscotch", HopscotchModelProviderConfig),
             (obscurify, "obscurify", ObscurifyModelProviderConfig),
+            (trustedrouter, "trustedrouter", TrustedRouterModelProviderConfig),
             (inference_net, "inference_net", InferenceNetModelProviderConfig),
             (martllm, "martllm", MartllmModelProviderConfig),
             (atmorouter, "atmorouter", AtmorouterModelProviderConfig),
