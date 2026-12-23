@@ -107,6 +107,21 @@ impl MemoryInjectConfig {
         limit: usize,
     ) -> Self {
         let limit = rerank::bounded_final_limit(limit);
+        if memory.backend == "hindsight" {
+            let chars = memory.hindsight.recall_max_tokens.saturating_mul(4);
+            return Self {
+                limit: if memory.hindsight.auto_recall {
+                    limit
+                } else {
+                    0
+                },
+                max_entries: limit,
+                entry_max_chars: chars,
+                max_total_chars: chars,
+                date_stamp: true,
+                ..Default::default()
+            };
+        }
         Self {
             limit,
             min_relevance_score: memory.min_relevance_score,
@@ -297,6 +312,9 @@ pub async fn render_memory_context(
     exclude_conversation: bool,
     turn: TurnMeta<'_>,
 ) -> String {
+    if cfg.limit == 0 {
+        return String::new();
+    }
     let backend = mem.name().to_string();
     let query_summary = make_query_summary(user_msg);
 
@@ -338,7 +356,16 @@ pub async fn render_memory_context(
         let mut want = recall_limit;
         let mut page = None;
         for round in 0..=MAX_REFILL_ROUNDS {
-            match mem.recall(user_msg, want, *session_id, None, None).await {
+            match mem
+                .recall_context(
+                    user_msg,
+                    user_msg,
+                    want,
+                    *session_id,
+                    zeroclaw_api::memory_traits::ContextRecallMode::Standard,
+                )
+                .await
+            {
                 Ok(recalled) => {
                     any_ok = true;
                     let dropped = recalled
@@ -397,7 +424,14 @@ pub async fn render_memory_context(
         turn_id: Some(turn.turn_id.to_string()),
     });
 
-    if cfg.rerank_enabled {
+    if cfg.rerank_enabled
+        && !matches!(
+            mem.role(),
+            zeroclaw_api::attribution::Role::Memory(
+                zeroclaw_api::attribution::MemoryKind::Hindsight
+            )
+        )
+    {
         // Relevance plane: blend (retrieval + importance + recency), collapse
         // near-duplicates, optionally diversify via MMR, apply the floor, and
         // trim back to the recall limit. The blend's recency factor subsumes
@@ -408,7 +442,10 @@ pub async fn render_memory_context(
         entries = rerank::run(entries, &cfg.rerank, |entry| {
             is_injectable(entry, exclude_conversation)
         });
-    } else {
+    } else if !matches!(
+        mem.role(),
+        zeroclaw_api::attribution::Role::Memory(zeroclaw_api::attribution::MemoryKind::Hindsight)
+    ) {
         // Older non-Core memories score lower; Core is evergreen.
         decay::apply_time_decay(&mut entries, decay::DEFAULT_HALF_LIFE_DAYS);
     }

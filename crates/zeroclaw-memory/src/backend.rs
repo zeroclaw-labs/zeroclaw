@@ -1,5 +1,6 @@
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum MemoryBackendKind {
+    Hindsight,
     Sqlite,
     Postgres,
     Qdrant,
@@ -17,6 +18,15 @@ pub struct MemoryBackendProfile {
     pub sqlite_based: bool,
     pub optional_dependency: bool,
 }
+
+const HINDSIGHT_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
+    key: "hindsight",
+    label: "Hindsight — long-term recall and reflection via a managed or external service",
+    auto_save_default: true,
+    uses_sqlite_hygiene: false,
+    sqlite_based: false,
+    optional_dependency: true,
+};
 
 const SQLITE_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     key: "sqlite",
@@ -72,10 +82,11 @@ const CUSTOM_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     optional_dependency: false,
 };
 
-const SELECTABLE_MEMORY_BACKENDS: [MemoryBackendProfile; 4] = [
+const SELECTABLE_MEMORY_BACKENDS: [MemoryBackendProfile; 5] = [
     SQLITE_PROFILE,
     POSTGRES_PROFILE,
     MARKDOWN_PROFILE,
+    HINDSIGHT_PROFILE,
     NONE_PROFILE,
 ];
 
@@ -92,6 +103,7 @@ pub fn classify_memory_backend(backend: &str) -> MemoryBackendKind {
     // choice someone wrote down, so it classifies as unknown and fails
     // construction like any other unrecognised name.
     match backend {
+        "hindsight" => MemoryBackendKind::Hindsight,
         "sqlite" => MemoryBackendKind::Sqlite,
         "postgres" => MemoryBackendKind::Postgres,
         "qdrant" => MemoryBackendKind::Qdrant,
@@ -103,6 +115,7 @@ pub fn classify_memory_backend(backend: &str) -> MemoryBackendKind {
 
 pub fn memory_backend_profile(backend: &str) -> MemoryBackendProfile {
     match classify_memory_backend(backend) {
+        MemoryBackendKind::Hindsight => HINDSIGHT_PROFILE,
         MemoryBackendKind::Sqlite => SQLITE_PROFILE,
         MemoryBackendKind::Postgres => POSTGRES_PROFILE,
         MemoryBackendKind::Qdrant => QDRANT_PROFILE,
@@ -151,11 +164,12 @@ mod tests {
     #[test]
     fn selectable_backends_are_ordered_for_onboarding() {
         let backends = selectable_memory_backends();
-        assert_eq!(backends.len(), 4);
+        assert_eq!(backends.len(), 5);
         assert_eq!(backends[0].key, "sqlite");
         assert_eq!(backends[1].key, "postgres");
         assert_eq!(backends[2].key, "markdown");
-        assert_eq!(backends[3].key, "none");
+        assert_eq!(backends[3], memory_backend_profile("hindsight"));
+        assert_eq!(backends[4].key, "none");
     }
 
     #[test]

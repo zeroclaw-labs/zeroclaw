@@ -59,6 +59,7 @@ pub mod google_workspace;
 pub mod hardware_board_info;
 pub mod hardware_memory_map;
 pub mod hardware_memory_read;
+pub mod hindsight;
 mod http_decode;
 pub mod http_request;
 #[cfg(feature = "tools-external")]
@@ -135,6 +136,7 @@ pub mod wrappers;
 mod coding_agent_budget_tests;
 
 pub const MEMORY_TOOL_NAMES: &[&str] = &[
+    "hindsight_reflect",
     "memory_store",
     "memory_recall",
     "memory_forget",
@@ -199,6 +201,7 @@ mod memory_tool_names_guard {
                 memory.clone(),
                 security.clone(),
             )),
+            Box::new(hindsight::HindsightTool::new(memory.clone())),
             Box::new(memory_recall::MemoryRecallTool::new(memory.clone())),
             Box::new(memory_forget::MemoryForgetTool::new(
                 memory.clone(),

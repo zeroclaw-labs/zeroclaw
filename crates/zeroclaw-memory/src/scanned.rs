@@ -28,8 +28,8 @@ use crate::policy::PolicyEnforcer;
 use crate::redact::{self, RedactCategory};
 use crate::threat::{self, Scope};
 use crate::traits::{
-    ExportFilter, Memory, MemoryCategory, MemoryEntry, MemoryStats, PrincipalScope,
-    ProceduralMessage, StoreOptions,
+    ContextRecallMode, ExportFilter, Memory, MemoryCategory, MemoryEntry, MemoryStats,
+    PrincipalScope, ProceduralMessage, StoreOptions,
 };
 use async_trait::async_trait;
 use zeroclaw_config::schema::MemoryPolicyConfig;
@@ -57,7 +57,7 @@ enum OnHit {
     BlockOnRead,
 }
 
-enum WriteOwner<'a> {
+pub(crate) enum WriteOwner<'a> {
     Agent(Option<&'a str>),
     Principal(&'a PrincipalScope),
 }
@@ -66,7 +66,24 @@ enum WriteOwner<'a> {
 /// content at the write and recall boundaries.
 pub struct ScannedMemory<M: Memory> {
     inner: M,
-    policy: MemoryPolicyConfig,
+    policy: PolicySource,
+}
+
+/// A positive threat scan, distinct from a failure to evaluate the policy.
+#[derive(Debug)]
+pub(crate) struct ContentRejected(String);
+
+impl std::fmt::Display for ContentRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "memory write blocked by content scan: {}", self.0)
+    }
+}
+
+impl std::error::Error for ContentRejected {}
+
+enum PolicySource {
+    Fixed(MemoryPolicyConfig),
+    Live(zeroclaw_config::live::LiveConfigHandle),
 }
 
 impl<M: Memory> ::zeroclaw_api::attribution::Attributable for ScannedMemory<M> {
@@ -83,12 +100,41 @@ impl<M: Memory> ScannedMemory<M> {
     pub fn new(inner: M, policy: &MemoryPolicyConfig) -> Self {
         Self {
             inner,
-            policy: policy.clone(),
+            policy: PolicySource::Fixed(policy.clone()),
+        }
+    }
+
+    /// Hindsight operations resolve current content policy at each boundary.
+    pub fn with_live_policy(inner: M, live: zeroclaw_config::live::LiveConfigHandle) -> Self {
+        Self {
+            inner,
+            policy: PolicySource::Live(live),
+        }
+    }
+
+    #[cfg(test)]
+    fn fixed_policy_mut(&mut self) -> &mut MemoryPolicyConfig {
+        let PolicySource::Fixed(policy) = &mut self.policy else {
+            panic!("expected a fixed test policy")
+        };
+        policy
+    }
+
+    fn policy(&self) -> MemoryPolicyConfig {
+        match &self.policy {
+            PolicySource::Fixed(policy) => policy.clone(),
+            PolicySource::Live(live) => live.read().memory.policy.clone(),
         }
     }
 
     fn scan_mode(&self) -> anyhow::Result<ThreatScanMode> {
-        match self.policy.threat_scan.trim().to_ascii_lowercase().as_str() {
+        match self
+            .policy()
+            .threat_scan
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "off" => Ok(ThreatScanMode::Off),
             "on" => Ok(ThreatScanMode::On),
             "strict" => Ok(ThreatScanMode::Strict),
@@ -100,7 +146,7 @@ impl<M: Memory> ScannedMemory<M> {
 
     fn on_hit(&self) -> anyhow::Result<OnHit> {
         match self
-            .policy
+            .policy()
             .threat_scan_on_hit
             .trim()
             .to_ascii_lowercase()
@@ -124,16 +170,17 @@ impl<M: Memory> ScannedMemory<M> {
 
     /// Scope for read-time re-scanning; `None` disables read filtering.
     fn read_scope(&self) -> anyhow::Result<Option<Scope>> {
-        if !self.policy.threat_scan_load_time {
+        if !self.policy().threat_scan_load_time {
             return Ok(None);
         }
         self.scan_scope()
     }
 
     fn redaction_categories(&self) -> anyhow::Result<Vec<RedactCategory>> {
-        let mut parsed = Vec::with_capacity(self.policy.redact_categories.len());
+        let mut parsed = Vec::with_capacity(self.policy().redact_categories.len());
         let mut invalid = Vec::new();
-        for category in &self.policy.redact_categories {
+        let policy = self.policy();
+        for category in &policy.redact_categories {
             match RedactCategory::from_config(category) {
                 Some(category) => parsed.push(category),
                 None => invalid.push(category.as_str()),
@@ -161,14 +208,14 @@ impl<M: Memory> ScannedMemory<M> {
     /// configured categories (when `redact_on_write` is enabled), then scan
     /// the content that would actually be persisted. Returns the content to
     /// persist, or an error when the write must not proceed.
-    fn process_content(
+    pub(crate) fn process_content(
         &self,
         key: &str,
         content: &str,
         namespace: Option<&str>,
     ) -> anyhow::Result<String> {
         let mut persisted = content.to_string();
-        if self.policy.redact_on_write {
+        if self.policy().redact_on_write {
             let categories = self.redaction_categories()?;
             if !categories.is_empty() {
                 let (redacted, hits) = redact::redact(&persisted, &categories);
@@ -215,7 +262,7 @@ impl<M: Memory> ScannedMemory<M> {
                     "memory write flagged by content scan"
                 );
                 if matches!(on_hit, OnHit::Reject) {
-                    anyhow::bail!("memory write blocked by content scan: {kinds}");
+                    return Err(ContentRejected(kinds).into());
                 }
             }
         }
@@ -225,7 +272,7 @@ impl<M: Memory> ScannedMemory<M> {
 
     /// Validate namespace/category policy for a write. Any violation
     /// aborts the write.
-    async fn enforce_policy(
+    pub(crate) async fn enforce_policy(
         &self,
         key: &str,
         namespace: Option<&str>,
@@ -233,7 +280,7 @@ impl<M: Memory> ScannedMemory<M> {
         owner: WriteOwner<'_>,
     ) -> anyhow::Result<PolicyEnforcer> {
         let namespace = namespace.unwrap_or("default");
-        let enforcer = PolicyEnforcer::new(&self.policy);
+        let enforcer = PolicyEnforcer::new(&self.policy());
         // SQLite and Postgres upsert by owner and key. An unscoped lookup
         // could credit another agent's row. Only SQLite reports scope counts
         // at preflight and rechecks the active row under the write lock.
@@ -334,6 +381,74 @@ impl<M: Memory> Memory for ScannedMemory<M> {
             .refresh_embedder(model_provider, api_key, model, dimensions);
     }
 
+    async fn saved_context(
+        &self,
+        scope: Option<&PrincipalScope>,
+    ) -> anyhow::Result<Option<String>> {
+        let context = self.inner.saved_context(scope).await?;
+        if let Some(text) = &context
+            && let Some(policy) = self.read_scope()?
+            && !threat::scan(text, policy).is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(context)
+    }
+
+    async fn recall_context(
+        &self,
+        query: &str,
+        question: &str,
+        limit: usize,
+        session: Option<&str>,
+        mode: ContextRecallMode,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.filter_recalled_limited(
+            self.inner
+                .recall_context(
+                    query,
+                    question,
+                    Self::read_fetch_limit(limit),
+                    session,
+                    mode,
+                )
+                .await?,
+            limit,
+        )
+    }
+    async fn recall_context_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        query: &str,
+        question: &str,
+        limit: usize,
+        session: Option<&str>,
+        mode: ContextRecallMode,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.filter_recalled_limited(
+            self.inner
+                .recall_context_for_principal(
+                    scope,
+                    query,
+                    question,
+                    Self::read_fetch_limit(limit),
+                    session,
+                    mode,
+                )
+                .await?,
+            limit,
+        )
+    }
+    async fn reflect(&self, query: &str) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.filter_recalled(self.inner.reflect(query).await?)
+    }
+    async fn reflect_for_principal(
+        &self,
+        scope: &PrincipalScope,
+        query: &str,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        self.filter_recalled(self.inner.reflect_for_principal(scope, query).await?)
+    }
     async fn store(
         &self,
         key: &str,
@@ -933,7 +1048,9 @@ mod tests {
         write("plan", "free", MemoryCategory::Conversation).await?;
         assert_eq!(mem.count().await?, 3);
 
-        mem.policy.read_only_namespaces.push("free".into());
+        mem.fixed_policy_mut()
+            .read_only_namespaces
+            .push("free".into());
         let error = mem
             .store_with_metadata(
                 "plan",
@@ -1449,11 +1566,11 @@ mod tests {
         assert!(mem.inner.lookups.lock().unwrap().is_empty());
 
         mem.inner.upserts = true;
-        mem.policy.max_entries_per_category = 0;
+        mem.fixed_policy_mut().max_entries_per_category = 0;
         check(&mem).await?;
         assert!(mem.inner.lookups.lock().unwrap().is_empty());
 
-        mem.policy.max_entries_per_category = 1;
+        mem.fixed_policy_mut().max_entries_per_category = 1;
         check(&mem).await?;
         assert_eq!(*mem.inner.lookups.lock().unwrap(), ["plan"]);
         Ok(())

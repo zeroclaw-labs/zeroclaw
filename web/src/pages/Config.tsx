@@ -539,6 +539,7 @@ export default function Config() {
 
     const sectionOverview = (
       <SectionOverview
+        key={activeSection.key === "memory" ? location.key : activeSection.key}
         section={activeSection}
         onPickType={(typeKey) => {
           if (needsAliasTier) {
@@ -1615,6 +1616,8 @@ function SectionOverview({
 }: SectionOverviewProps) {
   const [showPicker, setShowPicker] = useState(false);
 
+  const [activeBackend, setActiveBackend] = useState<string>();
+
   // BackendPicker sections (Memory, Tunnel) pick ONE backend; +Add
   // and the "configured items" list don't fit single-choice semantics.
   // Render the picker plus the section's own fields (memory.auto_save,
@@ -1625,13 +1628,16 @@ function SectionOverview({
     // settings form below is a duplicate input that confuses users.
     const pickerPath = BACKEND_PICKER_FIELD[section.key];
     const excludePicker = pickerPath
-      ? (path: string) => path !== pickerPath
+      ? (path: string) =>
+          path !== pickerPath &&
+          (!path.startsWith("memory.hindsight.") || activeBackend === "hindsight")
       : undefined;
     return (
       <div className="flex flex-col gap-4">
         <SectionPicker
           sectionKey={section.key}
           help={section.help}
+          onActiveKey={setActiveBackend}
           onPick={(item) => onPickType(item.key)}
         />
         <FieldForm
@@ -1639,6 +1645,7 @@ function SectionOverview({
           prefix={section.key}
           title={`${section.label}${t("config.settings_suffix")}`}
           includePath={excludePicker}
+          scopeActionsToIncludedPaths={section.key === "memory"}
         />
       </div>
     );

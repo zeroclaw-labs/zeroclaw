@@ -2133,6 +2133,19 @@ cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
 
+
+cli-memory-status-about = Show backend availability and durable delivery diagnostics
+cli-memory-health-about = Check the configured memory service
+cli-memory-setup-about = Write the protected Hindsight daemon profile after explicit provisioning
+cli-memory-retry-pending-about = Retry and reconcile unfinished Hindsight deliveries
+cli-memory-drain-about = Open a temporary Hindsight processing window
+cli-memory-pause-about = Pause new Hindsight retention and consolidation jobs
+cli-memory-resume-about = Resume the configured Hindsight processing schedule
+cli-hindsight-setup-complete = Protected Hindsight profile written. Provision the pinned runtime and cached models before startup.
+cli-hindsight-required = Hindsight must be the selected memory backend.
+cli-hindsight-retry-count = Scheduled { $count } unfinished deliveries for reconciliation.
+cli-hindsight-agent-required = Select an agent with --agent.
+cli-hindsight-agent-unavailable = The selected memory agent is unavailable.
 cli-plugin-registry-command-unavailable = A copy-ready install command is unavailable. Use the original registry URL separately; the registry ID is not a URL.
 cli-quickstart-plugins-load-check-command-unavailable = {$name} was not installed: it does not load against this host: {$error}. No copy-ready retry command is available.
 cli-plugin-command-unavailable = No copy-ready command is available. Supply the original arguments separately for the intended source.

@@ -74,6 +74,7 @@ export type MemoryBackendDisplay =
 // (set after load, by an environment override or `config set`) by name, since
 // the factory refuses it rather than falling back to Markdown.
 const MEMORY_BACKEND_KINDS = new Set([
+  'hindsight',
   'sqlite',
   'postgres',
   'qdrant',

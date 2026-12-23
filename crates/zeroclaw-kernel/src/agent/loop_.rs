@@ -1437,9 +1437,9 @@ pub use super::turn::{
     ResolvedRuntimeKnobs, ServedRoute, ServedRouteSink, SopStepReassembly, StreamDelta,
     SummaryCompaction, THINKING_STATUS_PREFIX, ToolLoop, ToolLoopCancelled, ToolLoopRecovery,
     drain_steering_messages, is_model_switch_requested, is_thinking_status_text,
-    is_tool_loop_cancelled, run_tool_call_loop, run_tool_call_loop_with_recovery,
-    scope_required_session_prompt_section, scrub_credentials, thinking_status_label_round,
-    thinking_status_round, thinking_status_text,
+    is_tool_loop_cancelled, run_tool_call_loop, run_tool_call_loop_with_evidence,
+    run_tool_call_loop_with_recovery, scope_required_session_prompt_section, scrub_credentials,
+    thinking_status_label_round, thinking_status_round, thinking_status_text,
 };
 #[cfg(test)]
 pub(crate) use super::turn::{
@@ -2069,7 +2069,14 @@ async fn run_inner(
         } else {
             match overrides.memory {
                 Some(m) => m,
-                None => capabilities.agent_memory(&config, agent_alias).await?,
+                None => {
+                    let live = execution_capability
+                        .as_ref()
+                        .map(AgentExecutionCapability::config_handle);
+                    capabilities
+                        .agent_memory_with_policy(&config, agent_alias, live.as_ref())
+                        .await?
+                }
             }
         };
         ::zeroclaw_log::record!(
@@ -2573,6 +2580,28 @@ async fn run_inner(
             crate::agent::cost::tool_loop_cost_tracking_context_for_agent(&config, agent_alias);
 
         // ── Execute ──────────────────────────────────────────────────
+        // Only the local operator entry point may supply this identity.
+        // A principal-less cron job, agent delegation or API call is not CLI.
+        let terminal_memory = if interactive
+            && origin == TurnOrigin::Interactive
+            && principal.is_none()
+            && internal_principal.is_none()
+            && !memory_free
+            && config.memory.backend == "hindsight"
+            && config.agent(agent_alias).is_some_and(|a| {
+                a.memory.backend == zeroclaw_config::multi_agent::MemoryBackendKind::Hindsight
+            }) {
+            execution_capability.as_ref().map(|cap| TerminalMemory {
+                live: cap.config_handle(),
+                owner: zeroclaw_api::memory_traits::PrincipalScope::new(
+                    PrincipalId::SHARED_OPERATOR,
+                )
+                .with_agent(Some(agent_alias.to_owned())),
+                retain: config.memory.hindsight.auto_retain && !overrides.suppress_memory_auto_save,
+            })
+        } else {
+            None
+        };
         let mut final_output = String::new();
 
         // Save the base system prompt before any thinking modifications so
@@ -2677,7 +2706,11 @@ async fn run_inner(
 
             // Auto-save user message to memory (skip autonomous origins
             // and short/trivial or synthetic messages).
-            if should_autosave_user_message(config.memory.auto_save, origin, &effective_msg) {
+            if should_autosave_user_message(
+                config.memory.auto_save && config.memory.backend.trim() != "hindsight",
+                origin,
+                &effective_msg,
+            ) {
                 let user_key = autosave_memory_key("user_msg");
                 let store_start = std::time::Instant::now();
                 let store_result = mem
@@ -2759,6 +2792,7 @@ async fn run_inner(
                 excluded
             };
 
+            let terminal_capture = terminal_memory.as_ref().map(TerminalMemory::capture);
             #[allow(unused_assignments)]
             let mut response = String::new();
             zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(async {
@@ -2793,7 +2827,7 @@ async fn run_inner(
                         &thinking_params,
                         TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                             cost_tracking_context.clone(),
-                            run_tool_call_loop(ToolLoop {
+                            Box::pin(run_terminal_loop(ToolLoop {
                                     exec: ResolvedAgentExecution::resolve(
                                     ResolvedModelAccess {
                                         model_provider: model_provider.as_ref(),
@@ -2875,7 +2909,7 @@ async fn run_inner(
                                     Some(&bound_capabilities),
                                     &mem,
                                 )),
-                            }),
+                            }, terminal_memory.as_ref(),terminal_capture.as_ref())),
                         ),
                     )
                     .await
@@ -2940,6 +2974,16 @@ async fn run_inner(
             Ok::<(), anyhow::Error>(())
             })).await?;
 
+            if let (Some(memory), Some(capture)) = (&terminal_memory, terminal_capture) {
+                memory
+                    .finish(
+                        capture,
+                        &turn_id,
+                        &effective_msg,
+                        memory_session_id.as_deref(),
+                    )
+                    .await;
+            }
             // Post-run skill work looks at what this run did. In a bound run
             // the conversation ahead of the run's own message belongs to
             // other turns and must not be attributed to this one.
@@ -3250,7 +3294,11 @@ async fn run_inner(
 
                 // Auto-save conversation turns (skip autonomous origins
                 // and short/trivial or synthetic messages).
-                if should_autosave_user_message(config.memory.auto_save, origin, &effective_input) {
+                if should_autosave_user_message(
+                    config.memory.auto_save && config.memory.backend.trim() != "hindsight",
+                    origin,
+                    &effective_input,
+                ) {
                     let user_key = autosave_memory_key("user_msg");
                     let store_start = std::time::Instant::now();
                     let store_result = mem
@@ -3370,6 +3418,7 @@ async fn run_inner(
                     }
                 });
 
+                let terminal_capture = terminal_memory.as_ref().map(TerminalMemory::capture);
                 let response = zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(async {
                 let response = loop {
                     if let Some(sys_msg) = history.first_mut()
@@ -3402,7 +3451,7 @@ async fn run_inner(
                         &thinking_params,
                             TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                                 cost_tracking_context.clone(),
-                                run_tool_call_loop(ToolLoop {
+                                Box::pin(run_terminal_loop(ToolLoop {
                                     exec: ResolvedAgentExecution::resolve(
                                         ResolvedModelAccess {
                                             model_provider: model_provider.as_ref(),
@@ -3498,7 +3547,7 @@ async fn run_inner(
                                         Some(&bound_capabilities),
                                         &mem,
                                     )),
-                                }),
+                                }, terminal_memory.as_ref(),terminal_capture.as_ref())),
                             ),
                         )
                         .await
@@ -3684,6 +3733,18 @@ async fn run_inner(
                 drop(delta_tx);
                 let _ = consumer_handle.await;
 
+                if !response.trim().is_empty()
+                    && let (Some(memory), Some(capture)) = (&terminal_memory, terminal_capture)
+                {
+                    memory
+                        .finish(
+                            capture,
+                            &turn_id,
+                            &effective_input,
+                            memory_session_id.as_deref(),
+                        )
+                        .await;
+                }
                 final_output = response;
                 if content_was_streamed.load(std::sync::atomic::Ordering::Relaxed) {
                     println!();
@@ -4219,7 +4280,9 @@ async fn process_message_inner(
             }
         };
         let approval_manager = ApprovalManager::for_non_interactive(&risk_profile);
-        let mem: Arc<dyn Memory> = capabilities.agent_memory(&config, agent_alias).await?;
+        let mem: Arc<dyn Memory> = capabilities
+            .agent_memory_with_policy(&config, agent_alias, live_config.as_ref())
+            .await?;
 
         let tool_config = Arc::clone(&config);
         let tool_request = crate::composition::ToolRequest {
@@ -4782,8 +4845,114 @@ async fn process_message_inner(
         .await
 }
 
+struct TerminalMemory {
+    live: zeroclaw_config::live::LiveConfigHandle,
+    owner: zeroclaw_api::memory_traits::PrincipalScope,
+    retain: bool,
+}
+impl TerminalMemory {
+    fn capture(&self) -> super::TurnEvidenceCapture {
+        super::TurnEvidenceCapture::new(PrincipalId(self.owner.principal_id.clone()))
+    }
+    async fn finish(
+        &self,
+        capture: super::TurnEvidenceCapture,
+        turn: &str,
+        user: &str,
+        session: Option<&str>,
+    ) {
+        if !self.retain {
+            return;
+        }
+        let Some(proof) = capture.snapshot() else {
+            return;
+        };
+        if proof.turn_id != turn
+            || proof.principal.as_str() != self.owner.principal_id
+            || proof.model_final.trim().is_empty()
+        {
+            return;
+        }
+        let corrections: Vec<_> = proof.steering.into_iter().map(|s| s.text).collect();
+        // An interactive CLI process can handle multiple prompts with the
+        // same outer turn ID. Give each completed exchange its own receipt.
+        let id = uuid::Uuid::new_v4().to_string();
+        if zeroclaw_memory::hindsight::queue::enqueue(
+            &self.live,
+            &self.owner,
+            session.unwrap_or("terminal"),
+            zeroclaw_memory::hindsight::queue::CompletedTurn {
+                turn: &id,
+                user,
+                corrections: &corrections,
+                assistant: &proof.model_final,
+            },
+        )
+        .await
+        .is_err()
+        {
+            zeroclaw_log::record!(
+                WARN,
+                zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                "hindsight_turn_enqueue_failed"
+            );
+        }
+    }
+}
+async fn run_terminal_loop<'a>(
+    params: ToolLoop<'a>,
+    memory: Option<&TerminalMemory>,
+    capture: Option<&'a super::TurnEvidenceCapture>,
+) -> Result<String> {
+    if let (Some(memory), Some(capture)) = (memory, capture) {
+        zeroclaw_memory::hindsight::queue::scope_principal(
+            Some(memory.owner.clone()),
+            super::turn::run_tool_call_loop_with_evidence(params, capture),
+        )
+        .await
+    } else {
+        run_tool_call_loop(params).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn hindsight_terminal_retains_distinct_completed_prompts_only() {
+        use zeroclaw_config::{
+            live::LiveConfig,
+            schema::{AliasedAgentConfig, Config},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        };
+        cfg.memory.backend = "hindsight".into();
+        cfg.memory.hindsight.mode = zeroclaw_config::hindsight::RuntimeMode::External;
+        cfg.memory.hindsight.api_url = "http://127.0.0.1:8888".into();
+        let mut agent = AliasedAgentConfig::default();
+        agent.memory.backend = zeroclaw_config::multi_agent::MemoryBackendKind::Hindsight;
+        cfg.agents.insert("fixture".into(), agent);
+        let live = LiveConfig::new(cfg);
+        let terminal = super::TerminalMemory {
+            live: live.handle(),
+            owner: zeroclaw_api::memory_traits::PrincipalScope::new("shared-operator")
+                .with_agent(Some("fixture".into())),
+            retain: true,
+        };
+        for answer in [None, Some("first"), Some("second")] {
+            let capture = terminal.capture();
+            capture.begin_turn("loop");
+            if let Some(text) = answer {
+                capture.replace_model_final(text);
+            }
+            terminal.finish(capture, "loop", "question", None).await;
+        }
+        let ledger = zeroclaw_memory::hindsight::ledger::Ledger::open(dir.path()).unwrap();
+        assert_eq!(ledger.delivery_counts().unwrap().get("pending"), Some(&2));
+    }
+
     #[test]
     fn admitted_subagent_uses_only_inheritable_mcp_servers() {
         use zeroclaw_config::schema::McpServerConfig;
@@ -5189,6 +5358,108 @@ mod tests {
             model_context_window_source:
                 zeroclaw_config::schema::ModelContextWindowSource::CompatibilityFallback,
         }
+    }
+
+    #[tokio::test]
+    async fn evidence_mode_records_the_raw_model_final_for_a_pull_loop() {
+        let principal = zeroclaw_api::principal::PrincipalId::from("user:alice");
+        let evidence = crate::agent::TurnEvidenceCapture::new(principal.clone());
+        let model_provider = ScriptedModelProvider::from_text_responses(vec!["model final"]);
+        let tools_registry =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+        let observer = NoopObserver;
+        let mut history = vec![
+            ChatMessage::system("test-system"),
+            ChatMessage::user("original request"),
+        ];
+        let mut crumb_present = false;
+        let mut injected_memory_preamble = None;
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let (steering_tx, mut steering_rx) = tokio::sync::mpsc::channel(2);
+        steering_tx
+            .send(
+                crate::agent::SteeringInput::new("apply correction").with_ingress(
+                    zeroclaw_api::ingress::IngressContext {
+                        message_id: Some("steer-1".into()),
+                        source_class: zeroclaw_api::ingress::SourceClass::External,
+                        sender: Some(principal.as_str().into()),
+                        transport: zeroclaw_api::ingress::Transport::Rpc,
+                        trust: zeroclaw_api::ingress::TrustClass::Untrusted,
+                        origin: zeroclaw_api::ingress::TurnOrigin::Interactive,
+                        internal_principal: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+
+        let response = run_tool_call_loop_with_evidence(
+            ToolLoop {
+                parent_agent_alias: None,
+                served_route_sink: None,
+                sop_reassembly: None,
+                capability_binding: None,
+                exec: ResolvedAgentExecution {
+                    model_access: ResolvedModelAccess {
+                        model_provider: &model_provider,
+                        provider_name: "mock-provider",
+                        model: "mock-model",
+                        dispatch_model: "mock-model",
+                        temperature: Some(0.0),
+                    },
+                    tools_registry: &tools_registry,
+                    observer: &observer,
+                    silent: true,
+                    approval: None,
+                    multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                    config: None,
+                    max_tool_iterations: 3,
+                    hooks: None,
+                    excluded_tools: &[],
+                    dedup_exempt_tools: &[],
+                    activated_tools: None,
+                    model_switch_callback: None,
+                    pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                    strict_tool_parsing: false,
+                    parallel_tools: false,
+                    max_tool_result_chars: 0,
+                    keep_tool_context_turns: 2,
+                    context_limits: test_context_limits(0),
+                    context_limits_resolver: None,
+                    receipt_generator: None,
+                    knobs: &LoopKnobs::default(),
+                    security: None,
+                },
+                history: &mut history,
+                history_has_trim_breadcrumb: &mut crumb_present,
+                injected_memory_preamble: &mut injected_memory_preamble,
+                channel_name: "test",
+                channel_reply_target: None,
+                cancellation_token: None,
+                on_delta: None,
+                shared_budget: None,
+                channel: None,
+                collected_receipts: None,
+                event_tx: None,
+                steering: Some(&mut steering_rx),
+                new_messages_out: None,
+                image_cache: None,
+                memory: None,
+                ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
+                agent_alias: Some("fixture"),
+                turn_id: &turn_id,
+            },
+            &evidence,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response, "model final");
+        let evidence = evidence.snapshot().expect("completed evidence");
+        assert_eq!(evidence.principal, principal);
+        assert_eq!(evidence.model_final, "model final");
+        assert_eq!(evidence.steering.len(), 1);
+        assert_eq!(evidence.steering[0].text, "apply correction");
     }
 
     zeroclaw_api::mock_tool_attribution!(
@@ -8595,6 +8866,12 @@ mod tests {
         fn name(&self) -> &str {
             "static-recall"
         }
+        async fn saved_context(
+            &self,
+            _scope: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
+        ) -> anyhow::Result<Option<String>> {
+            Ok(Some("\n\nsaved fixture context".into()))
+        }
         async fn store(
             &self,
             _key: &str,
@@ -8694,9 +8971,13 @@ mod tests {
         async fn run_case(
             mem: &dyn zeroclaw_memory::Memory,
             origin: zeroclaw_api::ingress::TurnOrigin,
+            expect_saved: bool,
         ) -> (String, Vec<(Option<String>, bool)>) {
-            let model_provider = ScriptedModelProvider::from_text_responses(vec!["done"]);
-            let mut history = vec![ChatMessage::user("what server?".to_string())];
+            let model_provider = RecordingModelProvider::new();
+            let mut history = vec![
+                ChatMessage::system("base"),
+                ChatMessage::user("what server?"),
+            ];
             let tools_registry =
                 crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
             let observer = RecallCountingObserver::default();
@@ -8767,6 +9048,19 @@ mod tests {
             .await
             .expect("turn should complete");
 
+            let requests = model_provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0]
+                    .iter()
+                    .any(|m| m.role == "system" && m.content.contains("saved fixture context")),
+                expect_saved
+            );
+            assert!(
+                history
+                    .iter()
+                    .all(|m| !m.content.contains("saved fixture context"))
+            );
             let user_msg = history
                 .iter()
                 .find(|m| m.role == "user")
@@ -8785,6 +9079,7 @@ mod tests {
         let (msg, recalls) = run_case(
             &StaticRecallMemory,
             zeroclaw_api::ingress::TurnOrigin::Interactive,
+            true,
         )
         .await;
         assert!(msg.starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN));
@@ -8797,6 +9092,7 @@ mod tests {
         let (msg, recalls) = run_case(
             &StaticRecallMemory,
             zeroclaw_api::ingress::TurnOrigin::SubTurn,
+            false,
         )
         .await;
         assert_eq!(msg, "what server?");
@@ -8806,6 +9102,7 @@ mod tests {
         let (msg, recalls) = run_case(
             &FailingRecallMemory,
             zeroclaw_api::ingress::TurnOrigin::Interactive,
+            false,
         )
         .await;
         assert_eq!(msg, "what server?");
@@ -16761,6 +17058,12 @@ This is an example, not an invocation."#;
     impl zeroclaw_memory::Memory for FailingRecallMemory {
         fn name(&self) -> &str {
             "failing-recall"
+        }
+        async fn saved_context(
+            &self,
+            _scope: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
+        ) -> anyhow::Result<Option<String>> {
+            anyhow::bail!("fixture service unavailable")
         }
         async fn store(
             &self,

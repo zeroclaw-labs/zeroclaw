@@ -310,6 +310,12 @@ pub struct Config {
     #[group = "Operations"]
     pub conversational_ai: ConversationalAiConfig,
 
+    /// Display metadata for the implicit installation operator. Grants no access.
+    #[serde(default)]
+    #[nested]
+    #[group = "Agent"]
+    pub operator: crate::speakers::OperatorConfig,
+
     /// Managed cybersecurity service configuration (`[security_ops]`).
     #[serde(default)]
     #[nested]
@@ -5060,6 +5066,10 @@ impl<'de> Deserialize<'de> for DelegateTargetConfig {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "delegate_agent"]
 pub struct AliasedAgentConfig {
+    /// Display metadata only; grants no access.
+    #[tab(General)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
     /// Whether this agent is active. Set false to disable without removing the definition.
     #[tab(General)]
     #[serde(default = "default_true")]
@@ -5263,6 +5273,7 @@ pub struct AliasedAgentConfig {
 impl Default for AliasedAgentConfig {
     fn default() -> Self {
         Self {
+            display_name: String::new(),
             enabled: true,
             channels: Vec::new(),
             model_provider: crate::providers::ModelProviderRef::default(),
@@ -14408,6 +14419,10 @@ pub enum SearchMode {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "memory"]
 pub struct MemoryConfig {
+    /// Exclusive Hindsight long-term memory configuration; unrelated to session history.
+    #[serde(default)]
+    #[nested]
+    pub hindsight: Box<crate::hindsight::HindsightConfig>,
     /// Dotted reference to the active storage instance: `<backend>.<alias>`
     /// (e.g. `"sqlite.default"`, `"postgres.work"`). Resolves through
     /// `Config.storage.<backend>.<alias>` at runtime. Bare backend names
@@ -15047,6 +15062,7 @@ fn default_response_cache_hot_entries() -> usize {
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
+            hindsight: Default::default(),
             backend: "sqlite".into(),
             auto_save: true,
             hygiene_enabled: default_hygiene_enabled(),
@@ -24479,6 +24495,7 @@ impl Default for Config {
             data_retention: DataRetentionConfig::default(),
             cloud_ops: CloudOpsConfig::default(),
             conversational_ai: ConversationalAiConfig::default(),
+            operator: crate::speakers::OperatorConfig::default(),
             security: SecurityConfig::default(),
             security_ops: SecurityOpsConfig::default(),
             runtime: RuntimeConfig::default(),
@@ -27865,12 +27882,60 @@ impl Config {
         Ok(())
     }
 
+    pub fn validate_hindsight_memory(&self) -> anyhow::Result<()> {
+        let reserved = self.memory.backend.trim().to_ascii_lowercase();
+        anyhow::ensure!(
+            !reserved.starts_with("hindsight") || self.memory.backend == "hindsight",
+            "hindsight_backend_requires_exact_name"
+        );
+        let selected = self.memory.backend == "hindsight";
+        anyhow::ensure!(
+            !self.memory.backend.trim().starts_with("hindsight."),
+            "hindsight_backend_has_no_storage_alias"
+        );
+        if selected {
+            self.memory.hindsight.validate()?;
+            anyhow::ensure!(
+                !self.memory.types.enabled
+                    && !self.memory.consolidation_extract_facts
+                    && !self.memory.rerank_enabled
+                    && !self.knowledge.enabled,
+                "hindsight_conflicting_local_memory_processing"
+            );
+        }
+        for agent in self.agents.values() {
+            let hindsight =
+                agent.memory.backend == crate::multi_agent::MemoryBackendKind::Hindsight;
+            anyhow::ensure!(
+                !hindsight || selected,
+                "hindsight_agent_requires_global_backend"
+            );
+            if selected {
+                anyhow::ensure!(
+                    matches!(
+                        agent.memory.backend,
+                        crate::multi_agent::MemoryBackendKind::Hindsight
+                            | crate::multi_agent::MemoryBackendKind::None
+                    ),
+                    "hindsight_backend_must_be_exclusive"
+                );
+                anyhow::ensure!(
+                    agent.workspace.read_memory_from.is_empty(),
+                    "hindsight_shared_bank_grants_unsupported"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Validate configuration values that would cause runtime failures.
     ///
     /// Called after TOML deserialization and env-override application to catch
     /// obviously invalid values early instead of failing at arbitrary runtime points.
     pub fn validate(&self) -> Result<()> {
         validate_memory_rerank_config(&self.memory)?;
+        self.validate_hindsight_memory()?;
+        crate::speakers::validate(self)?;
         self.cost.rates.validate()?;
 
         if self.channels.session_prompts_enabled && self.channels.session_backend != "sqlite" {
@@ -40295,6 +40360,7 @@ auto_save = true
             data_retention: DataRetentionConfig::default(),
             cloud_ops: CloudOpsConfig::default(),
             conversational_ai: ConversationalAiConfig::default(),
+            operator: crate::speakers::OperatorConfig::default(),
             security: SecurityConfig::default(),
             security_ops: SecurityOpsConfig::default(),
             runtime: RuntimeConfig {
@@ -42466,6 +42532,7 @@ default_temperature = 0.7
             data_retention: DataRetentionConfig::default(),
             cloud_ops: CloudOpsConfig::default(),
             conversational_ai: ConversationalAiConfig::default(),
+            operator: crate::speakers::OperatorConfig::default(),
             security: SecurityConfig::default(),
             security_ops: SecurityOpsConfig::default(),
             runtime: RuntimeConfig::default(),
@@ -60026,6 +60093,7 @@ allowed_users = []
             ("max_tokens", "a token count"),
             ("max_context_tokens", "a token count"),
             ("chunk_max_tokens", "a token count"),
+            ("memory.hindsight.recall_max_tokens", "a recall token count"),
             ("budget_tokens", "a token count"),
             (
                 "providers.models.*.*.reasoning_key",

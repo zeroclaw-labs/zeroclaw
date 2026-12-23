@@ -108,6 +108,11 @@ test('memory backend label marks inherited and inert backends', () => {
   });
 });
 
+test('Hindsight resolves to the installation backend without a Markdown fallback', () => {
+  assert.equal(memoryBackendDisplay('hindsight', 'hindsight', 'inherited').effective, 'hindsight');
+  assert.equal(memoryBackendDisplay('none', 'hindsight', 'inherited').effective, 'none');
+});
+
 test('memory backend label keeps the markdown and none overrides', () => {
   for (const selector of ['markdown', 'none', ' Markdown ']) {
     const normalized = selector.trim().toLowerCase();

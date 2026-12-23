@@ -719,19 +719,26 @@ pub fn snapshot_state(cfg: &Config) -> QuickstartState {
     }
 }
 
-/// Snake-case wire keys for every `MemoryBackendKind` variant. Exhaustive
-/// match probe catches missing variants at compile time; serde produces
-/// the wire key so there's no parallel mapping.
+/// Shared order for CLI and dashboard Quickstart. SQLite stays the default.
+pub const MEMORY_CHOICES: [MemoryChoice; 6] = [
+    MemoryChoice::Sqlite,
+    MemoryChoice::Markdown,
+    MemoryChoice::Postgres,
+    MemoryChoice::Qdrant,
+    MemoryChoice::Hindsight,
+    MemoryChoice::None,
+];
+
 fn memory_kind_keys() -> Vec<String> {
     use zeroclaw_config::multi_agent::MemoryBackendKind as M;
-    [M::Sqlite, M::Markdown, M::Postgres, M::Qdrant, M::None]
+    MEMORY_CHOICES
         .into_iter()
         .map(|k| {
             // Exhaustiveness guard: adding a new variant forces this match to fail
             // to compile until the contributor decides whether the new backend
             // belongs in the quickstart picker.
             match k {
-                M::Sqlite | M::Markdown | M::Postgres | M::Qdrant | M::None => (),
+                M::Hindsight | M::Sqlite | M::Markdown | M::Postgres | M::Qdrant | M::None => (),
             }
             serde_json::to_value(k)
                 .ok()
@@ -1148,6 +1155,25 @@ fn apply_into(
         errors,
         ctx,
     )?;
+    if memory_backend == "hindsight" {
+        let path = format!("agents.{alias}.memory.backend");
+        if let Err(err) = config.set_prop_persistent(&path, "hindsight") {
+            errors.push(QuickstartError::new(
+                QuickstartStep::Memory,
+                "backend",
+                err.to_string(),
+            ));
+            return None;
+        }
+    }
+    if let Err(err) = config.validate_hindsight_memory() {
+        errors.push(QuickstartError::new(
+            QuickstartStep::Memory,
+            "backend",
+            err.to_string(),
+        ));
+        return None;
+    }
     emit_selector_pick(ctx, "agent", "create_new", &alias);
 
     let peer_group_refs =
@@ -1661,8 +1687,8 @@ fn apply_memory(
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_else(|| format!("{kind:?}").to_lowercase());
-            if matches!(kind, MemoryChoice::None) {
-                if let Err(err) = config.set_prop_persistent("memory.backend", "none") {
+            if matches!(kind, MemoryChoice::None | MemoryChoice::Hindsight) {
+                if let Err(err) = config.set_prop_persistent("memory.backend", &kind_name) {
                     errors.push(QuickstartError::new(
                         QuickstartStep::Memory,
                         "backend",
@@ -1670,7 +1696,7 @@ fn apply_memory(
                     ));
                     return None;
                 }
-                return Some("none".to_string());
+                return Some(kind_name);
             }
             let backend_ref = format!("{kind_name}.{kind_name}");
             let parent_path = format!("storage.{kind_name}");
@@ -3497,6 +3523,18 @@ mod tests {
             reloaded.agents.contains_key("bot"),
             "the agent must persist"
         );
+    }
+
+    #[tokio::test]
+    async fn hindsight_quickstart_persists_a_standalone_backend() {
+        assert!(memory_kind_keys().iter().any(|key| key == "hindsight"));
+        let mut submission = fresh_submission("bot");
+        submission.memory = SelectorChoice::Fresh(MemoryChoice::Hindsight);
+        let (dir, _) = apply_to_temp(submission).await;
+        let cfg = reload(&dir);
+        assert_eq!(cfg.memory.backend, "hindsight");
+        assert_eq!(cfg.agents["bot"].memory.backend, MemoryChoice::Hindsight);
+        cfg.validate_hindsight_memory().unwrap();
     }
 
     #[tokio::test]

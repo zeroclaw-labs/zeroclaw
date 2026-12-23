@@ -954,8 +954,27 @@ Examples:
 /// Memory management subcommands
 #[derive(Subcommand, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MemoryCommands {
+    /// Show backend availability and durable delivery diagnostics.
+    Status,
+    /// Check the configured memory service.
+    Health,
+    /// Write the protected Hindsight daemon profile after explicit provisioning.
+    Setup,
+    /// Retry and reconcile unfinished Hindsight deliveries.
+    RetryPending,
+    /// Open a temporary Hindsight processing window outside the normal schedule.
+    Drain {
+        #[arg(long, default_value_t=60, value_parser=clap::value_parser!(i64).range(1..=1440))]
+        minutes: i64,
+    },
+    /// Stop admitting new Hindsight work until resumed or drained.
+    Pause,
+    /// Restore the configured Hindsight processing schedule.
+    Resume,
     /// List memory entries with optional filters
     List {
+        #[arg(long)]
+        agent: Option<String>,
         /// Filter by category (core, daily, conversation, or custom name)
         #[arg(long)]
         category: Option<String>,
@@ -971,6 +990,8 @@ pub enum MemoryCommands {
     },
     /// Get a specific memory entry by key
     Get {
+        #[arg(long)]
+        agent: Option<String>,
         /// Memory key to look up
         key: String,
     },
@@ -978,6 +999,8 @@ pub enum MemoryCommands {
     Stats,
     /// Clear memories by category, by key, or clear all
     Clear {
+        #[arg(long)]
+        agent: Option<String>,
         /// Delete a single entry by key (supports prefix match)
         #[arg(long)]
         key: Option<String>,

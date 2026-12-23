@@ -675,7 +675,7 @@ fn storage_description(key: &str) -> Option<&'static str> {
 }
 
 fn memory_picker(cfg: &zeroclaw_config::schema::Config) -> Vec<PickerItem> {
-    let current = cfg.memory.backend.clone();
+    let current = cfg.memory.backend.as_str();
     let memory_completed = cfg
         .onboard_state
         .completed_sections
@@ -687,7 +687,9 @@ fn memory_picker(cfg: &zeroclaw_config::schema::Config) -> Vec<PickerItem> {
             key: b.key.to_string(),
             label: b.label.to_string(),
             description: None,
-            badge: if b.key == current && memory_completed {
+            badge: if b.key == current
+                && (memory_completed || current != zeroclaw_memory::default_memory_backend_key())
+            {
                 Some("active".to_string())
             } else {
                 None
@@ -1116,6 +1118,13 @@ async fn select_section(
                         format!("could not set memory.backend = `{key}`: {e}"),
                     )
                     .with_path("memory.backend"),
+                );
+            }
+            // Never silently migrate existing agents or change memory grants.
+            if selection_changed && let Err(err) = working.validate_hindsight_memory() {
+                return error_response(
+                    ConfigApiError::new(ConfigApiCode::ValidationFailed, err.to_string())
+                        .with_path("memory.backend"),
                 );
             }
             let completion_changed = mark_section_completed(&mut working, "memory");
@@ -1885,6 +1894,59 @@ mod tests {
             Some("configured"),
             "anthropic should be marked configured once required chat fields are present"
         );
+    }
+
+    #[tokio::test]
+    async fn hindsight_picker_persists_only_compatible_selections() {
+        for existing_agent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = zeroclaw_config::schema::Config {
+                config_path: dir.path().join("config.toml"),
+                data_dir: dir.path().join("data"),
+                ..Default::default()
+            };
+            if existing_agent {
+                cfg.agents.insert("fixture".into(), Default::default());
+            }
+            cfg.save().await.unwrap();
+            let path = cfg.config_path.clone();
+            let before = std::fs::read(&path).unwrap();
+            let state = section_test_state(cfg);
+            let response = handle_section_select(
+                State(state.clone()),
+                None,
+                axum::extract::Path(SectionItemPath {
+                    section: "memory".into(),
+                    key: "hindsight".into(),
+                }),
+                None,
+            )
+            .await;
+            if existing_agent {
+                assert!(response.status().is_client_error());
+                assert_eq!(std::fs::read(path).unwrap(), before);
+                assert_eq!(state.config.read().memory.backend, "sqlite");
+            } else {
+                assert!(response.status().is_success());
+                assert_eq!(state.config.read().memory.backend, "hindsight");
+                let disk: toml::Value =
+                    toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                assert_eq!(disk["memory"]["backend"].as_str(), Some("hindsight"));
+            }
+        }
+    }
+
+    #[test]
+    fn memory_picker_marks_configured_hindsight_active_before_onboarding() {
+        let mut cfg = empty_cfg();
+        cfg.memory.backend = "hindsight".into();
+        let items = memory_picker(&cfg);
+        let active: Vec<_> = items
+            .iter()
+            .filter(|item| item.badge.as_deref() == Some("active"))
+            .map(|item| item.key.as_str())
+            .collect();
+        assert_eq!(active, ["hindsight"]);
     }
 
     #[test]
