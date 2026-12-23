@@ -241,6 +241,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 # Interactive CLI prompts (memory CLI uses dialoguer unconditionally)
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
+similar = { version = "3.2", optional = true, default-features = false, features = ["text", "std"] }
+zeroize = { version = "1.8", optional = true }
 console = "0.16"
 crossterm = { version = "0.29", optional = true }
 
@@ -369,7 +371,7 @@ default = [
 # Channels are opt-in via the lean `default-channels` bundle, `channels-full`,
 # or individual `channel-*` features.
 agent-runtime = [
-    "dep:zeroclaw-i18n",
+    "dep:zeroclaw-i18n", "dep:similar", "dep:zeroize",
     "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
     "dep:rusqlite",
     "dep:which",
@@ -396,7 +398,7 @@ channels-full = [
     "default-channels", "zeroclaw-channels/channels-full", "channel-lark",
     "channel-line",
     "channel-slack", "channel-signal",
-    "channel-mattermost", "channel-xmpp", "channel-zulip", "channel-imessage",
+    "channel-mattermost", "channel-msteams", "channel-xmpp", "channel-zulip", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
     "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
     "channel-linq", "channel-nextcloud",
@@ -463,6 +465,7 @@ channel-discord = ["zeroclaw-channels/channel-discord"]
 channel-slack = ["zeroclaw-channels/channel-slack"]
 channel-signal = ["zeroclaw-channels/channel-signal"]
 channel-mattermost = ["zeroclaw-channels/channel-mattermost"]
+channel-msteams = ["zeroclaw-channels/channel-msteams"]
 channel-xmpp = ["zeroclaw-channels/channel-xmpp"]
 channel-zulip = ["zeroclaw-channels/channel-zulip"]
 channel-imessage = ["zeroclaw-channels/channel-imessage"]
@@ -622,7 +625,7 @@ tokio-tungstenite = "0.29"
 criterion = { version = "0.8", features = ["async_tokio"] }
 wiremock = "0.6"
 scopeguard = "1.2"
-rcgen = "0.13"
+rcgen = "0.14"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }
 # Also used by tests in builds without the relay CLI feature.

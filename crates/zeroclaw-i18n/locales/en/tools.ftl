@@ -121,6 +121,7 @@ tool-file-write-error-parent-binding = Failed to resolve the file-write parent p
 tool-file-write-error-missing-name = Invalid path: missing file name
 tool-file-write-error-runtime-config = Runtime configuration files cannot be changed with file_write: '{ $path }'
 tool-file-write-error-capability-binding = Failed to bind the file-write parent to an authorized directory
+tool-identity-history-unavailable = Cannot preserve identity history. The file was not replaced.
 tool-file-write-error-symlink = Refusing to write through a symlink: '{ $path }'
 tool-filesystem-boundary-error-symlink = Refusing to follow a symlink at '{ $path }'
 tool-filesystem-boundary-error-contained = Path must be relative and contained: '{ $path }'

@@ -2432,14 +2432,12 @@ mod tests {
         let ca_key = KeyPair::generate().unwrap();
         let mut ca_params = CertificateParams::new(vec!["ZeroClaw MCP test CA".into()]).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_cert = rcgen::CertifiedIssuer::self_signed(ca_params, &ca_key).unwrap();
 
         let server_key = KeyPair::generate().unwrap();
         let mut server_params = CertificateParams::new(vec![server_san.into()]).unwrap();
         server_params.is_ca = IsCa::NoCa;
-        let server_cert = server_params
-            .signed_by(&server_key, &ca_cert, &ca_key)
-            .unwrap();
+        let server_cert = server_params.signed_by(&server_key, &ca_cert).unwrap();
         let server_config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
