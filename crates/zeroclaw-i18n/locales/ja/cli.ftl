@@ -1481,6 +1481,7 @@ channel-nostr-approval-approved = 承認しました（#{ $number }）
 channel-nostr-approval-always-approved = 常に承認しました（#{ $number }）
 channel-nostr-approval-denied = 拒否しました（#{ $number }）
 channel-nostr-approval-timed-out = タイムアウト: 拒否しました（#{ $number }）
+channel-nostr-approval-too-long = 何も承認されていません: リクエスト #{ $number } は長すぎるため、1 つのメッセージに表示できません。
 channel-nostr-approval-expired = 期限切れ: 何も承認されていません（#{ $number }）
 channel-nostr-approval-number-required = 何も承認されていません。「{ $word }」の後にリクエストの番号を付けて送ってください。
 channel-nostr-approval-number-hint = まだ何も承認されていません。リクエスト #{ $number } には「{ $word } { $number }」と送ってください。

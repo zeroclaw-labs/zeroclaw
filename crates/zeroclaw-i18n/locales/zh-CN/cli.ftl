@@ -1482,6 +1482,7 @@ channel-nostr-approval-approved = 已批准（#{ $number }）
 channel-nostr-approval-always-approved = 已始终批准（#{ $number }）
 channel-nostr-approval-denied = 已拒绝（#{ $number }）
 channel-nostr-approval-timed-out = 已超时：已拒绝（#{ $number }）
+channel-nostr-approval-too-long = 未批准任何操作：请求 #{ $number } 过长，无法在一条消息中显示。
 channel-nostr-approval-expired = 已过期：未批准任何操作（#{ $number }）
 channel-nostr-approval-number-required = 未批准任何操作：请发送“{ $word }”，并在后面加上请求中的编号。
 channel-nostr-approval-number-hint = 尚未批准任何操作：请发送“{ $word } { $number }”来处理请求 #{ $number }。

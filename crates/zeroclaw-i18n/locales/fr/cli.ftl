@@ -1486,6 +1486,7 @@ channel-nostr-approval-approved = Approuvé (#{ $number })
 channel-nostr-approval-always-approved = Toujours approuvé (#{ $number })
 channel-nostr-approval-denied = Refusé (#{ $number })
 channel-nostr-approval-timed-out = Délai dépassé : refusé (#{ $number })
+channel-nostr-approval-too-long = Rien n'a été approuvé : la demande n° { $number } est trop longue pour être affichée dans un seul message.
 channel-nostr-approval-expired = Expiré : rien n'a été approuvé (#{ $number })
 channel-nostr-approval-number-required = Rien n'a été approuvé : envoyez « { $word } » suivi du numéro de la demande.
 channel-nostr-approval-number-hint = Rien n'est encore approuvé : envoyez « { $word } { $number } » pour la demande n° { $number }.

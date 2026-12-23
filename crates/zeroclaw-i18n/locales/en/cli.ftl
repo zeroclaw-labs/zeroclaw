@@ -1961,6 +1961,7 @@ channel-nostr-approval-approved = Approved (#{ $number })
 channel-nostr-approval-always-approved = Always approved (#{ $number })
 channel-nostr-approval-denied = Denied (#{ $number })
 channel-nostr-approval-timed-out = Timed out: denied (#{ $number })
+channel-nostr-approval-too-long = Nothing approved: request #{ $number } is too long to show in one message.
 channel-nostr-approval-expired = Expired: nothing approved (#{ $number })
 channel-nostr-approval-number-required = Nothing approved: send "{ $word }" followed by the number from the request.
 channel-nostr-approval-number-hint = Nothing approved yet: send "{ $word } { $number }" for request #{ $number }.

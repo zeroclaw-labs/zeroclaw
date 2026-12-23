@@ -171,8 +171,8 @@ where
 /// covers the task-scheduling gap.
 const APPROVAL_CLAIM_GRACE: Duration = Duration::from_secs(5);
 
-/// Bound on sending the timed-out notice, so a stalled relay cannot hold up
-/// the runtime's deny.
+/// Bound on sending a notice that a prompt ended unanswered, so a stalled
+/// relay cannot hold up the runtime's deny.
 const APPROVAL_NOTICE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Inner ids of one message's DM parts, each recorded before it is published.
@@ -192,7 +192,7 @@ struct PendingNostrApproval {
     sender: oneshot::Sender<ChannelApprovalResponse>,
     /// Hex public key the prompt was sent to. Only it may answer.
     requester: String,
-    /// The prompt's DM parts: a reply tagging one of them answers it.
+    /// Inner id of the prompt's DM: a reply tagging it answers the prompt.
     prompt_ids: SentIds,
 }
 
@@ -1209,9 +1209,12 @@ impl NostrChannel {
     }
 
     /// Prompt `requester` (hex) through `send_text`, which records the ids of
-    /// what it sends, and wait until `deadline` for a reply. On timeout the prompt is withdrawn, a timed-out notice is
-    /// sent, and the result is a deny attributed to the timeout. Dropping the
-    /// future withdraws the prompt.
+    /// what it sends, and wait until `deadline` for a reply. A prompt too long
+    /// for one DM is never sent, so nobody can answer a prompt that arrived
+    /// only in part; the requester gets a notice instead and the result is an
+    /// error. On timeout the prompt is withdrawn, a timed-out
+    /// notice is sent, and the result is a deny attributed to the timeout.
+    /// Dropping the future withdraws the prompt.
     async fn run_approval<F, Fut>(
         &self,
         requester: &str,
@@ -1226,6 +1229,15 @@ impl NostrChannel {
         // The number is saved before the prompt goes out, and registered
         // before sending so a fast reply finds the prompt.
         let number = self.take_approval_number()?;
+        let text = approval_prompt(number, request);
+        let parts = split_for_dm(&text, MAX_DM_PART_JSON_BYTES).len();
+        if parts > 1 {
+            self.send_approval_notice("channel-nostr-approval-too-long", number, &send_text)
+                .await;
+            anyhow::bail!(
+                "Nostr approval prompt needs {parts} DMs, more than the one allowed; it was not sent"
+            );
+        }
         let key = number.to_string();
         let (tx, mut rx) = oneshot::channel();
         let prompt_ids = SentIds::default();
@@ -1237,14 +1249,14 @@ impl NostrChannel {
                 prompt_ids: prompt_ids.clone(),
             },
         );
-        let text = approval_prompt(number, request);
         let mut guard = PendingApprovalGuard::new(Arc::clone(&self.pending_approvals), key.clone());
 
         match tokio::time::timeout_at(deadline, send_text(text, prompt_ids)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                // A reply to a part that did arrive may have claimed the
-                // prompt first; its answer was acknowledged, so it stands.
+                // The prompt may have arrived although no relay confirmed it,
+                // and a reply may have claimed it first; that answer was
+                // acknowledged, so it stands.
                 let claimed = self.pending_approvals.lock().await.remove(&key).is_some();
                 guard.disarm();
                 if !claimed
@@ -1287,6 +1299,29 @@ impl NostrChannel {
         Ok(response)
     }
 
+    /// Tell the requester through `send_text` how the prompt `number` ended.
+    /// A failure is only logged: the outcome does not depend on the notice.
+    async fn send_approval_notice<F, Fut>(&self, key: &str, number: u64, send_text: &F)
+    where
+        F: Fn(String, SentIds) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let sent = tokio::time::timeout(
+            APPROVAL_NOTICE_TIMEOUT,
+            send_text(approval_notice(key, number), SentIds::default()),
+        )
+        .await;
+        if !matches!(sent, Ok(Ok(()))) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"number": number, "notice": key})),
+                "Failed to send Nostr approval notice"
+            );
+        }
+    }
+
     /// Decide an approval after its deadline. Removing the pending entry is
     /// the claim: winning it makes the outcome a timed-out deny, announced to
     /// the requester. Losing it means a reply claimed first and its response
@@ -1312,21 +1347,8 @@ impl NostrChannel {
             .remove(&number.to_string())
             .is_some();
         if claimed {
-            let notice = approval_notice("channel-nostr-approval-timed-out", number);
-            let sent = tokio::time::timeout(
-                APPROVAL_NOTICE_TIMEOUT,
-                send_text(notice, SentIds::default()),
-            )
-            .await;
-            if !matches!(sent, Ok(Ok(()))) {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"number": number})),
-                    "Failed to send Nostr approval timeout notice"
-                );
-            }
+            self.send_approval_notice("channel-nostr-approval-timed-out", number, send_text)
+                .await;
             return timed_out;
         }
         match tokio::time::timeout(APPROVAL_CLAIM_GRACE, rx).await {
@@ -3386,7 +3408,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn answer_to_a_partly_sent_prompt_stands() {
+    async fn prompt_too_long_for_one_dm_is_never_sent_or_answerable() {
+        let ch = approval_channel().await;
+        let sent = Sent::default();
+        let mut request = shell_request();
+        let overhead =
+            escaped_len(&approval_prompt(1, &request)) - escaped_len(&request.arguments_summary);
+        request.arguments_summary = "a".repeat(MAX_DM_PART_JSON_BYTES - overhead + 1);
+        let result = ch
+            .run_approval(REQUESTER, &request, far_deadline(), recording_sender(&sent))
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [approval_notice("channel-nostr-approval-too-long", 1)]
+        );
+        assert!(ch.pending_approvals.lock().await.is_empty());
+        for reply in ["approve 1", "always 1"] {
+            let answer = ch
+                .answer_approval_reply(
+                    REQUESTER,
+                    parse_approval_reply(reply).unwrap(),
+                    &arrival(&[]),
+                )
+                .await;
+            assert_eq!(answer, approval_notice("channel-nostr-approval-expired", 1));
+        }
+
+        // One byte less fits in one DM and is sent whole.
+        request.arguments_summary.pop();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+        ch.run_approval(REQUESTER, &request, deadline, recording_sender(&sent))
+            .await
+            .unwrap();
+        assert_eq!(sent.lock().unwrap()[1], approval_prompt(2, &request));
+    }
+
+    #[tokio::test]
+    async fn answer_to_an_unconfirmed_prompt_stands() {
         let ch = approval_channel().await;
         let pending = Arc::clone(&ch.pending_approvals);
         let send = move |_text: String, _ids: SentIds| {
@@ -3401,7 +3460,7 @@ mod tests {
                 )
                 .await;
                 assert_eq!(resolution, PendingApprovalResolution::Resolved);
-                Err::<(), _>(anyhow::Error::msg("later part failed"))
+                Err::<(), _>(anyhow::Error::msg("no relay confirmed"))
             }
         };
         let result = ch
