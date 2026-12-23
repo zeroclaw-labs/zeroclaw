@@ -115,6 +115,8 @@ struct ResponsesRequest {
     tool_choice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -259,7 +261,7 @@ impl OpenAiCodexModelProvider {
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
             "model_provider.openai",
-            300,
+            self.stream_idle_bound().duration().as_secs(),
             10,
         )
     }
@@ -2038,6 +2040,10 @@ impl OpenAiCodexModelProvider {
             request_builder = request_builder.header("chatgpt-account-id", account_id);
         }
 
+        if let Some(key) = request.prompt_cache_key.as_deref() {
+            request_builder = request_builder.header("session-id", key);
+        }
+
         if use_gateway_api_key_auth {
             if let Some(access_token) = access_token {
                 request_builder = request_builder.header("x-openai-access-token", access_token);
@@ -2089,6 +2095,7 @@ impl OpenAiCodexModelProvider {
             tools,
             tool_choice: has_tools.then(|| "auto".to_string()),
             parallel_tool_calls: has_tools.then_some(true),
+            prompt_cache_key: self.prompt_cache_key(),
         };
         if ::zeroclaw_log::debug_enabled() {
             ::zeroclaw_log::record!(
@@ -2400,6 +2407,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 tools,
                 tool_choice: has_tools.then(|| "auto".to_string()),
                 parallel_tool_calls: has_tools.then_some(true),
+                prompt_cache_key: provider.prompt_cache_key(),
             };
             if ::zeroclaw_log::debug_enabled() {
                 ::zeroclaw_log::record!(
@@ -2433,7 +2441,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 request_builder,
                 &tx,
                 count_tokens,
-                crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                provider.stream_idle_bound(),
             )
             .await;
         };
@@ -2992,6 +3000,7 @@ mod tests {
             tools: None,
             tool_choice: None,
             parallel_tool_calls: None,
+            prompt_cache_key: None,
         };
         let request_builder =
             provider.responses_request_builder("test-key", None, None, true, &request);
