@@ -5903,6 +5903,105 @@ permissions = ["http_client"]
         );
     }
 
+    #[test]
+    fn production_registry_stamps_every_workspace_tool() {
+        // A bounded delegate rebuilds a tool only when the native constructors
+        // stamped it. Build the real registry and check that each of the six
+        // carries its stamp, and that nothing else does.
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            risk_profile_name: "stamp-profile".to_string(),
+            ..SecurityPolicy::default()
+        });
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        let cfg = test_config(&tmp);
+        let mut agents = HashMap::new();
+        agents.insert(
+            "helper".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+        let built = all_tools_with_runtime(
+            Arc::new(test_config(&tmp)),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            Arc::new(NativeRuntime::new()),
+            mem,
+            None,
+            None,
+            &BrowserConfig::default(),
+            &zeroclaw_config::schema::HttpRequestConfig::default(),
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &agents,
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("tool registry builds");
+        let parent_set = built
+            .delegate_handle
+            .clone()
+            .expect("a registry with delegate targets holds the parent set");
+        let origins = built.native_memory.origins.clone();
+        let tools = parent_set.read().clone();
+
+        let expected = [
+            ("shell", NativeWorkspaceKind::Shell),
+            (
+                "file_read",
+                NativeWorkspaceKind::Path(NativePathKind::FileRead),
+            ),
+            (
+                "file_write",
+                NativeWorkspaceKind::Path(NativePathKind::FileWrite),
+            ),
+            (
+                "file_edit",
+                NativeWorkspaceKind::Path(NativePathKind::FileEdit),
+            ),
+            (
+                "glob_search",
+                NativeWorkspaceKind::Path(NativePathKind::GlobSearch),
+            ),
+            (
+                "content_search",
+                NativeWorkspaceKind::Path(NativePathKind::ContentSearch),
+            ),
+        ];
+        for (name, kind) in expected {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name() == name)
+                .unwrap_or_else(|| panic!("the registry holds {name}"));
+            let origin = origins
+                .workspace_origin(tool)
+                .unwrap_or_else(|| panic!("{name} carries no workspace stamp"));
+            assert_eq!(origin.kind, kind, "{name}");
+            assert_eq!(origin.built_for_profile, "stamp-profile", "{name}");
+        }
+        for tool in tools
+            .iter()
+            .filter(|tool| !expected.iter().any(|(name, _)| *name == tool.name()))
+        {
+            assert!(
+                origins.workspace_origin(tool).is_none(),
+                "{} must not carry a workspace stamp",
+                tool.name()
+            );
+        }
+    }
+
     #[cfg(all(
         feature = "tool-claude-code",
         feature = "tool-codex-cli",
