@@ -11722,49 +11722,56 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn empty_iterations_in_incomplete_response_stay_unattributed() {
-        let mut body = accounted_body(serde_json::json!([]));
-        body["stop_reason"] = serde_json::json!("max_tokens");
-        body["content"] = serde_json::json!([{"type": "text", "text": "   "}]);
-        let mut control = body.clone();
-        control["usage"]
-            .as_object_mut()
-            .unwrap()
-            .remove("iterations");
-        let actual = accounted_messages_response(body, true).await;
-        let expected = accounted_messages_response(control, true).await;
-        let Err(actual_error) = actual.result else {
-            panic!("expected incomplete response");
-        };
-        let Err(expected_error) = expected.result else {
-            panic!("expected incomplete control");
-        };
-        let actual_cap = actual_error
-            .downcast_ref::<AnthropicIncompleteError>()
-            .unwrap();
-        let expected_cap = expected_error
-            .downcast_ref::<AnthropicIncompleteError>()
-            .unwrap();
-        assert_eq!(actual_cap.recovery_eligible, expected_cap.recovery_eligible);
-        let attempts = actual.accounting.attempts();
-        assert_eq!(attempts.len(), 1);
-        assert_accounted_attempt(
-            &attempts[0],
-            "(unattributed)",
-            false,
-            "unknown",
-            Some(50),
-            Some(5),
-        );
-        assert!(matches!(
-            (
-                attempts[0].outcome(),
-                expected.accounting.attempts()[0].outcome()
-            ),
-            (
-                crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(_) },
-                crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(_) }
-            )
-        ));
+        use crate::dispatch::CallAccountingState;
+        use serde_json::json;
+
+        let mut limited = accounted_body(json!([]));
+        limited["model"] = json!("model-a");
+        limited["stop_reason"] = json!("max_tokens");
+        limited["content"] = json!([{"type": "text", "text": "   "}]);
+
+        // Without a breakdown or a handoff, the counters settle one attempt. A
+        // breakdown that names no recognized attempt leaves them a lower bound.
+        // Replay permission is a separate fact.
+        for (iterations, settled, recovery_eligible) in [
+            (None, true, true),
+            (Some(json!(null)), true, true),
+            (Some(json!([])), false, true),
+            (Some(json!([{"type": "weird"}])), false, false),
+        ] {
+            let mut body = limited.clone();
+            let usage = body["usage"].as_object_mut().unwrap();
+            usage.remove("iterations");
+            if let Some(iterations) = &iterations {
+                usage.insert("iterations".to_string(), iterations.clone());
+            }
+            let outcome = accounted_messages_response(body, true).await;
+            let Err(error) = outcome.result else {
+                panic!("expected an incomplete response: {iterations:?}");
+            };
+            let cap = error.downcast_ref::<AnthropicIncompleteError>().unwrap();
+            assert_eq!(cap.reason, AnthropicIncompleteReason::OutputLimit);
+            assert_eq!(cap.recovery_eligible, recovery_eligible, "{iterations:?}");
+
+            let (model, expected, state) = if settled {
+                ("model-a", "complete", CallAccountingState::Complete)
+            } else {
+                (
+                    "(unattributed)",
+                    "unknown",
+                    CallAccountingState::OutcomeUnknown,
+                )
+            };
+            assert_eq!(
+                outcome.accounting.accounting_state(),
+                state,
+                "{iterations:?}"
+            );
+            let attempts = outcome.accounting.attempts();
+            assert_eq!(attempts.len(), 1, "{iterations:?}");
+            assert_eq!(attempts[0].chargeability(), AttemptChargeability::Billable);
+            assert_accounted_attempt(&attempts[0], model, settled, expected, Some(50), Some(5));
+        }
     }
 
     #[tokio::test]

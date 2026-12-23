@@ -3015,34 +3015,84 @@ mod streaming_fallback_tests {
 
     #[tokio::test]
     async fn native_limit_recovery_expands_fallback_chain_after_stream_attempt() {
-        let (primary, calls, server) = native_limit_provider_with_nonstream(
-            "",
-            "",
-            LIMIT_CLOSE,
-            LimitFixtureReply::FallbackChain,
-        )
-        .await;
-        let provider =
-            ReliableModelProvider::new("test", vec![("primary".into(), Box::new(primary))], 0, 0);
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let ctx = recovery_test_ctx(&observer, &pacing);
-        let outcome = call_native_limit(&ctx, &provider).await;
-        server.abort();
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            outcome.chat_result.unwrap().text.as_deref(),
-            Some("recovered")
-        );
-        assert_eq!(outcome.attempts.len(), 3);
-        assert!(matches!(
-            outcome.attempts[0].outcome(),
-            zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(_) }
-        ));
-        assert_eq!(outcome.attempts[1].model(), "model-a");
-        assert_eq!(outcome.attempts[2].model(), "model-b");
-        assert!(outcome.attempts[1].is_model_attributed());
-        assert!(outcome.attempts[2].is_model_attributed());
+        use zeroclaw_providers::dispatch::{AttemptChargeability, AttemptUsageOutcome};
+
+        const MALFORMED_LATER_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":\"4\"}}\n\n";
+
+        // Only the stream's own evidence settles its usage. A recovered reply
+        // must neither weaken a final count nor complete a lower bound.
+        for (after_limit, final_usage) in [("", true), (MALFORMED_LATER_USAGE, false)] {
+            let (primary, calls, server) = native_limit_provider_with_nonstream(
+                "",
+                after_limit,
+                LIMIT_CLOSE,
+                LimitFixtureReply::FallbackChain,
+            )
+            .await;
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![("primary".into(), Box::new(primary))],
+                0,
+                0,
+            );
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let ctx = recovery_test_ctx(&observer, &pacing);
+            let outcome = call_native_limit(&ctx, &provider).await;
+            server.abort();
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            assert_eq!(
+                outcome.chat_result.unwrap().text.as_deref(),
+                Some("recovered")
+            );
+            let attempts = outcome.attempts;
+            assert_eq!(attempts.len(), 3);
+            assert_native_limit_usage(attempts[0].outcome(), final_usage);
+            for (attempt, (model, input, output)) in attempts[1..]
+                .iter()
+                .zip([("model-a", 7, 2), ("model-b", 11, 4)])
+            {
+                assert_eq!(attempt.model(), model);
+                assert!(attempt.is_model_attributed());
+                assert_eq!(attempt.chargeability(), AttemptChargeability::Billable);
+                assert!(
+                    matches!(
+                        attempt.outcome(),
+                        AttemptUsageOutcome::Complete(usage)
+                            if usage.input_tokens == Some(input)
+                                && usage.output_tokens == Some(output)
+                    ),
+                    "{attempt:?}"
+                );
+            }
+
+            let recorder = Arc::new(CapSettlementRecorder::default());
+            GOAL_OPERATION_ACCOUNTING
+                .scope(Some(recorder.clone()), async {
+                    crate::agent::cost::settle_provider_attempts(&attempts, Some(2))
+                        .await
+                        .unwrap();
+                })
+                .await;
+            let settled = recorder.settled.lock();
+            assert_eq!(settled.len(), 1);
+            assert_eq!(
+                settled[0].accounting_state,
+                if final_usage {
+                    GoalAccountingState::Complete
+                } else {
+                    GoalAccountingState::OutcomeUnknown
+                }
+            );
+            assert_eq!(
+                settled[0]
+                    .events
+                    .iter()
+                    .map(|event| (event.usage.input_tokens, event.usage.output_tokens))
+                    .collect::<Vec<_>>(),
+                vec![(Some(12), Some(3)), (Some(7), Some(2)), (Some(11), Some(4)),]
+            );
+        }
     }
 
     #[tokio::test]
