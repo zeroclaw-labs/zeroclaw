@@ -300,6 +300,7 @@ impl Tool for FileWriteTool {
             None
         };
         let security = self.security.clone();
+        let history_read = self.persistent_writes && crate::identity_history::admitted();
         tokio::task::spawn_blocking(move || {
             let parent_dir = match create_dir_beneath(&capability_root, &capability_relative) {
                 Ok(dir) => dir,
@@ -319,6 +320,13 @@ impl Tool for FileWriteTool {
             // the ambient pathname here would reintroduce a post-mutation race.
             // Ordinary output retains only this pre-write metadata observation.
             // It is not an atomic snapshot of what a concurrent writer replaces.
+            let mut capture = crate::identity_history::Capture::begin(
+                &security,
+                &parent_dir,
+                &prospective_target,
+                history_read,
+            )
+            .map_err(crate::identity_history::capture_error)?;
             let previous_bytes = match parent_dir.symlink_metadata(&file_name) {
                 Ok(meta) if meta.is_symlink() => {
                     return Ok(ToolResult {
@@ -348,6 +356,13 @@ impl Tool for FileWriteTool {
                 capture_previous_text(&parent_dir, Path::new(&file_name), previous_bytes)
             });
 
+            if previous_bytes.is_some()
+                && let Some(history) = &mut capture
+            {
+                history
+                    .before(&parent_dir, None, &bytes)
+                    .map_err(crate::identity_history::capture_error)?;
+            }
             if let Err(error) = write_file_atomic(&parent_dir, Path::new(&file_name), &bytes) {
                 if error.is_denied() {
                     return Ok(ToolResult {

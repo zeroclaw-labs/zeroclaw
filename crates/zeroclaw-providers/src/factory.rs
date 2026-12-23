@@ -322,6 +322,9 @@ pub fn apply_compat_options(
     if let Some(ref effort) = opts.reasoning_effort {
         b = b.reasoning_effort(Some(effort.clone()));
     }
+    if let Some(ref k) = opts.reasoning_key {
+        b = b.reasoning_key(Some(k.clone()));
+    }
     if opts.reasoning_effort_passthrough {
         b = b.with_reasoning_effort_passthrough();
     }
@@ -599,12 +602,13 @@ pub(crate) fn fallback_auth_ready_for_alias(
 }
 
 use zeroclaw_config::schema::{
-    Ai21ModelProviderConfig, AihubmixModelProviderConfig, AnthropicModelProviderConfig,
-    AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
-    AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtmorouterModelProviderConfig,
-    AtomicChatModelProviderConfig, AuthMode, AvianModelProviderConfig, AzureModelProviderConfig,
-    BaichuanModelProviderConfig, BasetenModelProviderConfig, BedrockModelProviderConfig,
-    Bf16ModelProviderConfig, CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
+    Ai21ModelProviderConfig, AigrowModelProviderConfig, AihubmixModelProviderConfig,
+    AnthropicModelProviderConfig, AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig,
+    ArceeModelProviderConfig, AstraiModelProviderConfig, AtlasCloudModelProviderConfig,
+    AtmorouterModelProviderConfig, AtomicChatModelProviderConfig, AuthMode,
+    AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
+    BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
+    CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
     CloudflareModelProviderConfig, CohereModelProviderConfig, CopilotModelProviderConfig,
     CrusoeModelProviderConfig, CustomModelProviderConfig, DeepinfraModelProviderConfig,
     DeepmystModelProviderConfig, DeepseekModelProviderConfig, DoubaoModelProviderConfig,
@@ -626,10 +630,10 @@ use zeroclaw_config::schema::{
     OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
     QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
     SambanovaModelProviderConfig, SglangModelProviderConfig, SiliconflowModelProviderConfig,
-    StandardComputeModelProviderConfig, StepfunModelProviderConfig, SyntheticModelProviderConfig,
-    TelnyxModelProviderConfig, TogetherModelProviderConfig, UpstageModelProviderConfig,
-    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
-    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    StandardComputeModelProviderConfig, StepfunModelProviderConfig, Synap402ModelProviderConfig,
+    SyntheticModelProviderConfig, TelnyxModelProviderConfig, TogetherModelProviderConfig,
+    UpstageModelProviderConfig, VeniceModelProviderConfig, VercelModelProviderConfig,
+    VllmModelProviderConfig, XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
     ZerorouterModelProviderConfig,
 };
 
@@ -767,6 +771,20 @@ impl CompatFamilySpec for MartllmModelProviderConfig {
 impl CompatFamilySpec for AtmorouterModelProviderConfig {
     const DISPLAY: &'static str = "AtmoRouter";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::AtmorouterEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for AigrowModelProviderConfig {
+    const DISPLAY: &'static str = "AIGROW";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::AigrowEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for Synap402ModelProviderConfig {
+    const DISPLAY: &'static str = "Synap";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::Synap402Endpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
@@ -3114,6 +3132,17 @@ mod tests {
     }
 
     #[test]
+    fn synap402_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, Synap402Endpoint};
+        assert_eq!(
+            <Synap402ModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            Synap402Endpoint::default().uri(),
+            "schema Synap402Endpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(Synap402Endpoint::default().uri(), "https://synap402.com/v1");
+    }
+
+    #[test]
     fn atmorouter_default_url_matches_schema_endpoint() {
         use zeroclaw_config::schema::{AtmorouterEndpoint, ModelEndpoint};
         assert_eq!(
@@ -3125,6 +3154,17 @@ mod tests {
             AtmorouterEndpoint::default().uri(),
             "https://atmorouter.dev/v1"
         );
+    }
+
+    #[test]
+    fn aigrow_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{AigrowEndpoint, ModelEndpoint};
+        assert_eq!(
+            <AigrowModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            AigrowEndpoint::default().uri(),
+            "schema AigrowEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(AigrowEndpoint::default().uri(), "https://aigrow.gg/v1");
     }
 
     #[test]
