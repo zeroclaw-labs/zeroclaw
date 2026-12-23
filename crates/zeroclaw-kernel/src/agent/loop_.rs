@@ -723,7 +723,7 @@ pub(crate) fn merge_sop_step_exclusions(
     excluded: &mut Vec<String>,
     tools_registry: &[Box<dyn Tool>],
     activated_tools: Option<&Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
-    sop_step_scope: Option<&crate::sop::active_scope::HeadlessStepScope>,
+    sop_step_scope: Option<&crate::ports::sop::active_scope::HeadlessStepScope>,
 ) {
     let Some(scope) = sop_step_scope else {
         return;
@@ -838,7 +838,7 @@ pub(crate) fn build_system_prompt_for_turn(
     model_name: &str,
     tool_descs: &[(&str, &str)],
     deferred_section: &str,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     identity_config: Option<&zeroclaw_config::schema::IdentityConfig>,
     bootstrap_max_chars: Option<usize>,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
@@ -1467,7 +1467,7 @@ pub struct AgentRunOverrides {
     /// turn. Also `Some` on a child run started from inside such a step, which
     /// inherits the step's boundary rather than rebuilding the agent's full
     /// surface. `None` for every ordinary agent run.
-    pub sop_step_scope: Option<crate::sop::active_scope::HeadlessStepScope>,
+    pub sop_step_scope: Option<crate::ports::sop::active_scope::HeadlessStepScope>,
 }
 
 fn agent_provider_composite(
@@ -1566,6 +1566,56 @@ pub fn run(
         config,
         None,
         None,
+        agent_alias,
+        message,
+        provider_override,
+        model_override,
+        temperature,
+        peripheral_overrides,
+        interactive,
+        session_state_file,
+        allowed_tools,
+        origin,
+        overrides,
+    )
+}
+
+/// Source of capabilities for compatibility callers that need to choose
+/// between an already assembled set and config-backed construction.
+pub enum AgentCapabilitySource {
+    Supplied(RuntimeCapabilities),
+    FromConfig(fn(&Config) -> RuntimeCapabilities),
+}
+
+/// Compatibility entry point for the post-extraction application boundary.
+/// The existing `run_inner` performs admission before materializing
+/// config-backed capabilities, so the `FromConfig` variant deliberately lets
+/// it resolve the effective configuration at the canonical point.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_capability_source(
+    config: Config,
+    source: AgentCapabilitySource,
+    principal: Option<PrincipalId>,
+    agent_alias: &str,
+    message: Option<String>,
+    provider_override: Option<String>,
+    model_override: Option<String>,
+    temperature: Option<f64>,
+    peripheral_overrides: Vec<String>,
+    interactive: bool,
+    session_state_file: Option<PathBuf>,
+    allowed_tools: Option<Vec<String>>,
+    origin: TurnOrigin,
+    overrides: AgentRunOverrides,
+) -> impl std::future::Future<Output = Result<String>> + '_ {
+    let capabilities = match source {
+        AgentCapabilitySource::Supplied(capabilities) => Some(capabilities),
+        AgentCapabilitySource::FromConfig(_) => None,
+    };
+    run_inner(
+        config,
+        capabilities,
+        principal,
         agent_alias,
         message,
         provider_override,
@@ -1808,7 +1858,7 @@ async fn run_inner(
             == crate::composition::RegistryConstruction::NativeCompat
             && config.sop.runtime_enabled()
         {
-            let (engine, audit) = crate::sop::build_sop_engine_with_capability(
+            let (engine, audit) = crate::ports::sop::build_sop_engine_with_capability(
                 config.sop.clone(),
                 &config.decision_models,
                 &config.data_dir,
@@ -1849,7 +1899,7 @@ async fn run_inner(
             principal.as_ref(),
         )?;
         let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
-            crate::skills::load_skills_for_agent_from_config(&config, agent_alias)
+            crate::ports::skills::load_skills_for_agent_from_config(&config, agent_alias)
         } else {
             Vec::new()
         };
@@ -2077,7 +2127,7 @@ async fn run_inner(
                 "Delete a memory entry. Use when: memory is incorrect/stale or explicitly requested for removal. Don't use when: impact is uncertain.",
             ),
         ];
-        if crate::skills::skills_require_read_tool(&skills, eff_prompt_injection_mode) {
+        if crate::ports::skills::skills_require_read_tool(&skills, eff_prompt_injection_mode) {
             tool_descs.push((
                 "read_skill",
                 crate::i18n::get_tool_description("read_skill").unwrap_or(
@@ -2329,7 +2379,7 @@ async fn run_inner(
                 .map(|tool| tool.name())
                 .filter(|name| !excluded_tool_names.contains(*name))
                 .collect::<Vec<_>>();
-            if let Some(suggestion) = crate::skills::render_missing_skill_install_suggestion(
+            if let Some(suggestion) = crate::ports::skills::render_missing_skill_install_suggestion(
                 &effective_msg,
                 &skills,
                 &runtime_capability_names,
@@ -2611,9 +2661,10 @@ async fn run_inner(
             if construction == crate::composition::RegistryConstruction::NativeCompat
                 && config.skills.skill_creation.enabled
             {
-                let tool_calls = crate::skills::creator::extract_tool_calls_from_history(&history);
+                let tool_calls =
+                    crate::ports::skills::creator::extract_tool_calls_from_history(&history);
                 if tool_calls.len() >= 2 {
-                    let creator = crate::skills::creator::SkillCreator::new(
+                    let creator = crate::ports::skills::creator::SkillCreator::new(
                         config.agent_workspace_dir(agent_alias),
                         config.skills.skill_creation.clone(),
                     );
@@ -2692,14 +2743,14 @@ async fn run_inner(
                 let review_workspace = config.agent_workspace_dir(agent_alias);
                 let review_config = config.skills.skill_improvement.clone();
                 let failed_slugs: Vec<String> =
-                    crate::skills::improver::extract_skill_executions_from_history(&history)
+                    crate::ports::skills::improver::extract_skill_executions_from_history(&history)
                         .into_iter()
                         .filter_map(|(slug, ok)| if ok { None } else { Some(slug) })
                         .collect();
                 TOOL_LOOP_COST_TRACKING_CONTEXT
                     .scope(
                         cost_tracking_context.clone(),
-                        crate::skills::review::maybe_run_skill_review(
+                        crate::ports::skills::review::maybe_run_skill_review(
                             Some(&config),
                             review_workspace,
                             review_config,
@@ -2935,14 +2986,16 @@ async fn run_inner(
                     .map(|tool| tool.name())
                     .filter(|name| !excluded_tool_names.contains(*name))
                     .collect::<Vec<_>>();
-                if let Some(suggestion) = crate::skills::render_missing_skill_install_suggestion(
-                    &effective_input,
-                    &skills,
-                    &runtime_capability_names,
-                    &config.data_dir,
-                    &config.skills.extra_registries,
-                    config.skills.install_suggestions.enabled,
-                ) {
+                if let Some(suggestion) =
+                    crate::ports::skills::render_missing_skill_install_suggestion(
+                        &effective_input,
+                        &skills,
+                        &runtime_capability_names,
+                        &config.data_dir,
+                        &config.skills.extra_registries,
+                        config.skills.install_suggestions.enabled,
+                    )
+                {
                     final_output = suggestion;
                     if let Err(e) = zeroclaw_api::channel::Channel::send(
                         &*cli,
@@ -3903,7 +3956,7 @@ async fn process_message_inner(
             == crate::composition::RegistryConstruction::NativeCompat
             && config.sop.runtime_enabled()
         {
-            let (engine, audit) = crate::sop::build_sop_engine_with_capability(
+            let (engine, audit) = crate::ports::sop::build_sop_engine_with_capability(
                 config.sop.clone(),
                 &config.decision_models,
                 &config.data_dir,
@@ -3942,7 +3995,7 @@ async fn process_message_inner(
             principal.as_ref(),
         )?;
         let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
-            crate::skills::load_skills_for_agent_from_config(&config, agent_alias)
+            crate::ports::skills::load_skills_for_agent_from_config(&config, agent_alias)
         } else {
             Vec::new()
         };
@@ -4096,7 +4149,7 @@ async fn process_message_inner(
             ("screenshot", "Capture a screenshot."),
             ("image_info", "Read image metadata."),
         ];
-        if crate::skills::skills_require_read_tool(&skills, eff_prompt_injection_mode) {
+        if crate::ports::skills::skills_require_read_tool(&skills, eff_prompt_injection_mode) {
             tool_descs.push((
                 "read_skill",
                 "Load the full source for an available skill by name.",
@@ -4287,7 +4340,7 @@ async fn process_message_inner(
 
         let effective_msg_ref = effective_message.as_str();
         let runtime_capability_names: Vec<&str> = effective_tool_names.iter().copied().collect();
-        if let Some(suggestion) = crate::skills::render_missing_skill_install_suggestion(
+        if let Some(suggestion) = crate::ports::skills::render_missing_skill_install_suggestion(
             effective_msg_ref,
             &skills,
             &runtime_capability_names,
@@ -8856,45 +8909,46 @@ mod tests {
             "outer done",
         ]);
 
-        let sop = crate::sop::Sop {
+        let sop = crate::ports::sop::Sop {
             name: "live-sop".to_string(),
             description: "live sop".to_string(),
             version: "1".to_string(),
-            priority: crate::sop::SopPriority::Normal,
-            execution_mode: crate::sop::SopExecutionMode::Auto,
-            triggers: vec![crate::sop::SopTrigger::Manual],
+            priority: crate::ports::sop::SopPriority::Normal,
+            execution_mode: crate::ports::sop::SopExecutionMode::Auto,
+            triggers: vec![crate::ports::sop::SopTrigger::Manual],
             steps: vec![
-                crate::sop::SopStep {
+                crate::ports::sop::SopStep {
                     number: 1,
                     title: "First".to_string(),
                     body: "Do the first step".to_string(),
                     suggested_tools: Vec::new(),
                     requires_confirmation: false,
-                    kind: crate::sop::SopStepKind::default(),
+                    kind: crate::ports::sop::SopStepKind::default(),
                     schema: None,
-                    ..crate::sop::SopStep::default()
+                    ..crate::ports::sop::SopStep::default()
                 },
-                crate::sop::SopStep {
+                crate::ports::sop::SopStep {
                     number: 2,
                     title: "Second".to_string(),
                     body: "Do the second step".to_string(),
                     suggested_tools: Vec::new(),
                     requires_confirmation: false,
-                    kind: crate::sop::SopStepKind::default(),
+                    kind: crate::ports::sop::SopStepKind::default(),
                     schema: None,
-                    ..crate::sop::SopStep::default()
+                    ..crate::ports::sop::SopStep::default()
                 },
             ],
             cooldown_secs: 0,
             max_concurrent: 1,
             location: None,
             deterministic: false,
-            admission_policy: crate::sop::types::SopAdmissionPolicy::Parallel,
+            admission_policy: crate::ports::sop::types::SopAdmissionPolicy::Parallel,
             max_pending_approvals: 0,
             agent: None,
             decision: None,
         };
-        let mut engine = crate::sop::SopEngine::new(zeroclaw_config::schema::SopConfig::default());
+        let mut engine =
+            crate::ports::sop::SopEngine::new(zeroclaw_config::schema::SopConfig::default());
         engine.replace_sops_for_test(vec![sop]);
         let engine = Arc::new(Mutex::new(engine));
         let tools_registry =
@@ -8974,7 +9028,7 @@ mod tests {
         let run = engine
             .get_run(&started)
             .expect("run should remain queryable after completion");
-        assert_eq!(run.status, crate::sop::SopRunStatus::Completed);
+        assert_eq!(run.status, crate::ports::sop::SopRunStatus::Completed);
         assert_eq!(run.step_results.len(), 2);
         assert_eq!(run.step_results[0].output, "step one done");
         assert_eq!(run.step_results[1].output, "step two done");
@@ -9098,18 +9152,18 @@ mod tests {
                 requests: Arc::clone(&requests),
             };
 
-            let sop = crate::sop::Sop {
+            let sop = crate::ports::sop::Sop {
                 name: "scoped-sop".to_string(),
                 description: "scoped sop".to_string(),
                 version: "1".to_string(),
-                priority: crate::sop::SopPriority::Normal,
-                execution_mode: crate::sop::SopExecutionMode::Auto,
-                triggers: vec![crate::sop::SopTrigger::Manual],
-                steps: vec![crate::sop::SopStep {
+                priority: crate::ports::sop::SopPriority::Normal,
+                execution_mode: crate::ports::sop::SopExecutionMode::Auto,
+                triggers: vec![crate::ports::sop::SopTrigger::Manual],
+                steps: vec![crate::ports::sop::SopStep {
                     number: 1,
                     title: "Scoped".to_string(),
                     body: "Use only allowed tools".to_string(),
-                    scope: Some(crate::sop::StepToolScope {
+                    scope: Some(crate::ports::sop::StepToolScope {
                         allow: Some(if allow_search {
                             vec!["allowed_tool".to_string(), "tool_search".to_string()]
                         } else {
@@ -9117,21 +9171,22 @@ mod tests {
                         }),
                         deny: Vec::new(),
                     }),
-                    ..crate::sop::SopStep::default()
+                    ..crate::ports::sop::SopStep::default()
                 }],
                 cooldown_secs: 0,
                 max_concurrent: 1,
                 location: None,
                 deterministic: false,
-                admission_policy: crate::sop::types::SopAdmissionPolicy::Parallel,
+                admission_policy: crate::ports::sop::types::SopAdmissionPolicy::Parallel,
                 max_pending_approvals: 0,
                 agent: None,
                 decision: None,
             };
-            let mut engine = crate::sop::SopEngine::new(zeroclaw_config::schema::SopConfig {
-                step_scope_enforce: true,
-                ..zeroclaw_config::schema::SopConfig::default()
-            });
+            let mut engine =
+                crate::ports::sop::SopEngine::new(zeroclaw_config::schema::SopConfig {
+                    step_scope_enforce: true,
+                    ..zeroclaw_config::schema::SopConfig::default()
+                });
             engine.replace_sops_for_test(vec![sop]);
             let engine = Arc::new(Mutex::new(engine));
 
@@ -9302,7 +9357,7 @@ mod tests {
             let run = engine
                 .get_run(&started)
                 .expect("run should remain queryable after completion");
-            assert_eq!(run.status, crate::sop::SopRunStatus::Completed);
+            assert_eq!(run.status, crate::ports::sop::SopRunStatus::Completed);
             assert_eq!(run.step_results.len(), 1);
             assert_eq!(run.step_results[0].output, "step recovered");
             let requests = requests.lock().unwrap();
@@ -9467,7 +9522,7 @@ mod tests {
     /// Run one turn that activates a deferred tool on its first iteration, and
     /// report the tool names offered on the second.
     async fn offered_after_mid_turn_activation(
-        step_scope: Option<crate::sop::active_scope::HeadlessStepScope>,
+        step_scope: Option<crate::ports::sop::active_scope::HeadlessStepScope>,
     ) -> Vec<String> {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let activated = Arc::new(std::sync::Mutex::new(crate::tools::ActivatedToolSet::new()));
@@ -9571,9 +9626,10 @@ mod tests {
             agent_alias: Some("test-agent"),
             turn_id: &turn_id,
         });
-        let result = crate::sop::active_scope::with_inherited_headless_step_scope(step_scope, run)
-            .await
-            .expect("turn should complete");
+        let result =
+            crate::ports::sop::active_scope::with_inherited_headless_step_scope(step_scope, run)
+                .await
+                .expect("turn should complete");
         assert_eq!(result, "done");
 
         let offered = offered.lock().expect("offered lock");
@@ -9598,15 +9654,15 @@ mod tests {
             "control: an unscoped turn should be offered the activated tool, got {unscoped:?}"
         );
 
-        let scope = crate::sop::active_scope::HeadlessStepScope {
+        let scope = crate::ports::sop::active_scope::HeadlessStepScope {
             run_id: "run-1".into(),
-            step: crate::sop::SopStep {
+            step: crate::ports::sop::SopStep {
                 number: 1,
-                scope: Some(crate::sop::StepToolScope {
+                scope: Some(crate::ports::sop::StepToolScope {
                     allow: Some(vec!["activator".into()]),
                     deny: Vec::new(),
                 }),
-                ..crate::sop::SopStep::default()
+                ..crate::ports::sop::SopStep::default()
             },
             config: zeroclaw_config::schema::SopConfig {
                 step_scope_enforce: true,
@@ -17417,7 +17473,7 @@ Let me check the result."#;
             format!("IDENTITY_MARKER_FIRST_CONTACT\n{}", "x".repeat(4_000)),
         )
         .expect("write AGENTS.md");
-        let skills = vec![crate::skills::Skill {
+        let skills = vec![crate::ports::skills::Skill {
             name: "bulk-skill".into(),
             description: "SKILL_METADATA_BULK".into(),
             description_localizations: Default::default(),
@@ -17620,7 +17676,7 @@ Let me check the result."#;
             capability_slots: Vec::new(),
             delegate_tool: None,
         };
-        let skill = crate::skills::Skill {
+        let skill = crate::ports::skills::Skill {
             name: "ops".into(),
             description: "Operations helpers".into(),
             description_localizations: Default::default(),
@@ -17628,7 +17684,7 @@ Let me check the result."#;
             author: None,
             tags: Vec::new(),
             tools: vec![
-                crate::skills::SkillTool {
+                crate::ports::skills::SkillTool {
                     name: "run".into(),
                     description: "Run an operation".into(),
                     kind: "shell".into(),
@@ -17638,7 +17694,7 @@ Let me check the result."#;
                     locked_args: Default::default(),
                     timeout_secs: None,
                 },
-                crate::skills::SkillTool {
+                crate::ports::skills::SkillTool {
                     name: "fetch".into(),
                     description: "Fetch an operation status".into(),
                     kind: "http".into(),
@@ -17788,7 +17844,7 @@ Let me check the result."#;
             "Load the full source for an available skill by name.",
         )];
 
-        let skills = vec![crate::skills::Skill {
+        let skills = vec![crate::ports::skills::Skill {
             name: "deploy".into(),
             description: "Release safely".into(),
             description_localizations: Default::default(),
@@ -20113,7 +20169,7 @@ Let me check the result."#;
                 max_review_iterations: 2,
             };
 
-            crate::skills::review::maybe_run_skill_review(
+            crate::ports::skills::review::maybe_run_skill_review(
                 Some(&config),
                 workspace.path().to_path_buf(),
                 review_config,
@@ -20195,7 +20251,7 @@ Let me check the result."#;
         TOOL_LOOP_COST_TRACKING_CONTEXT
             .scope(
                 Some(ctx),
-                crate::skills::review::maybe_run_skill_review(
+                crate::ports::skills::review::maybe_run_skill_review(
                     None,
                     workspace.path().to_path_buf(),
                     review_config,
@@ -20284,7 +20340,7 @@ Let me check the result."#;
         TOOL_LOOP_COST_TRACKING_CONTEXT
             .scope(
                 Some(ctx),
-                crate::skills::review::maybe_run_skill_review(
+                crate::ports::skills::review::maybe_run_skill_review(
                     None,
                     workspace.path().to_path_buf(),
                     review_config,
@@ -20393,7 +20449,7 @@ Let me check the result."#;
             max_review_iterations: 2,
         };
 
-        crate::skills::review::maybe_run_skill_review(
+        crate::ports::skills::review::maybe_run_skill_review(
             None,
             workspace.path().to_path_buf(),
             review_config,
@@ -20423,7 +20479,7 @@ Let me check the result."#;
     async fn reflected_skill_creation_records_cost_usage_under_parent_scope() {
         use super::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
         use crate::cost::CostTracker;
-        use crate::skills::creator::{SkillCreator, ToolCallRecord};
+        use crate::ports::skills::creator::{SkillCreator, ToolCallRecord};
 
         // Reflection's single post-turn provider call returns a valid SKILL.md
         // with usage. It must go through `chat` (the scripted provider bails on
@@ -26359,7 +26415,7 @@ mod capability_entry_point_tests {
         (
             chats.load(std::sync::atomic::Ordering::SeqCst),
             executions.load(std::sync::atomic::Ordering::SeqCst),
-            crate::skills::load_skills_for_agent_from_config(&config, "skill-agent")
+            crate::ports::skills::load_skills_for_agent_from_config(&config, "skill-agent")
                 .iter()
                 .filter(|skill| skill.name == "probe-the-supplied-tool-twice")
                 .count(),
