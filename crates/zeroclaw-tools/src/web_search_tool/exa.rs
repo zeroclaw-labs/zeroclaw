@@ -435,6 +435,12 @@ mod tests {
 
     #[tokio::test]
     async fn execute_without_a_key_fails_before_any_request() {
+        // `execute` builds the production client, which reads the
+        // process-wide runtime proxy state; hold the guard and reset it
+        // so a parallel test's invalid proxy cannot fail this search
+        // before the missing-key check.
+        let _guard = RuntimeProxyStateGuard::acquire().await;
+        set_runtime_proxy_config(ProxyConfig::default());
         let (_tmp, tool) = tool_with_config("[web_search]\n");
         let err = tool
             .execute(json!({"query": "test"}))
