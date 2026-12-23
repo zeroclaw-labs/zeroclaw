@@ -4443,8 +4443,7 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
                     // No durable transcript: fall through and seed empty below.
                 }
                 Err(_) => {
-                    // Reconciliation failed, but a durable transcript exists
-                    // (hydration only fails after loading a non-empty one).
+                    // Reconciliation failed; a durable transcript may exist.
                     // Install a verified durable fallback — a fresh load
                     // plus provenance resolution — instead of seeding an
                     // empty cache: the provider must not lose its context
@@ -19320,9 +19319,10 @@ struct HydratedSession {
     orphan_closed: bool,
 }
 
-/// Marker for a [`hydrate_session_transcript`] attempt that loaded a durable
-/// transcript but could not reconcile it with the store (cap truncation or
-/// flag correction failed to persist). Distinct from `Ok(None)`, which means
+/// Marker for a [`hydrate_session_transcript`] attempt that could not
+/// reconcile the durable transcript with the store: it could not be read, the
+/// store refused the write lock, or a cap, closure or flag correction failed
+/// to persist. Distinct from `Ok(None)`, which means
 /// there is no durable transcript at all: callers must not treat a failed
 /// reconciliation like an empty session, or the next inbound turn would seed
 /// an empty cache over an existing transcript — and, once the cache exists,
@@ -19345,60 +19345,62 @@ struct HydrationFailed;
 /// Legacy sessions that never recorded a flag (`None`) infer once from
 /// text, matching the per-turn cold-cache fallback in the message path.
 /// Returns `Ok(None)` for an empty/missing session and
-/// `Err(HydrationFailed)` when a transcript was loaded but its
+/// `Err(HydrationFailed)` when the transcript could not be read or its
 /// reconciliation write failed — callers must keep those distinct (see
 /// [`HydrationFailed`]). A trailing orphan turn's durable closure append is
 /// part of that reconciliation: publishing a closure that storage never
 /// accepted would leave the live cache ahead of durable storage until the
-/// next authoritative replacement.
+/// next authoritative replacement. The returned transcript is what storage
+/// held when the reconciliation committed; a later append is not in it.
 fn hydrate_session_transcript(
     store: &dyn zeroclaw_infra::session_backend::SessionBackend,
     session_key: &str,
 ) -> Result<Option<HydratedSession>, HydrationFailed> {
-    let mut msgs = match store.try_load(session_key) {
-        Ok(v) => v,
-        Err(e) => {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({
-                        "session_key": session_key,
-                        "error": format!("{}", e),
-                    })),
-                &format!("Failed to load transcript for {session_key}; hydration fails closed")
-            );
-            return Err(HydrationFailed);
+    let mut hydrated = None;
+    // The built-in backends write only a decision taken on the rows they
+    // replace, so a message appended meanwhile is not overwritten here.
+    let outcome = store.reconcile_conversation_state(session_key, &mut |msgs, durable_crumb| {
+        if msgs.is_empty() {
+            // Deleted since the backend's first look: there is nothing to restore.
+            hydrated = None;
+            return zeroclaw_infra::session_backend::ConversationReconciliation::Unchanged;
         }
-    };
-    if msgs.is_empty() {
-        return Ok(None);
+        let (session, reconciliation) = reconcile_hydrated_transcript(msgs, durable_crumb);
+        hydrated = Some(session);
+        reconciliation
+    });
+    if let Err(e) = outcome {
+        // Do not publish a transcript that storage did not accept: the live
+        // process would append to a cache durable storage does not hold, and
+        // a later restart would resurrect the turns it discarded. An
+        // unreadable transcript or flag fails closed the same way: it is not
+        // the same as an empty session or an explicit `false`.
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({
+                    "session_key": session_key,
+                    "error": format!("{}", e),
+                })),
+            &format!("Failed to reconcile transcript for {session_key}; hydration fails closed")
+        );
+        return Err(HydrationFailed);
     }
-    // A transient read failure must not silently collapse into "no record"
-    // and fall through to legacy text inference: that would let a
-    // user-controlled first message that happens to collide with the
-    // breadcrumb text manufacture ownership the backend never recorded.
-    // Fail closed: an unreadable flag is not the same as a verified
-    // explicit `false`, so return `HydrationFailed` and leave the session
-    // unreconciled until provenance can be read together with the transcript.
-    let durable_crumb = match store.get_session_trim_breadcrumb(session_key) {
-        Ok(v) => v,
-        Err(e) => {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({
-                        "session_key": session_key,
-                        "error": format!("{}", e),
-                    })),
-                &format!(
-                    "Failed to read trim breadcrumb flag for {session_key}; hydration fails closed"
-                )
-            );
-            return Err(HydrationFailed);
-        }
-    };
+    Ok(hydrated)
+}
+
+/// The corrections hydration applies to one loaded transcript, and what to
+/// persist for them. It may run under the backend's guard, so it must not
+/// touch storage.
+fn reconcile_hydrated_transcript(
+    mut msgs: Vec<ChatMessage>,
+    durable_crumb: Option<bool>,
+) -> (
+    HydratedSession,
+    zeroclaw_infra::session_backend::ConversationReconciliation,
+) {
+    use zeroclaw_infra::session_backend::ConversationReconciliation;
     // Text check made BEFORE the cap below can remove the leading message:
     // whether the loaded transcript's leading message is the synthetic marker.
     // Only the legacy (`None`) inference below uses it; a recorded flag is
@@ -19412,26 +19414,12 @@ fn hydrate_session_transcript(
         msgs.drain(..msgs.len() - MAX_CHANNEL_HISTORY);
     }
 
-    let mut orphan_closed = false;
-    if msgs.last().is_some_and(|msg| msg.role == "user") {
-        let closure = ChatMessage::assistant("[Session interrupted — not continuing this request]");
-        if let Err(e) = store.append(session_key, &closure) {
-            ::zeroclaw_log::record!(
-                DEBUG,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                &format!("Failed to persist orphan closure for {session_key}")
-            );
-            // A closure the store never accepted must not be published in
-            // the returned transcript: the live cache would then hold an
-            // assistant row durable storage does not have, diverging until
-            // the next authoritative replacement. Fail closed instead and
-            // leave the session unreconciled for the next turn to retry.
-            return Err(HydrationFailed);
-        }
-        msgs.push(closure);
-        orphan_closed = true;
-    }
+    let closure = msgs
+        .last()
+        .is_some_and(|msg| msg.role == "user")
+        .then(|| ChatMessage::assistant("[Session interrupted — not continuing this request]"));
+    let orphan_closed = closure.is_some();
+    msgs.extend(closure.clone());
 
     // Legacy inference (no recorded flag) must reflect the transcript
     // actually returned to the caller, not the pre-cap snapshot: if the cap
@@ -19457,40 +19445,29 @@ fn hydrate_session_transcript(
     // matches the durable one, and skipping the write here means a later
     // restart reloads the untruncated transcript and repeats this
     // reconciliation instead of converging.
-    if truncated || durable_crumb != Some(crumb_present) {
-        let persist_result = if truncated {
-            store.replace_conversation_state(session_key, &msgs, crumb_present)
-        } else {
-            store.set_session_trim_breadcrumb(session_key, crumb_present)
-        };
-        if let Err(e) = persist_result {
-            ::zeroclaw_log::record!(
-                DEBUG,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                &format!("Failed to reconcile stale trim breadcrumb flag for {session_key}")
-            );
-            // Do not publish the locally reconciled transcript as
-            // authoritative. The live process would otherwise append to a
-            // cache durable storage did not accept, and a later restart
-            // would resurrect the turns the live process discarded. Keep
-            // the uncapped durable state by skipping hydration: the next
-            // turn reloads from the store, and the next restart retries
-            // this reconciliation, instead of building on the unconfirmed
-            // truncation. This covers both the truncated-transcript write
-            // and the flag-only correction above — an unverified flag must
-            // not be published alongside the cache either. The `Err`
-            // distinguishes this from an empty session (see
-            // [`HydrationFailed`]).
-            return Err(HydrationFailed);
+    let flag_correction = (durable_crumb != Some(crumb_present)).then_some(crumb_present);
+    let reconciliation = if truncated {
+        ConversationReconciliation::Replace {
+            messages: msgs.clone(),
+            breadcrumb_present: crumb_present,
         }
-    }
+    } else if closure.is_some() || flag_correction.is_some() {
+        ConversationReconciliation::Amend {
+            append: closure,
+            breadcrumb_present: flag_correction,
+        }
+    } else {
+        ConversationReconciliation::Unchanged
+    };
 
-    Ok(Some(HydratedSession {
-        messages: msgs,
-        crumb_present,
-        orphan_closed,
-    }))
+    (
+        HydratedSession {
+            messages: msgs,
+            crumb_present,
+            orphan_closed,
+        },
+        reconciliation,
+    )
 }
 
 /// Start all configured channels and route messages to the agent
