@@ -1214,6 +1214,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bstr"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
+dependencies = [
+ "memchr",
+ "serde_core",
+]
+
+[[package]]
 name = "buffa"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9932,6 +9942,9 @@ name = "similar"
 version = "3.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
+dependencies = [
+ "bstr",
+]
 
 [[package]]
 name = "simple_asn1"
@@ -14303,6 +14316,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "similar",
  "syn 2.0.117",
  "tar",
  "tempfile",
@@ -14334,6 +14348,7 @@ dependencies = [
  "zeroclaw-tls",
  "zeroclaw-tool-call-parser",
  "zeroclaw-tools",
+ "zeroize",
  "zip",
 ]
 
@@ -14602,6 +14617,15 @@ dependencies = [
  "tauri-plugin-store",
  "tauri-utils",
  "tokio",
+]
+
+[[package]]
+name = "zeroclaw-desktop-proto"
+version = "0.9.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -15351,6 +15375,7 @@ dependencies = [
  "futures-util",
  "glob",
  "hex",
+ "hpke",
  "image",
  "infer 0.19.0",
  "libc",
