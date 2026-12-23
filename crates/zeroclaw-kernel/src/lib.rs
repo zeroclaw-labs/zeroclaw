@@ -13,7 +13,6 @@ pub use zeroclaw_infra::cli_input;
 pub use zeroclaw_infra::util;
 pub use zeroclaw_memory::document_rag;
 pub use zeroclaw_memory::rag;
-pub use zeroclaw_memory::sqlite;
 pub use zeroclaw_observability::cost;
 pub use zeroclaw_observability::observability;
 pub use zeroclaw_observability::process_stats;

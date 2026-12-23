@@ -2351,20 +2351,18 @@ async fn run_inner(
         // ── Document RAG (datasheet retrieval when peripherals + datasheet_dir) ──
         // Datasheet context describes native peripheral tools, so a
         // supplied-only registry does not get it.
+        // Uses the agent's own memory backend for storage and retrieval.
+        // Backends without vector search (e.g. None, Markdown) fall back to
+        // keyword-only search via NoopEmbedding.
         let hardware_rag: Option<(crate::document_rag::DocumentRag, String)> = config
             .peripherals
             .datasheet_dir
             .as_ref()
             .filter(|_| construction == crate::composition::RegistryConstruction::NativeCompat)
             .filter(|d| !d.trim().is_empty())
-            .and_then(|dir| {
-                let tmp = std::env::temp_dir().join(format!(
-                    "zeroclaw-doc-rag-{}",
-                    uuid::Uuid::new_v4()
-                ));
-                let memory = crate::sqlite::SqliteMemory::new("doc-rag", &tmp).ok()?;
-                let rag = crate::document_rag::DocumentRag::new(std::sync::Arc::new(memory));
-                Some((rag, dir.trim().to_string()))
+            .map(|dir| {
+                let rag = crate::document_rag::DocumentRag::new(mem.clone());
+                (rag, dir.trim().to_string())
             });
         // Load documents if we have a datasheet dir
         let hardware_rag = if let Some((mut rag, dir)) = hardware_rag {
@@ -4434,20 +4432,16 @@ async fn process_message_inner(
 
         // Datasheet context describes native peripheral tools, so a
         // supplied-only registry does not get it.
+        // Uses the agent's own memory backend for storage and retrieval.
         let hardware_rag: Option<(crate::document_rag::DocumentRag, String)> = config
             .peripherals
             .datasheet_dir
             .as_ref()
             .filter(|_| construction == crate::composition::RegistryConstruction::NativeCompat)
             .filter(|d| !d.trim().is_empty())
-            .and_then(|dir| {
-                let tmp = std::env::temp_dir().join(format!(
-                    "zeroclaw-doc-rag-{}",
-                    uuid::Uuid::new_v4()
-                ));
-                let memory = crate::sqlite::SqliteMemory::new("doc-rag", &tmp).ok()?;
-                let rag = crate::document_rag::DocumentRag::new(std::sync::Arc::new(memory));
-                Some((rag, dir.trim().to_string()))
+            .map(|dir| {
+                let rag = crate::document_rag::DocumentRag::new(mem.clone());
+                (rag, dir.trim().to_string())
             });
         // Load documents if we have a datasheet dir
         let hardware_rag = if let Some((mut rag, dir)) = hardware_rag {
@@ -25050,7 +25044,7 @@ Pin 13: LED
             "zeroclaw-doc-rag-test-{}",
             uuid::Uuid::new_v4()
         ));
-        let memory = crate::sqlite::SqliteMemory::new("doc-rag", &rag_tmp).unwrap();
+        let memory = zeroclaw_memory::sqlite::SqliteMemory::new("doc-rag", &rag_tmp).unwrap();
         let mut rag = crate::document_rag::DocumentRag::new(std::sync::Arc::new(memory));
         rag.load_documents(&base).await.unwrap();
 
