@@ -48550,6 +48550,36 @@ mod tests {
             .expect("session-specific registry receipt")
     }
 
+    /// A rebuild swaps in a new delegate. It must keep asking whether the
+    /// operator that admitted the session still holds its authority.
+    #[tokio::test]
+    async fn live_knowledge_registry_keeps_the_delegate_bound_to_its_operator() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let mut config = knowledge_fixture(&tmp, &server.uri());
+        config.tools.optional.push("delegate".into());
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        let delegate = || async {
+            let agent = handle.lock().await;
+            agent.delegate_tool.clone().expect("a delegate was built")
+        };
+        let before = delegate().await;
+        set_knowledge(&dispatcher, true).await;
+        knowledge_prompt(&dispatcher, &sid).await;
+        let rebuilt = delegate().await;
+        assert!(!Arc::ptr_eq(&before, &rebuilt));
+        assert!(!rebuilt.withholds_unrestricted_tools());
+        // The first configured user ends the shared operator's access.
+        dispatcher
+            .ctx
+            .auth
+            .refresh_from_config(&roster_config(4242))
+            .unwrap();
+        assert!(rebuilt.withholds_unrestricted_tools());
+    }
+
     #[tokio::test]
     async fn live_knowledge_registry_waits_for_the_turn_and_ignores_superseded_edits() {
         use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
