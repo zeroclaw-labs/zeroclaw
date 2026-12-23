@@ -582,6 +582,30 @@ impl GeminiBuilder {
     pub fn extra_headers(self, _headers: std::collections::HashMap<String, String>) -> Self {
         self
     }
+
+    pub fn provider_extra(self, _extra: Option<serde_json::Value>) -> Self {
+        self
+    }
+
+    pub fn reasoning_effort(self, _effort: Option<String>) -> Self {
+        self
+    }
+
+    pub fn think(self, _think: Option<bool>) -> Self {
+        self
+    }
+
+    pub fn vision_enabled(self, _enabled: Option<bool>) -> Self {
+        self
+    }
+
+    pub fn native_tools_enabled(self, _enabled: Option<bool>) -> Self {
+        self
+    }
+
+    pub fn replay_assistant_reasoning(self, _enabled: Option<bool>) -> Self {
+        self
+    }
     /// Explicit API key (from `[providers.models.gemini.<alias>] api_key`).
     /// When set (and non-empty after trimming), takes precedence over every
     /// OAuth path.
