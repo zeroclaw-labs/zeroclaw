@@ -1342,13 +1342,11 @@ impl ConversationLaneRegistry {
         key: String,
         mut rx: tokio::sync::mpsc::Receiver<Box<PendingTurn>>,
     ) {
-        let mut front_queue: std::collections::VecDeque<Box<PendingTurn>> =
+        let mut pending_queue: std::collections::VecDeque<Box<PendingTurn>> =
             std::collections::VecDeque::new();
-        let mut peeked_rx: Option<Box<PendingTurn>> = None;
         loop {
-            let Some(turn) = front_queue
+            let Some(turn) = pending_queue
                 .pop_front()
-                .or_else(|| peeked_rx.take())
                 .or_else(|| self.next_slot(&key, &mut rx))
             else {
                 break;
@@ -1378,43 +1376,21 @@ impl ConversationLaneRegistry {
             if let Some(session) = steering_session {
                 let same_lane_settled = self.settle_unconsumed_steering(&session, &key).await;
                 if !same_lane_settled.is_empty() {
-                    if peeked_rx.is_none() {
-                        peeked_rx = rx.try_recv().ok();
+                    // Drain every currently queued turn from this lane and merge
+                    // with retained steering turns in receive order (task_id)
+                    // without making already-accepted turns compete for a new
+                    // bounded channel slot.
+                    let mut merged: Vec<Box<PendingTurn>> =
+                        pending_queue.drain(..).chain(same_lane_settled).collect();
+                    while let Ok(queued) = rx.try_recv() {
+                        merged.push(queued);
                     }
-                    let peeked_task_id = peeked_rx
-                        .as_ref()
-                        .and_then(|turn| turn.registration.as_ref())
-                        .map(|registration| registration.task_id);
-                    let mut insert_front = Vec::new();
-                    for settled in same_lane_settled {
-                        let settled_task_id = settled
-                            .registration
+                    merged.sort_by_key(|turn| {
+                        turn.registration
                             .as_ref()
-                            .map(|registration| registration.task_id);
-                        let belongs_before_rx = match (settled_task_id, peeked_task_id) {
-                            (Some(s_id), Some(p_id)) => s_id < p_id,
-                            _ => true,
-                        };
-                        if belongs_before_rx {
-                            insert_front.push(settled);
-                        } else {
-                            self.re_enqueue_settled(&key, settled).await;
-                        }
-                    }
-                    if !insert_front.is_empty() {
-                        if front_queue.is_empty() {
-                            front_queue.extend(insert_front);
-                        } else {
-                            let mut merged: Vec<Box<PendingTurn>> =
-                                front_queue.drain(..).chain(insert_front).collect();
-                            merged.sort_by_key(|turn| {
-                                turn.registration
-                                    .as_ref()
-                                    .map_or(u64::MAX, |registration| registration.task_id)
-                            });
-                            front_queue.extend(merged);
-                        }
-                    }
+                            .map_or(u64::MAX, |registration| registration.task_id)
+                    });
+                    pending_queue.extend(merged);
                 }
             }
         }
@@ -64410,6 +64386,200 @@ This is an example JSON object for profile settings."#;
                     .is_some_and(|prompt| prompt.contains(&expected_marker)),
                 "expected {expected_marker} at settled position {}: {prompts:?}",
                 offset + 1
+            );
+        }
+    }
+
+    struct TwoBatchTimeoutProvider {
+        calls: Arc<AtomicUsize>,
+        first_started: tokio::sync::mpsc::Sender<()>,
+        release_first: Arc<tokio::sync::Notify>,
+        second_started: tokio::sync::mpsc::Sender<()>,
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for TwoBatchTimeoutProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "TwoBatchTimeoutProvider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for TwoBatchTimeoutProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            if message.starts_with("Decide whether the assistant should send any visible reply") {
+                return Ok("REPLY".to_string());
+            }
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.seen_prompts.lock().unwrap().push(message.to_string());
+            if call == 1 {
+                let _ = self.first_started.send(()).await;
+                self.release_first.notified().await;
+                Ok("first-response".to_string())
+            } else if call == 2 {
+                let _ = self.second_started.send(()).await;
+                std::future::pending::<anyhow::Result<String>>().await
+            } else {
+                Ok("settled-reply".to_string())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_channel_timeout_preserves_follow_up_order_across_two_steering_overflow_batches()
+    {
+        let allowed = Arc::new(AtomicBool::new(true));
+        let steering_checks = Arc::new(AtomicUsize::new(0));
+        let check_notify = Arc::new(tokio::sync::Notify::new());
+        let channel = Arc::new(SteeringWeChatMockChannel {
+            allowed,
+            sent_messages: tokio::sync::Mutex::new(Vec::new()),
+            steering_checks: Arc::clone(&steering_checks),
+            check_notify: Arc::clone(&check_notify),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (first_started_tx, mut first_started_rx) = tokio::sync::mpsc::channel(1);
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let (second_started_tx, mut second_started_rx) = tokio::sync::mpsc::channel(1);
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(TwoBatchTimeoutProvider {
+            calls: Arc::clone(&calls),
+            first_started: first_started_tx,
+            release_first: Arc::clone(&release_first),
+            second_started: second_started_tx,
+            seen_prompts: Arc::clone(&seen_prompts),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            provider,
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        {
+            let ctx_mut = Arc::get_mut(&mut ctx).expect("unique test runtime context");
+            ctx_mut.message_timeout_secs = 2;
+            ctx_mut.max_tool_iterations = 2;
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let loop_handle =
+            zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, AgentRouter::single(ctx), 2,));
+
+        tx.send(ChannelMessage::new(
+            "m0",
+            "wx-user",
+            "wx-user",
+            "first request",
+            "wechat",
+            0,
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_started_rx.recv())
+            .await
+            .expect("first turn should start first model call")
+            .expect("first_started signal should remain open");
+
+        // Batch 1: corrections 1..=4 fill the steering queue; 5 overflows to
+        // the normal lane.
+        let batch1_baseline = steering_checks.load(Ordering::Acquire);
+        for index in 1..=5 {
+            tx.send(ChannelMessage::new(
+                format!("m{index}"),
+                "wx-user",
+                "wx-user",
+                format!("/steer follow-up-{index}"),
+                "wechat",
+                index,
+            ))
+            .await
+            .unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while steering_checks.load(Ordering::Acquire) < batch1_baseline + 15 {
+                check_notify.notified().await;
+            }
+        })
+        .await
+        .expect("batch 1 follow-ups should reach steering admission");
+        tokio::task::yield_now().await;
+
+        // Complete call 1 so the tool loop drains 1..=4 and starts call 2.
+        release_first.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), second_started_rx.recv())
+            .await
+            .expect("tool loop should drain batch 1 and start second model call")
+            .expect("second_started signal should remain open");
+
+        // Batch 2: corrections 6..=9 refill the steering queue; 10 overflows to
+        // the normal lane behind 5. Then call 2 times out.
+        let batch2_baseline = steering_checks.load(Ordering::Acquire);
+        for index in 6..=10 {
+            tx.send(ChannelMessage::new(
+                format!("m{index}"),
+                "wx-user",
+                "wx-user",
+                format!("/steer follow-up-{index}"),
+                "wechat",
+                index,
+            ))
+            .await
+            .unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while steering_checks.load(Ordering::Acquire) < batch2_baseline + 15 {
+                check_notify.notified().await;
+            }
+        })
+        .await
+        .expect("batch 2 follow-ups should reach steering admission");
+        tokio::task::yield_now().await;
+        drop(tx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), loop_handle)
+            .await
+            .expect("dispatch loop should finish after two-batch overflow timeout")
+            .expect("dispatch loop task should not panic");
+
+        let prompts = seen_prompts.lock().unwrap().clone();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            8,
+            "expected 2 calls in initial turn + 6 settled turns (5..=10): {prompts:?}"
+        );
+        for (offset, expected) in (5..=10).enumerate() {
+            let expected_marker = format!("follow-up-{expected}");
+            assert!(
+                prompts
+                    .get(offset + 2)
+                    .is_some_and(|prompt| prompt.contains(&expected_marker)),
+                "expected {expected_marker} at settled position {}: {prompts:?}",
+                offset + 2
+            );
+            let occurrences = prompts
+                .iter()
+                .skip(2)
+                .filter(|prompt| prompt.contains(&expected_marker))
+                .count();
+            assert_eq!(
+                occurrences, 1,
+                "expected {expected_marker} to run exactly once after timeout: {prompts:?}"
             );
         }
     }
