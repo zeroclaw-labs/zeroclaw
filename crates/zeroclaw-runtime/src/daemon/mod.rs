@@ -5083,6 +5083,13 @@ mod tests {
             "schema_version = 4\n[pacing]\nstep_timeout_secs = 45\n",
         )
         .unwrap();
+        // Some umasks create a group-writable path, which the observer refuses.
+        let private = |path: &std::path::Path, mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        private(tmp.path(), 0o700);
+        private(&path, 0o600);
         let authority = crate::LiveConfigAuthority::new_owned(config).unwrap();
         let live = authority.live_handle();
         let before = live.revision();
@@ -5110,6 +5117,7 @@ mod tests {
         let updated = "schema_version = 4\n[pacing]\nstep_timeout_secs = 90\n# preserve\n";
         let temp = tmp.path().join("replacement");
         std::fs::write(&temp, updated).unwrap();
+        private(&temp, 0o600);
         std::fs::rename(temp, &path).unwrap();
         let observed = tokio::time::timeout(Duration::from_secs(5), async {
             while live.read().pacing.step_timeout_secs != Some(90) {
