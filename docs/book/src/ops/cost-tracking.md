@@ -234,6 +234,18 @@ assurance while the current month contains unpriced tokens. Configure the
 missing rate dimensions and generate a new request before relying on cap
 enforcement; existing ledger rows are never retroactively repriced.
 
+Goal execution also respects ordinary daily and monthly limits. A clean,
+fully accounted refusal before dispatch pauses the Goal; after the limit is
+raised or resets, an operator can resume it. Incomplete usage and an
+unverified tool phase still follow their own failure policies.
+
+Until their Goal accounting is wired and verified, `llm_task`, model-routing
+probes, single-call delegation, and Codex web search are refused inside a
+Goal before they send a model request. These refusals do not apply to ordinary
+turns. Each tool can be restored once its actual attempts are admitted and
+their reported usage is settled exactly once. External services and CLI agents
+may incur costs that are not represented by the Goal token budget.
+
 ## Per-agent attribution
 
 When `cost.track_per_agent` is true (default) every recorded
