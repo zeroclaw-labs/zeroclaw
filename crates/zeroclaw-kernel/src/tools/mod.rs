@@ -1340,14 +1340,16 @@ pub(crate) enum NativePathKind {
     ContentSearch,
 }
 
-/// Witness that `actual` was built by the native constructor of `kind` with
-/// `built_with`, the policy that supplies its workspace, path rules, sandbox
-/// roots and command policy.
+/// Witness that `actual` was built by the native constructor of `kind` with a
+/// policy of `built_for_profile`, which supplies its workspace, path rules,
+/// sandbox roots and command policy.
 #[derive(Clone)]
 pub(crate) struct NativeWorkspaceOrigin {
     pub(crate) kind: NativeWorkspaceKind,
     actual: std::sync::Weak<dyn Tool>,
-    pub(crate) built_with: Arc<SecurityPolicy>,
+    /// The risk profile of the policy the instance was built with. Only the
+    /// name is kept: the registry holds no policy for the tool's lifetime.
+    pub(crate) built_for_profile: String,
     /// The environment a `Shell` instance overlays on its safe-env snapshot.
     pub(crate) forwarded_env: Option<ForwardedEnvironment>,
 }
@@ -1495,7 +1497,7 @@ impl NativeMemoryOrigins {
         records.workspace.push(NativeWorkspaceOrigin {
             kind,
             actual: Arc::downgrade(actual),
-            built_with: Arc::clone(built_with),
+            built_for_profile: built_with.risk_profile_name.clone(),
             forwarded_env,
         });
     }
@@ -1827,9 +1829,10 @@ fn runtime_shell_assembly(
     }
 }
 
-/// The one constructor of the path-bound native tools. The production registry
-/// and a bounded delegate's per-target rebuild both call it, so a target's tool
-/// cannot differ from the caller's except in the policy it is built with. The
+/// The constructor of the path-bound native tools of the production registry
+/// (`default_tools_with_runtime` builds its own set). A bounded delegate's
+/// per-target rebuild calls it too, so a target's tool cannot differ from the
+/// caller's except in the policy it is built with. The
 /// shell needs a runtime and a sandbox: see [`native_shell_tool`].
 pub(crate) fn native_workspace_tool(
     kind: NativePathKind,

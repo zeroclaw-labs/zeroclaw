@@ -479,6 +479,26 @@ impl BoundedCommandTool {
     /// for an inherited caller shell. Ancestors are checked without charging:
     /// they share the target's tracker, which the shell charges once.
     fn ancestor_refusal(&self, args: &serde_json::Value) -> Option<ToolResult> {
+        if let Some(error) = self
+            .policies
+            .0
+            .iter()
+            .take(self.policies.0.len().saturating_sub(1))
+            .find_map(|policy| {
+                policy
+                    .authorize_tool_operation(
+                        zeroclaw_config::policy::ToolOperation::Act,
+                        self.inner.name(),
+                    )
+                    .err()
+            })
+        {
+            return Some(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(error),
+            });
+        }
         let command = args.get("command").and_then(serde_json::Value::as_str)?;
         let approved = args
             .get("approved")
@@ -1886,20 +1906,44 @@ impl DelegateTool {
         let Some(origin) = origins.workspace_origin(tool) else {
             return Ok(None);
         };
-        if origin.built_with.risk_profile_name == target_policy.risk_profile_name {
+        if origin.built_for_profile == target_policy.risk_profile_name {
             return Ok(None);
         }
         if construction == crate::composition::RegistryConstruction::SuppliedOnly {
+            Self::log_workspace_rebuild_refusal(
+                origin.kind,
+                "supplied-only construction cannot rebuild native tools",
+            );
             return Err(());
         }
         let rebuilt = match origin.kind {
-            crate::tools::NativeWorkspaceKind::Path(kind) => crate::tools::native_workspace_tool(
-                kind,
-                target_policy,
-                runtime.has_filesystem_access(),
-            ),
+            crate::tools::NativeWorkspaceKind::Path(kind) => {
+                let tool = crate::tools::native_workspace_tool(
+                    kind,
+                    target_policy,
+                    runtime.has_filesystem_access(),
+                );
+                // The caller's instance refused a write its autonomy forbids
+                // (`can_act`); the rebuilt one checks the target's policy, so
+                // every ancestor's authority to act is checked as well.
+                if matches!(
+                    kind,
+                    crate::tools::NativePathKind::FileWrite
+                        | crate::tools::NativePathKind::FileEdit
+                ) {
+                    policies.wrap_act_tool(tool)
+                } else {
+                    tool
+                }
+            }
             crate::tools::NativeWorkspaceKind::Shell => {
-                let config = config.or(self.root_config.as_deref()).ok_or(())?;
+                let Some(config) = config.or(self.root_config.as_deref()) else {
+                    Self::log_workspace_rebuild_refusal(
+                        origin.kind,
+                        "no configuration to rebuild the shell from",
+                    );
+                    return Err(());
+                };
                 let shell = crate::tools::bounded_target_shell_tool(
                     target_policy,
                     runtime,
@@ -1907,7 +1951,9 @@ impl DelegateTool {
                     config,
                     origin.forwarded_env.clone(),
                 )
-                .map_err(|_| ())?;
+                .map_err(|error| {
+                    Self::log_workspace_rebuild_refusal(origin.kind, &format!("{error:#}"));
+                })?;
                 policies.wrap_command_tool(
                     shell,
                     Arc::clone(runtime),
@@ -1924,6 +1970,19 @@ impl DelegateTool {
             origin.forwarded_env.clone(),
         );
         Ok(Some(rebuilt))
+    }
+
+    fn log_workspace_rebuild_refusal(kind: crate::tools::NativeWorkspaceKind, cause: &str) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(serde_json::json!({
+                    "tool_kind": format!("{kind:?}"),
+                    "cause": cause,
+                })),
+            "bounded delegate could not rebuild a workspace tool for its target"
+        );
     }
 
     fn bounded_parent_tools(
@@ -5868,7 +5927,8 @@ impl DelegateTool {
         // For an INDEPENDENT target, build the sub-agent's system prompt (skills, identity)
         // from the TARGET's workspace, not the caller's - so skill *prompt* content matches
         // the skill *tools* assembled above. `None` for bounded delegation, which keeps the
-        // caller's `self.workspace_dir`.
+        // caller's `self.workspace_dir` unless the target's workspace tools were rebuilt for
+        // its own policy; then it is the target's workspace.
         let mut sub_workspace: Option<PathBuf> = None;
         // The target's canonical skills (Some for independent), so the prompt's SkillsSection
         // describes exactly the assembled skill tools rather than the local bundle resolver's
@@ -6225,7 +6285,9 @@ impl DelegateTool {
         // Build enriched system prompt with tools, skills, workspace, datetime context.
         // Independent delegation builds it from the TARGET's workspace (`sub_workspace`), so
         // the skill prompt content matches the target's skill tools; bounded delegation
-        // keeps the caller's `self.workspace_dir`.
+        // keeps the caller's `self.workspace_dir` unless its workspace tools were rebuilt for a
+        // cross-profile target, in which case this is the target's workspace and the skills the
+        // prompt describes are loaded from it.
         let prompt_workspace = sub_workspace.as_deref().unwrap_or(&self.workspace_dir);
         let hidden_builtin_names = sub_tools.hidden_builtin_names();
         if let Some(state) = &sub_activated {
@@ -19795,6 +19857,85 @@ mod tests {
                 .iter()
                 .any(|message| message.contains("Command not allowed by security policy")),
             "the refusal comes from the caller's command policy: {:?}",
+            provider.tool_messages.lock().unwrap()
+        );
+    }
+
+    fn read_only_profile() -> RiskProfileConfig {
+        RiskProfileConfig {
+            level: AutonomyLevel::ReadOnly,
+            ..RiskProfileConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_cross_profile_file_write_keeps_a_read_only_caller_read_only() {
+        // The caller's own file_write refuses under read-only autonomy. A target
+        // of a looser profile must not turn that refusal into a write.
+        for (tool_name, arguments) in [
+            (
+                "file_write",
+                json!({"path": "probe.txt", "content": "from the target"}),
+            ),
+            (
+                "file_edit",
+                json!({"path": "probe.txt", "old_string": "a", "new_string": "b"}),
+            ),
+        ] {
+            let fixture = bounded_workspace_fixture(
+                read_only_profile(),
+                full_profile_allowing(&[tool_name], &["ls"]),
+                false,
+            );
+            std::fs::write(fixture.target_workspace.join("probe.txt"), "a").unwrap();
+            let provider = WorkspaceProbeModelProvider::new(tool_name, arguments);
+
+            run_bounded_workspace_probe(&fixture, &provider).await;
+
+            assert_eq!(
+                std::fs::read_to_string(fixture.target_workspace.join("probe.txt")).unwrap(),
+                "a",
+                "{tool_name} must not modify a file for a read-only caller"
+            );
+            assert!(
+                provider
+                    .tool_messages
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|message| message.contains("read-only")),
+                "{tool_name}: the refusal names the read-only authority: {:?}",
+                provider.tool_messages.lock().unwrap()
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn bounded_cross_profile_shell_keeps_a_read_only_caller_read_only() {
+        let fixture = bounded_workspace_fixture(
+            RiskProfileConfig {
+                allowed_commands: vec!["touch".to_string()],
+                ..read_only_profile()
+            },
+            full_profile_allowing(&["shell"], &["touch"]),
+            false,
+        );
+        let provider =
+            WorkspaceProbeModelProvider::new("shell", json!({"command": "touch probe.txt"}));
+
+        run_bounded_workspace_probe(&fixture, &provider).await;
+
+        assert!(!fixture.target_workspace.join("probe.txt").exists());
+        assert!(!fixture.caller_workspace.join("probe.txt").exists());
+        assert!(
+            provider
+                .tool_messages
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|message| message.contains("read-only")),
+            "the refusal names the read-only authority: {:?}",
             provider.tool_messages.lock().unwrap()
         );
     }
