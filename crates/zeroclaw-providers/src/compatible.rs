@@ -3968,8 +3968,23 @@ impl OpenAiCompatibleModelProvider {
                             .get("content")
                             .and_then(serde_json::Value::as_str)
                             .map(|body| {
+                                let mut body = body.to_string();
+                                let mut attachments = attachments;
+                                if self.tool_result_image_policy == ToolResultImagePolicy::Omit
+                                    && attachments.iter().any(|attachment| {
+                                        attachment.kind == AttachmentKind::Image
+                                    })
+                                {
+                                    attachments.retain(|attachment| {
+                                        attachment.kind != AttachmentKind::Image
+                                    });
+                                    if !body.is_empty() {
+                                        body.push_str("\n\n");
+                                    }
+                                    body.push_str(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
+                                }
                                 self.tool_carrier_content(
-                                    body,
+                                    &body,
                                     &attachments,
                                     allow_user_image_parts,
                                 )
