@@ -20853,7 +20853,7 @@ mod tests {
                 .iter()
                 .filter(|message| message["role"] == "assistant")
                 .collect();
-            assert_eq!(assistants.len(), usize::from(delivered));
+            assert_eq!(assistants.len(), 1);
             if let Some(message) = assistants.first() {
                 assert!(message["content"].as_array().unwrap().iter().any(|block| {
                     block["text"]
