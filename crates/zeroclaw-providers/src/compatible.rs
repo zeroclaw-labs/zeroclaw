@@ -124,6 +124,8 @@ pub struct OpenAiCompatibleModelProvider {
     /// providers so missing credentials still fall through to catalog sources.
     /// When `true`, the `/models` endpoint is treated as publicly accessible.
     public_model_listing: bool,
+    /// Wire field name for structured assistant reasoning content.
+    reasoning_key: Option<String>,
     /// Raw PEM bytes of a custom CA certificate for TLS connections.
     /// Loaded from disk once at construction; not refreshed across config reloads.
     tls_ca_cert_pem: Option<Vec<u8>>,
@@ -591,6 +593,7 @@ pub struct OpenAiCompatibleBuilder {
     openrouter_vendor_prefix: Option<String>,
     local_model_tool_sanitize: bool,
     public_model_listing: bool,
+    reasoning_key: Option<String>,
     tls_ca_cert_path: Option<String>,
     extra_body: Option<serde_json::Value>,
     auth_model_provider: Option<String>,
@@ -599,10 +602,14 @@ pub struct OpenAiCompatibleBuilder {
 }
 
 impl OpenAiCompatibleBuilder {
-    /// Accept the provider-specific reasoning field override used by newer
-    /// factory configuration. Older compatible adapters keep their canonical
-    /// reasoning field and therefore ignore this optional hint.
-    pub fn reasoning_key(self, _key: Option<String>) -> Self {
+    /// Override the wire field name for structured assistant reasoning.
+    /// Blank and canonical values keep the default `reasoning_content` field.
+    pub fn reasoning_key(mut self, key: Option<String>) -> Self {
+        self.reasoning_key = key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty() && *key != "reasoning_content")
+            .map(ToString::to_string);
         self
     }
     /// The configured `[multimodal]` policy this provider normalizes under.
@@ -953,6 +960,7 @@ impl OpenAiCompatibleBuilder {
             openrouter_vendor_prefix: self.openrouter_vendor_prefix,
             local_model_tool_sanitize: self.local_model_tool_sanitize,
             public_model_listing: self.public_model_listing,
+            reasoning_key: self.reasoning_key,
             tls_ca_cert_pem,
             extra_body: self.extra_body,
             schema_cache: std::sync::Arc::new(zeroclaw_api::schema::SchemaCleanCache::new()),
@@ -961,6 +969,33 @@ impl OpenAiCompatibleBuilder {
 }
 
 impl OpenAiCompatibleModelProvider {
+    /// Serialize a provider request and rename the structured reasoning field
+    /// only at the protocol boundary selected by the operator.
+    fn attach_chat_body<T: Serialize>(
+        &self,
+        builder: reqwest::RequestBuilder,
+        body: &T,
+    ) -> serde_json::Result<reqwest::RequestBuilder> {
+        let Some(key) = self.reasoning_key.as_deref() else {
+            return Ok(builder.json(body));
+        };
+        let mut value = serde_json::to_value(body)?;
+        if let Some(messages) = value
+            .get_mut("messages")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for message in messages {
+                let Some(object) = message.as_object_mut() else {
+                    continue;
+                };
+                if let Some(reasoning) = object.remove("reasoning_content") {
+                    object.insert(key.to_string(), reasoning);
+                }
+            }
+        }
+        Ok(builder.json(&value))
+    }
+
     /// Entry point for constructing an OpenAI-compatible provider.
     ///
     /// Only `alias` is taken as a positional argument; every other field
@@ -1001,6 +1036,7 @@ impl OpenAiCompatibleModelProvider {
             openrouter_vendor_prefix: None,
             local_model_tool_sanitize: false,
             public_model_listing: false,
+            reasoning_key: None,
             tls_ca_cert_path: None,
             extra_body: None,
             auth_model_provider: None,
@@ -1650,7 +1686,7 @@ impl OpenAiCompatibleModelProvider {
         let url = self.chat_completions_url();
         let response = match self
             .apply_opencode_session_header(self.apply_auth_header(
-                self.http_client().post(&url).json(&request),
+                self.attach_chat_body(self.http_client().post(&url), &request)?,
                 credential.as_deref(),
             )?)
             .send()
@@ -5055,7 +5091,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let response = match self
             .apply_opencode_session_header(self.apply_auth_header(
-                self.http_client().post(&url).json(&request),
+                self.attach_chat_body(self.http_client().post(&url), &request)?,
                 credential.as_deref(),
             )?)
             .send()
@@ -5161,7 +5197,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         let response = loop {
             let response = match self
                 .apply_opencode_session_header(self.apply_auth_header(
-                    self.http_client().post(&url).json(&payload),
+                    self.attach_chat_body(self.http_client().post(&url), &payload)?,
                     credential.as_deref(),
                 )?)
                 .send()
@@ -5439,7 +5475,15 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             let targets_mistral_tool_call_contract = provider.targets_mistral_tool_call_contract();
 
             let response = loop {
-                let mut req_builder = client.post(&url).json(&payload);
+                let mut req_builder = match provider.attach_chat_body(client.post(&url), &payload) {
+                    Ok(req_builder) => req_builder,
+                    Err(error) => {
+                        let _ = tx
+                            .send(Err(StreamError::ModelProvider(error.to_string())))
+                            .await;
+                        return;
+                    }
+                };
                 req_builder = match apply_auth_to_request(
                     req_builder,
                     &auth_header,
@@ -5651,7 +5695,15 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             };
 
             // Build request with auth
-            let mut req_builder = client.post(&url).json(&request);
+            let mut req_builder = match provider.attach_chat_body(client.post(&url), &request) {
+                Ok(req_builder) => req_builder,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(StreamError::ModelProvider(error.to_string())))
+                        .await;
+                    return;
+                }
+            };
 
             // Apply auth header, or refuse locally if the credential cannot be
             // turned into one.
@@ -5812,7 +5864,15 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 }
             };
 
-            let mut req_builder = client.post(&url).json(&request);
+            let mut req_builder = match provider.attach_chat_body(client.post(&url), &request) {
+                Ok(req_builder) => req_builder,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(StreamError::ModelProvider(error.to_string())))
+                        .await;
+                    return;
+                }
+            };
             req_builder = match apply_auth_to_request(
                 req_builder,
                 &auth_header,
@@ -5958,7 +6018,7 @@ impl OpenAiCompatibleModelProvider {
         let mut previous_error = None;
         let response = loop {
             let request_builder = self.apply_opencode_session_header(self.apply_auth_header(
-                self.http_client().post(&url).json(&payload),
+                self.attach_chat_body(self.http_client().post(&url), &payload)?,
                 credential.as_deref(),
             )?);
             let response = match budget {
