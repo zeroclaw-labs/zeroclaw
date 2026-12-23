@@ -1585,6 +1585,7 @@ impl Chat {
                     // terminal frames can no longer be matched by generation.
                     self.begin_session_resync(resumed_id, SessionResyncMode::Cancel);
                 }
+                self.restore_chat_session_names().await;
                 self.pump_all_queues();
                 true
             }
@@ -1976,6 +1977,9 @@ impl Chat {
             if agents.iter().any(|a| a == &prior) {
                 self.pick_or_start_session_inner(&prior, cancellation, phase)
                     .await;
+                if !is_cancelled(cancellation) {
+                    self.restore_chat_session_names().await;
+                }
                 return Ok(ChatInitOutcome::Other);
             }
             self.phase = ChatPhase::Error(crate::i18n::t_args(
@@ -2016,6 +2020,34 @@ impl Chat {
 
         self.show_agent_picker(agents);
         Ok(ChatInitOutcome::Other)
+    }
+
+    // session/new and session/messages do not return display names. Fetch
+    // the authoritative list once for the entire rebuilt pane, never once
+    // per background session. Listing is optional metadata on older daemons.
+    async fn restore_chat_session_names(&mut self) {
+        if self.pane_kind != PaneKind::Chat
+            || (self.background.is_empty() && !matches!(self.phase, ChatPhase::Active(_)))
+        {
+            return;
+        }
+        let Ok(Ok(list)) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            self.rpc.session_list(None),
+        )
+        .await
+        else {
+            return;
+        };
+        for entry in list.sessions {
+            // Gateway rows can have the same stripped ID as an RPC chat.
+            if entry.channel_id.is_none()
+                && entry.session_key.strip_prefix("rpc_") == Some(entry.session_id.as_str())
+                && let Some(state) = self.state_for_session_mut(&entry.session_id)
+            {
+                state.session_name = entry.name;
+            }
+        }
     }
 
     /// When the focused resume's agent is no longer enabled, focus the first
@@ -23169,6 +23201,9 @@ mod tests {
                                     "total": 2
                                 }),
                             ),
+                            Some(method::SESSION_LIST) => respond_err(
+                                &reconnect_rpc, &frame, -32601, "listing unavailable",
+                            ),
                             other => panic!("unexpected reconnect frame: {other:?}"),
                         }
                     }
@@ -26237,6 +26272,7 @@ mod tests {
         assert_eq!(request["method"], method::SESSION_MESSAGES);
         respond_ok(&rpc, &request, serde_json::json!({ "messages": [] }));
 
+        respond_to_name_refresh(&rpc, &mut rx).await;
         let (chat, focused) = tokio::time::timeout(Duration::from_secs(2), retry)
             .await
             .expect("explicit retry should finish")
@@ -26704,6 +26740,12 @@ mod tests {
         chat.session_order.push(session_id.to_string());
         chat.phase = ChatPhase::Active(Box::new(state));
         chat
+    }
+
+    async fn respond_to_name_refresh(rpc: &RpcOutbound, rx: &mut mpsc::Receiver<String>) {
+        let list = next_rpc_request(rx, "restore refreshes saved Chat names once").await;
+        assert_eq!(list["method"], method::SESSION_LIST);
+        respond_ok(rpc, &list, serde_json::json!({"sessions": []}));
     }
 
     fn listed_session(id: &str, name: Option<&str>, channel: Option<&str>) -> serde_json::Value {
@@ -27222,6 +27264,61 @@ mod tests {
         assert!(chat.focus_session("session-b").await);
         assert_eq!(chat.session_summaries()[0].label(), "Release audit");
         assert_eq!(active_state(&mut chat).session_name, None);
+
+        // Rebuild after changing focus. A fresh process has only IDs and
+        // aliases, while reconnect carries queue state but no name cache.
+        for entries in [
+            chat.resume_entries(),
+            vec![
+                ResumeEntry::saved("session-a".into(), "alpha".into(), false),
+                ResumeEntry::saved("session-b".into(), "alpha".into(), true),
+            ],
+        ] {
+            let (tx, mut rx) = mpsc::channel::<String>(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+            let mut rebuilt = Chat::new(client, PaneKind::Chat);
+            rebuilt.set_resume_sessions(entries);
+            let task = tokio::spawn(async move {
+                rebuilt.init().await.unwrap();
+                rebuilt
+            });
+            let agents = next_rpc_request(&mut rx, "agents").await;
+            respond_ok(
+                &rpc,
+                &agents,
+                serde_json::json!({"agents":[{"alias":"alpha","enabled":true}]}),
+            );
+            for id in ["session-b", "session-a"] {
+                let attach = next_rpc_request(&mut rx, "reattach").await;
+                assert_eq!(attach["params"]["session_id"], id);
+                respond_ok(&rpc, &attach, serde_json::json!({"session_id":id}));
+                let config = next_rpc_request(&mut rx, "config").await;
+                respond_ok(&rpc, &config, serde_json::json!([]));
+                let history = next_rpc_request(&mut rx, "messages").await;
+                respond_ok(&rpc, &history, serde_json::json!({"messages":[],"total":0}));
+            }
+            let list = next_rpc_request(&mut rx, "reload both names").await;
+            assert_eq!(list["method"], method::SESSION_LIST);
+            let mut a = listed_session("session-a", Some("Release audit"), None);
+            a["session_key"] = serde_json::json!("rpc_session-a");
+            let mut b = listed_session("session-b", Some("Second"), None);
+            b["session_key"] = serde_json::json!("rpc_session-b");
+            let mut other = listed_session("session-a", Some("Unrelated"), None);
+            other["session_key"] = serde_json::json!("gw_session-a");
+            respond_ok(&rpc, &list, serde_json::json!({"sessions":[b,a,other]}));
+            let mut rebuilt = task.await.unwrap();
+            assert_eq!(
+                active_state(&mut rebuilt).session_name.as_deref(),
+                Some("Second")
+            );
+            assert_eq!(rebuilt.session_summaries()[0].label(), "Release audit");
+            assert!(rebuilt.focus_session("session-a").await);
+            assert_eq!(
+                active_state(&mut rebuilt).session_name.as_deref(),
+                Some("Release audit")
+            );
+        }
     }
 
     #[tokio::test]
@@ -28989,6 +29086,9 @@ mod tests {
                     assert_eq!(request["method"], method::SESSION_MESSAGES);
                     respond_ok(&rpc, &request, serde_json::json!({ "messages": [] }));
                 }
+                if pane == PaneKind::Chat {
+                    respond_to_name_refresh(&rpc, &mut rx).await;
+                }
                 let chat = tokio::time::timeout(Duration::from_secs(2), task)
                     .await
                     .expect("restore must finish without attaching the extra saved entry")
@@ -29122,6 +29222,9 @@ mod tests {
                 assert_eq!(request["method"], method::SESSION_MESSAGES);
                 respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
             }
+        }
+        if pane == PaneKind::Chat {
+            respond_to_name_refresh(&rpc, &mut rx).await;
         }
         let chat = tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -32033,6 +32136,8 @@ mod tests {
         assert_eq!(request["method"], method::SESSION_MESSAGES);
         respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
 
+        respond_to_name_refresh(&rpc, &mut rx).await;
+
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 chat.drain_entry_retry_results();
@@ -32148,6 +32253,7 @@ mod tests {
             assert_eq!(request["method"], method::SESSION_MESSAGES);
             respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
 
+            respond_to_name_refresh(&rpc, &mut rx).await;
             tokio::time::timeout(Duration::from_secs(2), async {
                 while !chat
                     .entry_retry_attempt
