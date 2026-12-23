@@ -6267,7 +6267,7 @@ pub(crate) mod tests {
             match item {
                 Ok(StreamEvent::TextDelta(c)) if c.delta == "Half" => saw_text = true,
                 Ok(StreamEvent::Final) => saw_final = true,
-                Err(StreamError::Http(msg)) if msg.contains("truncated") => {
+                Err(StreamError::MissingFinal(signal)) if signal == "interaction.completed" => {
                     saw_truncation_err = true;
                 }
                 _ => {}
