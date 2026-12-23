@@ -141,11 +141,12 @@ impl LiveConfigAuthority {
         &self,
         observed: zeroclaw_config::live::ConfigRevision,
         target: ConfigApplicationTarget,
+        refreshed: bool,
         installed: bool,
     ) {
         self.application_results
             .lock()
-            .registry_admission(observed, target, installed);
+            .registry_admission(observed, target, refreshed, installed);
     }
 
     #[doc(hidden)]

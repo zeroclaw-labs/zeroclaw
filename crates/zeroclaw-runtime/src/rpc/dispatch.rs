@@ -8449,6 +8449,7 @@ impl RpcDispatcher {
                             .is_some_and(|grants| !grants.admin || principal_tool_ceiling(grants).is_some()) {
                             guard.defer_registry_refresh();
                         }
+                        let mut refreshed = false;
                         let installed = match guard.registry_matches(&authority._config) {
                             None => false,
                             Some(true) => true,
@@ -8460,8 +8461,8 @@ impl RpcDispatcher {
                                     return Err(SessionEffectDenied(rpc_err(SESSION_BUSY,
                                         "Tool registry changed during admission, retry this turn")).into());
                                 };
-                                let applied = guard.install_registry_refresh(candidate, revision);
-                                if applied {
+                                refreshed = guard.install_registry_refresh(candidate, revision);
+                                if refreshed {
                                     session.refresh_reaction_channels(&guard);
                                     if let Some(grants) = authority.grants.as_ref() {
                                         current.apply_principal_grants_to_agent(grants, &mut guard);
@@ -8469,10 +8470,10 @@ impl RpcDispatcher {
                                 } else {
                                     guard.defer_registry_refresh();
                                 }
-                                applied
+                                refreshed
                             }
                         };
-                        registry_result = Some((revision, installed));
+                        registry_result = Some((revision, refreshed, installed));
                     }
                     // The backend may call admission more than once. An
                     // earlier refusal must never become a later success.
@@ -8508,12 +8509,13 @@ impl RpcDispatcher {
                 } else { work() };
                 // The final-effect lease is gone. Avoid taking the status
                 // ledger while a publication waits for the config read lock.
-                if let Some((revision, installed)) = registry_result {
+                if let Some((revision, refreshed, installed)) = registry_result {
                     current.ctx.config_authority.record_registry_admission(
                         revision,
                         crate::config_application::ConfigApplicationTarget::Session {
                             id: preparation_sid.clone(), generation: session.generation,
                         },
+                        refreshed,
                         installed,
                     );
                 }
@@ -48548,6 +48550,68 @@ mod tests {
             .find(|e| e["target"]["id"] == sid && e["path"] == json!(["knowledge", "enabled"]))
             .cloned()
             .expect("session-specific registry receipt")
+    }
+
+    /// The web dashboard and Quickstart commit through the same authority but
+    /// cannot name the live sessions. The session that adopts the edit still
+    /// has to show its own outcome.
+    #[tokio::test]
+    async fn live_knowledge_registry_records_an_edit_saved_outside_rpc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let (dispatcher, _rx, sessions) =
+            make_dispatcher_with_capture(knowledge_fixture(&tmp, &server.uri()));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let handle = sessions.get_agent(&sid).await.unwrap();
+        for enabled in [true, false] {
+            let commit = dispatcher
+                .ctx
+                .config_authority
+                .begin_config_commit()
+                .await
+                .unwrap();
+            let revision = commit.next_revision().unwrap();
+            let mut edited = commit.current_config();
+            edited.knowledge.enabled = enabled;
+            commit.publish(revision, edited).unwrap();
+            drop(commit);
+            knowledge_prompt(&dispatcher, &sid).await;
+            assert_eq!(
+                handle.lock().await.tool_names().contains(&"knowledge"),
+                enabled
+            );
+            let record = registry_state(&dispatcher, &sid).await;
+            assert_eq!(record["outcome"], "applied_live");
+            assert_eq!(
+                record["revision"],
+                json!(crate::config_application::PublishedConfigRevision::from(
+                    revision
+                ))
+            );
+        }
+    }
+
+    /// A session built after the edit has nothing to adopt. When its agent may
+    /// not use the tool either, the daemon's record is the whole story.
+    #[tokio::test]
+    async fn live_knowledge_registry_opens_no_receipt_without_a_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let mut config = knowledge_fixture(&tmp, &server.uri());
+        config.tools.optional.clear();
+        let (dispatcher, _rx, _sessions) = make_dispatcher_with_capture(config);
+        set_knowledge(&dispatcher, true).await;
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        knowledge_prompt(&dispatcher, &sid).await;
+        let status = dispatcher.handle_config_status().await.unwrap();
+        let targets: Vec<_> = status["application"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|record| record["path"] == json!(["knowledge", "enabled"]))
+            .map(|record| record["target"].clone())
+            .collect();
+        assert_eq!(targets, [json!({"kind": "daemon"})]);
     }
 
     /// A rebuild swaps in a new delegate. It must keep asking whether the

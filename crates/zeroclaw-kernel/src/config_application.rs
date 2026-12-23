@@ -69,6 +69,10 @@ impl ConfigApplicationLedger {
                 }
             }
         }
+        self.enforce_limit();
+    }
+
+    fn enforce_limit(&mut self) {
         while self.records.len() > MAX_APPLICATION_RECORDS {
             let oldest = self
                 .records
@@ -112,13 +116,34 @@ impl ConfigApplicationLedger {
     /// Settle the receipt for the most recent published toggle this session
     /// observed. Later unrelated publications may have intervened. A newer
     /// toggle cannot be acknowledged by an earlier admission.
+    ///
+    /// Only an RPC save names the live sessions it reaches. The web dashboard
+    /// and Quickstart publish without them, so a session that `refreshed` its
+    /// registry opens its receipt from the daemon's record. One that did not
+    /// is covered by that record: a reload is still required.
     pub(crate) fn registry_admission(
         &mut self,
         observed: ConfigRevision,
         target: ConfigApplicationTarget,
+        refreshed: bool,
         installed: bool,
     ) {
-        let key = (vec!["knowledge".into(), "enabled".into()], target);
+        let path: Vec<String> = vec!["knowledge".into(), "enabled".into()];
+        let key = (path.clone(), target);
+        if refreshed
+            && let Some(published) = self.records.get(&(path, ConfigApplicationTarget::Daemon))
+        {
+            let revision = published.revision;
+            self.records.insert(
+                key.clone(),
+                ApplicationResult {
+                    revision,
+                    outcome: ConfigApplicationOutcome::Pending,
+                    reason: Some(ConfigApplicationReason::AwaitingAcknowledgement),
+                },
+            );
+            self.enforce_limit();
+        }
         if let Some(result) = self.records.get_mut(&key)
             && result.outcome == ConfigApplicationOutcome::Pending
             && (observed == result.revision || observed.succeeds_within_epoch(&result.revision))
@@ -266,6 +291,59 @@ mod tests {
             status.records[0].reason,
             Some(ConfigApplicationReason::ChangeScopeUnavailable)
         );
+    }
+
+    #[test]
+    fn config_application_registry_refresh_opens_only_a_published_receipt() {
+        let live = LiveConfig::new(Config::default());
+        let before = next(&live);
+        let toggled = next(&live);
+        let path: Vec<String> = vec!["knowledge".into(), "enabled".into()];
+        let session = |index: usize| ConfigApplicationTarget::Session {
+            id: index.to_string(),
+            generation: 1,
+        };
+        let receipt = |ledger: &ConfigApplicationLedger, target| {
+            ledger
+                .status(toggled, |_| true)
+                .records
+                .into_iter()
+                .find(|record| record.target == target)
+                .map(|record| (record.outcome, record.revision))
+        };
+        let mut ledger = ConfigApplicationLedger::default();
+        ledger.registry_admission(toggled, session(0), true, true);
+        assert_eq!(receipt(&ledger, session(0)), None, "nothing was published");
+
+        let named = [(session(0), vec![path.clone()])];
+        ledger.published(toggled, Some(std::slice::from_ref(&path)), &named);
+        ledger.registry_admission(toggled, session(0), false, false);
+        assert_eq!(
+            receipt(&ledger, session(0)),
+            Some((ConfigApplicationOutcome::QueuedForReload, toggled.into()))
+        );
+        for installed in [true, false] {
+            ledger.registry_admission(toggled, session(1), false, installed);
+            assert_eq!(receipt(&ledger, session(1)), None, "nothing was refreshed");
+        }
+        // A refresh also replaces an earlier refusal of the same toggle.
+        for (index, observed, outcome) in [
+            (0, toggled, ConfigApplicationOutcome::AppliedLive),
+            (1, toggled, ConfigApplicationOutcome::AppliedLive),
+            (2, before, ConfigApplicationOutcome::Pending),
+        ] {
+            ledger.registry_admission(observed, session(index), true, true);
+            assert_eq!(
+                receipt(&ledger, session(index)),
+                Some((outcome, toggled.into()))
+            );
+        }
+        for index in 3..=MAX_APPLICATION_RECORDS {
+            ledger.registry_admission(toggled, session(index), true, true);
+        }
+        let status = ledger.status(toggled, |_| true);
+        assert_eq!(status.records.len(), MAX_APPLICATION_RECORDS);
+        assert!(status.truncated);
     }
 
     #[test]
