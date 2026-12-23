@@ -55,9 +55,15 @@ export const AUTH_EVENTS = {
   sessionEnded: 'zeroclaw-session-ended',
   accessLost: 'zeroclaw-access-lost',
   resumed: 'zeroclaw-auth-resumed',
+  // Storage events do not reach the tab that set or cleared its own bearer.
+  credentialsChanged: 'zeroclaw-credentials-changed',
 } as const;
 
 let oidcSession: OidcSession | null = null;
+// A sign-out invalidates session checks already in flight, even if this tab
+// was waiting for its first session and still holds none.
+let signOutGeneration = 0;
+
 // The session expired and the page waits for a new sign-in. Sockets and
 // streams don't retry on a timer meanwhile: every attempt would be refused.
 let reauthPending = false;
@@ -70,6 +76,17 @@ let clockOffsetMs = 0;
 // drafts, loaded data), so only the same account may be let back in place.
 let lastPrincipalId: string | null = null;
 const sessionListeners = new Set<(session: OidcSession | null) => void>();
+const usableSessionListeners = new Set<() => void>();
+
+/** The held account is unavailable while the dashboard requires sign-in. */
+export function getUsableOidcSession(): OidcSession | null {
+  return reauthPending ? null : oidcSession;
+}
+
+export function subscribeUsableOidcSession(listener: () => void): () => void {
+  usableSessionListeners.add(listener);
+  return () => { usableSessionListeners.delete(listener); };
+}
 
 /** The current auth mode. */
 export function getAuthMode(): AuthMode {
@@ -79,6 +96,11 @@ export function getAuthMode(): AuthMode {
 /** The signed-in OIDC session, or null in pairing mode. */
 export function getOidcSession(): OidcSession | null {
   return oidcSession;
+}
+
+/** Changes whenever the tab is signed out, including by a broadcast. */
+export function getSignOutGeneration(): number {
+  return signOutGeneration;
 }
 
 /** The principal of the last session this page held, or null if it held none. */
@@ -97,16 +119,20 @@ export function isReauthPending(): boolean {
 }
 
 export function markReauthPending(pending: boolean): void {
+  if (reauthPending === pending) return;
   reauthPending = pending;
+  for (const listener of [...usableSessionListeners]) listener();
 }
 
 /** Enter (or refresh) OIDC mode, or leave it with `null`. */
 export function setOidcSession(session: OidcSession | null, offsetMs = 0): void {
   oidcSession = session;
   if (session) lastPrincipalId = session.principal_id;
+  else signOutGeneration += 1;
   clockOffsetMs = session ? offsetMs : 0;
   reauthPending = false;
   for (const listener of [...sessionListeners]) listener(session);
+  for (const listener of [...usableSessionListeners]) listener();
 }
 
 /** Observe session changes. Returns the unsubscribe function. */
@@ -176,6 +202,7 @@ export function setToken(token: string): void {
   } catch {
     // localStorage may be unavailable (e.g. in some private browsing modes)
   }
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(AUTH_EVENTS.credentialsChanged));
 }
 
 /**
@@ -187,6 +214,7 @@ export function clearToken(): void {
   } catch {
     // Ignore
   }
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(AUTH_EVENTS.credentialsChanged));
 }
 
 /**

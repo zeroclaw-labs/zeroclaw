@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use zeroclaw_config::schema::{MemoryConfig, MemoryEvictOrder};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -27,7 +27,10 @@ pub fn compact_category_to_budget(
         return Ok(EvictionReport::default());
     }
 
-    let pinned_skipped = conn.query_row(
+    // Serialize the budget check with eviction so another compactor cannot
+    // spend the same excess while this connection waits for the write lock.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let pinned_skipped = tx.query_row(
         "SELECT COUNT(*) FROM memories WHERE category = ?1 AND pinned = 1",
         params![category],
         |row| row.get::<_, u64>(0),
@@ -39,7 +42,7 @@ pub fn compact_category_to_budget(
     };
 
     if max_rows > 0 {
-        let current = conn.query_row(
+        let current = tx.query_row(
             "SELECT COUNT(*) FROM memories WHERE category = ?1 AND superseded_by IS NULL",
             params![category],
             |row| row.get::<_, u64>(0),
@@ -58,15 +61,15 @@ pub fn compact_category_to_budget(
                     LIMIT ?2
                 )"
             );
-            let affected = conn.execute(&sql, params![category, excess])?;
+            let affected = tx.execute(&sql, params![category, excess])?;
             report.evicted_by_count = u64::try_from(affected).unwrap_or(0);
         }
     }
 
     if max_bytes > 0 {
         loop {
-            let current_bytes = conn.query_row(
-                "SELECT COALESCE(SUM(LENGTH(content)), 0)
+            let current_bytes = tx.query_row(
+                "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0)
                  FROM memories
                  WHERE category = ?1 AND superseded_by IS NULL",
                 params![category],
@@ -87,7 +90,7 @@ pub fn compact_category_to_budget(
                     LIMIT 1
                 )"
             );
-            let affected = conn.execute(&sql, params![category])?;
+            let affected = tx.execute(&sql, params![category])?;
             if affected == 0 {
                 break;
             }
@@ -95,6 +98,7 @@ pub fn compact_category_to_budget(
         }
     }
 
+    tx.commit()?;
     Ok(report)
 }
 
@@ -174,7 +178,7 @@ mod tests {
 
     fn live_bytes(conn: &Connection, category: &str) -> u64 {
         conn.query_row(
-            "SELECT COALESCE(SUM(LENGTH(content)), 0) \
+            "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) \
              FROM memories WHERE category = ?1 AND superseded_by IS NULL",
             params![category],
             |r| r.get(0),
@@ -190,6 +194,75 @@ mod tests {
         )
         .unwrap()
             == 1
+    }
+
+    #[test]
+    fn concurrent_budget_compaction_evicts_only_the_excess() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::Duration;
+
+        static WAITING: AtomicUsize = AtomicUsize::new(0);
+        fn wait_for_write(retries: i32) -> bool {
+            if retries == 0 {
+                WAITING.fetch_add(1, Ordering::SeqCst);
+            }
+            thread::sleep(Duration::from_millis(5));
+            retries < 2000
+        }
+
+        for (rows, bytes) in [(2, 0), (0, 2)] {
+            WAITING.store(0, Ordering::SeqCst);
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("budget.db");
+            let db = Connection::open(&path)?;
+            db.execute_batch("PRAGMA journal_mode=WAL")?;
+            seed(
+                &db,
+                &[
+                    ("old", "x", 0.5, false),
+                    ("middle", "y", 0.5, false),
+                    ("new", "z", 0.5, false),
+                ],
+            );
+            let mut writers = [Connection::open(&path)?, Connection::open(&path)?];
+            for writer in &mut writers {
+                writer.busy_handler(Some(wait_for_write))?;
+            }
+
+            // Release the writer lock only once both compactors have attempted to write.
+            db.execute_batch("BEGIN IMMEDIATE")?;
+            let tasks = writers.map(|writer| {
+                thread::spawn(move || {
+                    let cfg = MemoryConfig {
+                        core_max_rows: rows,
+                        core_max_bytes: bytes,
+                        evict_order: MemoryEvictOrder::Oldest,
+                        ..MemoryConfig::default()
+                    };
+                    compact_category_to_budget(&writer, "core", &cfg)
+                })
+            });
+            for _ in 0..1000 {
+                if WAITING.load(Ordering::SeqCst) >= 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let both_waiting = WAITING.load(Ordering::SeqCst) >= 2;
+            db.execute_batch("COMMIT")?;
+            let mut evicted = 0;
+            for task in tasks {
+                let report = task.join().unwrap()?;
+                evicted += report.evicted_by_count + report.evicted_by_bytes;
+            }
+            assert!(both_waiting);
+            assert_eq!(evicted, 1);
+            assert_eq!(count_live(&db, "core"), 2);
+            assert!(!alive(&db, "old"));
+            assert!(alive(&db, "middle") && alive(&db, "new"));
+        }
+        Ok(())
     }
 
     #[test]
@@ -296,7 +369,7 @@ mod tests {
     #[test]
     fn byte_cap_terminates_when_only_pinned_rows_remain() {
         let conn = Connection::open_in_memory().unwrap();
-        let body = "x".repeat(100);
+        let body = "🦀".repeat(25); // 100 UTF-8 bytes, 25 characters
         seed(
             &conn,
             &[

@@ -15,20 +15,56 @@ Common failure mode this guide targets:
 If Matrix appears connected but there's no reply, validate these first:
 
 1. Sender is in the agent's peer set (for testing: `external_peers = ["*"]`).
-2. Bot account has joined the exact target room.
+2. Bot account has joined the exact target room: invite it from your client, see [Adding the bot to a room](#adding-the-bot-to-a-room). With only `*` in the peer set and an empty `allowed_rooms`, the invite is declined: add your own user ID next to `*` (`external_peers = ["*", "@you:example.org"]`).
 3. Credentials belong to the bot account (`whoami` check on the token path, see [§5C](#c-token-and-identity)).
 4. Encrypted room can be decrypted: `recovery_key` set (recommended) or keys shared to the bot device.
 5. Daemon was restarted after config changes.
+
+## Store backup and SDK upgrades
+
+Back up the Matrix store and configuration before upgrading to Matrix SDK 0.20.
+Older SDK versions may not read a store opened or migrated by 0.20. To roll back,
+stop the daemon, restore the pre-upgrade store and configuration backup, and then
+start the older binary. The SQLite advisory remediation does not waive
+RUSTSEC-2026-0459.
 
 ## 1. Requirements
 
 Before testing message flow:
 
-1. The bot account is joined to the target room.
+1. The bot account is joined to the target room (see [Adding the bot to a room](#adding-the-bot-to-a-room)).
 2. Credentials authenticate the bot account: either `user_id` + `password` (recommended, see [§2](#2-configuration)) or an `access_token` (token path, [§3](#3-token-path-alternative-obtaining-access_token-and-device_id)).
-3. `allowed_rooms` includes the target room (or is empty to allow all rooms the bot has joined). Entries are matched literally against the canonical room ID (`!room:server`) of each incoming message, so list canonical room IDs here: ZeroClaw does **not** resolve a `#alias:server` entry for this allowlist. (Aliases are resolved only for outbound delivery targets such as cron `delivery.to`.) Find a room's canonical ID in its client (in Element: Room settings → Advanced → Internal room ID).
+3. `allowed_rooms` includes the target room (or is empty to allow all rooms the bot has joined). Entries are matched literally against the canonical room ID (`!room:server`) of each incoming message, so list canonical room IDs here: ZeroClaw does **not** resolve a `#alias:server` entry for this allowlist. (Aliases are resolved only for outbound delivery targets such as cron `delivery.to`.) Find a room's canonical ID in its client (in Element: Room settings → Advanced → Internal room ID). Note the comparison is literal (ASCII case-insensitive), and a room created through the Admin/Client API with a custom room ID may have **no server part at all** (`!customname`): the entry must match the ID exactly as the homeserver reports it, suffix included or absent. At startup the channel logs one WARN per `allowed_rooms` entry that matches no joined room, and a one-line INFO summary of the effective gates.
 4. A peer group authorizes the sender (`external_peers = ["*"]` for open testing, see [§6](#b-sender-allowlist-peer-groups)).
 5. For E2EE rooms, the bot can decrypt: a `recovery_key` (recommended) restores keys automatically, or keys are shared to the bot device manually.
+
+### Adding the bot to a room
+
+Invite the bot's user ID (for example `@zeroclaw:example.org`) to the room
+from any Matrix client, the same way you would invite a person (in Element:
+room info → People → Invite). A direct message works the same way: start a
+DM with the bot's user ID. While the daemon is running, ZeroClaw accepts the
+invite and joins the room on its own.
+
+ZeroClaw accepts an invite only when both of these hold, which are the same
+checks it applies to every inbound message:
+
+- The **inviter** is in the agent's peer set ([Who can talk to the agent](#who-can-talk-to-the-agent)).
+- The room is listed in `allowed_rooms`, or `allowed_rooms` is empty.
+
+When `allowed_rooms` is empty, there is one more condition: the inviter must
+be **named** in the peer set. A `*` grant lets anyone talk to the bot in rooms
+it is already in, but it does not let anyone choose new rooms for it.
+Otherwise, with `external_peers = ["*"]` and no room allowlist, any Matrix user
+on any federated homeserver could pull the bot into a room of their choosing.
+To use invites with an open peer set, name the inviters alongside `*` (for
+example `external_peers = ["*", "@you:example.org"]`) or list the target rooms
+in `allowed_rooms`.
+
+Any other invite is declined silently: it stays pending in the room, and the
+inviter gets no rejection. ZeroClaw does not retry it later, so after fixing
+the peer set or `allowed_rooms`, cancel the pending invite and send a new one
+(see [§5A](#a-room-and-membership)).
 
 ## 2. Configuration
 
@@ -92,6 +128,25 @@ rooms the bot answers in. Authorize senders with a [peer group](#who-can-talk-to
 
 {{#thread-context channel="Matrix" prop="reply_in_thread" path="channels.matrix.<alias>.reply_in_thread"}}
 
+### Session scope
+
+On Matrix, `reply_in_thread` only decides where replies go. Whether each thread is a separate conversation is set by `channels.matrix.<alias>.session_scope`, and by default threads share one history per sender and room:
+
+```toml
+[channels.matrix.default]
+session_scope = "room_sender"          # default
+# session_scope = "room_sender_thread" # one conversation per Matrix thread
+```
+
+- **`room_sender` (default):** each sender gets one history per room. Matrix threads only decide where replies go, so the agent remembers context across every thread that sender opens in that room. Use this for ordinary chat rooms. Existing installations keep this behavior.
+- **`room_sender_thread`:** each Matrix thread root gets its own history, so one sender can keep several independent conversations going in the same room without creating new rooms. Use this when a client presents threads as separate conversations or tabs. The thread root and every follow-up in that thread share one session, keyed by the root's event id and never by a follow-up's own id. Interrupts, `/stop`, and `/new` act on the thread you send them in.
+  - With `reply_in_thread = true`, every top-level message opens its own thread, so it starts a new conversation. Send follow-ups inside that thread to continue it. `/stop` and `/new` also have to be sent inside the thread they should affect.
+  - With `reply_in_thread = false`, top-level messages keep sharing one room+sender history, and only real Matrix threads get their own history. A thread someone opens under a top-level message starts a new conversation: the agent sees the root message as context, but the room+sender history it was answered in stays separate.
+
+Edited messages belong to the conversation of the message they replace. ZeroClaw ignores an edit when it cannot fetch the replaced message, or when Matrix would treat the edit as invalid (another sender's message, an edit of an edit, or a redacted message), rather than guess its conversation. Slash commands keep working as the first message ZeroClaw sees in a thread, including after a restart: commands such as `/new` and `/stop` arrive without the root preamble, and a leading `/think:<level>` directive stays in front of it.
+
+The setting is read from live config for each message, so a change applies without a restart. Change it while the alias is idle: messages already queued or running when the change lands can finish under the previous scope, and `/stop` may not reach them. Changing the scope does not move or merge stored histories: messages land in the scope configured when they are processed, and earlier sessions stay in the session store. Switching back to `room_sender` returns thread messages to the room+sender history. Thread-scoped sessions are keyed only by room, sender, and thread root, so they rehydrate normally after a daemon restart. Their session keys are a hash of those values (`matrix_<alias>_thread_<digest>`), so two senders can never share one even when their IDs differ only in punctuation; the session's metadata records the thread root and sender.
+
 ## 3. Token path (alternative): obtaining `access_token` and `device_id`
 
 > [!IMPORTANT]
@@ -153,8 +208,9 @@ Work through in order.
 
 ### A. Room and membership
 
-- Confirm the bot account has joined the room.
-- If you put a room in `allowed_rooms`, it must be the **canonical** room ID (`!room:server`), not a `#alias:server`. Aliases are not resolved for the allowlist, so an alias entry silently matches nothing. Find the canonical ID in Element via Room settings → Advanced → Internal room ID.
+- Confirm the bot account has joined the room. If the bot's invite is still pending, ZeroClaw declined it: the inviter is not in the peer set, the room is not in a non-empty `allowed_rooms`, or the inviter is admitted only by `*` while `allowed_rooms` is empty. Declined invites are not retried. Fix the config, restart the daemon, then cancel the pending invite and invite the bot again. With debug logging on ([§6](#6-debug-logging)), each declined invite logs `matrix: decline invite from non-allowed sender or room` with the inviter and room ID. An invite declined because only `*` admits the inviter logs `matrix: decline invite admitted only by wildcard peer grant` at the default (info) level.
+- If you put a room in `allowed_rooms`, it must be the **canonical** room ID (`!room:server`), not a `#alias:server`. Aliases are not resolved for the allowlist, so an alias entry silently matches nothing. Find the canonical ID in Element via Room settings → Advanced → Internal room ID. If the room was created through the Admin/Client API with a custom room ID, it may have no `:server` part: copy the ID exactly. On startup, any `allowed_rooms` entry that matches no joined room is logged as `matrix: allowed_rooms entry matches no joined room` at the default (warn) level, together with a one-line `matrix: effective gates` summary.
+- A message that passes login but never reaches the agent hits an isolation gate. Gate drops are visible at the default log level: `matrix: drop message from non-allowed sender` (warn), `matrix: drop message from non-allowed room` (info), `matrix: drop unmentioned message from` (info), and the E2EE key-gap marker `matrix: reacting ❓ to undecryptable event …` (info). A silent channel with none of these markers means the sync loop itself is down, not the gates.
 
 ### B. Sender allowlist (peer groups)
 
@@ -408,7 +464,7 @@ RUST_LOG=zeroclaw::channels::matrix=debug,matrix_sdk_crypto=debug zeroclaw daemo
 - Keep Matrix tokens out of logs and screenshots.
 - Start with permissive `external_peers = ["*"]`, tighten to explicit user IDs once verified.
 - Always use canonical room IDs in `allowed_rooms`: aliases are not resolved for the inbound allowlist (they are resolved only for outbound `delivery.to`).
-- **Threading:** when `channels.matrix.reply_in_thread` is `true` (default), every bot reply lives in a thread rooted at the user's message. Top-level user messages open a fresh thread; existing threads are continued. The main room timeline only carries the user-initiated messages.
+- **Threading:** when `channels.matrix.reply_in_thread` is `true` (default), every bot reply lives in a thread rooted at the user's message. Top-level user messages open a fresh thread; existing threads are continued. The main room timeline only carries the user-initiated messages. Tool approval prompts go in the same thread as the turn's replies, including the thread a top-level message opens.
 - **Thread root context:** the first inbound message ZeroClaw sees in any given thread is prefixed with `[Thread root from @sender]: <root body>` so the agent has the conversation that triggered the reply. Threads the bot itself started skip the preamble. Tracking is in-memory only; after a daemon restart, the next message in each active thread re-injects the preamble exactly once.
 - **Inline-reply media:** `channels.matrix.mention_only = true` makes the bot ignore naked media uploads (no text body to mention against). When the user inline-replies to such a dropped event with a question (`@bot can you see this?`), ZeroClaw walks the reply's `m.relates_to.m.in_reply_to.event_id`, fetches the parent event, and pulls its media into the current message: the agent's vision pipeline sees the image even though the original upload was filtered out.
 - **Attachments thread alongside text:** `room.send_attachment` calls carry an `AttachmentConfig::reply(...)` with `EnforceThread::Threaded` when a thread anchor is present, so PDFs / images / voice notes land inside the bot's thread instead of the main timeline.
@@ -419,7 +475,7 @@ RUST_LOG=zeroclaw::channels::matrix=debug,matrix_sdk_crypto=debug zeroclaw daemo
   - Proactive delivery (cron `delivery.to`, announcements) has no sender to consult, so a target room is voiced when one of its joined members belongs to such a group.
   - `output_modality = "mirror"`, the default, replies in kind: a voice message gets the text reply plus a voice note, a text message gets text only. The choice is made per message from the inbound event's voice flag (`org.matrix.msc3245.voice`), never from the transcript or from earlier messages in the room, so one sender's voice note cannot voice another sender's reply. With `[channels] debounce_ms` set, messages combined into one turn are answered in the modality of the first of them. A `text` group is always text-only. Because `mirror` is the default, a group that never set `output_modality` answers voice messages with a voice note alongside the text as soon as TTS is configured; set `output_modality = "text"` to keep text-only replies.
 - **Outbound voice markers:** the agent can also emit `[voice:<url|path>]` explicitly, which uploads that file as a voice note whatever the peer group says.
-- **Acknowledgement reactions:** controlled by `channels.matrix.ack_reactions` (default `true`). When on, the bot reacts with 👀 while processing and ✅ when done. Set to `false` to keep rooms reaction-free.
+- **Acknowledgement reactions:** controlled by `channels.matrix.ack_reactions` (default `true`). When on, the bot reacts with 👀 while processing and ✅ when done. Set to `false` to keep rooms reaction-free. The emoji themselves are configurable globally under `[channels]` and per alias under `[channels.matrix.<alias>]`; see [Acknowledgement reactions](./overview.md#acknowledgement-reactions).
 - **Persistent sessions:** on first successful login, ZeroClaw writes `~/.zeroclaw/state/matrix/session.json` (user_id + device_id + access_token + optional refresh_token). Subsequent restarts call `restore_session()` from that blob: no re-login. The matrix-rust-sdk SQLite crypto store lives alongside it at `~/.zeroclaw/state/matrix/store/`. **Once `session.json` exists, rotating `access_token` in config has no effect until the file is deleted**: the saved token wins. Delete `session.json` to force a re-login from config values.
 - **Cross-signing:** when `recovery_key` matches what is sealed in your account's server-side secret storage, ZeroClaw runs `recovery().recover(key)` on every startup, the SDK imports your existing master / self-signing / user-signing keys, and the freshly registered device is automatically signed. **No bootstrap, no UIA, no key rotation.** If your account doesn't yet have cross-signing set up, generate the recovery key in Element (Settings → Security & Privacy → Secure Backup) before configuring `recovery_key`.
 - **Cron delivery:** `delivery.to` should be a plain room id (`!abc:server`) or alias (`#room:server`). Older configs that wrote `<sender>||<room>` are tolerated: ZeroClaw extracts the last `!`/`#`-prefixed segment and warns about the malformed value.
@@ -474,6 +530,52 @@ The matrix-rust-sdk default SQLite store is single-device and assumes the local 
 When **`recover()` itself fails** (typically `MAC check for the secret storage key failed`), the channel logs the homeserver's default secret-storage key id, whether the key event has passphrase info, the whitespace-stripped input length, and the full error chain: these point at *which* layer rejected the recovery key without leaking the value. Recovery failures are **non-fatal** (they don't trigger auto-wipe); the bot continues, the new device just won't be cross-signed.
 
 If `password` + `user_id` aren't configured, auto-recovery can't run: the channel bails with an actionable error pointing at the two choices: configure them, or `rm -rf ~/.zeroclaw/state/matrix/` manually.
+
+## Tool approval over chat (`approval_timeout_secs`, `approval_typed_instructions`)
+
+When a tool requires approval, the bot posts its name, argument summary, and an
+8-character token into the requesting room. It adds ✅, 🔁 and ❌ reactions to
+the prompt. Tap ✅ to approve that call once, 🔁 to approve it and allow the tool
+for the rest of the session, or ❌ to deny it. The Matrix sync
+listener handles reactions in plain and encrypted rooms, provided the bot can
+decrypt the event. If its own identity is unavailable, it refuses reaction
+decisions and offers only the typed path.
+
+While reactions are available, the prompt shows the reaction instruction and,
+under it, the typed commands. Without them it shows only the typed commands. To
+show only the reaction instruction, set `approval_typed_instructions = false` on
+the alias; the default is `true`. Typed replies work either way; reply with the
+token from the prompt's heading, for example:
+
+```text
+ABCD2345 approve
+ABCD2345 deny
+ABCD2345 always
+```
+
+`always` and 🔁 grant a session-scoped allowance rather than permission for one
+call.
+
+Both paths require the sender to belong to the alias's peer group and the answer
+to arrive in the prompt's room, which must pass `allowed_rooms`. The token is a
+correlator, not a secret. Everyone in the room can read the tool arguments, so
+choose room membership accordingly. The bot ignores its own seeded reactions.
+
+A reaction added before the bot's own reactions appear also counts. After binding the
+prompt's event ID, the bot checks its existing annotation relations using the
+same authorization rules as live reactions. This catch-up is best-effort; a
+homeserver failure logs a warning, and typed replies remain available.
+
+The first valid decision wins. Removing a reaction does not retract a decision.
+Resolution, timeout, and cancellation remove the prompt binding, so late taps do
+nothing. `approval_timeout_secs` defaults to 300 seconds; values below 1 use a
+one-second timeout. A timeout denies the request on the runtime's authority.
+
+If placing a reaction fails, the bot logs `matrix: failed to seed approval
+reaction` at `WARN`; typed replies continue to work. When
+`approval_typed_instructions = false`, the bot also posts the typed commands in
+a follow-up message. To roll back, run the previous build; typed approvals
+retain the same commands.
 
 ## See also
 

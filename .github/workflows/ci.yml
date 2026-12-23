@@ -109,7 +109,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -119,9 +119,30 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      # Bound the first attempt so a stalled lazy checkout cannot consume the job.
+      - id: checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          # Keep the entire graph for merge-base, but materialize only the guard and its fixture.
+          fetch-depth: 0
+          filter: tree:0
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/ci.yml
+            /scripts/ci/common_ancestor_guard*.sh
+      - name: Retry history checkout
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        timeout-minutes: 2
         with:
           fetch-depth: 0
+          filter: tree:0
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/ci.yml
+            /scripts/ci/common_ancestor_guard*.sh
       - name: Test common ancestor guard
         run: bash scripts/ci/common_ancestor_guard.test.sh
       - name: Reject unrelated PR history
@@ -176,6 +197,9 @@ jobs:
       - name: Test early Apple release credential validation
         run: python3 scripts/release/apple_preflight_test.py
 
+      - name: Test macOS CLI signing and publication
+        run: python3 scripts/release/sign_macos_cli_test.py
+
       - name: Test monthly outdated result classification
         run: bash scripts/ci/monthly_outdated_result.test.sh
 
@@ -204,11 +228,26 @@ jobs:
 
       - name: Test CLI and hardware path-label ownership
         run: bash scripts/ci/path_labeler_matrix.test.sh
+      # Bespoke gate: see "Dead Path Rules" in the gate registry in README.md.
+      - name: Dead path rules gate (labeler globs and CODEOWNERS patterns match tracked files)
+        run: |
+          bash scripts/ci/dead_path_rules_gate.test.sh
+          bash scripts/ci/dead_path_rules_gate.sh
+      # Bespoke gate: see "Unused Dashboard i18n Keys" in the gate registry in README.md.
+      - name: Unused dashboard i18n keys gate
+        run: |
+          python3 scripts/ci/unused_i18n_keys_gate_test.py
+          python3 scripts/ci/unused_i18n_keys_gate.py
       - name: Test hardware feature test-lane contract
         run: bash scripts/ci/hardware_feature_test_lane.test.sh
+      - name: Test offline CI checkout inputs
+        run: bash scripts/ci/ci_checkout.test.sh
 
       - name: Test release announcement composer
         run: bash scripts/ci/release_post_text.test.sh
+
+      - name: Test Reddit release announcements offline
+        run: python3 scripts/ci/reddit_release_test.py
 
       - name: Test binary size report
         run: bash scripts/ci/binary_size_report.test.sh
@@ -238,6 +277,8 @@ jobs:
       run: ${{ steps.changed.outputs.run }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
       - name: Detect relay container smoke changes
         id: changed
         shell: bash
@@ -248,8 +289,7 @@ jobs:
 
           case "${{ github.event_name }}" in
             pull_request)
-              # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-              git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+              bash scripts/ci/ensure_ci_base.sh "${{ github.event.pull_request.base.sha }}"
               git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD > "$changed_files"
               ;;
             push|merge_group)
@@ -307,11 +347,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: clippy
       - uses: ./.github/actions/rust-cache
         id: rust-cache
@@ -334,6 +372,12 @@ jobs:
             --log-name cargo-clippy.log
         env:
           RUST_CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+      # Bespoke gate: see "Orphan Rust Sources" in the gate registry in README.md.
+      # It reads the dep-info the Clippy step above writes, so it must run after it.
+      - name: Orphan Rust sources gate (every tracked src/ file is compiled by the Clippy above)
+        run: |
+          python3 scripts/ci/orphan_rust_sources_gate_test.py
+          python3 scripts/ci/orphan_rust_sources_gate.py
       - name: Rustdoc warnings gate
         # Exclude zeroclaw-desktop: same surface as xtask build_api / docs-deploy.
         # Desktop pulls glib-sys on Linux; the lint runner does not install GTK libs.
@@ -363,6 +407,9 @@ jobs:
       run: ${{ steps.changed.outputs.run }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # Keep both PR merge parents so the base diff normally needs no fetch.
+          fetch-depth: 2
       - name: Detect targeted Windows Clippy changes
         id: changed
         shell: bash
@@ -373,8 +420,8 @@ jobs:
 
           case "${{ github.event_name }}" in
             pull_request)
-              # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-              git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+              # Reuse the pinned base from checkout; fetch only if absent.
+              bash scripts/ci/ensure_ci_base.sh "${{ github.event.pull_request.base.sha }}"
               git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD > "$changed_files"
               ;;
             push|merge_group)
@@ -397,13 +444,13 @@ jobs:
     name: Clippy (x86_64-pc-windows-msvc, targeted)
     needs: [windows-clippy-tools-changes]
     if: ${{ !cancelled() && needs.windows-clippy-tools-changes.result == 'success' && needs.windows-clippy-tools-changes.outputs.run == 'true' }}
-    runs-on: windows-latest
+    runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: clippy
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -436,13 +483,15 @@ jobs:
       windows_service: ${{ steps.select.outputs.windows_service }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
       - name: Test Windows scope contracts
         run: |
           bash scripts/ci/windows_recovery_change_filter.test.sh
           bash scripts/ci/windows_test_scope.test.sh
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - name: Select required Windows jobs
         id: select
         shell: bash
@@ -455,8 +504,8 @@ jobs:
           changed_files="$(mktemp)"
           metadata_file="$(mktemp)"
           if [[ "$EVENT_NAME" == pull_request ]]; then
-            # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-            if ! git fetch --no-tags --depth=1 origin "$BASE_SHA" \
+            # Reuse checkout's pinned base; bound recovery if it is absent.
+            if ! bash scripts/ci/ensure_ci_base.sh "$BASE_SHA" \
               || ! git diff --name-only "$BASE_SHA" HEAD > "$changed_files"; then
               # Discard partial evidence so it cannot authorize a skip.
               : > "$changed_files"
@@ -481,9 +530,16 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      # The installer tests exercise the real user PATH only on a disposable GitHub-hosted VM.
+      - name: Test Windows prebuilt verification (PowerShell 5.1)
+        shell: powershell
+        run: ./scripts/ci/windows_prebuilt.test.ps1
+      - name: Test Windows prebuilt verification (PowerShell 7)
+        shell: pwsh
+        run: ./scripts/ci/windows_prebuilt.test.ps1
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -495,7 +551,7 @@ jobs:
         # release optimization and thin LTO before the short smoke.
         shell: bash
         run: >-
-          cargo build --profile dev --locked -p zeroclaw-runtime
+          cargo build --profile dev --locked -p zeroclaw-service
           --example windows_service_smoke_fixture
           --target x86_64-pc-windows-msvc
       - name: Exercise installed Windows service lifecycle
@@ -549,7 +605,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
       - uses: ./.github/actions/rust-cache
         id: rust-cache
@@ -559,7 +615,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
-        run: bash scripts/ci/apt_install.sh mold libasound2-dev
+        run: bash scripts/ci/apt_install.sh lld libasound2-dev
       - name: Ensure web/dist placeholder exists
         shell: bash
         run: mkdir -p web/dist && touch web/dist/.gitkeep
@@ -599,7 +655,7 @@ jobs:
         env:
           RUST_CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       - name: Check voice-wake
         if: runner.os != 'Linux'
         shell: bash
@@ -610,7 +666,7 @@ jobs:
         run: cargo test --locked -p zeroclaw-channels --no-default-features --features voice-wake --target ${{ matrix.target }} --lib voice_wake
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
   # Windows admission must not hold the unconditional Linux/macOS matrix.
   # Keep the old build cache identity and commands after splitting this leg.
@@ -618,19 +674,13 @@ jobs:
     name: Check x86_64-pc-windows-msvc
     needs: [master-debounce, windows-required-changes]
     if: ${{ !cancelled() && needs.master-debounce.result != 'failure' && needs.windows-required-changes.result == 'success' && (needs.windows-required-changes.outputs.windows_root == 'true' || needs.windows-required-changes.outputs.windows_voice_wake == 'true') }}
-    runs-on: windows-latest
+    runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Test Windows prebuilt verification (PowerShell 5.1)
-        shell: powershell
-        run: ./scripts/ci/windows_prebuilt.test.ps1
-      - name: Test Windows prebuilt verification (PowerShell 7)
-        shell: pwsh
-        run: ./scripts/ci/windows_prebuilt.test.ps1
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
       - uses: ./.github/actions/rust-cache
         id: rust-cache
@@ -684,7 +734,9 @@ jobs:
   # Split out of the Windows build leg so the recovery harness compiles in
   # parallel with `cargo check` and voice-wake instead of after them. The three
   # compiles share nothing (check metadata cannot feed a test-profile build), so
-  # running them serially made the Windows leg the most common pacing job.
+  # running them serially made the Windows leg the most common pacing job. The
+  # same test build also runs the named-pipe server identity checks, which only
+  # Windows can exercise.
   # Recovery-filter invariant and retirement condition: README.md bespoke CI gate registry.
   windows-task-owner-recovery:
     name: Test Windows task-owner recovery
@@ -696,9 +748,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
-      # Keep a recovery cache on this runner; do not assume the GitHub build
+      # Keep a recovery cache on this runner; do not assume the Windows build
       # cache's Rust environment hash matches. Only successful master pushes seed
       # it; PRs and merge-queue runs read without competing writes.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -709,18 +761,34 @@ jobs:
       - name: Ensure web/dist placeholder exists
         shell: bash
         run: mkdir -p web/dist && touch web/dist/.gitkeep
-      - name: Test Windows task-owner recovery
+      - name: Test Windows task-owner recovery and pipe-server identity
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p zeroclaw-runtime --lib \
+          cargo test --locked -p zeroclaw-kernel --lib \
             --target x86_64-pc-windows-msvc \
             control_plane::authority::tests::windows_process_exit_is_detected -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-owner-exit.log"
           grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-owner-exit.log"
-          cargo test --locked -p zeroclaw-runtime --lib \
+          cargo test --locked -p zeroclaw-kernel --lib \
             --target x86_64-pc-windows-msvc \
             control_plane::boot::tests::recovery_retains_live_foreign_process_then_reclaims_after_exit -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-owner-recovery.log"
           grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-owner-recovery.log"
+          cargo test --locked -p zeroclaw-config --lib \
+            --target x86_64-pc-windows-msvc \
+            platform::job_object::tests::a_confined_parent_takes_its_tree_down_when_killed -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-process-tree.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-process-tree.log"
+          cargo test --locked -p zeroclaw-config --lib \
+            --target x86_64-pc-windows-msvc \
+            platform::job_object::tests::a_breakaway_child_survives_its_parent -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-process-tree-breakaway.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-process-tree-breakaway.log"
+          cargo test --locked -p zeroclaw-config --lib \
+            --target x86_64-pc-windows-msvc \
+            platform::pipe_server::tests::the_server_of_a_pipe_this_process_serves_is_this_process -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-pipe-server-pid.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-pipe-server-pid.log"
+          cargo test --locked -p zeroclaw-config --lib \
+            --target x86_64-pc-windows-msvc \
+            platform::pipe_server::tests::this_process_runs_as_this_user -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-pipe-server-account.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-pipe-server-account.log"
 
   check:
     name: Check (${{ matrix.name }})
@@ -757,7 +825,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         id: rust-cache
         with:
@@ -825,20 +893,27 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0
+          # Depth 2 keeps the parents of a pull request's test merge commit,
+          # which the admission proof records. The change detector below
+          # reuses the local base, fetching it only when absent.
+          fetch-depth: 2
       - name: Verify plugin backend change filter
-        run: bash scripts/ci/plugin_backend_change_filter.test.sh
+        run: |
+          bash scripts/ci/plugin_backend_change_filter.test.sh
+          bash scripts/ci/ensure_ci_base.test.sh
       - name: Detect plugin backend changes
         id: changed
         run: |
           base="${{ github.event.pull_request.base.sha }}"
           if [ -z "$base" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # A two-dot diff needs only the base commit, not a merge base.
+          bash scripts/ci/ensure_ci_base.sh "$base"
           run="$(git diff --name-only "$base" HEAD | bash scripts/ci/plugin_backend_change_filter.sh)"
           echo "run=$run" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         if: steps.changed.outputs.run == 'true'
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - name: Install plugin fixture target
         if: steps.changed.outputs.run == 'true' && matrix.features == 'plugins-wasm-cranelift'
         run: rustup target add wasm32-wasip2
@@ -857,7 +932,7 @@ jobs:
         run: cargo check --locked -p zeroclaw-plugins --no-default-features --features ${{ matrix.features }}
       - name: Run plugin component tests
         if: steps.changed.outputs.run == 'true' && matrix.suite == 'components'
-        run: cargo test --locked -p zeroclaw-plugins --features plugins-wasm-cranelift --test channel_plugin_e2e --test egress_plugin_e2e --test memory_plugin_e2e --test tool_plugin_timeout_e2e --test reference_plugin --test reference_plugin_e2e --test tool_plugin_e2e --test socket_plugin_e2e --test websocket_plugin_e2e
+        run: cargo test --locked -p zeroclaw-plugins --features plugins-wasm-cranelift --test channel_plugin_e2e --test egress_plugin_e2e --test memory_plugin_e2e --test tool_plugin_timeout_e2e --test reference_plugin --test reference_plugin_e2e --test tool_plugin_e2e --test socket_plugin_e2e --test websocket_plugin_e2e --test dispatch_plugin_e2e --test channel_poll_on_answer_e2e
       - name: Run plugins lib unit tests
         if: steps.changed.outputs.run == 'true' && matrix.suite == 'components'
         run: cargo test --locked -p zeroclaw-plugins --no-default-features --features plugins-wasm-cranelift --lib
@@ -872,7 +947,14 @@ jobs:
         # test name silently skips the others. The filter only scopes the step:
         # the receipt-bound late_tool_search tests ignore themselves without the
         # fixture receipt the next step prepares.
-        run: cargo test --locked -p zeroclaw-runtime --features plugins-wasm-cranelift --lib agent::plugin_live_config
+        run: cargo test --locked -p zeroclaw-kernel --features plugins-wasm-cranelift --lib agent::plugin_live_config
+      - name: Run runtime plugin wake dispatch tests
+        if: steps.changed.outputs.run == 'true' && matrix.suite == 'runtime'
+        # Module filter: tools::plugin_wake holds the wake backend's grant,
+        # rate-limit, coalescing, hop-depth and cost regressions, the compiled
+        # dispatch-fixture end-to-end path, and the restricted-principal
+        # boundary. The default-feature Test job never compiles them.
+        run: cargo test --locked -p zeroclaw-kernel --features plugins-wasm-cranelift --lib tools::plugin_wake
       # Feature-gated admission proofs. These only compile under plugins-wasm, so
       # the default-feature workspace Test job never runs them: the activation
       # plan (plugin_runtime), the shared instance ceiling, the auto_discover
@@ -1233,9 +1315,9 @@ jobs:
           expected = ['tools::r5_namespace_tests::late_tool_search_real_guest_metadata_preflight', 'tools::r5_namespace_tests::late_tool_search_deferred_mcp_registry_owner', 'tools::r5_namespace_tests::late_tool_search_deferred_mcp_delegate_retirement', 'tools::r5_namespace_tests::late_tool_search_deferred_mcp_pipeline_retirement', 'tools::r5_namespace_tests::late_tool_search_deferred_mcp_skill_direct_retirement', 'tools::r5_namespace_tests::late_tool_search_deferred_mcp_skill_pipeline_retirement', 'tools::r5_namespace_tests::late_tool_search_mcp_search_select_activation', 'tools::r5_namespace_tests::late_tool_search_builtin_only_views', 'tools::r5_namespace_tests::late_tool_search_builtin_only_schema_selection', 'tools::r5_namespace_tests::late_tool_search_no_host_disabled_mcp_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_connect_disabled_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_ungranted_mcp_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_eager_mcp_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_listing_mcp_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_empty_mcp_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_filtered_mcp_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_no_host_empty_builtin_catalog_keeps_real_guest', 'tools::r5_namespace_tests::late_tool_search_helper_denied_keeps_no_guest_recovery', 'tools::r5_namespace_tests::late_tool_search_caller_principal_context', 'tools::r5_namespace_tests::late_tool_search_recovery_cannot_reintroduce_guest', 'tools::r5_namespace_tests::late_tool_search_shared_registry_no_reconnect', 'tools::r5_namespace_tests::late_tool_search_minimal_full_compiled_semantics', 'tools::r5_namespace_tests::late_tool_search_registration_order_and_hidden_specs']
           prefix = 'tools::r5_namespace_tests::late_tool_search'
           manifest = workspace / 'crates/zeroclaw-plugins/tests/fixtures/tool-fixture/Cargo.toml'
-          cargo_version = checked(['cargo', '+1.98.0', '-Vv'])
-          rust_version = checked(['rustc', '+1.98.0', '-vV'])
-          installed = checked(['rustup', 'target', 'list', '--installed', '--toolchain', '1.98.0'])
+          cargo_version = checked(['cargo', '+1.100.1', '-Vv'])
+          rust_version = checked(['rustc', '+1.100.1', '-vV'])
+          installed = checked(['rustup', 'target', 'list', '--installed', '--toolchain', '1.100.1'])
           if 'wasm32-wasip2' not in installed.splitlines():
               raise RuntimeError('required installed wasm32-wasip2 target absent')
           head = checked(['git', 'rev-parse', 'HEAD'])
@@ -1244,7 +1326,7 @@ jobs:
           inputs = ['Cargo.toml', 'Cargo.lock', 'crates/zeroclaw-plugins/tests/fixtures/tool-fixture/Cargo.toml',
                     'crates/zeroclaw-plugins/tests/fixtures/tool-fixture/src/lib.rs']
           inputs += [str(path.relative_to(workspace)) for path in sorted((workspace / 'wit/v0').iterdir()) if path.is_file()]
-          if len(inputs) != 17:
+          if len(inputs) != 19:
               raise RuntimeError('unexpected WIT input inventory')
           input_rows = [{'path': path, **digest(workspace / path, 4 * 1024 * 1024)} for path in inputs]
           components = {}
@@ -1252,7 +1334,7 @@ jobs:
           for kind, flags in [('default', []), ('namespace', ['--features', 'namespace-tool-search'])]:
               target = root / f'{kind}-target'
               target.mkdir(mode=0o700)
-              argv = ['cargo', '+1.98.0', 'build', '--locked', '--manifest-path', str(manifest),
+              argv = ['cargo', '+1.100.1', 'build', '--locked', '--manifest-path', str(manifest),
                       '--package', 'zeroclaw-tool-plugin-fixture', '--target', 'wasm32-wasip2',
                       '--target-dir', str(target)] + flags
               checked(argv)
@@ -1272,7 +1354,7 @@ jobs:
                      'cargo_version': cargo_version, 'rust_version': rust_version,
                      'inputs': input_rows, 'commands': commands, 'components': components}
           for tool in ['cargo', 'rustc']:
-              path = Path(checked(['rustup', 'which', '--toolchain', '1.98.0', tool])).resolve(strict=True)
+              path = Path(checked(['rustup', 'which', '--toolchain', '1.100.1', tool])).resolve(strict=True)
               receipt[f'{tool}_binary'] = digest(path, 512 * 1024 * 1024)
           receipt_path = root / 'fixture-receipt.json'
           exclusive_json(receipt_path, receipt)
@@ -1281,11 +1363,17 @@ jobs:
                      ZEROCLAW_LATE_TOOL_SEARCH_COMPONENT=components['namespace']['path'],
                      ZEROCLAW_LATE_TOOL_SEARCH_FIXTURE_RECEIPT=str(receipt_path),
                      ZEROCLAW_LATE_TOOL_SEARCH_CASE_RECEIPTS=str(cases))
+          kernel_base = ['cargo', 'test', '--locked', '-p', 'zeroclaw-kernel', '--features', 'plugins-wasm-cranelift', '--lib', '--']
+          selectors_kernel = ['plugin_runtime::', 'tools::tests::colliding_plugin',
+                              'tools::tests::plugin_tls_coherence']
+          code, kernel_output = run(kernel_base + selectors_kernel, 16 * 1024 * 1024, env=env)
+          print(kernel_output.decode('utf-8', errors='replace'), end='', flush=True)
+          if code or not re.search(rb'^test result: ok\.', kernel_output, re.M):
+              raise RuntimeError('kernel plugin admission regressions failed')
           base = ['cargo', 'test', '--locked', '-p', 'zeroclaw-runtime', '--features', 'plugins-wasm-cranelift', '--lib', '--']
           # Keep the original larger OR selection and its order; new prefix is appended.
-          selectors_old = ['plugin_runtime::', 'tools::tests::shared_ceiling', 'tools::tests::repeated_loader',
-                           'tools::tests::auto_discover', 'tools::tests::colliding_plugin',
-                           'tools::tests::plugin_tls_coherence']
+          selectors_old = ['tools::tests::shared_ceiling', 'tools::tests::repeated_loader',
+                           'tools::tests::auto_discover', 'tools::tests::colliding_plugin']
           # The ignored tests in the whole selection must be exactly the 23: one
           # that lost its #[ignore], or another ignored test --include-ignored
           # would sweep in, refuses the listing.
@@ -1316,7 +1404,7 @@ jobs:
                   raise RuntimeError('case receipt result refused')
               if item['fixture_receipt_sha256'] != digest(receipt_path, 32768)['sha256']:
                   raise RuntimeError('case fixture binding refused')
-              if item['runtime_source_sha256'] != digest(workspace / 'crates/zeroclaw-runtime/src/tools/scoped.rs', 4 * 1024 * 1024)['sha256']:
+              if item['runtime_source_sha256'] != digest(workspace / 'crates/zeroclaw-kernel/src/tools/scoped.rs', 4 * 1024 * 1024)['sha256']:
                   raise RuntimeError('case source binding refused')
               if len(item['events']) > 4096 or not re.fullmatch('[0-9a-f]{64}', item['test_executable']['sha256']):
                   raise RuntimeError('case trace/executable binding refused')
@@ -1405,6 +1493,10 @@ jobs:
       # `plugins-wasm` feature, so the default-feature Test job never runs its
       # tests. The filter is a module path: it selects every test in the
       # handler's `plugin_webhook::tests`, not one test name.
+      - name: Run gateway plugin TLS credential tests
+        if: steps.changed.outputs.run == 'true' && matrix.suite == 'gateway'
+        run: cargo test --locked -p zeroclaw-gateway --features plugins-wasm --lib plugin_tls_credential_api
+
       - name: Run gateway plugin webhook tests
         if: steps.changed.outputs.run == 'true' && matrix.suite == 'gateway'
         run: cargo test --locked -p zeroclaw-gateway --features plugins-wasm --lib plugin_webhook
@@ -1471,7 +1563,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           targets: i686-unknown-linux-gnu
       - uses: ./.github/actions/rust-cache
         id: rust-cache
@@ -1502,7 +1594,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         id: rust-cache
         with:
@@ -1558,7 +1650,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: ./.github/actions/rust-cache
         id: rust-cache
@@ -1571,14 +1663,23 @@ jobs:
       - name: Ensure web/dist placeholder exists
         run: mkdir -p web/dist && touch web/dist/.gitkeep
       - name: Install test system dependencies
-        run: bash scripts/ci/apt_install.sh mold expect python3
+        run: bash scripts/ci/apt_install.sh lld expect python3
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run tests
         run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      # The root package enables runtime/test-util and its forwarded kernel/test-util.
+      # Select only the external consumer to exercise its public API contract.
+      - name: Test runtime composition as an external consumer
+        run: cargo test --locked -p runtime-composition-consumer
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       # The crate's default feature set excludes the host-side hardware
       # modules. Compile-only `ci-all` coverage cannot exercise their process,
       # timeout, cleanup, and validation regressions.
@@ -1586,7 +1687,7 @@ jobs:
         run: cargo nextest run --locked --no-fail-fast -p zeroclaw-hardware --features hardware --lib
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       # Informational until the gateway starts calling the core over RPC: the
       # golden-frame replay compares the gateway's WebSocket, SSE, webhook and
       # ACP output with recorded fixtures and reports drift without failing
@@ -1620,7 +1721,7 @@ jobs:
           exit "$status"
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
   # Optional channel configurations run without default channels so each leg
   # isolates its named feature. QQ still excludes live-auth tests.
@@ -1640,15 +1741,23 @@ jobs:
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-lark --lib lark::"
           - name: Matrix
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-matrix --lib matrix::"
+          - name: WhatsApp gateway
+            command: "cargo nextest run --locked -p zeroclaw-gateway --features channel-whatsapp-cloud --lib whatsapp_"
+          - name: XMPP
+            command: "cargo clippy --locked -p zeroclaw-channels --no-default-features --features channel-xmpp --lib -- -D warnings && cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-xmpp --lib xmpp:: xmpp_omemo:: xmpp_delivery:: build_channel_by_id_xmpp_ native_ingress_ compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
           - name: MQTT
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-mqtt --lib orchestrator::mqtt"
           - name: QQ
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-qq --lib qq::tests::health_check one_off_send_resolves_dotted_qq_alias deliver_announcement_routes_qq_to_qq_arm deliver_announcement_rejects_disabled_qq_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+          - name: Microsoft Teams
+            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-msteams --lib msteams a_teams_configuration_failure_is_reported_once_instead_of_restarted compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+          - name: Zulip
+            command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-zulip --lib zulip:: deliver_announcement_routes_zulip_to_zulip_arm deliver_announcement_sends_to_the_zulip_alias_site deliver_announcement_rejects_disabled_zulip_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: ./.github/actions/rust-cache
         with:
@@ -1659,14 +1768,28 @@ jobs:
       - name: Ensure web/dist placeholder exists
         run: mkdir -p web/dist && touch web/dist/.gitkeep
       - name: Install test system dependencies
-        run: bash scripts/ci/apt_install.sh mold expect python3
+        run: bash scripts/ci/apt_install.sh lld expect python3
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run channel feature tests
         run: ${{ matrix.command }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      - name: Install XMPP boundary fixture dependencies
+        if: matrix.name == 'XMPP'
+        run: bash scripts/ci/apt_install.sh prosody openssl python3-venv
+      - name: Exercise native XMPP encrypted listener and shared dispatcher
+        if: matrix.name == 'XMPP'
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: |
+          python3 -m venv "$RUNNER_TEMP/xmpp-peer"
+          "$RUNNER_TEMP/xmpp-peer/bin/pip" install -r crates/zeroclaw-channels/tests/xmpp_native/requirements.txt
+          "$RUNNER_TEMP/xmpp-peer/bin/python" crates/zeroclaw-channels/tests/xmpp_native/managed_server.py --output "$RUNNER_TEMP/native-xmpp-result.json"
 
 
   # The SaaS and coding-CLI tools are out of Cargo `default`, so `test` no
@@ -1685,7 +1808,8 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
+          components: clippy
       - uses: ./.github/actions/rust-cache
         with:
           use-blacksmith: 'true'
@@ -1695,19 +1819,30 @@ jobs:
       - name: Ensure web/dist placeholder exists
         run: mkdir -p web/dist && touch web/dist/.gitkeep
       - name: Install test system dependencies
-        run: bash scripts/ci/apt_install.sh mold expect python3
+        run: bash scripts/ci/apt_install.sh lld expect python3
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run opt-in tool tests
         run: >-
           cargo nextest run --locked --no-fail-fast
-          -p zeroclaw -p zeroclaw-config -p zeroclaw-tools -p zeroclaw-runtime -p zeroclaw-channels -p zeroclaw-gateway
+          -p zeroclaw -p zeroclaw-config -p zeroclaw-tools -p zeroclaw-kernel -p zeroclaw-runtime -p zeroclaw-channels -p zeroclaw-gateway
           --features tools-compat
           --lib --test integration
           -E 'not binary(integration) or test(/^report_template_tool_test::/)'
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+
+      - name: Run opt-in native SSH broker regressions
+        run: |
+          cargo test --locked -p zeroclaw-tools --features task-ssh-broker --lib task_ssh_broker::tests
+          cargo check --locked -p zeroclaw-tools --features task-ssh-broker --bin zeroclaw-ssh-task
+          cargo clippy --locked -p zeroclaw-tools --features task-ssh-broker --lib --bin zeroclaw-ssh-task -- -D warnings
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
       - name: Verify config-only feature cannot compile a concrete tool
         run: >-
@@ -1716,7 +1851,7 @@ jobs:
           -E 'test(/^inventory::tests::config_only_notion_feature_does_not_compile_owner$/)'
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
   # The CLI-only build is the standard distribution without the dashboard
   # and web gateway (`cargo generate features --selection cli-only`). No other
@@ -1731,12 +1866,12 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
           components: clippy
           # The CLI-only set enables plugins-wasm, whose tests build the tool fixture for this target.
           targets: wasm32-wasip2
@@ -1747,9 +1882,11 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Install test system dependencies
-        run: bash scripts/ci/apt_install.sh mold expect python3
+        run: bash scripts/ci/apt_install.sh lld expect python3
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Resolve the CLI-only feature set
         id: features
         run: |
@@ -1788,7 +1925,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         id: rust-cache
         with:
@@ -1797,21 +1934,23 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Ensure web/dist placeholder exists
         run: mkdir -p web/dist && touch web/dist/.gitkeep
-      - name: Install mold linker
-        run: bash scripts/ci/apt_install.sh mold
+      - name: Install LLD linker
+        run: bash scripts/ci/apt_install.sh lld
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run memory-postgres feature tests
         run: cargo nextest run --locked -p zeroclaw-memory --features memory-postgres
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       - name: Run PostgreSQL acceptance tests
         run: cargo test --locked -p zeroclaw-memory --features memory-postgres -- --ignored --test-threads=1
         env:
           ZEROCLAW_TEST_POSTGRES_URL: postgres://zeroclaw_test:zeroclaw_test@127.0.0.1:5432/zeroclaw_test
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
   parallel-runtime-test-changes:
     name: Detect parallel runtime test changes
@@ -1828,6 +1967,8 @@ jobs:
       scope: ${{ steps.changed.outputs.scope }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
       - name: Test parallel runtime scope classifier
         run: bash scripts/ci/parallel_runtime_test_scope.test.sh
       - name: Detect parallel runtime test changes
@@ -1839,8 +1980,7 @@ jobs:
           case "${{ github.event_name }}" in
             pull_request)
               changed_files="$(mktemp)"
-              # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-              git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+              bash scripts/ci/ensure_ci_base.sh "${{ github.event.pull_request.base.sha }}"
               git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD > "$changed_files"
               if scope="$(bash scripts/ci/parallel_runtime_test_scope.sh < "$changed_files")"; then
                 echo "run=true" >> "$GITHUB_OUTPUT"
@@ -1871,7 +2011,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         id: rust-cache
         with:
@@ -1881,26 +2021,28 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Ensure web/dist placeholder exists
         run: mkdir -p web/dist && touch web/dist/.gitkeep
-      - name: Install mold linker
-        run: bash scripts/ci/apt_install.sh mold
+      - name: Install LLD linker
+        run: bash scripts/ci/apt_install.sh lld
       - name: Repeat parallel runtime tests
         run: ./scripts/ci/parallel_runtime_test_gate.sh
         env:
           ZEROCLAW_PARALLEL_TEST_SCOPE: ${{ needs.parallel-runtime-test-changes.outputs.scope }}
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
   test-landlock:
     name: Test (Landlock)
     needs: [master-debounce]
     if: ${{ !cancelled() && needs.master-debounce.result != 'failure' }}
-    runs-on: ubuntu-latest
+    # Keep this lane on the same Ubuntu 24.04 system toolchain as Linux tests.
+    # Keep this kernel-level regression suite on the supported 24.04 image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         id: rust-cache
         with:
@@ -1908,15 +2050,17 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Ensure web/dist placeholder exists
         run: mkdir -p web/dist && touch web/dist/.gitkeep
-      - name: Install mold linker
-        run: bash scripts/ci/apt_install.sh mold
+      - name: Install LLD linker
+        run: bash scripts/ci/apt_install.sh lld
       - name: Install cargo-nextest
-        run: curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ~/.cargo/bin
+        run: |
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
+          tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run Landlock tests
-        run: cargo nextest run --locked -p zeroclaw-runtime --features sandbox-landlock -- landlock
+        run: cargo nextest run --locked -p zeroclaw-security --features sandbox-landlock -- landlock
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
   # ── Security checks ───────────────────────────────────────────────────────
 
@@ -1926,9 +2070,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # The advisory gate below scans the first parent as its base.
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         id: rust-cache
         with:
@@ -1936,12 +2083,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Install cargo-deny
         run: |
-          curl -LsSf https://github.com/EmbarkStudios/cargo-deny/releases/download/0.19.9/cargo-deny-0.19.9-x86_64-unknown-linux-musl.tar.gz \
-            | tar zxf - -C ~/.cargo/bin --strip-components=1
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-deny.tar.gz" \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.19.9/cargo-deny-0.19.9-x86_64-unknown-linux-musl.tar.gz
+          tar zxf "$RUNNER_TEMP/cargo-deny.tar.gz" -C ~/.cargo/bin --strip-components=1
       - name: Validate scoped lru advisory exception
         run: python3 scripts/ci/lru_advisory_scope_test.py
-      - name: Check licenses, sources, and advisories
-        run: cargo deny check
+      - name: Check bans, licenses, and sources
+        run: cargo deny check bans licenses sources
       - name: Lockfile integrity
         run: cargo verify-project && cargo fetch --locked
 
@@ -1958,6 +2106,7 @@ jobs:
               ".github/workflows/pr-risk-labeler.yml",
               ".github/workflows/pr-size-labeler.yml",
               ".github/workflows/release-stable-manual.yml",
+              ".github/workflows/reddit-release.yml",
           ):
               yaml.safe_load(open(path))
               print(f"{path}: valid")
@@ -1966,10 +2115,16 @@ jobs:
         run: python3 -m unittest discover -s scripts/github -p '*_test.py'
       - name: Install cargo-audit
         run: |
-          curl -LsSf https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.22.2/cargo-audit-x86_64-unknown-linux-gnu-v0.22.2.tgz \
-            | tar zxf - -C ~/.cargo/bin --strip-components=1
-      - name: Run cargo audit (RustSec advisory database)
-        run: cargo audit
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-audit.tgz" \
+            https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.22.2/cargo-audit-x86_64-unknown-linux-gnu-v0.22.2.tgz
+          tar zxf "$RUNNER_TEMP/cargo-audit.tgz" -C ~/.cargo/bin --strip-components=1
+      # Bespoke gate: see "Advisory Diff" in the gate registry in README.md.
+      # The first parent is the base branch on pull requests, the queue base
+      # on merge groups, and the previous commit on master pushes.
+      - name: Advisory gate tests
+        run: python3 scripts/ci/advisory_diff_gate_test.py
+      - name: Advisories introduced by this change (cargo-deny and cargo-audit)
+        run: python3 scripts/ci/advisory_diff_gate.py --base 'HEAD^1'
 
   # Detect non-Rust job families a PR touches,
   # so unrelated PRs do not pay for them. Cheap and always-on; forces every
@@ -1992,6 +2147,8 @@ jobs:
       web: ${{ steps.filter.outputs.web }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
       - name: Classify changed paths
         id: filter
         shell: bash
@@ -2014,8 +2171,7 @@ jobs:
           esac
 
           changed="$(mktemp)"
-          # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+          bash scripts/ci/ensure_ci_base.sh "${{ github.event.pull_request.base.sha }}"
           git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD > "$changed"
 
           emit() {
@@ -2029,7 +2185,7 @@ jobs:
 
           # Any change to this workflow re-runs all gated families.
           wf='^\.github/workflows/ci\.yml$'
-          emit docs     "\.mdx?$|^docs/|^\.markdownlint-cli2\.yaml$|^scripts/ci/(check_internal_docs_links(_test)?\.py|docs_(quality_gate|links_gate)\.sh)$|${wf}"
+          emit docs     "\.mdx?$|^docs/|^\.markdownlint-cli2\.yaml$|^scripts/ci/((check_internal_docs_links|collect_changed_links)(_test)?\.py|docs_diff_gate_test\.py|docs_(quality_gate|links_gate)\.sh)$|${wf}"
           emit nix      "\.nix$|^flake\.(nix|lock)$|^nix/|${wf}"
           emit nix_hash "(^|/)Cargo\.(toml|lock)$|^nix/hashes\.json$|^scripts/ci/list_git_dep_keys(_test)?\.py$|${wf}"
           # The generated dashboard contract includes schemas owned by the
@@ -2060,7 +2216,14 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - id: checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        timeout-minutes: 2
+        continue-on-error: true
+      - name: Retry Nix hash checkout
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        timeout-minutes: 2
       - name: Test Nix hash drift detection
         run: python3 scripts/ci/list_git_dep_keys_test.py
       - name: Validate nix/hashes.json matches Cargo.lock git deps
@@ -2072,20 +2235,21 @@ jobs:
     if: needs.path-changes.outputs.docs == 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
+    env:
+      # A master push already compares HEAD to itself. Queue runs must include the entire group.
+      BASE_SHA: ${{ github.event_name == 'push' && github.sha || github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0
-      - name: Resolve base SHA
-        id: base
-        run: echo "sha=$(git merge-base origin/master HEAD)" >> "$GITHUB_OUTPUT"
+          # Include base blobs so changed-line diffs never need a lazy network fetch.
+          fetch-depth: 2
+      - name: Ensure docs comparison base
+        run: bash scripts/ci/ensure_ci_base.sh "$BASE_SHA"
+      - name: Docs gate Git diff regression tests
+        run: python3 scripts/ci/docs_diff_gate_test.py
       - name: Docs quality gate (markdown lint + em-dash prose check)
-        env:
-          BASE_SHA: ${{ steps.base.outputs.sha }}
         run: bash scripts/ci/docs_quality_gate.sh
       - name: Docs link gate (added links)
-        env:
-          BASE_SHA: ${{ steps.base.outputs.sha }}
         run: bash scripts/ci/docs_links_gate.sh
       - name: Docs link gate (all internal links)
         run: python3 scripts/ci/check_internal_docs_links.py
@@ -2099,23 +2263,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          fetch-depth: 0
-      - name: Detect zerocode changes
-        id: changed
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base="$(git merge-base origin/master HEAD)"
-            if git diff --name-only "$base" HEAD | grep -q '^apps/zerocode/'; then
-              echo "run=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "run=false" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
+      # The gate parses one manifest in well under a second, so it runs on
+      # every event instead of fetching history to decide whether to run.
       - name: Guard zerocode RPC-only boundary
-        if: steps.changed.outputs.run == 'true'
         run: bash scripts/ci/zerocode_no_zeroclaw_dep_gate.sh
 
   # Guards generated installation surfaces against canonical-spec drift from PR #7558; see the bespoke gate registry in README.md.
@@ -2133,9 +2283,11 @@ jobs:
         run: bash scripts/ci/install_target_triple_test.sh
       - name: Test installer CLI package-version parsing
         run: bash scripts/ci/install_cli_package_version_test.sh
+      - name: Test installer gateway feature selection
+        run: bash scripts/ci/install_gateway_selection_test.sh
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         id: rust-cache
         with:
@@ -2169,7 +2321,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.1
       - uses: ./.github/actions/rust-cache
         with:
           use-blacksmith: 'false'
@@ -2182,12 +2334,18 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Install web dependencies
         working-directory: web
-        run: npm ci
+        run: npm ci --ignore-scripts
       - name: Typecheck generated dashboard contract
         run: cargo web check
+      - name: Run dashboard logic tests
+        working-directory: web
+        run: npm run test:logic
       - name: Run permission and catalog regressions
         working-directory: web
         run: npm run test:permissions
+      - name: Run config draft Save all regression
+        working-directory: web
+        run: npm run test:config-draft-save-all
       - name: Run turn-stream regressions
         working-directory: web
         run: npm run test:contexts
@@ -2197,9 +2355,21 @@ jobs:
       - name: Run SOP editor regressions
         working-directory: web
         run: npm run test:sop-editor
+      - name: Voice tests
+        working-directory: web
+        run: npm run test:voice
       - name: Run dashboard sign-in regressions
         working-directory: web
         run: npm run test:auth
+      - name: Run mounted Canvas iframe and browser CSP regressions
+        working-directory: web
+        env:
+          REQUIRE_CHROMIUM: '1'
+        run: |
+          if ! command -v chromium >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq chromium-browser || sudo apt-get install -y -qq chromium
+          fi
+          npm run test:canvas
 
   # ── Required gate ─────────────────────────────────────────────────────────
   # Branch protection requires only this single job — internal structure
@@ -2221,14 +2391,22 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0
+          # Depth 2 keeps both parents of a pull request's test merge commit,
+          # so the trigger can normally reuse the event's base locally.
+          fetch-depth: 2
       - name: Detect workspace version change
         id: bump
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: bash scripts/ci/crates_preflight_trigger.sh "$EVENT_NAME" "$BASE_SHA" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          # Pushes to master have no base and the trigger skips them.
+          if [[ -n "$BASE_SHA" ]]; then
+            bash scripts/ci/ensure_ci_base.sh "$BASE_SHA"
+          fi
+          bash scripts/ci/crates_preflight_trigger.sh "$EVENT_NAME" "$BASE_SHA" >> "$GITHUB_OUTPUT"
 
   # Blocking by design: retry an infrastructure failure and keep the bump
   # unmerged until required CI is green. The release run independently

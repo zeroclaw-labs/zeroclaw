@@ -8,6 +8,8 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::model_provider::ConversationMessage;
+use zeroclaw_infra::session_backend::{SessionBackend, SessionPromptTurn};
+use zeroclaw_providers::turn_accounting::UsageFold;
 
 pub enum TurnOutcome {
     Completed {
@@ -88,10 +90,22 @@ impl TurnError {
 #[derive(Clone, Default)]
 pub struct TurnAttribution {
     pub session_key: Option<String>,
+    /// Caller-visible session ID, distinct from a namespaced storage key.
+    pub session_id: Option<String>,
     pub agent_alias: String,
     pub model_provider: String,
     pub model: String,
     pub channel: &'static str,
+    /// Minted only by the native local RPC connection for transient UI delivery.
+    pub local_file_diffs: bool,
+}
+
+/// Durable attachment capability captured when the primary Chat turn is admitted.
+/// The backend and its admitted owner travel together; neither may be resolved
+/// again after asynchronous turn preparation, which could adopt a successor.
+pub struct SessionPromptAdmission {
+    pub backend: Arc<dyn SessionBackend>,
+    pub owner: zeroclaw_infra::session_backend::SessionPromptOwner,
 }
 
 pub async fn execute_turn<F, Fut>(
@@ -100,6 +114,7 @@ pub async fn execute_turn<F, Fut>(
     cancel: CancellationToken,
     attribution: TurnAttribution,
     cost_context: Option<ToolLoopCostTrackingContext>,
+    session_prompts: Option<SessionPromptAdmission>,
     connection_activity: Option<crate::rpc::ConnectionActivity>,
     steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
     admission: Option<TurnAdmission>,
@@ -115,6 +130,7 @@ where
         cancel,
         attribution,
         cost_context,
+        session_prompts,
         connection_activity,
         steering_rx,
         admission,
@@ -129,6 +145,7 @@ pub async fn execute_turn_prepared<F, Fut, P, Prep>(
     cancel: CancellationToken,
     attribution: TurnAttribution,
     cost_context: Option<ToolLoopCostTrackingContext>,
+    session_prompts: Option<SessionPromptAdmission>,
     connection_activity: Option<crate::rpc::ConnectionActivity>,
     steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
     admission: Option<TurnAdmission>,
@@ -145,6 +162,19 @@ where
     let (event_tx, mut event_rx) = mpsc::channel::<TurnEvent>(64);
     let cancel_clone = cancel.clone();
     let session_key = attribution.session_key.clone();
+    let session_id = attribution.session_id.clone();
+    // The caller captures this before loading attachments. Resolving it here
+    // could adopt a replacement owner after deletion during turn preparation.
+    if session_prompts.as_ref().is_some_and(|admitted| {
+        !session_key
+            .as_deref()
+            .is_some_and(|key| admitted.owner.belongs_to(key))
+    }) {
+        return Err(TurnError::AgentError(
+            "invalid session prompt admission".to_owned(),
+        ));
+    }
+    let local_file_diffs = attribution.local_file_diffs;
 
     let turn_handle = zeroclaw_spawn::spawn!(async move {
         // Held inside the task body so the connection stays counted until this
@@ -167,32 +197,57 @@ where
             });
         }
         let sk = attribution.session_key.clone();
-        crate::agent::loop_::scope_session_key(attribution.session_key, async move {
-            use ::zeroclaw_log::Instrument as _;
-            let span = ::zeroclaw_log::info_span!(
-                target: "zeroclaw_log_internal_scope",
-                "zeroclaw_scope",
-                session_key = %sk.as_deref().unwrap_or(""),
-                agent_alias = %attribution.agent_alias,
-                model_provider = %attribution.model_provider,
-                model = %attribution.model,
-                channel = %attribution.channel,
-            );
-            TOOL_LOOP_COST_TRACKING_CONTEXT
-                .scope(
-                    cost_context,
-                    guard
-                        .turn_streamed_with_steering_state(
-                            &prompt,
-                            event_tx,
-                            Some(cancel_clone),
-                            steering_rx.as_mut(),
-                        )
-                        .instrument(span),
-                )
-                .await
-        })
-        .await
+        let session_prompt_tools_allowed = session_prompts.is_some();
+        let session_prompt_budget = if session_prompt_tools_allowed {
+            Some(
+                zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+                    .sync_scope(true, || guard.session_prompt_budget())
+                    .map_err(|error| StreamedTurnError {
+                        error,
+                        committed_response: String::new(),
+                        new_messages: Vec::new(),
+                    })?,
+            )
+        } else {
+            None
+        };
+        let context = session_prompts.map(|admitted| SessionPromptTurn {
+            backend: admitted.backend,
+            owner: Some(admitted.owner),
+            budget: session_prompt_budget,
+        });
+        let turn = zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
+            session_id,
+            crate::agent::loop_::scope_session_key(attribution.session_key, async move {
+                use ::zeroclaw_log::Instrument as _;
+                let span = ::zeroclaw_log::info_span!(
+                    target: "zeroclaw_log_internal_scope",
+                    "zeroclaw_scope",
+                    session_key = %sk.as_deref().unwrap_or(""),
+                    agent_alias = %attribution.agent_alias,
+                    model_provider = %attribution.model_provider,
+                    model = %attribution.model,
+                    channel = %attribution.channel,
+                );
+                zeroclaw_api::local_file_diff::LOCAL_FILE_DIFFS_ALLOWED
+                    .scope(
+                        local_file_diffs,
+                        TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                            cost_context,
+                            guard
+                                .turn_streamed_for_bridge(
+                                    &prompt,
+                                    event_tx,
+                                    Some(cancel_clone),
+                                    steering_rx.as_mut(),
+                                )
+                                .instrument(span),
+                        ),
+                    )
+                    .await
+            }),
+        );
+        SessionPromptTurn::scope(session_prompt_tools_allowed, context, turn).await
     });
 
     let mut turn_handle_guard = TurnHandleGuard(Some(turn_handle));
@@ -455,80 +510,16 @@ where
 }
 
 /// Per-turn fold of `TurnEvent::Usage` into the totals carried on
-/// `TurnComplete`. It follows the `TurnEvent::Usage` contract: billing totals
-/// and the per-provider breakdown count every billable attempt, while the
-/// serving snapshot (`last_*`, context limits) advances on accepted events
-/// only, so a billed rejected attempt cannot re-point the terminal identity.
+/// `TurnComplete`. Backed by [`UsageFold`] so RPC and gateway paths share the
+/// exact same billing accumulation and accepted-serving snapshot rules.
 #[derive(Debug, Default)]
 pub(crate) struct TurnUsageFold {
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    last_provider_ref: Option<String>,
-    last_model: Option<String>,
-    last_input_tokens: Option<u64>,
-    last_context_token_budget: Option<u64>,
-    last_model_context_window: Option<u64>,
-    by_provider: std::collections::HashMap<(String, String), ProviderUsageTotals>,
-    saw_usage: bool,
+    inner: UsageFold,
 }
 
 impl TurnUsageFold {
     pub(crate) fn apply(&mut self, event: &TurnEvent) {
-        let TurnEvent::Usage {
-            input_tokens,
-            cached_input_tokens,
-            output_tokens,
-            cost_usd,
-            context_token_budget,
-            model_context_window,
-            provider_ref,
-            model,
-            accepted,
-            // Billing totals and the accepted-serving snapshot describe
-            // provider-measured usage only. The display estimate is a
-            // context-meter concern and is labelled on the RPC
-            // `context_usage` surface, not folded into TurnComplete.
-            estimated_input_tokens: _,
-        } = event
-        else {
-            return;
-        };
-        self.saw_usage = true;
-        if let Some(it) = input_tokens {
-            self.input_tokens = Some(self.input_tokens.unwrap_or(0).saturating_add(*it));
-        }
-        if let Some(ot) = output_tokens {
-            self.output_tokens = Some(self.output_tokens.unwrap_or(0).saturating_add(*ot));
-        }
-        if *accepted {
-            self.last_provider_ref = Some(provider_ref.clone());
-            self.last_model = Some(model.clone());
-            self.last_context_token_budget = *context_token_budget;
-            self.last_model_context_window = *model_context_window;
-            // An accepted call without usage clears the previous route's
-            // snapshot rather than rendering it against this route's window.
-            self.last_input_tokens = *input_tokens;
-        }
-        let entry = self
-            .by_provider
-            .entry((provider_ref.clone(), model.clone()))
-            .or_insert_with_key(|(provider_ref, model)| ProviderUsageTotals {
-                provider_ref: provider_ref.clone(),
-                model: model.clone(),
-                ..Default::default()
-            });
-        if let Some(it) = input_tokens {
-            entry.input_tokens = entry.input_tokens.saturating_add(*it);
-        }
-        if let Some(ot) = output_tokens {
-            entry.output_tokens = entry.output_tokens.saturating_add(*ot);
-        }
-        if let Some(ct) = cached_input_tokens {
-            entry.cached_input_tokens = entry.cached_input_tokens.saturating_add(*ct);
-        }
-        if let Some(cu) = cost_usd {
-            entry.cost_usd += cu;
-        }
+        self.inner.apply_ref(event);
     }
 
     /// Build the wire totals. `final_limits` is the serving route's resolved
@@ -538,41 +529,41 @@ impl TurnUsageFold {
         &self,
         final_limits: Option<zeroclaw_config::schema::ResolvedContextLimits>,
     ) -> Option<TurnUsageTotals> {
-        if !self.saw_usage && final_limits.is_none() {
+        if !self.inner.saw_usage() && final_limits.is_none() {
             return None;
         }
-        // Sorted so the wire order, and the float sum below, are stable.
-        let mut usage_by_provider: Vec<ProviderUsageTotals> =
-            self.by_provider.values().cloned().collect();
-        usage_by_provider.sort_by(|a, b| {
-            (a.provider_ref.as_str(), a.model.as_str())
-                .cmp(&(b.provider_ref.as_str(), b.model.as_str()))
-        });
-        // Same rule as the gateway `done` frame: an unpriced turn has no cost.
-        let cost_sum: f64 = usage_by_provider.iter().map(|e| e.cost_usd).sum();
-        let cost_usd = (cost_sum > 0.0).then_some(cost_sum);
-        let tokens_used = match (self.input_tokens, self.output_tokens) {
-            (None, None) => None,
-            (i, o) => Some(i.unwrap_or(0).saturating_add(o.unwrap_or(0))),
-        };
+        let entries = self.inner.sorted_entries();
+        let cost_usd = UsageFold::total_cost_usd(&entries);
+        let tokens_used = self.inner.total_tokens();
+        let usage_by_provider = entries
+            .into_iter()
+            .map(|entry| ProviderUsageTotals {
+                provider_ref: entry.provider_ref,
+                model: entry.model,
+                input_tokens: entry.input_tokens,
+                output_tokens: entry.output_tokens,
+                cached_input_tokens: entry.cached_input_tokens,
+                cost_usd: entry.cost_usd,
+            })
+            .collect();
         let (max_context_tokens, model_context_window) = match final_limits {
             Some(limits) => (
                 Some(limits.context_token_budget as u64),
                 limits.configured_model_context_window().map(|w| w as u64),
             ),
             None => (
-                self.last_context_token_budget,
-                self.last_model_context_window,
+                self.inner.last_context_token_budget,
+                self.inner.last_model_context_window,
             ),
         };
         Some(TurnUsageTotals {
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
+            input_tokens: self.inner.total_input_tokens,
+            output_tokens: self.inner.total_output_tokens,
             tokens_used,
             cost_usd,
-            provider_ref: self.last_provider_ref.clone(),
-            model: self.last_model.clone(),
-            last_input_tokens: self.last_input_tokens,
+            provider_ref: self.inner.last_provider_ref.clone(),
+            model: self.inner.last_model.clone(),
+            last_input_tokens: self.inner.last_input_tokens,
             max_context_tokens,
             model_context_window,
             usage_by_provider,
@@ -584,6 +575,10 @@ impl TurnUsageFold {
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    type SessionContext = (Option<String>, Option<String>);
+    type SessionContextObservation = Arc<std::sync::Mutex<Option<SessionContext>>>;
+    type SessionContextHistory = Arc<std::sync::Mutex<Vec<SessionContext>>>;
 
     fn noop(_e: TurnEvent) -> std::future::Ready<()> {
         std::future::ready(())
@@ -794,6 +789,7 @@ mod tests {
             cached_input_tokens: None,
             output_tokens: Some(output),
             cache_creation_input_tokens: None,
+            ..Default::default()
         }
     }
 
@@ -1193,6 +1189,53 @@ mod tests {
     }
 
     #[test]
+    fn native_output_limit_is_a_typed_rpc_failure_without_preview_in_diagnostic() {
+        use zeroclaw_api::model_provider::{AnthropicIncompleteError, AnthropicIncompleteReason};
+        let error = anyhow::Error::new(AnthropicIncompleteError::new(
+            AnthropicIncompleteReason::OutputLimit,
+            None,
+            false,
+            Some("fixture-only unfinished answer".into()),
+        ));
+        let expected = crate::agent::terminal_completion_error_message(&error, None).unwrap();
+        let outcome = outcome_from_task_result(
+            Err(StreamedTurnError {
+                error,
+                committed_response: String::new(),
+                new_messages: Vec::new(),
+            }),
+            "fixture-only unfinished answer".into(),
+        );
+        let Err(error @ TurnError::TerminalCompletion { .. }) = outcome else {
+            panic!("an incomplete result is not a successful RPC response");
+        };
+        assert_eq!(error.user_message(), Some(expected.as_str()));
+        assert!(error.to_string().contains("Anthropic output limit"));
+        assert!(!error.to_string().contains("unfinished answer"));
+    }
+
+    #[test]
+    fn malformed_tool_protocol_exhaustion_is_a_terminal_failure() {
+        let expected =
+            crate::i18n::get_required_cli_string("channel-runtime-malformed-tool-output");
+        let err = StreamedTurnError {
+            error: crate::agent::turn::MalformedToolProtocolExhausted.into(),
+            committed_response: expected.clone(),
+            new_messages: Vec::new(),
+        };
+
+        let outcome = match outcome_from_task_result(Err(err), expected.clone()) {
+            Err(error) => error,
+            Ok(_) => panic!("malformed tool protocol exhaustion must fail"),
+        };
+        assert_eq!(
+            outcome.to_string(),
+            "Agent turn failed: provider exhausted malformed tool-protocol retries"
+        );
+        assert_eq!(outcome.user_message(), Some(expected.as_str()));
+    }
+
+    #[test]
     fn provider_terminal_completion_keeps_retry_diagnostic_out_of_rpc_delivery() {
         use zeroclaw_providers::{
             ReliableProviderTerminalFailure, ReliableProviderTerminalFailureKind,
@@ -1247,7 +1290,9 @@ mod tests {
         // Minimal provider that returns a final answer carrying non-zero token
         // usage on the non-streaming `chat` path (the default the engine takes
         // when the provider does not advertise streaming).
-        struct UsageProvider;
+        struct UsageProvider {
+            session_context_seen: SessionContextObservation,
+        }
 
         #[async_trait]
         impl ModelProvider for UsageProvider {
@@ -1267,6 +1312,17 @@ mod tests {
                 _model: &str,
                 _temperature: Option<f64>,
             ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+                let session_context = (
+                    zeroclaw_api::TOOL_LOOP_SESSION_ID
+                        .try_with(Clone::clone)
+                        .ok()
+                        .flatten(),
+                    zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                        .try_with(Clone::clone)
+                        .ok()
+                        .flatten(),
+                );
+                *self.session_context_seen.lock().unwrap() = Some(session_context);
                 Ok(zeroclaw_providers::ChatResponse {
                     text: Some("done".into()),
                     tool_calls: vec![],
@@ -1275,6 +1331,7 @@ mod tests {
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
                         output_tokens: Some(200),
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -1320,8 +1377,11 @@ mod tests {
         let cost_context = ToolLoopCostTrackingContext::new(Arc::clone(&tracker), pricing)
             .with_agent_alias("rpc-agent");
 
+        let session_context_seen = Arc::new(std::sync::Mutex::new(None));
         let agent = Agent::builder()
-            .model_provider(Box::new(UsageProvider))
+            .model_provider(Box::new(UsageProvider {
+                session_context_seen: Arc::clone(&session_context_seen),
+            }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
                 vec![],
             ))
@@ -1341,12 +1401,15 @@ mod tests {
             CancellationToken::new(),
             TurnAttribution {
                 session_key: Some("s1".into()),
+                session_id: None,
                 agent_alias: "rpc-agent".into(),
                 model_provider: "mock-provider".into(),
                 model: "test-model".into(),
                 channel: "rpc",
+                local_file_diffs: false,
             },
             Some(cost_context),
+            None,
             None,
             None,
             None,
@@ -1366,6 +1429,11 @@ mod tests {
              persisted (#5221)"
         );
         assert_eq!(summary.total_tokens, 1_200);
+        assert_eq!(
+            *session_context_seen.lock().unwrap(),
+            Some((None, Some("s1".into()))),
+            "a missing caller-visible ID must not be inferred from the storage key"
+        );
         let agent_summary = tracker
             .get_summary_for_agent("rpc-agent")
             .expect("agent-scoped summary");
@@ -1373,6 +1441,276 @@ mod tests {
             agent_summary.request_count, 1,
             "the agent alias must flow through to the persisted cost record"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_turn_scopes_session_prompt_tools_inside_the_spawned_task() {
+        use crate::agent::agent::Agent;
+        use crate::agent::dispatcher::XmlToolDispatcher;
+        use crate::observability::{NoopObserver, Observer};
+        use crate::tools::SessionPromptSetTool;
+        use async_trait::async_trait;
+        use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
+        use zeroclaw_api::model_provider::ModelProvider;
+        use zeroclaw_memory::Memory;
+        use zeroclaw_providers::{ChatRequest, ChatResponse};
+
+        struct ScriptedProvider {
+            responses: std::sync::Mutex<Vec<ChatResponse>>,
+            session_context_seen: SessionContextHistory,
+        }
+
+        #[async_trait]
+        impl ModelProvider for ScriptedProvider {
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok("unused".into())
+            }
+
+            async fn chat(
+                &self,
+                _request: ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<ChatResponse> {
+                let session_context = (
+                    zeroclaw_api::TOOL_LOOP_SESSION_ID
+                        .try_with(Clone::clone)
+                        .ok()
+                        .flatten(),
+                    zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                        .try_with(Clone::clone)
+                        .ok()
+                        .flatten(),
+                );
+                self.session_context_seen
+                    .lock()
+                    .unwrap()
+                    .push(session_context);
+                Ok(self.responses.lock().unwrap().remove(0))
+            }
+        }
+
+        impl Attributable for ScriptedProvider {
+            fn role(&self) -> Role {
+                Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+            }
+
+            fn alias(&self) -> &str {
+                "session-prompt-test"
+            }
+        }
+
+        let workspace = tempfile::TempDir::new().expect("workspace");
+        let memory_cfg = zeroclaw_config::schema::MemoryConfig {
+            backend: "none".into(),
+            ..Default::default()
+        };
+        let memory: Arc<dyn Memory> = Arc::from(
+            zeroclaw_memory::create_memory(&memory_cfg, workspace.path(), None)
+                .expect("memory creation"),
+        );
+        let session_context_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = ScriptedProvider {
+            session_context_seen: Arc::clone(&session_context_seen),
+            responses: std::sync::Mutex::new(vec![
+                ChatResponse {
+                    text: Some(
+                        r#"<tool_call>
+{"name":"session_prompt_set","arguments":{"id":"task","content":"persisted marker"}}
+</tool_call>"#
+                            .into(),
+                    ),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                },
+                ChatResponse {
+                    text: Some("done".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                },
+            ]),
+        };
+        let full_config = zeroclaw_config::schema::Config {
+            session_prompt_approval: zeroclaw_config::schema::SessionPromptApproval::Disabled,
+            ..Default::default()
+        };
+        let agent = Agent::builder()
+            .model_provider(Box::new(provider))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![Box::new(SessionPromptSetTool::new(Arc::new(
+                    zeroclaw_config::policy::SecurityPolicy::default(),
+                )))],
+            ))
+            .memory(memory)
+            .observer(Arc::from(NoopObserver {}) as Arc<dyn Observer>)
+            .tool_dispatcher(Box::new(XmlToolDispatcher))
+            .workspace_dir(workspace.path().to_path_buf())
+            .model_name("test-model".into())
+            .model_provider_name("session-prompt-test".into())
+            .agent_alias("rpc-agent".into())
+            .provider_switch_config(crate::agent::agent::ProviderSwitchConfig {
+                config: Some(Arc::new(full_config)),
+                live_config: None,
+                live: None,
+            })
+            .build()
+            .expect("agent build");
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(workspace.path())
+                .expect("session backend"),
+        );
+
+        let outcome = execute_turn(
+            Arc::new(Mutex::new(agent)),
+            "remember this".to_string(),
+            CancellationToken::new(),
+            TurnAttribution {
+                session_key: Some("rpc_alpha".into()),
+                session_id: Some("alpha".into()),
+                local_file_diffs: false,
+                agent_alias: "rpc-agent".into(),
+                model_provider: "session-prompt-test".into(),
+                model: "test-model".into(),
+                channel: "rpc",
+            },
+            None,
+            Some(SessionPromptAdmission {
+                backend: backend.clone(),
+                owner: backend.admit_session_prompt_owner("rpc_alpha").unwrap(),
+            }),
+            None,
+            None,
+            None,
+            noop,
+        )
+        .await
+        .expect("turn must complete");
+
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let prompts = backend.list_session_prompts("rpc_alpha").unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].id, "task");
+        assert_eq!(prompts[0].content, "persisted marker");
+        assert_eq!(
+            *session_context_seen.lock().unwrap(),
+            vec![
+                (Some("alpha".into()), Some("rpc_alpha".into())),
+                (Some("alpha".into()), Some("rpc_alpha".into())),
+            ],
+            "the spawned turn must preserve caller identity separately from its storage key"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_turn_scopes_local_file_diffs_inside_spawn_without_history_payload() {
+        for local_file_diffs in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = dir.path().canonicalize().unwrap();
+            let previous = "private-old-sentinel\n";
+            let written = "replacement\n";
+            std::fs::write(workspace.join("note.txt"), previous).unwrap();
+            let security = Arc::new(crate::security::SecurityPolicy {
+                autonomy: zeroclaw_config::autonomy::AutonomyLevel::Supervised,
+                workspace_dir: workspace.clone(),
+                ..crate::security::SecurityPolicy::default()
+            });
+            let provider = TwoCallToolProvider {
+                first: ChatResponse {
+                    text: None,
+                    tool_calls: vec![ToolCall {
+                        id: "write-1".into(),
+                        name: "file_write".into(),
+                        arguments: serde_json::json!({"path": "note.txt", "content": written})
+                            .to_string(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                },
+                second: ChatResponse {
+                    text: Some("done".into()),
+                    tool_calls: vec![],
+                    usage: None,
+                    reasoning_content: None,
+                },
+                done: std::sync::atomic::AtomicBool::new(false),
+                alias: "local-diff-test",
+            };
+            let agent = Agent::builder()
+                .model_provider(Box::new(provider))
+                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    vec![
+                        Box::new(crate::tools::FileWriteTool::new(security.clone())),
+                        Box::new(crate::tools::FileReadTool::new(security)),
+                    ],
+                ))
+                .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+                .observer(Arc::new(NoopObserver {}))
+                .tool_dispatcher(Box::new(NativeToolDispatcher))
+                .workspace_dir(workspace)
+                .build()
+                .unwrap();
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let received = events.clone();
+            // An outer true scope must not grant permission to a false
+            // attribution. Conversely the spawned task must receive true.
+            let outcome = zeroclaw_api::local_file_diff::LOCAL_FILE_DIFFS_ALLOWED
+                .scope(
+                    true,
+                    execute_turn(
+                        Arc::new(Mutex::new(agent)),
+                        "write note".into(),
+                        CancellationToken::new(),
+                        TurnAttribution {
+                            local_file_diffs,
+                            ..TurnAttribution::default()
+                        },
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        move |event| {
+                            received.lock().unwrap().push(event);
+                            std::future::ready(())
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            let TurnOutcome::Completed { messages, .. } = outcome else {
+                panic!("file write turn must complete");
+            };
+            assert!(!format!("{messages:?}").contains("private-old-sentinel"));
+            let events = events.lock().unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, TurnEvent::LocalFileDiff { .. }))
+                    .count(),
+                usize::from(local_file_diffs)
+            );
+            for event in events.iter() {
+                match event {
+                    TurnEvent::LocalFileDiff { diff, .. } => {
+                        assert_eq!(diff.previous(), previous);
+                        assert_eq!(diff.written(), written);
+                    }
+                    TurnEvent::ToolResult { output, .. } => {
+                        assert!(!output.contains("private-old-sentinel"))
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Regression: the drain callback must resolve `model_context_window`
@@ -1431,6 +1769,7 @@ mod tests {
                         cached_input_tokens: None,
                         output_tokens: Some(100),
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -1497,11 +1836,14 @@ mod tests {
             CancellationToken::new(),
             TurnAttribution {
                 session_key: Some("drain-test".into()),
+                session_id: None,
                 agent_alias: "rpc-agent".into(),
                 model_provider: "openai.default".into(),
                 model: "test-model".into(),
                 channel: "rpc",
+                local_file_diffs: false,
             },
+            None,
             None,
             None,
             None,
@@ -1672,11 +2014,14 @@ mod tests {
                 CancellationToken::new(),
                 TurnAttribution {
                     session_key: Some("drain-matrix-test".into()),
+                    session_id: None,
                     agent_alias: "rpc-matrix".into(),
                     model_provider: cell.provider_ref.into(),
                     model: "matrix-model".into(),
                     channel: "rpc",
+                    local_file_diffs: false,
                 },
+                None,
                 None,
                 None,
                 None,
@@ -1938,11 +2283,14 @@ mod tests {
             CancellationToken::new(),
             TurnAttribution {
                 session_key: Some("w1-test".into()),
+                session_id: None,
                 agent_alias: "rpc-w1".into(),
                 model_provider: "openai.default".into(),
                 model: "w1-model".into(),
                 channel: "rpc",
+                local_file_diffs: false,
             },
+            None,
             None,
             None,
             None,
@@ -2217,11 +2565,14 @@ mod tests {
                 turn_cancel,
                 TurnAttribution {
                     session_key: Some("forced-drop".into()),
+                    session_id: None,
                     agent_alias: "rpc-agent".into(),
                     model_provider: "held-provider".into(),
                     model: "test-model".into(),
                     channel: "rpc",
+                    local_file_diffs: false,
                 },
+                None,
                 None,
                 Some(activity),
                 None,

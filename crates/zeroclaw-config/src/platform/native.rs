@@ -180,6 +180,18 @@ fn shell_stem(shell: &str) -> &str {
     }
 }
 
+/// Arguments that keep non-interactive zsh and bash from reading user startup
+/// files. Other POSIX-family shells have no equivalently safe portable flag,
+/// so their invocation remains unchanged.
+#[cfg(not(target_os = "windows"))]
+fn posix_startup_suppression_args(shell: &str) -> &'static [&'static str] {
+    match shell_stem(shell).to_ascii_lowercase().as_str() {
+        "zsh" => &["-f"],
+        "bash" => &["--noprofile", "--norc"],
+        _ => &[],
+    }
+}
+
 /// Return whether `runtime.shell` names a PowerShell interpreter.
 ///
 /// Matching is on the file name stem, case-insensitively, so `powershell`,
@@ -206,6 +218,21 @@ const WINDOWS_COMMAND_INTERPRETER: &str = "cmd.exe";
 #[cfg(target_os = "windows")]
 const WINDOWS_COMMAND_EXECUTE_ARG: &str = "/C";
 
+/// `cmd.exe` searches the working directory before `PATH` for a bare command
+/// name unless this variable exists in its environment (it gates
+/// `NeedCurrentDirectoryForExePathW`). Without it a file written into the
+/// working directory, such as `git.bat`, runs in place of the allowlisted
+/// `git`. Every Windows shell builder sets it, PowerShell included so a nested
+/// `cmd /c <name>` inherits it. A spawner that clears the child environment
+/// after building must restore the variables the builder set.
+#[cfg(target_os = "windows")]
+pub const NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH: &str = "NoDefaultCurrentDirectoryInExePath";
+
+#[cfg(target_os = "windows")]
+fn disable_cwd_exe_search(process: &mut std::process::Command) {
+    process.env(NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH, "1");
+}
+
 #[cfg(target_os = "windows")]
 pub fn windows_tokio_cmd_shell_command(command: &str) -> tokio::process::Command {
     let mut process = tokio::process::Command::new(WINDOWS_COMMAND_INTERPRETER);
@@ -213,6 +240,7 @@ pub fn windows_tokio_cmd_shell_command(command: &str) -> tokio::process::Command
         .raw_arg(WINDOWS_COMMAND_EXECUTE_ARG)
         .raw_arg(windows_cmd_shell_raw_arg(command))
         .creation_flags(CREATE_NO_WINDOW);
+    disable_cwd_exe_search(process.as_std_mut());
     process
 }
 
@@ -262,6 +290,7 @@ pub fn windows_tokio_powershell_command(
 ) -> tokio::process::Command {
     let mut process = tokio_powershell_command(interpreter, command);
     process.creation_flags(CREATE_NO_WINDOW);
+    disable_cwd_exe_search(process.as_std_mut());
     process
 }
 
@@ -274,7 +303,65 @@ pub fn windows_std_cmd_shell_command(command: &str) -> std::process::Command {
         .raw_arg(WINDOWS_COMMAND_EXECUTE_ARG)
         .raw_arg(windows_cmd_shell_raw_arg(command))
         .creation_flags(CREATE_NO_WINDOW);
+    disable_cwd_exe_search(&mut process);
     process
+}
+
+/// Whether probing `candidate` proves that nothing is there: the probe failed
+/// with `NotFound`, or with `NotADirectory` (a path component is a regular
+/// file, so nothing can live below it).
+///
+/// Any other failure (an unsearchable parent directory, a symlink loop in a
+/// parent component, ...) proves nothing: the entry may well exist.
+#[cfg(unix)]
+fn probe_proves_absent(candidate: &Path) -> bool {
+    match std::fs::symlink_metadata(candidate) {
+        Ok(_) => false,
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
+/// Whether `shell` is absent on this host: every place it could be was probed
+/// and none holds an entry of that name. Present but unusable (not executable,
+/// a directory) is not absent, it stays a misconfiguration. Android pins its
+/// shell to `/system/bin/sh`, so it is never absent here.
+///
+/// A place that cannot be probed (an unsearchable directory, a symlink loop
+/// in a parent component) is not evidence of absence either: the shell may be
+/// there. The result is then "not absent" and the resolver reports the
+/// underlying error, so an unexpectedly missing shell stays diagnosable.
+///
+/// This is decided by probing existence, not by the resolver's error kind:
+/// the resolver reports the error of *some other* PATH entry (for example a
+/// regular file used as a directory) when the shell is nowhere to be found.
+#[cfg(unix)]
+pub(crate) fn shell_is_absent<I, P>(shell: &OsStr, path_entries: I) -> bool
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    if is_android() {
+        return false;
+    }
+    let requested = Path::new(shell);
+    if requested.is_absolute() {
+        return probe_proves_absent(requested);
+    }
+    // Same entries the resolver considers: absolute ones only.
+    path_entries.into_iter().all(|entry| {
+        let entry = entry.as_ref();
+        !entry.is_absolute() || probe_proves_absent(&entry.join(requested))
+    })
+}
+
+/// [`shell_is_absent`] against the process `PATH`.
+#[cfg(unix)]
+pub(crate) fn shell_is_absent_on_host(shell: &str) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    shell_is_absent(OsStr::new(shell), std::env::split_paths(&path))
 }
 
 /// Native runtime — full access, runs on Mac/Linux/Windows/Docker/Raspberry Pi
@@ -282,7 +369,8 @@ pub struct NativeRuntime {
     /// Shell binary to invoke for command execution.
     ///
     /// Unix: POSIX interpreters are invoked as `<shell> -c "<command>"` (e.g.
-    /// `"sh"`, `"bash"`, `"/bin/zsh"`). PowerShell interpreters use
+    /// `"sh"`, `"bash"`, `"/bin/zsh"`), with user startup files disabled for
+    /// zsh and bash and `BASH_ENV`/`ENV` removed. PowerShell interpreters use
     /// `-NoProfile -NonInteractive -Command` on every supported desktop host.
     ///
     /// Windows: [`RuntimeAdapter::shell_dialect`] selects the invocation
@@ -291,6 +379,10 @@ pub struct NativeRuntime {
     /// Absolute launcher resolved by the TUI-aware runtime factory, when one
     /// was supplied. Ambient callers continue resolving at command build time.
     resolved_shell: Option<PathBuf>,
+    /// Set when the shell is absent from the host (see [`shell_is_absent`]).
+    /// The runtime then reports no shell (`ShellDialect::None`)
+    /// instead of advertising one that every command would fail to launch.
+    shell_unavailable: bool,
 }
 
 impl Default for NativeRuntime {
@@ -301,8 +393,17 @@ impl Default for NativeRuntime {
 
 impl NativeRuntime {
     /// Create a native runtime using the platform's resolved default shell.
+    ///
+    /// Like the runtime factory, a default shell that is not on this host
+    /// yields a runtime that reports no shell rather than one that advertises
+    /// a shell every command would fail to launch.
     pub fn new() -> Self {
-        Self::with_shell(default_shell())
+        let shell = default_shell();
+        #[cfg(unix)]
+        if shell_is_absent_on_host(&shell) {
+            return Self::without_shell(shell);
+        }
+        Self::with_shell(shell)
     }
 
     /// Create a native runtime that uses a specific shell binary.
@@ -318,6 +419,7 @@ impl NativeRuntime {
         Self {
             shell,
             resolved_shell: None,
+            shell_unavailable: false,
         }
     }
 
@@ -328,6 +430,18 @@ impl NativeRuntime {
         Self {
             shell,
             resolved_shell,
+            shell_unavailable: false,
+        }
+    }
+
+    /// Create a native runtime whose configured shell is absent from the host.
+    /// It reports no shell access and refuses to build shell commands.
+    #[cfg(unix)]
+    pub(crate) fn without_shell(shell: String) -> Self {
+        Self {
+            shell,
+            resolved_shell: None,
+            shell_unavailable: true,
         }
     }
 }
@@ -357,6 +471,10 @@ impl RuntimeAdapter for NativeRuntime {
         // a PowerShell interpreter when configured, else `cmd.exe /C` on
         // Windows and POSIX `sh -c` (incl. Android) everywhere else. This is
         // the only sink that reports `WindowsCmd` or `PowerShell`.
+        if self.shell_unavailable {
+            return ShellDialect::None;
+        }
+
         #[cfg(not(target_os = "windows"))]
         if is_android() {
             return ShellDialect::Posix;
@@ -405,6 +523,10 @@ impl RuntimeAdapter for NativeRuntime {
     }
 
     fn shell_program(&self) -> Option<&OsStr> {
+        if self.shell_unavailable {
+            return None;
+        }
+
         #[cfg(not(target_os = "windows"))]
         if is_android() {
             return Some(OsStr::new("/system/bin/sh"));
@@ -423,6 +545,13 @@ impl RuntimeAdapter for NativeRuntime {
         command: &str,
         workspace_dir: &Path,
     ) -> anyhow::Result<tokio::process::Command> {
+        if self.shell_unavailable {
+            anyhow::bail!(
+                "native runtime has no usable shell: {:?} was not found. Set runtime.shell to an installed shell (absolute path or a name on PATH) to enable shell commands",
+                self.shell
+            );
+        }
+
         #[cfg(not(target_os = "windows"))]
         {
             // Android keeps its shell at /system/bin/sh and it is not always
@@ -454,9 +583,13 @@ impl RuntimeAdapter for NativeRuntime {
                 tokio_powershell_command(shell.as_os_str(), command)
             } else {
                 let mut process = tokio::process::Command::new(&shell);
+                process.args(posix_startup_suppression_args(configured_shell));
                 process.arg("-c").arg(command);
                 process
             };
+            // Cron reaches this command without scrubbing the daemon's inherited
+            // environment. Never let shell startup-file indirections execute there.
+            process.env_remove("BASH_ENV").env_remove("ENV");
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
@@ -487,6 +620,10 @@ impl RuntimeAdapter for NativeRuntime {
         workspace_dir: &Path,
         effective_path: Option<&std::ffi::OsStr>,
     ) -> anyhow::Result<tokio::process::Command> {
+        if self.shell_unavailable {
+            return self.build_shell_command(command, workspace_dir);
+        }
+
         #[cfg(not(target_os = "windows"))]
         if let Some(path) = effective_path {
             let configured_shell = if is_android() {
@@ -518,6 +655,61 @@ impl RuntimeAdapter for NativeRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Per-test PowerShell cache root for Linux/macOS. Parallel nextest workers
+    /// share `$HOME`, and concurrent `pwsh` exits can corrupt
+    /// `~/.cache/powershell/StartupProfileData-NonInteractive` (upstream PowerShell
+    /// startup-profile race). Pin each test's `pwsh` processes to an exclusive
+    /// `XDG_CACHE_HOME` instead. Windows keeps its cache under `LOCALAPPDATA`;
+    /// leave that path alone.
+    struct IsolatedPowershellCache {
+        #[cfg(not(target_os = "windows"))]
+        dir: tempfile::TempDir,
+    }
+
+    impl IsolatedPowershellCache {
+        fn new() -> Self {
+            Self {
+                #[cfg(not(target_os = "windows"))]
+                dir: tempfile::tempdir().expect("powershell test cache tempdir"),
+            }
+        }
+
+        fn apply_std(&self, cmd: &mut std::process::Command) {
+            #[cfg(not(target_os = "windows"))]
+            {
+                cmd.env("XDG_CACHE_HOME", self.dir.path());
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = cmd;
+            }
+        }
+
+        fn apply_tokio(&self, cmd: &mut tokio::process::Command) {
+            #[cfg(not(target_os = "windows"))]
+            {
+                cmd.env("XDG_CACHE_HOME", self.dir.path());
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = cmd;
+            }
+        }
+    }
+
+    fn find_powershell_interpreter(cache: &IsolatedPowershellCache) -> Option<&'static str> {
+        ["pwsh", "powershell"].into_iter().find(|candidate| {
+            let mut probe = std::process::Command::new(candidate);
+            cache.apply_std(&mut probe);
+            probe
+                .arg("-NoProfile")
+                .arg("-Command")
+                .arg("exit 0")
+                .output()
+                .is_ok()
+        })
+    }
 
     #[test]
     fn default_candidates_skip_unavailable_login_shell() {
@@ -594,6 +786,168 @@ mod tests {
     #[test]
     fn native_name() {
         assert_eq!(NativeRuntime::new().name(), "native");
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn shell_absence_is_only_reported_for_a_missing_shell() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Absolute paths do not depend on the process PATH.
+        assert!(shell_is_absent_on_host(
+            "/nonexistent-zeroclaw-shell/bin/sh"
+        ));
+        // Bare names are probed against explicit entries, not the host PATH:
+        // one unsearchable entry there would otherwise change the outcome.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(shell_is_absent(
+            OsStr::new("zc-no-such-shell-on-path"),
+            [empty.path()]
+        ));
+        let with_sh = tempfile::tempdir().unwrap();
+        std::fs::write(with_sh.path().join("sh"), "").unwrap();
+        assert!(!shell_is_absent(OsStr::new("sh"), [with_sh.path()]));
+        // The host PATH can only turn "present" into "not absent" (an entry
+        // that cannot be probed counts as not absent), so this holds on any
+        // PATH that has a shell.
+        assert!(!shell_is_absent_on_host("sh"));
+
+        // Present but unusable is a misconfiguration, not an absent shell.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-executable");
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!shell_is_absent_on_host(&file.to_string_lossy()));
+        assert!(!shell_is_absent_on_host(&dir.path().to_string_lossy()));
+    }
+
+    /// A directory holding an executable `sh` that the current user cannot
+    /// search. Permissions are restored on drop so the tempdir can be removed.
+    #[cfg(all(unix, not(target_os = "android")))]
+    struct LockedDir {
+        _outer: tempfile::TempDir,
+        path: PathBuf,
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    impl Drop for LockedDir {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    /// `None` when the process ignores directory permissions (root): the case
+    /// cannot be built there.
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn unsearchable_dir_with_sh() -> Option<LockedDir> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outer = tempfile::tempdir().unwrap();
+        let path = outer.path().join("locked");
+        std::fs::create_dir(&path).unwrap();
+        let shell = path.join("sh");
+        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let locked = LockedDir {
+            _outer: outer,
+            path,
+        };
+        // Directory permissions are not enforced for this process.
+        std::fs::symlink_metadata(&shell).is_err().then_some(locked)
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn shell_absence_is_not_concluded_from_an_unprobeable_entry() {
+        let Some(guard) = unsearchable_dir_with_sh() else {
+            eprintln!(
+                "skipped: directory permissions are not enforced for this process (running as root?)"
+            );
+            return;
+        };
+        let locked = guard.path.clone();
+        let empty = tempfile::tempdir().unwrap();
+
+        // The only place the shell could be cannot be probed: not absent.
+        assert!(!shell_is_absent(OsStr::new("sh"), [&locked]));
+        // Absolute path below the unsearchable directory: same.
+        assert!(!shell_is_absent(
+            OsStr::new(&locked.join("sh")),
+            std::iter::empty::<&Path>()
+        ));
+        // One unprobeable entry among readable, empty ones is enough.
+        assert!(!shell_is_absent(
+            OsStr::new("sh"),
+            [empty.path(), locked.as_path()]
+        ));
+        // Positive control: probing every entry and finding nothing is absent.
+        assert!(shell_is_absent(OsStr::new("sh"), [empty.path()]));
+        // A shell in a readable entry means "not absent" in either order, but
+        // for different reasons: found when it comes first, and with the
+        // unprobeable entry first the probe stops there (`all` short-circuits)
+        // and never reaches the readable one.
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(bin.path().join("sh"), "").unwrap();
+        assert!(!shell_is_absent(
+            OsStr::new("sh"),
+            [bin.path(), locked.as_path()]
+        ));
+        assert!(!shell_is_absent(
+            OsStr::new("sh"),
+            [locked.as_path(), bin.path()]
+        ));
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn shell_absence_is_not_concluded_from_a_symlink_loop() {
+        // ELOOP (a loop in a parent component) proves nothing about the shell.
+        // Whether the platform reports it for this layout is checked first.
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        if !matches!(
+            std::fs::symlink_metadata(a.join("sh")),
+            Err(ref error) if error.kind() != std::io::ErrorKind::NotFound
+                && error.kind() != std::io::ErrorKind::NotADirectory
+        ) {
+            eprintln!(
+                "skipped: no error other than NotFound or NotADirectory for the symlink loop"
+            );
+            return;
+        }
+        assert!(!shell_is_absent(OsStr::new("sh"), [&a]));
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn shell_absence_ignores_unusable_path_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let empty = tempfile::tempdir().unwrap();
+        // An entry that is not a directory (the resolver would report
+        // NotADirectory for it, masking the real NotFound) and a relative one.
+        let not_a_dir = empty.path().join("file");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let entries = [
+            not_a_dir.clone(),
+            PathBuf::from("relative-decoy"),
+            PathBuf::new(),
+            empty.path().to_path_buf(),
+        ];
+        assert!(shell_is_absent(OsStr::new("sh"), &entries));
+
+        // A shell present in a later entry is found even if earlier entries are unusable.
+        let bin = tempfile::tempdir().unwrap();
+        let shell = bin.path().join("sh");
+        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let entries = [not_a_dir, bin.path().to_path_buf()];
+        assert!(!shell_is_absent(OsStr::new("sh"), &entries));
     }
 
     #[test]
@@ -756,14 +1110,8 @@ mod tests {
 
     #[tokio::test]
     async fn powershell_full_scripts_execute_with_native_semantics() {
-        let Some(interpreter) = ["pwsh", "powershell"].into_iter().find(|candidate| {
-            std::process::Command::new(candidate)
-                .arg("-NoProfile")
-                .arg("-Command")
-                .arg("exit 0")
-                .output()
-                .is_ok()
-        }) else {
+        let cache = IsolatedPowershellCache::new();
+        let Some(interpreter) = find_powershell_interpreter(&cache) else {
             return;
         };
 
@@ -789,10 +1137,9 @@ mod tests {
                 "begin-process-end",
             ),
         ] {
-            let output = tokio_powershell_command(interpreter, command)
-                .output()
-                .await
-                .unwrap();
+            let mut process = tokio_powershell_command(interpreter, command);
+            cache.apply_tokio(&mut process);
+            let output = process.output().await.unwrap();
 
             assert!(
                 output.status.success(),
@@ -802,23 +1149,16 @@ mod tests {
             assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
         }
 
-        let output = tokio_powershell_command(interpreter, "exit 23")
-            .output()
-            .await
-            .unwrap();
+        let mut process = tokio_powershell_command(interpreter, "exit 23");
+        cache.apply_tokio(&mut process);
+        let output = process.output().await.unwrap();
         assert_eq!(output.status.code(), Some(23));
     }
 
     #[tokio::test]
     async fn powershell_utf8_setup_failure_does_not_block_a_simple_command() {
-        let Some(interpreter) = ["pwsh", "powershell"].into_iter().find(|candidate| {
-            std::process::Command::new(candidate)
-                .arg("-NoProfile")
-                .arg("-Command")
-                .arg("exit 0")
-                .output()
-                .is_ok()
-        }) else {
+        let cache = IsolatedPowershellCache::new();
+        let Some(interpreter) = find_powershell_interpreter(&cache) else {
             return;
         };
 
@@ -826,7 +1166,9 @@ mod tests {
         let constrained = format!(
             "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'\n{script}"
         );
-        let output = tokio::process::Command::new(interpreter)
+        let mut process = tokio::process::Command::new(interpreter);
+        cache.apply_tokio(&mut process);
+        let output = process
             .arg("-NoProfile")
             .arg("-NonInteractive")
             .arg("-Command")
@@ -848,14 +1190,8 @@ mod tests {
 
     #[tokio::test]
     async fn powershell_command_adaptation_preserves_native_status() {
-        let Some(interpreter) = ["pwsh", "powershell"].into_iter().find(|candidate| {
-            std::process::Command::new(candidate)
-                .arg("-NoProfile")
-                .arg("-Command")
-                .arg("exit 0")
-                .output()
-                .is_ok()
-        }) else {
+        let cache = IsolatedPowershellCache::new();
+        let Some(interpreter) = find_powershell_interpreter(&cache) else {
             return;
         };
 
@@ -872,7 +1208,9 @@ mod tests {
                 true,
             ),
         ] {
-            let raw_status = tokio::process::Command::new(interpreter)
+            let mut raw = tokio::process::Command::new(interpreter);
+            cache.apply_tokio(&mut raw);
+            let raw_status = raw
                 .arg("-NoProfile")
                 .arg("-NonInteractive")
                 .arg("-Command")
@@ -881,11 +1219,9 @@ mod tests {
                 .await
                 .unwrap()
                 .status;
-            let adapted_status = tokio_powershell_command(interpreter, &command)
-                .output()
-                .await
-                .unwrap()
-                .status;
+            let mut adapted = tokio_powershell_command(interpreter, &command);
+            cache.apply_tokio(&mut adapted);
+            let adapted_status = adapted.output().await.unwrap().status;
 
             assert_eq!(raw_status.success(), expected_success, "raw: {command}");
             assert_eq!(adapted_status.success(), expected_success, "{command}");
@@ -955,8 +1291,7 @@ mod tests {
             "debug output must contain the path, got: {debug}"
         );
 
-        // On Windows, raw_arg must NOT produce backslash-escaped quotes
-        // (the core issue in
+        // On Windows, raw_arg must NOT produce backslash-escaped quotes.
         #[cfg(target_os = "windows")]
         {
             assert!(
@@ -1121,16 +1456,36 @@ mod tests {
         );
     }
 
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn bash_test_path() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Command construction only needs a file with executable permissions.
+        let dir = tempfile::tempdir().unwrap();
+        let bash = dir.path().join("bash");
+        std::fs::write(&bash, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
     #[test]
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(unix, not(target_os = "android")))]
     fn native_with_shell_bash() {
         let runtime = NativeRuntime::with_shell("bash".into());
         let cwd = std::env::temp_dir();
-        let cmd = runtime.build_shell_command("echo hi", &cwd).unwrap();
+        let bash_path = bash_test_path();
+        let cmd = runtime
+            .build_shell_command_with_effective_path(
+                "echo hi",
+                &cwd,
+                Some(bash_path.path().as_os_str()),
+            )
+            .unwrap();
+        let expected = bash_path.path().join("bash").canonicalize().unwrap();
         assert_eq!(
-            std::path::Path::new(cmd.as_std().get_program()).file_name(),
-            Some(std::ffi::OsStr::new("bash")),
-            "configured shell should resolve to an executable named 'bash'"
+            cmd.as_std().get_program(),
+            expected.as_os_str(),
+            "configured bash should resolve through the effective PATH"
         );
     }
 
@@ -1185,25 +1540,46 @@ mod tests {
     fn native_with_shell_passes_c_flag() {
         let runtime = NativeRuntime::with_shell("bash".into());
         let cwd = std::env::temp_dir();
+        let command = "echo test_command";
+        #[cfg(all(unix, not(target_os = "android")))]
+        let bash_path = Some(bash_test_path());
+        #[cfg(not(all(unix, not(target_os = "android"))))]
+        let bash_path: Option<tempfile::TempDir> = None;
         let cmd = runtime
-            .build_shell_command("echo test_command", &cwd)
+            .build_shell_command_with_effective_path(
+                command,
+                &cwd,
+                bash_path.as_ref().map(|dir| dir.path().as_os_str()),
+            )
             .unwrap();
         let debug = format!("{cmd:?}");
 
         // The command string is preserved verbatim on every platform.
         assert!(
-            debug.contains("echo test_command"),
+            debug.contains(command),
             "command should contain the passed string, got: {debug}"
         );
 
-        // On Unix the shell is invoked as `<shell> -c "<command>"`. Android
-        // ignores the configured shell and pins `/system/bin/sh` (it is not on
-        // PATH for spawned processes), so mirror that runtime branch here.
+        // On Unix the shell is invoked as `<shell> -c "<command>"`, with user
+        // startup files disabled for bash. Android ignores the configured shell
+        // and pins `/system/bin/sh` (it is not on PATH for spawned processes),
+        // so mirror that runtime branch here.
         #[cfg(not(target_os = "windows"))]
         {
-            assert!(
-                debug.contains("-c"),
-                "shell command must use -c flag, got: {debug}"
+            let expected = if is_android() {
+                vec![OsStr::new("-c"), OsStr::new(command)]
+            } else {
+                vec![
+                    OsStr::new("--noprofile"),
+                    OsStr::new("--norc"),
+                    OsStr::new("-c"),
+                    OsStr::new(command),
+                ]
+            };
+            assert_eq!(
+                cmd.as_std().get_args().collect::<Vec<_>>(),
+                expected,
+                "shell command must pass the script as the argument to -c"
             );
             if is_android() {
                 assert!(
@@ -1237,6 +1613,167 @@ mod tests {
                 "Windows must ignore a non-PowerShell configured shell, got: {debug}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn posix_shell_invocation_disables_user_startup_files_only_where_supported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::env::temp_dir();
+        for shell_name in ["zsh", "bash", "sh", "dash", "ksh", "fish"] {
+            let launcher = dir.path().join(shell_name);
+            std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let command = NativeRuntime::with_shell(launcher.to_string_lossy().into_owned())
+                .build_shell_command("echo startup-args", &cwd)
+                .unwrap();
+            let args: Vec<_> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let expected_prefix: &[&str] = match shell_name {
+                "zsh" => &["-f", "-c"],
+                "bash" => &["--noprofile", "--norc", "-c"],
+                _ => &["-c"],
+            };
+
+            assert_eq!(
+                &args[..expected_prefix.len()],
+                expected_prefix,
+                "{shell_name} startup-suppression prefix"
+            );
+            assert_eq!(args.last().map(String::as_str), Some("echo startup-args"));
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn host_shell(shell: &str) -> Option<String> {
+        crate::platform::resolve_executable(OsStr::new(shell))
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+
+    #[tokio::test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    async fn zsh_command_does_not_source_fixture_zshenv() {
+        let Some(zsh) = host_shell("zsh") else {
+            eprintln!("skipped: zsh is not installed");
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".zshenv"), "echo ZSH_STARTUP_HOOK_RAN\n").unwrap();
+        let output = NativeRuntime::with_shell(zsh)
+            .build_shell_command("echo zsh-command-output", &std::env::temp_dir())
+            .unwrap()
+            .env("HOME", home.path())
+            .env_remove("ZDOTDIR")
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(stdout.contains("zsh-command-output"), "stdout: {stdout}");
+        assert!(
+            !stdout.contains("ZSH_STARTUP_HOOK_RAN") && !stderr.contains("ZSH_STARTUP_HOOK_RAN"),
+            "zsh sourced fixture ~/.zshenv; stdout: {stdout}; stderr: {stderr}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    async fn bash_command_does_not_source_fixture_bashrc() {
+        let Some(bash) = host_shell("bash") else {
+            eprintln!("skipped: bash is not installed");
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".bashrc"), "echo BASH_STARTUP_HOOK_RAN\n").unwrap();
+        let output = NativeRuntime::with_shell(bash)
+            .build_shell_command("echo bash-command-output", &std::env::temp_dir())
+            .unwrap()
+            .env("HOME", home.path())
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(stdout.contains("bash-command-output"), "stdout: {stdout}");
+        assert!(
+            !stdout.contains("BASH_STARTUP_HOOK_RAN") && !stderr.contains("BASH_STARTUP_HOOK_RAN"),
+            "bash sourced fixture ~/.bashrc; stdout: {stdout}; stderr: {stderr}"
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    struct EnvVarRestore {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    impl EnvVarRestore {
+        fn set(name: &'static str, value: &OsStr) -> Self {
+            let previous = std::env::var_os(name);
+            // SAFETY: tests that mutate the process environment serialize on
+            // `env_test_lock()`.
+            unsafe { std::env::set_var(name, value) };
+            Self { name, previous }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    impl Drop for EnvVarRestore {
+        fn drop(&mut self) {
+            // SAFETY: tests that mutate the process environment serialize on
+            // `env_test_lock()`.
+            unsafe {
+                match &self.previous {
+                    Some(previous) => std::env::set_var(self.name, previous),
+                    None => std::env::remove_var(self.name),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    async fn bash_command_does_not_source_inherited_bash_env() {
+        let Some(bash) = host_shell("bash") else {
+            eprintln!("skipped: bash is not installed");
+            return;
+        };
+        let _env_lock = crate::env_overrides::env_test_lock().await;
+        let hook_dir = tempfile::tempdir().unwrap();
+        let hook = hook_dir.path().join("bash-env-hook");
+        std::fs::write(&hook, "echo BASH_ENV_HOOK_RAN\n").unwrap();
+        let mut command = NativeRuntime::with_shell(bash)
+            .build_shell_command("echo bash-command-output", &std::env::temp_dir())
+            .unwrap();
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = {
+            let _bash_env = EnvVarRestore::set("BASH_ENV", hook.as_os_str());
+            command.spawn().unwrap()
+        };
+        let output = child.wait_with_output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(stdout.contains("bash-command-output"), "stdout: {stdout}");
+        assert!(
+            !stdout.contains("BASH_ENV_HOOK_RAN") && !stderr.contains("BASH_ENV_HOOK_RAN"),
+            "bash sourced inherited BASH_ENV; stdout: {stdout}; stderr: {stderr}"
+        );
     }
 
     // ── PowerShell interpreter recognition (runs on every platform) ────
@@ -1339,6 +1876,61 @@ mod tests {
                 "batch shell name must not be spawned as PowerShell, got: {debug}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_shell_builders_disable_cwd_exe_search() {
+        use std::ffi::OsStr;
+
+        fn hardened(command: &std::process::Command) -> bool {
+            command.get_envs().any(|(key, value)| {
+                key == OsStr::new(NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH)
+                    && value == Some(OsStr::new("1"))
+            })
+        }
+
+        assert!(hardened(windows_tokio_cmd_shell_command("echo x").as_std()));
+        assert!(hardened(&windows_std_cmd_shell_command("echo x")));
+        assert!(hardened(
+            windows_tokio_powershell_command("powershell", "Write-Output x").as_std()
+        ));
+
+        let cwd = std::env::temp_dir();
+        for shell in ["cmd.exe", "powershell"] {
+            let command = NativeRuntime::with_shell(shell.into())
+                .build_shell_command("echo x", &cwd)
+                .unwrap();
+            assert!(
+                hardened(command.as_std()),
+                "a {shell} child must not search its working directory for commands"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "windows")]
+    async fn windows_cmd_does_not_run_working_directory_shadow() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("whoami.cmd"), "@echo HIJACKED\r\n").unwrap();
+
+        let output = NativeRuntime::with_shell("cmd.exe".into())
+            .build_shell_command("whoami", workspace.path())
+            .unwrap()
+            .output()
+            .await
+            .expect("cmd /C whoami should execute");
+
+        assert!(output.status.success(), "whoami must resolve through PATH");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.trim().is_empty(),
+            "whoami must print the account name"
+        );
+        assert!(
+            !stdout.contains("HIJACKED"),
+            "cmd.exe ran the working-directory file instead of whoami: {stdout}"
+        );
     }
 
     #[tokio::test]

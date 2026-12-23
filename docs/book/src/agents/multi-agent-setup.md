@@ -15,7 +15,85 @@ Throughout this walkthrough the existing single agent is called `primary` (subst
 
 Add another agent through the gateway dashboard, zerocode, or `zeroclaw config set`. The runtime creates `<install>/agents/<alias>/workspace/` on first agent-loop entry. On every start the agent loop injects the workspace identity files that exist into the system prompt: `AGENTS.md`, `SOUL.md`, `TOOLS.md`, `IDENTITY.md`, `USER.md`, then `BOOTSTRAP.md` (first run only) and `MEMORY.md` (main session only). `HEARTBEAT.md` is also a workspace personality file but it is read by the heartbeat engine, not injected into the prompt. The dashboard's personality editor exposes `SOUL.md`, `IDENTITY.md`, `USER.md`, `AGENTS.md`, `TOOLS.md`, `HEARTBEAT.md`, and `MEMORY.md` for editing. Create and edit those files to give the agent its persona. (`BOOTSTRAP.md` is a first-run scaffold the agent reads once and removes; the editor does not expose it.)
 
+In ZeroCode's native Code sessions, personality text stays fixed after the first
+prompt build that loads personality files or a valid AIEOS identity. Edits and
+deletions, including removal of `BOOTSTRAP.md` after the first-run ritual, take
+effect after `/reload-context` or in a new live agent. After the ritual finishes,
+run `/reload-context` while no turn is running to remove the bootstrap
+instructions from the current prompt. This explicit reload preserves the
+provider's cache prefix until you choose to change it. A changed prompt may
+reduce cache reuse on the next request.
+
+A failed personality-file read or a reload that loses all previously captured
+personality files reports an error and keeps the previous context. An initial
+build with neither personality files nor a valid AIEOS identity does not cache
+that empty result, so the next build tries again. The snapshot lives only in the
+`Agent` instance and is not saved with session history. Resuming a session in a
+fresh agent, such as after a daemon restart, reads the files again. The CLI loop
+and channel prompt paths keep their existing file-loading behavior.
+
 {{#config-where agents}}
+
+## Recover workspace instructions
+
+In a private terminal, choose a configured agent and run the following commands
+with an agent-runtime build. Capture starts off. On first enable, store the
+displayed recovery key outside the install and every agent's reach, then re-enter
+it at the hidden prompt. Keep terminal recording and screen sharing off.
+Losing the key makes existing versions unreadable.
+
+```sh
+zeroclaw identity-history --agent primary enable
+zeroclaw identity-history --agent primary list
+zeroclaw identity-history --agent primary restore 1
+```
+
+Use a version number from the list, which shows the newest entries first with
+UTC timestamps. Enter the recovery key to compare the current file with that
+version. Review the escaped diff for secrets and unwanted instructions before
+confirming. Declining leaves the file alone. Restoring saves the current
+contents first. To undo, list versions again and restore that new entry.
+An intervening edit or purge invalidates the preview. Run the comparison again.
+Stop other editors during recovery since an external writer can still race the
+final rename. Reload the live agent's context when ready.
+
+Only a change to an existing workspace-root `SOUL.md` or `AGENTS.md` through
+native `file_write` or `file_edit` in a persistent workspace qualifies. Dashboard
+and RPC editor saves, shell commands, external edits, subdirectories and
+memory updates do not create versions. Capture also requires an available
+native `file_read` without a pending approval and a readable path that matches
+the agent's read patterns. An authorized write without that read access
+proceeds without history. Recovery checks the configured agent's current
+read and write permissions. Keep both files as regular UTF-8 text files.
+
+```sh
+zeroclaw identity-history --agent primary disable
+zeroclaw identity-history --agent primary purge
+```
+
+Disabling stops capture. Enable again with the same key to restore. Purge
+asks for confirmation, deletes both files' history and the public key, and
+leaves capture off. The current files stay intact. Purge before moving or
+retiring a workspace. Agents sharing a canonical workspace and data directory
+share one history.
+
+The private journal under `<data_dir>/.zeroclaw-identity-history-v1/` holds
+at most 1 MiB per workspace across both files, including encrypted data and
+metadata. The oldest entries go first. Entries expire after 30 days. The daemon,
+standalone agent and `zeroclaw channel start` check on startup and hourly,
+even while idle or after capture is disabled. Access also checks expiry.
+Offline time counts toward age. Memory retention is separate.
+An overwrite that qualifies for capture requires both versions to be UTF-8
+and at most 750 KiB each so that recovery can also save the displaced version.
+If validation or preservation fails, the overwrite stops.
+An interrupted replacement can leave a version identical to the current file.
+Recovery never replays a write automatically.
+
+The agent only needs the public key to encrypt versions. The local terminal
+can reveal sensitive content, including in scrollback. Protect the data
+directory with OS permissions and isolate untrusted shell processes from it.
+An unrestricted process running as the operator could tamper with future
+capture or delete history. Purge cannot erase backups or terminal copies.
 
 ## Bind a channel
 
@@ -23,7 +101,15 @@ Without a channel the agent has nowhere to listen. Bind one via the agent's `cha
 
 ## Cross-agent file access
 
-By default, an agent can only read and write within its own workspace dir. You can grant one agent read or write access into another agent's workspace (configured via the gateway, zerocode, or `zeroclaw config set`). Effective behavior, e.g. `researcher` granted write to `primary` and read to `archivist`:
+An agent starts with its own workspace. The filesystem policy also allows reads from the shared skills directory and can grant access to additional roots. You can grant one agent access into another agent's workspace (configured via the gateway, zerocode, or `zeroclaw config set`). The grant lives in the `workspace.access` map of the agent that receives it; the modes are listed under [Workspace](./filesystem.md#workspace). `file_edit` reads the file before changing it, so it needs `read_write`. For example, to give `researcher` read and write access to `primary` and read access to `archivist`:
+
+```toml
+[agents.researcher.workspace.access]
+primary = "read_write"
+archivist = "read"
+```
+
+Effective behavior:
 
 - `file_read` from `researcher` can read both `<install>/agents/primary/workspace/` and `<install>/agents/archivist/workspace/`.
 - `file_write` and `file_edit` from `researcher` can write into `<install>/agents/primary/workspace/` but **not** `<install>/agents/archivist/workspace/`.
@@ -57,6 +143,17 @@ the Markdown backend rejects them during validation and again at memory
 factory construction.
 
 The bound agent always sees its own rows; the allowlist is purely additive. There is no way to *hide* an agent's own rows from itself.
+
+## Turn off automatic memory recall
+
+By default every turn of an agent carries a `[Memory context]` block of recalled memories. To turn that block off for one agent, set `auto_recall` in its memory table:
+
+```toml
+[agents.researcher.memory]
+auto_recall = false   # default: true
+```
+
+The agent then consults memory only when it calls the memory tools (`memory_recall`, `memory_store`, ...). Autosave and the workspace `MEMORY.md` in the system prompt are not affected, and other agents keep their own setting. `memory_recall_limit = 0` cannot express this: it means unlimited, not none.
 
 ## Peer group on a shared channel
 
@@ -136,4 +233,4 @@ zeroclaw daemon 2>&1 | grep '\[system\]'       # boot/migration/scheduler lines 
 
 </div>
 
-If the boundary checks are working, `file_read /dev/null` from any agent succeeds (POSIX device-file allowlist), `file_read` outside the workspace + access list fails with `Path escapes workspace directory`, and `file_write` to a read-only allowlisted sibling fails with the same message.
+On POSIX, an allowed `file_read /dev/null` succeeds with an empty result. To check a boundary, try reading a sibling file outside all of the agent's permitted roots and writing to a sibling for which its only grant is `read`. Both operations should be refused. Messages can include `Path blocked by security policy` and `Path escapes workspace directory`, depending on the check.
