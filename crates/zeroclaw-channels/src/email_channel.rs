@@ -1398,7 +1398,7 @@ async fn save_inbound_documents(
     msg_id: &str,
     attachments: &mut Vec<zeroclaw_api::media::MediaAttachment>,
 ) -> Vec<String> {
-    use zeroclaw_api::media::{MarkerKind, MediaKind, RenderedMarker};
+    use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MediaKind};
 
     let is_document = |a: &zeroclaw_api::media::MediaAttachment| {
         !matches!(a.kind(), MediaKind::Image | MediaKind::Audio)
@@ -1429,9 +1429,9 @@ async fn save_inbound_documents(
                     };
                     let target = path.display().to_string();
                     lines.push(format!("[Document: {name}] {target}"));
-                    attachment.marker = Some(RenderedMarker {
+                    attachment.marker = Some(AttachmentReference {
                         target,
-                        kind: MarkerKind::Document,
+                        kind: AttachmentKind::Document,
                     });
                 }
             }

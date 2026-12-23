@@ -330,6 +330,19 @@ impl std::fmt::Display for ImageDataUriRejection {
 /// adapter sweeps and the resolvability count cannot drift apart on what an
 /// image may weigh.
 pub(crate) const MAX_ENCODED_IMAGE_PAYLOAD_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum raw image bytes that fit within the provider payload ceiling after
+/// padded base64 encoding.
+pub const MAX_PROVIDER_IMAGE_RAW_BYTES: usize = (MAX_ENCODED_IMAGE_PAYLOAD_BYTES / 4) * 3;
+
+/// Preserve the turn-boundary API while media references are now carried as
+/// structured attachments. There is no registry to scope anymore, so the
+/// future runs directly and attachments remain owned by the message result.
+pub async fn scope_ephemeral_images<F>(future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    future.await
+}
 
 /// Splits a `data:` image reference into its media type and base64 payload,
 /// checking the structure without decoding it.

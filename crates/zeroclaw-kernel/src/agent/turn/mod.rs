@@ -12423,7 +12423,7 @@ mod tool_lifecycle_abandonment_tests {
                 let attachment = carrier
                     .attachments
                     .iter()
-                    .find(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
+                    .find(|marker| marker.kind == zeroclaw_api::media::AttachmentKind::Image)
                     .ok_or_else(|| {
                         anyhow::Error::msg("provider request omitted its image attachment")
                     })?;
@@ -12580,7 +12580,7 @@ mod tool_lifecycle_abandonment_tests {
                     zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content)
                         .and_then(|carrier| {
                             carrier.attachments.into_iter().find(|attachment| {
-                                attachment.kind == zeroclaw_api::media::MarkerKind::Image
+                                attachment.kind == zeroclaw_api::media::AttachmentKind::Image
                                     && attachment.target.starts_with("zeroclaw-ephemeral-png:")
                             })
                         })
