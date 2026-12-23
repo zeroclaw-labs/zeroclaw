@@ -216,6 +216,38 @@ const LARK_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum file size we will download and present as text (512 KiB).
 const LARK_FILE_MAX_BYTES: usize = 512 * 1024;
 
+/// Live-resolved inbound attachment byte limits for a Lark/Feishu channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LarkAttachmentLimits {
+    pub max_image_bytes: usize,
+    pub max_file_bytes: usize,
+    pub max_audio_bytes: u64,
+}
+
+impl Default for LarkAttachmentLimits {
+    fn default() -> Self {
+        Self {
+            max_image_bytes: LARK_IMAGE_MAX_BYTES,
+            max_file_bytes: LARK_FILE_MAX_BYTES,
+            max_audio_bytes: MAX_LARK_AUDIO_BYTES,
+        }
+    }
+}
+
+impl LarkAttachmentLimits {
+    pub fn from_optional(
+        max_image_bytes: Option<usize>,
+        max_file_bytes: Option<usize>,
+        max_audio_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            max_image_bytes: max_image_bytes.unwrap_or(LARK_IMAGE_MAX_BYTES),
+            max_file_bytes: max_file_bytes.unwrap_or(LARK_FILE_MAX_BYTES),
+            max_audio_bytes: max_audio_bytes.unwrap_or(MAX_LARK_AUDIO_BYTES),
+        }
+    }
+}
+
 /// Image MIME types we support for inline base64 encoding.
 const LARK_SUPPORTED_IMAGE_MIMES: &[&str] = &[
     "image/png",
@@ -906,12 +938,9 @@ pub struct LarkChannel {
     /// orchestrator from `[channels.lark.<alias>].draft_update_interval_ms`
     /// via [`Self::with_streaming`].
     draft_update_interval_ms: u64,
-    /// Maximum inbound image size in bytes (default: 10 MiB).
-    max_image_bytes: usize,
-    /// Maximum inbound non-image file size in bytes (default: 512 KiB).
-    max_file_bytes: usize,
-    /// Maximum inbound audio size in bytes (default: 25 MiB).
-    max_audio_bytes: u64,
+    /// Resolver that reads the channel's current inbound attachment byte
+    /// limits from canonical live config on each download.
+    attachment_limits_resolver: Arc<dyn Fn() -> LarkAttachmentLimits + Send + Sync>,
     last_draft_edit: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
     #[cfg(test)]
     api_base_override: Option<String>,
@@ -1299,9 +1328,7 @@ impl LarkChannel {
             inbound_ack_emojis: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             stream_mode: StreamMode::Off,
             draft_update_interval_ms: 1000,
-            max_image_bytes: LARK_IMAGE_MAX_BYTES,
-            max_file_bytes: LARK_FILE_MAX_BYTES,
-            max_audio_bytes: MAX_LARK_AUDIO_BYTES,
+            attachment_limits_resolver: Arc::new(LarkAttachmentLimits::default),
             last_draft_edit: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             #[cfg(test)]
             api_base_override: None,
@@ -1333,28 +1360,22 @@ impl LarkChannel {
         ch.encrypt_key = config.encrypt_key.clone();
         ch.receive_mode = config.receive_mode.clone();
         ch.proxy_url = config.proxy_url.clone();
-        ch.max_image_bytes = config.max_image_bytes.unwrap_or(LARK_IMAGE_MAX_BYTES);
-        ch.max_file_bytes = config.max_file_bytes.unwrap_or(LARK_FILE_MAX_BYTES);
-        ch.max_audio_bytes = config.max_audio_bytes.unwrap_or(MAX_LARK_AUDIO_BYTES);
         ch
     }
 
-    /// Override the maximum inbound image size in bytes (default: 10 MiB).
-    pub fn with_max_image_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_image_bytes = max_bytes;
+    /// Install a resolver that reads the channel's inbound attachment byte
+    /// limits from canonical live config on every download.
+    pub fn with_attachment_limits_resolver(
+        mut self,
+        resolver: Arc<dyn Fn() -> LarkAttachmentLimits + Send + Sync>,
+    ) -> Self {
+        self.attachment_limits_resolver = resolver;
         self
     }
 
-    /// Override the maximum inbound non-image file size in bytes (default: 512 KiB).
-    pub fn with_max_file_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_file_bytes = max_bytes;
-        self
-    }
-
-    /// Override the maximum inbound audio size in bytes (default: 25 MiB).
-    pub fn with_max_audio_bytes(mut self, max_bytes: u64) -> Self {
-        self.max_audio_bytes = max_bytes;
-        self
+    /// Resolve the current inbound attachment byte limits for this channel.
+    pub fn attachment_limits(&self) -> LarkAttachmentLimits {
+        (self.attachment_limits_resolver)()
     }
 
     /// Override the default approval timeout (300s) — set by the
@@ -2086,6 +2107,7 @@ impl LarkChannel {
 
     /// Download an image from the Lark API and return an `[IMAGE:data:...]` marker string.
     async fn download_image_as_marker(&self, message_id: &str, image_key: &str) -> Option<String> {
+        let max_image_bytes = self.attachment_limits().max_image_bytes;
         let url = self.image_resource_url(message_id, image_key);
         let mut retried_token = false;
 
@@ -2154,7 +2176,7 @@ impl LarkChannel {
             }
 
             if let Some(cl) = resp.content_length()
-                && cl > self.max_image_bytes as u64
+                && cl > max_image_bytes as u64
             {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -2163,7 +2185,7 @@ impl LarkChannel {
                         .with_attrs(::serde_json::json!({
                             "image_key": image_key,
                             "cl": cl,
-                            "limit": self.max_image_bytes,
+                            "limit": max_image_bytes,
                         })),
                     "image too large for : bytes exceeds limit"
                 );
@@ -2176,7 +2198,7 @@ impl LarkChannel {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
 
-            let bytes = match read_lark_body_with_limit(resp, self.max_image_bytes).await {
+            let bytes = match read_lark_body_with_limit(resp, max_image_bytes).await {
                 Ok(ReadBytesOutcome::Complete(b)) => b,
                 Ok(ReadBytesOutcome::TooLarge) => {
                     ::zeroclaw_log::record!(
@@ -2185,7 +2207,7 @@ impl LarkChannel {
                             .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                             .with_attrs(::serde_json::json!({
                                 "image_key": image_key,
-                                "limit": self.max_image_bytes,
+                                "limit": max_image_bytes,
                             })),
                         "image stream exceeded byte limit"
                     );
@@ -2297,11 +2319,12 @@ impl LarkChannel {
             .unwrap_or("")
             .to_string();
 
+        let limits = self.attachment_limits();
         let is_image_content_type = lark_is_image_content_type(&content_type);
         let max_bytes = if is_image_content_type {
-            self.max_image_bytes
+            limits.max_image_bytes
         } else {
-            self.max_file_bytes
+            limits.max_file_bytes
         };
 
         if let Some(cl) = resp.content_length()
@@ -2367,7 +2390,7 @@ impl LarkChannel {
 
         // If the content is image-like, return as image marker
         if is_image_content_type
-            && bytes.len() <= self.max_image_bytes
+            && bytes.len() <= limits.max_image_bytes
             && let Some(mime) = lark_detect_image_mime(Some(&content_type), &bytes)
             && LARK_SUPPORTED_IMAGE_MIMES.contains(&mime.as_str())
         {
@@ -2376,7 +2399,7 @@ impl LarkChannel {
         }
 
         // If the file looks like text, inline it
-        if bytes.len() <= self.max_file_bytes
+        if bytes.len() <= limits.max_file_bytes
             && !bytes.contains(&0)
             && (content_type.starts_with("text/")
                 || content_type.contains("json")
@@ -2489,7 +2512,7 @@ impl LarkChannel {
     }
 
     async fn stream_audio_bytes(&self, resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
-        let limit = self.max_audio_bytes;
+        let limit = self.attachment_limits().max_audio_bytes;
         let max_bytes = usize::try_from(limit)
             .map_err(|_| anyhow::Error::msg("max_audio_bytes exceeds platform usize"))?;
         match read_lark_body_with_limit(resp, max_bytes).await? {
@@ -6316,31 +6339,70 @@ mod tests {
             "lark_default_limits",
             resolver_from(vec![]),
         );
-        assert_eq!(ch.max_image_bytes, 10 * 1024 * 1024);
-        assert_eq!(ch.max_file_bytes, 512 * 1024);
-        assert_eq!(ch.max_audio_bytes, 25 * 1024 * 1024);
+        assert_eq!(ch.attachment_limits(), LarkAttachmentLimits::default());
     }
 
     #[test]
-    fn lark_from_config_and_builders_override_attachment_limits() {
-        let cfg = zeroclaw_config::schema::LarkConfig {
-            max_image_bytes: Some(4096),
-            max_file_bytes: Some(1024),
-            max_audio_bytes: Some(2048),
-            ..Default::default()
-        };
-        let ch = LarkChannel::from_config(&cfg, "lark_custom_limits", resolver_from(vec![]));
-        assert_eq!(ch.max_image_bytes, 4096);
-        assert_eq!(ch.max_file_bytes, 1024);
-        assert_eq!(ch.max_audio_bytes, 2048);
+    fn lark_attachment_limits_resolver_reads_live_config() {
+        use zeroclaw_config::live::LiveConfig;
+        use zeroclaw_config::schema::{Config, LarkConfig};
 
-        let ch = ch
-            .with_max_image_bytes(8192)
-            .with_max_file_bytes(2048)
-            .with_max_audio_bytes(4096);
-        assert_eq!(ch.max_image_bytes, 8192);
-        assert_eq!(ch.max_file_bytes, 2048);
-        assert_eq!(ch.max_audio_bytes, 4096);
+        let mut initial = Config::default();
+        initial.channels.lark.insert(
+            "ops".into(),
+            LarkConfig {
+                max_image_bytes: Some(4096),
+                max_file_bytes: Some(1024),
+                max_audio_bytes: Some(2048),
+                ..Default::default()
+            },
+        );
+        let live = LiveConfig::new(initial);
+        let handle = live.handle();
+        let ch = make_channel().with_attachment_limits_resolver({
+            let handle = handle.clone();
+            Arc::new(move || {
+                let guard = handle.read();
+                match guard.channels.lark.get("ops") {
+                    Some(cfg) => LarkAttachmentLimits::from_optional(
+                        cfg.max_image_bytes,
+                        cfg.max_file_bytes,
+                        cfg.max_audio_bytes,
+                    ),
+                    None => LarkAttachmentLimits::default(),
+                }
+            })
+        });
+        assert_eq!(
+            ch.attachment_limits(),
+            LarkAttachmentLimits {
+                max_image_bytes: 4096,
+                max_file_bytes: 1024,
+                max_audio_bytes: 2048,
+            }
+        );
+
+        let mut updated = Config::default();
+        updated.channels.lark.insert(
+            "ops".into(),
+            LarkConfig {
+                max_image_bytes: Some(8192),
+                max_file_bytes: None,
+                max_audio_bytes: Some(4096),
+                ..Default::default()
+            },
+        );
+        let rev = live.next_revision().expect("allocate revision");
+        live.publish(rev, updated).expect("publish revision");
+        assert_eq!(
+            ch.attachment_limits(),
+            LarkAttachmentLimits {
+                max_image_bytes: 8192,
+                max_file_bytes: LARK_FILE_MAX_BYTES,
+                max_audio_bytes: 4096,
+            },
+            "resolver must observe newly published limits without rebuilding the channel"
+        );
     }
 
     #[test]
@@ -6597,7 +6659,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut ch = make_channel().with_max_image_bytes(32);
+        let limit = Arc::new(std::sync::atomic::AtomicUsize::new(32));
+        let mut ch = make_channel().with_attachment_limits_resolver({
+            let limit = limit.clone();
+            Arc::new(move || LarkAttachmentLimits {
+                max_image_bytes: limit.load(std::sync::atomic::Ordering::Relaxed),
+                ..Default::default()
+            })
+        });
         ch.api_base_override = Some(server.uri());
         assert!(
             ch.download_image_as_marker("om_cimg", "img_c")
@@ -6606,11 +6675,11 @@ mod tests {
             "image exceeding custom limit should be rejected"
         );
 
-        let ch_ok = ch.with_max_image_bytes(64);
-        let marker = ch_ok
+        limit.store(64, std::sync::atomic::Ordering::Relaxed);
+        let marker = ch
             .download_image_as_marker("om_cimg", "img_c")
             .await
-            .expect("image within custom limit should be returned");
+            .expect("image within updated live limit should be returned");
         assert!(marker.starts_with("[IMAGE:data:image/png;base64,"));
     }
 
@@ -6652,9 +6721,17 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut ch = make_channel()
-            .with_max_image_bytes(32)
-            .with_max_file_bytes(20);
+        let img_limit = Arc::new(std::sync::atomic::AtomicUsize::new(32));
+        let file_limit = Arc::new(std::sync::atomic::AtomicUsize::new(20));
+        let mut ch = make_channel().with_attachment_limits_resolver({
+            let img_limit = img_limit.clone();
+            let file_limit = file_limit.clone();
+            Arc::new(move || LarkAttachmentLimits {
+                max_image_bytes: img_limit.load(std::sync::atomic::Ordering::Relaxed),
+                max_file_bytes: file_limit.load(std::sync::atomic::Ordering::Relaxed),
+                ..Default::default()
+            })
+        });
         ch.api_base_override = Some(server.uri());
 
         let img_rejected = ch
@@ -6675,17 +6752,18 @@ mod tests {
             "[ATTACHMENT:note.txt | size=40 bytes | too large to inline]"
         );
 
-        let ch_ok = ch.with_max_image_bytes(64).with_max_file_bytes(40);
-        let img_ok = ch_ok
+        img_limit.store(64, std::sync::atomic::Ordering::Relaxed);
+        file_limit.store(40, std::sync::atomic::Ordering::Relaxed);
+        let img_ok = ch
             .download_file_as_content("om_cfile_img", "fk_cimg", "small.png")
             .await
-            .expect("image within custom limit should inline");
+            .expect("image within updated live limit should inline");
         assert!(img_ok.starts_with("[IMAGE:data:image/png;base64,"));
 
-        let txt_ok = ch_ok
+        let txt_ok = ch
             .download_file_as_content("om_cfile_txt", "fk_ctxt", "note.txt")
             .await
-            .expect("text file within custom limit should inline");
+            .expect("text file within updated live limit should inline");
         assert!(txt_ok.starts_with("[FILE:note.txt]"));
     }
 
@@ -6694,7 +6772,11 @@ mod tests {
         let (uri, server_handle) =
             spawn_chunked_server("audio/ogg", vec![vec![1u8; 24], vec![2u8; 24]]).await;
         let resp = reqwest::get(&uri).await.expect("get chunked audio");
-        let ch = make_channel().with_max_audio_bytes(32);
+        let ch =
+            make_channel().with_attachment_limits_resolver(Arc::new(|| LarkAttachmentLimits {
+                max_audio_bytes: 32,
+                ..Default::default()
+            }));
         let err = ch
             .stream_audio_bytes(resp)
             .await
