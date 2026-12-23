@@ -343,7 +343,7 @@ pub struct RevalidationPrecondition {
     pub bounds_tolerance_pts: f64,
     /// Require the expected window to be frontmost/focused at execution time.
     pub require_focused: bool,
-    /// For semantic AX actions, the expected element identity and bounds.
+    /// For semantic AX actions, the expected element identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_element: Option<AxElementRef>,
     /// For coordinate fallbacks, require that the top-most window under every

@@ -5,7 +5,7 @@
 //!
 //! - [`ActionFingerprint`]: domain-separated SHA-256 digest over canonical
 //!   action facts (never the display string or untrusted model-stated `intent`).
-//! - [`TrustedConfirmation`]: structured confirmation evidence produced only by
+//! - [`TrustedConfirmation`]: serializable evidence of a decision issued by
 //!   a trusted runtime approval manager or authenticated client backchannel.
 //! - [`ConsumeOutcome`]: the deterministic single-use lifecycle terminal-state
 //!   table (`Consumed`, `Replay`, `Expired`, `Superseded`, `ConflictingDeny`,
@@ -14,9 +14,14 @@
 //!   provenance and freshness primitives with reserved extension points.
 //!
 //! Approval decisions never originate from model-supplied tool JSON. Callers
-//! compute an [`ActionFingerprint`] via [`ActionFingerprintBuilder`], obtain a
-//! [`TrustedConfirmation`] from a trusted approval boundary, and revalidate
-//! and atomically consume it immediately before execution.
+//! compute an [`ActionFingerprint`] via [`ActionFingerprintBuilder`] and obtain
+//! [`TrustedConfirmation`] evidence from a trusted approval boundary.
+//! The unkeyed fingerprint binds the action facts. Consumers must resolve the
+//! issued confirmation through their trusted ledger to establish authenticity.
+//! The runtime revalidates the action and freshness, mints its own single-use
+//! permit, and atomically consumes that permit at the execution boundary.
+//! The runtime permit cannot be cloned or serialized, and possessing a copy of
+//! the confirmation evidence grants no authority to execute.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
