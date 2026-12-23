@@ -33,7 +33,7 @@ SubAgentSpawn::for_agent(config, parent_alias)?     // resolve parent identity
 
 Synchronous, in-process, single tokio runtime. Nothing crosses the process boundary.
 
-1. Parent's tool loop dispatches `spawn_subagent`. The tool reads its `prompt` argument, refuses if empty.
+1. Parent's tool loop dispatches `spawn_subagent`. The tool reads its `prompt` argument, refuses if empty, and resolves an optional `model_hint` against `[[model_routes]]`, refusing an undeclared one (see [Running a SubAgent on another model](#running-a-subagent-on-another-model-model_hint)).
 2. The tool checks two guards in order:
    - **Depth-1 cap.** If the calling run was itself a SubAgent (`AgentRunOverrides.is_subagent == true`), refuse with `"spawn_subagent: a subagent may not spawn its own subagents (depth-1 cap)"`. SubAgents cannot recurse.
    - **Risk-profile tool gate.** If the parent's `[risk_profiles.<alias>].deny_all_tools` is `true`, or `allowed_tools` is non-empty and does not list `spawn_subagent`, or `excluded_tools` lists it, refuse with a message naming the parent alias. An omitted or empty `allowed_tools` leaves the tool available (the legacy unrestricted state).
@@ -44,6 +44,63 @@ Synchronous, in-process, single tokio runtime. Nothing crosses the process bound
    - Success: `ToolResult { success: true, output: <child's final response>, error: None }`. Empty output is replaced with the literal `"subagent completed without output"`.
    - Failure: `ToolResult { success: false, error: Some("subagent run failed: ...") }`.
 7. The parent's tool loop continues with that `ToolResult` in its conversation context. The child's intermediate turns and tool calls are NOT replayed into the parent's history; only the final response surfaces.
+
+## Running a SubAgent on another model (`model_hint`)
+
+By default a SubAgent runs on its parent's model. A parent can instead run it on
+the model of an operator-declared [`[[model_routes]]`](../providers/routing.md)
+entry by passing that route's `hint`:
+
+```toml
+[[model_routes]]
+hint = "light"
+model_provider = "custom.local-low"   # same model, lower reasoning effort
+model = "my-local-model"
+```
+
+```json
+{ "prompt": "List every changed file and its purpose.", "model_hint": "light" }
+```
+
+Only the model changes. The SubAgent keeps the parent's identity, workspace,
+security policy, and memory allowlist, so it can still read the files the parent
+is working on. Every option owned by the route's provider applies, including
+`chat_template_kwargs` and `temperature`, which is what makes a lower-effort
+alias of the same model useful for broad, mechanical passes while the parent
+keeps a higher one for the work that needs it.
+
+Choosing a route takes two permissions, and both must hold:
+
+- **The route exists.** The tool enumerates exactly the declared hints and
+  refuses any other value, including a blank or malformed one, before
+  spawning, rather than silently falling back to the parent's model.
+- **The parent may switch models.** A route sends the child's requests, and
+  anything the parent writes into its prompt, to another provider. So the
+  parent's risk profile must admit `model_switch`, and switching must not
+  require approval: an `always_ask` entry for `model_switch`, or a Supervised
+  profile that does not auto-approve it, refuses the routed spawn. Being allowed
+  to spawn does not stand in for that approval. Inside an SOP step, headless or
+  live, an enforced step scope that excludes `model_switch` refuses the routed
+  spawn too, whatever the profile allows. So does a turn whose effort-routing
+  provider allowlist excludes the route's provider, exactly as it would refuse
+  `model_switch` to it. Unhinted spawning is unaffected.
+
+Every SubAgent, hinted or not, inherits that allowlist for all its provider
+attempts: provider fallbacks and the child's own effort routing stay inside
+it, so a local-only turn's child never falls back to a cloud provider. When
+that allowlist excludes the cloud route's provider, the child's own effort
+routing never escalates: a detailed subtask from a local turn runs locally.
+
+A parent bound to supplied capabilities resolves the route through its own
+provider source and principal, never a provider built from config.
+
+The tool offers `model_hint` only to a parent that holds both. To let an agent
+use routes, add `model_switch` to its risk profile's `auto_approve` list (and to
+`allowed_tools`, if that profile restricts tools), or run it under Full autonomy
+without `model_switch` in `always_ask`.
+
+Declare routes only to providers you would trust with the context of every
+agent allowed to choose them.
 
 ## What gets delivered back upstream
 
@@ -90,7 +147,7 @@ A SubAgent inherits the parent's permissions verbatim unless the spawn site supp
 
 Inheritance axis by axis:
 
-1. **`SecurityPolicy`**: inherited by `Arc<SecurityPolicy>` cloning. Override path (`SubAgentOverrides::policy = Some(policy)`) runs `SecurityPolicy::ensure_no_escalation_beyond` (`crates/zeroclaw-config/src/policy.rs`) and rejects any field that adds privilege the parent doesn't have. Validated axes include autonomy level, allowed_roots (rw + ro + write-only), allowed_commands, workspace_only, forbidden_paths in the parent ⊆ child direction, shell_env_passthrough, `max_actions_per_hour`, `max_cost_per_day_cents`, `shell_timeout_secs`, `block_high_risk_commands`, and `require_approval_for_medium_risk`. Rejections chain a precise `EscalationViolation` so diagnostics name the offending field.
+1. **`SecurityPolicy`**: inherited by `Arc<SecurityPolicy>` cloning. Override path (`SubAgentOverrides::policy = Some(policy)`) runs `SecurityPolicy::ensure_no_escalation_beyond` (`crates/zeroclaw-config/src/policy.rs`) and rejects any field that adds privilege the parent doesn't have. Validated axes include autonomy level, allowed_roots (rw + ro + write-only), allowed_commands, workspace_only, forbidden_paths in the parent ⊆ child direction, shell_env_passthrough, `max_actions_per_hour`, `max_cost_per_day_cents`, `shell_timeout_secs`, `shell_max_memory_mb`, `block_high_risk_commands`, and `require_approval_for_medium_risk`. A child cannot raise or disable a finite parent memory threshold. Rejections chain a precise `EscalationViolation` so diagnostics name the offending field.
 2. **Action / cost budgets**: `PerSenderTracker` is shared between parent and child by `Arc` clone. Inherit-verbatim path: the child holds the same `Arc<SecurityPolicy>` so writes to `record_action()` / `record_cost()` hit the same bucket. Override path: `SubAgentSpawn::build` copies the parent's `tracker` field into the narrowed child policy explicitly. **A SubAgent cannot bypass `max_actions_per_hour` or `max_cost_per_day_cents` by spawning**, the limit is shared.
 3. **Tool registry**: the child's registry is built fresh by `tools::all_tools_with_runtime` under the inherited policy. The registry then passes through `apply_policy_tool_filter` (`crates/zeroclaw-runtime/src/agent/loop_.rs`), which drops any tool whose name fails either gate:
    - The policy's `allowed_tools` / `excluded_tools` (sourced from the parent's `risk_profile`).
@@ -138,6 +195,8 @@ Cron-launched agent jobs use a different, more explicit span name: `subagent` (l
 This is a thin signal for the agent-loop spawn path. A dedicated "subagent started / completed" record routed through `attribution_span!(tool)` is tracked as a code-side follow-up, once the agent loop wraps tool execution in an attribution span, every `record!` inside the tool will carry `tool=spawn_subagent` automatically and the question becomes a trivial grep.
 
 ### Delegation gating
+
+Agentic delegates use the target's configured model route for the duration of the child turn, including any configured provider fallback. They do not expose `model_switch`. To start a delegate on another model, select a target configured for that model.
 
 `delegate` enforces two gates in `crates/zeroclaw-runtime/src/tools/delegate.rs` before a target agent runs, in this order:
 
@@ -187,6 +246,13 @@ Two approval and scoping rules apply to the granted instance. First, it is **del
 
 The same no-operator boundary applies to tool calls in a bounded agentic child. The child loop creates a fresh non-interactive approval manager from the target's risk profile at the dispatch seam. A prompt-required call is denied before the tool implementation runs, while a call explicitly listed in `auto_approve` (or allowed by full autonomy) may proceed. For inherited caller-owned command tools (`shell`, `schedule`, `cron_add`, `cron_update`, and `cron_run`), that target-profile decision approves only tool invocation: it does not supply or override the command-specific approval consumed by the caller's command policy. The caller's command policy remains authoritative, so those tools continue to enforce its approval requirements. The inherited caller-capped registry is unchanged: approval evaluates calls that survived capability filtering; it does not grant additional tools or forward the caller's approval session.
 
+Two roles set that decision, and they are kept separate:
+
+- **Target authority.** The target's risk profile is the normal approval policy for the child, as described above.
+- **Caller limit.** The caller's explicit `always_ask` entries are an additional deny condition on inherited tools. The child has no operator to ask, so a call to a tool the caller lists in `always_ask` is denied before the tool implementation runs, even when the target profile runs at full autonomy or lists the tool in `auto_approve`. A `"*"` entry denies every tool call in the child. The limit binds the whole bounded subtree: a bounded child that delegates again passes its caller's entries down, together with its own profile's entries. The caller's other approval settings are not carried: a supervised caller's default prompt stays in the caller's own loop, and the target decides every tool the caller did not list. For `shell`, a caller entry fails closed at tool invocation; the caller's command policy stays authoritative for inherited shell commands either way.
+
+If the caller's risk profile is named but cannot be resolved, bounded agentic delegation is refused before the child starts.
+
 In independent agentic delegation the sub-agent's tools are built from the target agent's own configured policy and runtime registry, like opening a fresh chat with that target. The parent registry is not used as the ceiling. The `delegate` tool is removed from that child registry: independent delegation does not recurse through another `delegate` call.
 
 Depth is capped per the delegating parent's `runtime_profile.max_delegation_depth`, and each granted hop carries that ceiling tightened (min) with the next target's own profile cap, so a parent's cap binds its whole subtree and a chain can only tighten. Set it to `1` to allow the top agent a single delegation hop with no further sub-delegation.
@@ -231,7 +297,7 @@ Without a complete target route, independent targets with non-empty `always_ask`
 ### `delegate`: output strings the model sees
 
 User-visible failure strings are localized Fluent messages. Their English source
-of truth is `crates/zeroclaw-runtime/locales/en/cli.ftl`; examples below show
+of truth is `crates/zeroclaw-i18n/locales/en/cli.ftl`; examples below show
 the current English catalog values, not a wire-level string contract. The
 remaining listed strings are protocol/tool outputs unless this section labels
 them as Fluent keys.
@@ -259,7 +325,9 @@ them as Fluent keys.
 11. Unknown action: error is `Unknown action '<value>'. Use delegate/check_result/list_results/cancel_task/await_sessions.`
 12. Target whose risk profile has `always_ask` entries: an independent target without a complete explicit approval route returns `delegate target "<target>" cannot run in independent mode from "<caller>": risk profile "<profile>" has always_ask entries (<list>). See ZeroClaw docs, "Delegation & SubAgents" > "What's not supported".` A bounded agentic target returns the same error with `cannot run in bounded agentic mode`.
 13. Agentic target with a missing target risk profile: error is `Agent '<target>' is agentic but risk_profile '<target_profile>' is not configured`.
-14. Agentic target with zero executable child tools: no error is emitted for the empty tool set itself; the target receives a normal model turn without tools.
+14. Bounded agentic child calling a tool listed in the caller's `always_ask`: the call is denied at the child's approval gate and the child model receives the same "requires approval" denial as any other prompt-required call; the delegation itself still completes. A bounded agentic delegation whose caller risk profile cannot be resolved returns `delegation refused: risk profile "<caller_profile>" could not be resolved for the bounded child's caller always_ask limit`.
+15. Agentic target with zero executable child tools: no error is emitted for the empty tool set itself; the target receives a normal model turn without tools.
+16. An undeclared argument uses the Fluent key `tool-error-undeclared-arguments`. In English, one undeclared key returns `Unknown argument '<key>'. Use <comma-separated declared arguments>.` Multiple keys are listed in sorted order. The check runs before action dispatch or admission of the requested target.
 
 ### `delegate`: how to verify it actually fired
 
