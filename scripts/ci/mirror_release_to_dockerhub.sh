@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copy one release's container images from GHCR to Docker Hub.
 #
-# The release workflows build, sign and scan every image on GHCR
+# The release workflows build and sign every image on GHCR
 # (ghcr.io/zeroclaw-labs). This script copies a release's images from there to
 # Docker Hub (docker.io/zeroclawlabs) by digest with `cosign copy`, so Docker Hub
 # serves the same manifests and the same signatures. It never builds anything.
@@ -12,7 +12,9 @@
 #   - each floating tag (a tag with no digits: latest, debian, dist, ...) whose
 #     GHCR digest is one of those pinned digests right now. GHCR's floating tags
 #     move only for the newest release, so copying an older release again never
-#     moves a Docker Hub floating tag back to it.
+#     moves a Docker Hub floating tag back to it. The digests are read before
+#     the first copy, so two --push runs must not overlap: docker-hub-mirror.yml
+#     runs them one at a time.
 #
 # Usage:
 #   mirror_release_to_dockerhub.sh vX.Y.Z           print the copies it would make

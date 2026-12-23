@@ -299,6 +299,24 @@ fn docker_hub_receives_copies_of_published_images_not_rebuilds() {
         mirror.contains("permissions:\n  contents: read\n\njobs:"),
         "Docker Hub copy needs read access to the repository only"
     );
+    // The script reads GHCR's floating tags and then writes what it read. Two
+    // overlapping copies could therefore move a Docker Hub tag back, so every
+    // copy shares one group that is not keyed by release or by caller.
+    assert!(
+        copy_job.contains(
+            "\n    concurrency:\n      group: ${{ inputs.push && 'docker-hub-mirror' || format('docker-hub-mirror-dry-run-{0}', github.run_id) }}\n      cancel-in-progress: false\n      queue: max\n"
+        ),
+        "every Docker Hub copy must share one group that neither cancels nor drops a waiting copy"
+    );
+    assert_eq!(
+        mirror.matches("concurrency:").count(),
+        1,
+        "a second concurrency group could let Docker Hub copies overlap"
+    );
+    assert!(
+        !copy_job.contains("\n    needs:"),
+        "the copy plan must be read inside the shared group, not passed in from an earlier job"
+    );
     let dispatch = mirror
         .split_once("\n  workflow_dispatch:\n")
         .expect("Docker Hub copy must be dispatchable")

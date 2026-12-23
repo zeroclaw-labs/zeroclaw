@@ -2,8 +2,9 @@ name: Docker Hub Mirror
 
 # Copies a published release's container images from GHCR to Docker Hub
 # (docker.io/zeroclawlabs). GHCR stays the canonical registry: the release
-# workflows build, sign and scan there. This workflow only copies, by digest
-# with `cosign copy`, so Docker Hub serves the same manifests with the same
+# workflows build and sign there, and their report-only scans can still be
+# running when a copy starts. This workflow only copies, by digest with
+# `cosign copy`, so Docker Hub serves the same manifests with the same
 # signatures and nothing is rebuilt. scripts/ci/mirror_release_to_dockerhub.sh
 # decides which tags belong to the release, and moves a floating tag only when
 # GHCR's copy of it already points at this release.
@@ -54,6 +55,16 @@ jobs:
     if: github.repository == 'zeroclaw-labs/zeroclaw'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # Every run that copies shares this one group, whatever release it is for
+    # and whether Docker Publish or a person started it. The script reads which
+    # digest each GHCR tag points at and then writes that to Docker Hub, so two
+    # overlapping runs could put a floating tag back on an older release.
+    # `queue: max` keeps every waiting copy; by default a newer arrival cancels
+    # the one already waiting. A dry run writes nothing and gets its own group.
+    concurrency:
+      group: ${{ inputs.push && 'docker-hub-mirror' || format('docker-hub-mirror-dry-run-{0}', github.run_id) }}
+      cancel-in-progress: false
+      queue: max
     environment:
       name: docker-hub
       url: https://hub.docker.com/r/zeroclawlabs/zeroclaw

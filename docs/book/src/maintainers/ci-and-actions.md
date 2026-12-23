@@ -233,9 +233,11 @@ Every run that pushes ends with the `docker-hub` job, which calls Docker Hub Mir
 
 ### Docker Hub Mirror (`docker-hub-mirror.yml`)
 
-Copies a published release's images from GHCR to Docker Hub: `ghcr.io/zeroclaw-labs/zeroclaw` to `docker.io/zeroclawlabs/zeroclaw`, and `ghcr.io/zeroclaw-labs/zeroclaw-zerorelay` to `docker.io/zeroclawlabs/zeroclaw-zerorelay`. GHCR stays the source: nothing is built here. `scripts/ci/mirror_release_to_dockerhub.sh` copies each image by digest with `cosign copy`, so Docker Hub serves the same manifests with the same cosign signatures, already scanned on GHCR.
+Copies a published release's images from GHCR to Docker Hub: `ghcr.io/zeroclaw-labs/zeroclaw` to `docker.io/zeroclawlabs/zeroclaw`, and `ghcr.io/zeroclaw-labs/zeroclaw-zerorelay` to `docker.io/zeroclawlabs/zeroclaw-zerorelay`. GHCR stays the source: nothing is built here. `scripts/ci/mirror_release_to_dockerhub.sh` copies each image by digest with `cosign copy`, so Docker Hub serves the same manifests with the same cosign signatures. The copy waits for the images to be published and signed, not for the report-only vulnerability scans, which can still be running on GHCR.
 
 The script copies the release's pinned tags (`vX.Y.Z`, `vX.Y.Z-debian`, `<stem>-vX.Y.Z`), and a floating tag (`latest`, `debian`, `<stem>`) only when GHCR's copy of it already points at one of those images. Docker Hub's floating tags therefore follow GHCR's, and copying an older release again cannot move them back. `scripts/ci/mirror_release_to_dockerhub.test.sh` covers that selection offline.
+
+Copies run one at a time. The script reads GHCR's tags and then writes them to Docker Hub, so a copy of an older release that overlapped a newer one could put `latest` back. Every run that copies therefore waits in one shared concurrency group, for every release and for both ways of starting it, and reads the tags only once it is its turn. Waiting copies are kept in order, not cancelled. Dry runs copy nothing and don't wait.
 
 Docker Publish calls it from its `docker-hub` job after the image jobs finish, including when one matrix leg failed, and only for a `v*` release ref. To copy a release again, for example after a Docker Hub outage, dispatch it with the release tag: it prints the plan unless `push` is set.
 
