@@ -77,7 +77,9 @@ impl OpenAiCodexModelProvider {
         } else {
             None
         };
-        let fallback = resolve_reasoning_effort(model, self.reasoning_effort.as_deref());
+        let configured_effort =
+            zeroclaw_api::reasoning_effort_override().or(self.reasoning_effort.as_deref());
+        let fallback = resolve_reasoning_effort(model, configured_effort);
         super::openai_reasoning::ReasoningContext {
             surface: self.reasoning_surface,
             api: super::openai_reasoning::ReasoningApi::Responses,
@@ -89,7 +91,7 @@ impl OpenAiCodexModelProvider {
         }
         .resolve_with_catalog(
             level,
-            self.reasoning_effort.as_deref(),
+            configured_effort,
             Some(&fallback),
             catalog_efforts.as_deref(),
         )
