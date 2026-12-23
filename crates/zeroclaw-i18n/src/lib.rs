@@ -61,11 +61,23 @@ pub fn init(locale: &str) {
     CLI_FTL_SOURCES.get_or_init(|| load_cli_ftl_sources(locale));
 }
 
+/// Get a tool catalog string by key (e.g. "tool-cron-add-param-delivery").
+pub fn get_tool_string(key: &str) -> Option<&'static str> {
+    let map = DESCRIPTIONS.get_or_init(|| load_descriptions(active_locale()));
+    map.get(key).map(String::as_str)
+}
+
+/// Get a required tool catalog string by key, reporting missing Fluent strings centrally.
+pub fn get_required_tool_string(key: &str) -> String {
+    get_tool_string(key)
+        .map(str::to_string)
+        .unwrap_or_else(|| missing_tool_string(key))
+}
+
 /// Get a tool description by tool name (e.g. "shell", "file_read").
 pub fn get_tool_description(tool_name: &str) -> Option<&'static str> {
-    let map = DESCRIPTIONS.get_or_init(|| load_descriptions(active_locale()));
     let key = format!("tool-{}", tool_name.replace('_', "-"));
-    map.get(&key).map(String::as_str)
+    get_tool_string(&key)
 }
 
 /// Get a CLI string by key (e.g. "cli-config-about").
@@ -131,6 +143,17 @@ fn missing_cli_string(key: &str) -> String {
             .with_outcome(zeroclaw_log::EventOutcome::Unknown)
             .with_attrs(serde_json::json!({"error_key": "i18n.missing_cli_string", "key": key})),
         "missing CLI Fluent string"
+    );
+    format!("{{{key}}}")
+}
+
+fn missing_tool_string(key: &str) -> String {
+    zeroclaw_log::record!(
+        WARN,
+        zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(serde_json::json!({"error_key": "i18n.missing_tool_string", "key": key})),
+        "missing tool Fluent string"
     );
     format!("{{{key}}}")
 }
@@ -378,9 +401,24 @@ fn locale_from_table(table: Option<toml::Table>) -> Option<String> {
     Some(normalize_locale(&locale))
 }
 
-/// Normalize "zh_CN.UTF-8" → "zh-CN".
+/// Normalize "zh_CN.UTF-8" → "zh-CN". A regional tag the registry has no
+/// catalogue for falls back to its language ("fr_FR.UTF-8" → "fr"), as an OS
+/// usually reports the region and the catalogues are per language.
 pub fn normalize_locale(raw: &str) -> String {
-    raw.split('.').next().unwrap_or(raw).replace('_', "-")
+    let tag = raw
+        .split(['.', '@'])
+        .next()
+        .unwrap_or(raw)
+        .replace('_', "-");
+    let known = |code: &str| {
+        available_locales()
+            .iter()
+            .find(|l| l.code.eq_ignore_ascii_case(code))
+            .map(|l| l.code.clone())
+    };
+    known(&tag)
+        .or_else(|| tag.split('-').next().and_then(known))
+        .unwrap_or(tag)
 }
 
 #[cfg(test)]
@@ -388,11 +426,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn task_deadline_falls_back_safely_with_legacy_translation_overrides() {
+        let key = "channel-runtime-task-deadline";
+        for locale in ["es", "fr", "ja", "zh-CN"] {
+            let sources = CliFtlSources {
+                locale: locale.to_string(),
+                builtin: Some("channel-runtime-request-timeout = Legacy built-in retry suggestion"),
+                disk: Some("channel-runtime-request-timeout = Legacy retry suggestion".to_string()),
+            };
+            let message = format_cli_string_with_args(&sources, key, &[]).unwrap();
+            assert_eq!(
+                message,
+                "⚠️ The task reached its processing deadline. Some actions may have completed; verify their state before retrying."
+            );
+        }
+    }
+
+    #[test]
     fn english_descriptions_are_embedded() {
         let map = format_ftl_messages(include_str!("../locales/en/tools.ftl"), "en");
         assert!(map.contains_key("tool-shell"));
         assert!(map.contains_key("tool-file-read"));
         assert!(!map.contains_key("tool-nonexistent"));
+    }
+
+    #[test]
+    fn cron_delivery_guidance_preserves_machine_fields_in_every_locale() {
+        let catalogs = [
+            ("en", include_str!("../locales/en/tools.ftl")),
+            ("es", include_str!("../locales/es/tools.ftl")),
+            ("fr", include_str!("../locales/fr/tools.ftl")),
+            ("ja", include_str!("../locales/ja/tools.ftl")),
+            ("zh-CN", include_str!("../locales/zh-CN/tools.ftl")),
+        ];
+        for (locale, source) in catalogs {
+            let map = format_ftl_messages(source, locale);
+            for (key, machine_field) in [
+                ("tool-cron-add", "delivery_configured=true"),
+                ("tool-cron-add-param-delivery", "'none'"),
+                ("tool-cron-list", "delivery_configured=false"),
+                ("tool-cron-run", "output_delivered"),
+            ] {
+                let description = map.get(key).map(String::as_str).unwrap_or_default();
+                assert!(
+                    description.contains(machine_field),
+                    "{locale} {key} must preserve {machine_field}: {description}"
+                );
+            }
+        }
+
+        let english = format_ftl_messages(include_str!("../locales/en/tools.ftl"), "en");
+        assert!(
+            english["tool-cron-add"]
+                .contains("only in supported channel turns with a reply target"),
+            "cron_add must preserve the supported-channel delivery default"
+        );
+        assert!(
+            english["tool-cron-add"].contains("no channel delivery is attempted"),
+            "cron_add must say what mode 'none' does"
+        );
+        assert!(
+            english["tool-cron-run"].contains("not proof of delivery"),
+            "cron_run must separate execution output from delivery"
+        );
+        assert!(
+            english["tool-cron-add"].contains("after_seconds")
+                && english["tool-cron-add"].contains("delivery.thread_id"),
+            "cron_add catalog text must preserve the native scheduling and threading guidance"
+        );
+        assert!(
+            english["tool-cron-add"].contains("schedule={\"kind\":\"after\"")
+                && english["tool-cron-add"].contains("delivery={\"mode\":\"announce\""),
+            "cron_add catalog examples must render literal JSON braces"
+        );
     }
 
     #[test]
@@ -527,6 +633,29 @@ mod tests {
         ] {
             for key in keys {
                 let value = format_ftl_message(source, locale, key, &[])
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                assert!(!value.trim().is_empty(), "{key} is empty in {locale}");
+            }
+        }
+    }
+
+    #[test]
+    fn cron_runs_strings_format_in_every_builtin_locale() {
+        // The header interpolates the shown count, so it must format with
+        // the same argument the CLI passes; the none message takes none.
+        let keys: [(&str, &[(&str, &str)]); 2] = [
+            ("cli-cron-runs-header", &[("count", "2")][..]),
+            ("cli-cron-runs-none", &[][..]),
+        ];
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            for (key, args) in keys {
+                let value = format_ftl_message(source, locale, key, args)
                     .unwrap_or_else(|| panic!("{key} should format in {locale}"));
                 assert!(!value.trim().is_empty(), "{key} is empty in {locale}");
             }
@@ -1274,7 +1403,7 @@ mod tests {
         /// the substrings the rendered value must contain.
         type QuickstartPluginCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
 
-        let cases: [QuickstartPluginCase<'_>; 46] = [
+        let cases: [QuickstartPluginCase<'_>; 48] = [
             // Any failure to fetch the registry index is printed as it reads.
             (
                 "cli-quickstart-plugins-registry-unavailable",
@@ -1324,6 +1453,15 @@ mod tests {
                 "cli-quickstart-plugins-unverified-prompt",
                 &[("name", "weather-tool")],
                 &["weather-tool"],
+            ),
+            ("cli-plugin-registry-command-unavailable", &[], &[]),
+            (
+                "cli-quickstart-plugins-load-check-command-unavailable",
+                &[
+                    ("name", "weather-tool"),
+                    ("error", "failed to load WASM component"),
+                ],
+                &["weather-tool", "failed to load WASM component"],
             ),
             // Quickstart has no `--no-verify`; a package that does not load
             // names the install command that accepts it anyway, addressed to
@@ -1730,6 +1868,7 @@ mod tests {
             .filter(|id| {
                 *id == "cli-quickstart-row-plugins"
                     || *id == "cli-plugin-egress-withheld"
+                    || *id == "cli-plugin-registry-command-unavailable"
                     || id.starts_with("cli-quickstart-plugins-")
             })
             .collect();
@@ -1751,6 +1890,35 @@ mod tests {
                     "{key_name} in {locale} must interpolate the arguments en does; got: {value:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn status_memory_invalid_label_is_translated_in_every_locale() {
+        // `zeroclaw status` shows this when memory.backend names no backend.
+        // It must exist in every catalogue and be localized, not English.
+        const KEY: &str = "cli-status-memory-invalid";
+
+        let english = format_ftl_message(include_str!("../locales/en/cli.ftl"), "en", KEY, &[])
+            .unwrap_or_else(|| panic!("{KEY} should format in en"));
+        assert!(english.contains("memory.backend"), "en: {english:?}");
+
+        for (source, locale) in [
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            let value = format_ftl_message(source, locale, KEY, &[])
+                .unwrap_or_else(|| panic!("{KEY} should format in {locale}"));
+            assert!(
+                value.contains("memory.backend"),
+                "{KEY} in {locale} must keep the literal config key; got {value:?}"
+            );
+            assert_ne!(
+                value, english,
+                "{KEY} in {locale} is the English string verbatim"
+            );
         }
     }
 
@@ -1787,6 +1955,76 @@ mod tests {
                 value, english,
                 "{KEY} in {locale} is the English string verbatim, so that catalogue was never translated"
             );
+        }
+    }
+
+    #[test]
+    fn zulip_channel_strings_keep_commands_and_emoji_in_all_locales() {
+        // The commands and emoji names are what the Zulip channel matches on
+        // replies and reactions, so a translation must carry them verbatim.
+        let cases = [
+            ("channel-zulip-approval-approved", &[][..], &["✅"][..]),
+            (
+                "channel-zulip-approval-approved-session",
+                &[][..],
+                &["✅"][..],
+            ),
+            ("channel-zulip-approval-denied", &[][..], &["❌"][..]),
+            ("channel-zulip-approval-expired", &[][..], &["⏱"][..]),
+            ("channel-zulip-approval-unreachable", &[][..], &["❌"][..]),
+            (
+                "channel-zulip-approval-reminder",
+                &[
+                    ("tokens", "`ab12`"),
+                    ("approve_emoji", "check"),
+                    ("deny_emoji", "cross_mark"),
+                    ("yes_command", "ab12 yes"),
+                    ("no_command", "ab12 no"),
+                ][..],
+                &[
+                    "`ab12`",
+                    ":check:",
+                    ":cross_mark:",
+                    "`ab12 yes`",
+                    "`ab12 no`",
+                ][..],
+            ),
+            ("channel-zulip-gate-choice-approve", &[][..], &[][..]),
+            ("channel-zulip-gate-choice-deny", &[][..], &[][..]),
+            ("channel-zulip-gate-details", &[][..], &[][..]),
+            (
+                "channel-zulip-gate-reply-hint",
+                &[
+                    ("approve_command", "approve run-1"),
+                    ("deny_command", "deny run-1"),
+                ][..],
+                &["`approve run-1`", "`deny run-1`"][..],
+            ),
+            (
+                "channel-zulip-unknown-user",
+                &[("id", "42")][..],
+                &["42"][..],
+            ),
+        ];
+
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            for &(key, args, expected_parts) in &cases {
+                let value = format_ftl_message(source, locale, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                assert!(!value.trim().is_empty(), "{key} is empty in {locale}");
+                for &expected in expected_parts {
+                    assert!(
+                        value.contains(expected),
+                        "{key} in {locale} should preserve {expected:?}; got: {value:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -1913,11 +2151,33 @@ mod tests {
     }
 
     #[test]
+    fn skill_wrapper_refusal_formats_in_all_locales() {
+        let args = [("tool", "ops__fetch"), ("target", "http_request")];
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            let value = format_ftl_message(source, locale, "skill-tool-target-excluded", &args)
+                .unwrap_or_else(|| panic!("skill-tool-target-excluded should format in {locale}"));
+            for expected in ["ops__fetch", "http_request"] {
+                assert!(
+                    value.contains(expected),
+                    "skill-tool-target-excluded in {locale} should preserve {expected:?}; got: {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cli_approval_prompt_strings_format_in_all_locales() {
         let tool = "shell";
         let cases = [
             ("cli-approval-request", &["shell"][..]),
             ("cli-approval-prompt", &["shell", "[Y]", "[N]", "[A]"][..]),
+            ("cli-approval-prompt-yesno", &["[Y]", "[N]"][..]),
         ];
 
         for (source, locale) in [
@@ -1936,7 +2196,7 @@ mod tests {
                         "{key} in {locale} should preserve {expected:?}; got: {value:?}"
                     );
                 }
-                if key == "cli-approval-prompt" {
+                if matches!(key, "cli-approval-prompt" | "cli-approval-prompt-yesno") {
                     assert!(
                         value.ends_with(' ') && !value.ends_with("  "),
                         "{key} in {locale} should end with exactly one space; got: {value:?}"
@@ -1954,6 +2214,128 @@ mod tests {
             format_ftl_message(english, "en", "cli-approval-prompt", &[("tool", tool)]).as_deref(),
             Some("   [Y]es / [N]o / [A]lways for shell: ")
         );
+        assert_eq!(
+            format_ftl_message(english, "en", "cli-approval-prompt-yesno", &[]).as_deref(),
+            Some("   [Y]es / [N]o: ")
+        );
+    }
+
+    #[test]
+    fn session_prompt_approval_domain_has_a_translation_in_every_builtin_locale() {
+        let english = include_str!("../locales/en/cli.ftl");
+        let key = "session-prompt-approval-domain";
+        let english_domain = format_ftl_message(english, "en", key, &[]).unwrap();
+        for locale in available_locales() {
+            let source = if locale.code == "en" {
+                english
+            } else {
+                builtin_cli_ftl_source(&locale.code).unwrap()
+            };
+            // Query the locale's own embedded catalogue, not the fallback
+            // loader: an English fallback must not conceal a missing entry.
+            let text = format_ftl_message(source, &locale.code, key, &[])
+                .unwrap_or_else(|| panic!("{key} missing in {}", locale.code));
+            assert!(!text.trim().is_empty());
+            if locale.code != "en" {
+                assert_ne!(text, english_domain);
+            }
+        }
+    }
+
+    #[test]
+    fn session_prompt_integrity_refusals_load_from_english_fallback() {
+        let english = include_str!("../locales/en/cli.ftl");
+        for key in [
+            "session-prompt-system-message-missing",
+            "session-prompt-request-context-changed",
+        ] {
+            let expected = format_ftl_message(english, "en", key, &[])
+                .expect("integrity refusal must have an English source");
+            assert!(!expected.trim().is_empty());
+            for locale in available_locales() {
+                // Absent translations follow the documented embedded-English
+                // fallback; no process-global locale or disk source is changed.
+                let loaded = load_cli_strings_from_sources(&locale.code, None, None);
+                assert_eq!(loaded.get(key), Some(&expected), "{}: {key}", locale.code);
+            }
+        }
+    }
+
+    #[test]
+    fn session_prompt_budget_refusal_formats_catalogue_fallback_and_override() {
+        let key = "session-prompt-required-context-over-budget";
+        for locale in available_locales() {
+            let sources = CliFtlSources {
+                locale: locale.code.clone(),
+                disk: None,
+                builtin: None,
+            };
+            let text = format_cli_string_with_args(&sources, key, &[("limit", "42")])
+                .expect("budget refusal must have an English fallback with its limit");
+            assert!(text.contains("max_system_prompt_chars (42)"));
+        }
+        let translated = get_disk_override_cli_string_for_test(
+            "fr",
+            "session-prompt-required-context-over-budget = Limite { $limit } atteinte.",
+            key,
+            &[("limit", "42")],
+        );
+        assert_eq!(translated, "Limite 42 atteinte.");
+    }
+
+    #[test]
+    fn session_prompt_context_refusal_preserves_each_locale() {
+        let key = "session-prompt-context-unavailable";
+        for (locale, tools) in [
+            ("en", include_str!("../locales/en/tools.ftl")),
+            ("es", include_str!("../locales/es/tools.ftl")),
+            ("fr", include_str!("../locales/fr/tools.ftl")),
+            ("ja", include_str!("../locales/ja/tools.ftl")),
+            ("zh-CN", include_str!("../locales/zh-CN/tools.ftl")),
+        ] {
+            let source = if locale == "en" {
+                include_str!("../locales/en/cli.ftl")
+            } else {
+                builtin_cli_ftl_source(locale).expect("locale must have a built-in CLI catalog")
+            };
+            let refusal =
+                format_ftl_message(tools, locale, "tool-session-prompt-error-no-context", &[])
+                    .expect("locale must define the existing tool refusal");
+            let expected = format!("Error: {refusal}");
+            let actual = format_ftl_message(source, locale, key, &[])
+                .unwrap_or_else(|| panic!("{locale}: {key} must not use English fallback"));
+            assert_eq!(actual, expected, "{locale}: preserve the existing refusal");
+            let loaded = load_cli_strings_from_sources(locale, Some(source), None);
+            assert_eq!(loaded.get(key), Some(&expected), "{locale}: CLI loader");
+        }
+    }
+
+    #[test]
+    fn session_prompt_approval_messages_format_in_every_locale() {
+        for locale in available_locales() {
+            let sources = load_cli_ftl_sources(locale.code.as_str());
+            for key in [
+                "session-prompt-approval-description",
+                "session-prompt-approval-domain",
+                "session-prompt-approval-binding-failed",
+                "session-prompt-approval-manager-unavailable",
+                "session-prompt-approval-channel-unavailable",
+                "session-prompt-approval-runtime-denial",
+                "session-prompt-approval-not-granted",
+            ] {
+                let text = format_cli_string_with_args(&sources, key, &[])
+                    .unwrap_or_else(|| panic!("{key} missing in {}", locale.code));
+                assert!(!text.trim().is_empty());
+            }
+            let reason = "synthetic-denial-reason";
+            let output = format_cli_string_with_args(
+                &sources,
+                "session-prompt-approval-denied",
+                &[("reason", reason)],
+            )
+            .unwrap();
+            assert!(output.contains(reason));
+        }
     }
 
     #[test]
@@ -2071,6 +2453,22 @@ mod tests {
 
         type ParityCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
         let cases: &[ParityCase] = &[
+            ("cli-plugin-command-unavailable", &[], &[]),
+            (
+                "cli-plugin-displaced-command-unavailable",
+                &[("name", NAME)],
+                &[NAME],
+            ),
+            (
+                "cli-plugin-not-installed-command-unavailable",
+                &[("name", NAME)],
+                &[NAME],
+            ),
+            (
+                "cli-plugin-interrupted-command-unavailable",
+                &[("name", NAME), ("error", ERROR), ("preserved", DISPLACED)],
+                &[NAME, ERROR, DISPLACED],
+            ),
             (
                 "cli-plugin-install-already-installed",
                 &[("name", NAME), ("command", COMMAND)],
@@ -2741,6 +3139,38 @@ mod tests {
     /// refusal, and carry the `--help` and status wording that matches it. A
     /// catalogue that copies English fails as untranslated.
     #[test]
+    fn cron_session_target_descriptions_are_translated_in_every_locale() {
+        let english_source = include_str!("../locales/en/cli.ftl");
+        for key in [
+            "tool-cron-add-param-session-target",
+            "tool-cron-update-param-session-target",
+        ] {
+            let english = format_ftl_message(english_source, "en", key, &[])
+                .unwrap_or_else(|| panic!("{key} should format in en"));
+            for (source, locale) in [
+                (include_str!("../locales/en/cli.ftl"), "en"),
+                (include_str!("../locales/es/cli.ftl"), "es"),
+                (include_str!("../locales/fr/cli.ftl"), "fr"),
+                (include_str!("../locales/ja/cli.ftl"), "ja"),
+                (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+            ] {
+                let value = format_ftl_message(source, locale, key, &[])
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                // The two values are wire names the model must send as written.
+                for wire in ["'isolated'", "'main'"] {
+                    assert!(
+                        value.contains(wire),
+                        "{key} in {locale} should keep {wire}; got: {value:?}"
+                    );
+                }
+                if locale != "en" {
+                    assert_ne!(value, english, "{key} should be translated in {locale}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn estop_not_enforced_strings_are_translated_in_every_locale() {
         let cases: [(&str, &[(&str, &str)]); 5] = [
             ("cli-estop-not-enforced", &[]),
@@ -2893,6 +3323,12 @@ mod tests {
     #[test]
     fn channel_runtime_committed_cli_catalogs_format_from_fluent() {
         let cases = [
+            ("channel-runtime-task-deadline", &[][..], [].as_slice()),
+            (
+                "channel-runtime-still-working",
+                &[("seconds", "60")][..],
+                ["60"].as_slice(),
+            ),
             (
                 "channel-runtime-malformed-tool-output",
                 &[][..],
@@ -2933,7 +3369,6 @@ mod tests {
                 ]
                 .as_slice(),
             ),
-            ("channel-runtime-request-timeout", &[][..], [].as_slice()),
             (
                 "channel-runtime-no-reply-refused",
                 &[][..],
@@ -3275,7 +3710,22 @@ mod tests {
 
     #[test]
     fn normalize_locale_strips_encoding() {
-        assert_eq!(normalize_locale("en_US.UTF-8"), "en-US");
+        assert_eq!(normalize_locale("en_US.UTF-8"), "en");
+        assert_eq!(normalize_locale("fr"), "fr");
+    }
+
+    #[test]
+    fn normalize_locale_falls_back_from_region_to_language_catalogue() {
+        assert_eq!(normalize_locale("fr_FR.UTF-8"), "fr");
+        assert_eq!(normalize_locale("es_AR.UTF-8"), "es");
+        assert_eq!(normalize_locale("ja_JP.eucJP"), "ja");
+        assert_eq!(normalize_locale("fr_FR@euro"), "fr");
+        assert_eq!(normalize_locale("es-MX"), "es");
+        // A region with its own catalogue keeps it, in its registry spelling.
+        assert_eq!(normalize_locale("zh_cn.utf8"), "zh-CN");
+        // No catalogue for the language either: left as is (English is used).
+        assert_eq!(normalize_locale("zh_TW.UTF-8"), "zh-TW");
+        assert_eq!(normalize_locale("de_DE.UTF-8"), "de-DE");
         assert_eq!(normalize_locale("zh_CN.utf8"), "zh-CN");
         assert_eq!(normalize_locale("fr"), "fr");
     }
@@ -3296,7 +3746,7 @@ mod tests {
             normalized_env_locale("zh_CN.UTF-8"),
             Some("zh-CN".to_string())
         );
-        assert_eq!(normalized_env_locale("fr_FR"), Some("fr-FR".to_string()));
+        assert_eq!(normalized_env_locale("fr_FR"), Some("fr".to_string()));
         assert_eq!(normalized_env_locale(" ja "), Some("ja".to_string()));
     }
 
@@ -3459,6 +3909,36 @@ mod tests {
                 !bar_formatted.contains("{pct}"),
                 "{locale}: cli-agent-context-bar has unformatted placeholder in: {bar_formatted}"
             );
+        }
+    }
+
+    #[test]
+    fn budget_refusal_strings_format_in_every_locale() {
+        // Both fail-closed budget refusals are user-facing in every committed
+        // locale: the floor refusal interpolates its measured numbers and the
+        // unconfigured-window refusal names the max_context_tokens remediation.
+        for (source, locale) in committed_locale_sources() {
+            for (key, args) in [
+                (
+                    "turn-system-floor-exceeds-budget-error",
+                    vec![("floor", "143448"), ("budget", "40000")],
+                ),
+                ("turn-context-window-unconfigured-error", vec![]),
+            ] {
+                let formatted = format_ftl_message(source, locale, key, &args)
+                    .unwrap_or_else(|| panic!("{locale}: {key} should format"));
+                assert!(!formatted.is_empty(), "{locale}: {key} should not be empty");
+                for (name, value) in args {
+                    assert!(
+                        formatted.contains(value),
+                        "{locale}: {key} missing {name} in: {formatted}"
+                    );
+                    assert!(
+                        !formatted.contains(&format!("{{${name}}}")),
+                        "{locale}: {key} has unformatted placeholder in: {formatted}"
+                    );
+                }
+            }
         }
     }
 
@@ -3823,6 +4303,77 @@ mod tests {
                     "{locale}: reply-instruction-approve-deny should preserve {expected:?} verbatim; got {approve_deny:?}"
                 );
             }
+
+            let yesno_once = format_ftl_message(
+                source,
+                locale,
+                "channel-approval-reply-instruction-yesno-once",
+                &[("yes_command", "abc123 yes"), ("no_command", "abc123 no")],
+            )
+            .unwrap_or_else(|| {
+                panic!("{locale}: channel-approval-reply-instruction-yesno-once should be defined")
+            });
+            for expected in ["abc123 yes", "abc123 no"] {
+                assert!(
+                    yesno_once.contains(expected),
+                    "{locale}: reply-instruction-yesno-once should preserve {expected:?} verbatim; got {yesno_once:?}"
+                );
+            }
+
+            let approve_deny_once = format_ftl_message(
+                source,
+                locale,
+                "channel-approval-reply-instruction-approve-deny-once",
+                &[("approve_command", "abc123 approve"), ("deny_command", "abc123 deny")],
+            )
+            .unwrap_or_else(|| {
+                panic!(
+                    "{locale}: channel-approval-reply-instruction-approve-deny-once should be defined"
+                )
+            });
+            for expected in ["abc123 approve", "abc123 deny"] {
+                assert!(
+                    approve_deny_once.contains(expected),
+                    "{locale}: reply-instruction-approve-deny-once should preserve {expected:?} verbatim; got {approve_deny_once:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn telegram_voice_drop_en_wording_fits_audio_uploads() {
+        // The parser accepts audio uploads as well as voice notes, and a
+        // permanent retrieval failure includes files that are too big — the
+        // advice must fit both, not steer a music-file sender to a microphone
+        // or tell them to resend a file Telegram just refused.
+        let en = include_str!("../locales/en/cli.ftl");
+        let notice = |key, args| {
+            format_ftl_message(en, "en", key, args)
+                .unwrap_or_else(|| panic!("en: {key} should format"))
+        };
+        let too_long = notice(
+            "channel-telegram-voice-drop-too-long",
+            &[("limit_secs", "900")],
+        );
+        assert!(too_long.contains("900s limit"), "{too_long}");
+        let unavailable = notice("channel-telegram-voice-drop-file-unavailable", &[]);
+        assert!(
+            unavailable.contains("smaller or shorter"),
+            "retrieval-failure advice must cover the too-big case: {unavailable}"
+        );
+        for notice in [
+            too_long,
+            unavailable,
+            notice("channel-telegram-voice-drop-empty-transcript", &[]),
+        ] {
+            assert!(
+                notice.starts_with("⚠️ Audio message skipped:"),
+                "every notice says what happened up front: {notice}"
+            );
+            assert!(
+                !notice.contains("microphone") && !notice.contains("voice"),
+                "wording must fit audio uploads, not just voice notes: {notice}"
+            );
         }
     }
 
@@ -3865,6 +4416,19 @@ mod tests {
                     ("always_command", "abc123 always"),
                 ],
                 "Reply `abc123 approve` / `abc123 deny` / `abc123 always`.",
+            ),
+            (
+                "channel-approval-reply-instruction-yesno-once",
+                &[("yes_command", "abc123 yes"), ("no_command", "abc123 no")],
+                "Reply: \"abc123 yes\" or \"abc123 no\"",
+            ),
+            (
+                "channel-approval-reply-instruction-approve-deny-once",
+                &[
+                    ("approve_command", "abc123 approve"),
+                    ("deny_command", "abc123 deny"),
+                ],
+                "Reply `abc123 approve` / `abc123 deny`.",
             ),
             ("channel-telegram-approval-ack-approved", &[], "Approved"),
             (
@@ -3943,6 +4507,17 @@ mod tests {
                     ("approve_command", "abc123 approve"),
                     ("deny_command", "abc123 deny"),
                     ("always_command", "abc123 always"),
+                ][..],
+            ),
+            (
+                "channel-approval-reply-instruction-yesno-once",
+                &[("yes_command", "abc123 yes"), ("no_command", "abc123 no")][..],
+            ),
+            (
+                "channel-approval-reply-instruction-approve-deny-once",
+                &[
+                    ("approve_command", "abc123 approve"),
+                    ("deny_command", "abc123 deny"),
                 ][..],
             ),
         ] {
