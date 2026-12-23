@@ -385,7 +385,12 @@ fn write_blob_content_addressed(
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = format!(".tmp-{}-{seq}-{}", std::process::id(), &hex[..16]);
+    let tmp = format!(
+        ".tmp-{}-{seq}-{}",
+        std::process::id(),
+        hex.get(..16)
+            .expect("hex digest must contain 16 ASCII bytes")
+    );
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);

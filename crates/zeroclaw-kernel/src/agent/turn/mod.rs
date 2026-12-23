@@ -4414,7 +4414,7 @@ async fn run_tool_call_loop_scoped<'a>(
 
         let collected = collect_tool_results(
             ordered_results,
-            tool_calls,
+            &tool_calls,
             turn_state.history,
             &mut loop_detector,
             &loop_ignore_tools,
