@@ -165,6 +165,7 @@ tool-git-operations-error-worktree-remove-uninspectable = Worktree remove blocke
 tool-git-operations-error-branch-moved = branch '{ $branch }' moved or vanished between resolution and execution; HEAD can no longer be attached to the pinned commit '{ $pinned }' — the working tree stays detached at the authorized commit
 tool-git-operations-error-branch-occupied = branch '{ $branch }' is already checked out in worktree at '{ $holder }'; refusing to attach HEAD — the working tree stays detached at the pinned commit '{ $pinned }'
 tool-git-operations-error-remote-ref-moved = { $operation } failed: remote-tracking ref '{ $refname }' moved between resolution and execution ('{ $tip }' is not the pinned commit '{ $pinned }'); refusing to create '{ $branch }' anywhere but at the pinned commit
+tool-git-operations-error-stash-empty = No stash entries found.
 
 tool-git-forge-error-requires-field = { $resource }.{ $action } requires '{ $field }'.
 tool-git-forge-error-requires-number = { $resource }.{ $action } requires 'number'.

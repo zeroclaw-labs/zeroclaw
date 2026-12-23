@@ -1343,13 +1343,64 @@ impl GitOperationsTool {
         self.ensure_git_paths_allowed(&paths, &root, GitAccess::Write, &operation)
     }
 
+    /// Check the files restoring stash entry `stash_commit` writes against
+    /// the write policy, including the untracked half stored by
+    /// `git stash push -u` (`--include-untracked`; without it Git lists only
+    /// the tracked half). The listing names the entry's commit id, not
+    /// `stash@{0}`, so the entry checked is the entry the caller then applies
+    /// even if the stash list changes in between. `--no-renames`: a stashed
+    /// rename restores the source path as well as the destination, and
+    /// rename detection would list only the destination.
+    async fn preflight_stash_pop(
+        &self,
+        stash_commit: &str,
+        working_dir: &Path,
+    ) -> anyhow::Result<()> {
+        let operation = "Stash pop".to_string();
+        let args = [
+            "--no-optional-locks",
+            "stash",
+            "show",
+            "--name-only",
+            "--include-untracked",
+            "-z",
+            "--no-relative",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            stash_commit,
+        ];
+        let (root, paths) = self.list_git_paths(&args, working_dir, &operation).await?;
+        self.ensure_git_paths_allowed(&paths, &root, GitAccess::Write, &operation)
+    }
+
+    /// Drop the stash entry whose commit id is `stash_commit`, wherever it now
+    /// sits in the stash list, or nothing when it is gone. Git has no
+    /// compare-and-drop, so the entry is located by id immediately before
+    /// the drop instead of assuming it is still `stash@{0}`.
+    async fn drop_stash_entry(&self, stash_commit: &str, working_dir: &Path) -> anyhow::Result<()> {
+        let listing = self
+            .run_git_read_command(
+                &["--no-optional-locks", "stash", "list", "--format=%H"],
+                working_dir,
+            )
+            .await?;
+        if let Some(index) = listing.lines().position(|id| id.trim() == stash_commit) {
+            self.run_git_command(
+                &["stash", "drop", &format!("stash@{{{index}}}")],
+                working_dir,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Check a stash action's mutation set against `deny_write`. `push`/`save`
     /// revert tracked modifications (and, with `include_untracked`, remove
-    /// untracked files); `pop` writes the latest entry back, including the
-    /// untracked files it was created with (`git stash push -u`). Both halves
-    /// list with `--no-renames`: a stashed rename restores (pop) or reverts
-    /// (push) the source path as well as the destination, and rename detection
-    /// would list only the destination. With `keep_index`, push leaves the
+    /// untracked files); `pop` is checked by [`Self::preflight_stash_pop`].
+    /// Both halves list with `--no-renames`: a stashed rename reverts the
+    /// source path as well as the destination, and rename detection would
+    /// list only the destination. With `keep_index`, push leaves the
     /// index in place and rewrites the working tree to match it, so every
     /// path where the working tree differs from the index is checked as well:
     /// a file whose working-tree content equals `HEAD` but whose staged
@@ -1363,26 +1414,6 @@ impl GitOperationsTool {
         working_dir: &Path,
     ) -> anyhow::Result<()> {
         let operation = format!("Stash {action}");
-        if action == "pop" {
-            // `stash show` defaults to the entry `stash pop` restores.
-            // `--include-untracked` is required: without it Git lists only the
-            // tracked half, so files stored by `git stash push -u` would be
-            // restored over `deny_write` targets unchecked.
-            let args = [
-                "--no-optional-locks",
-                "stash",
-                "show",
-                "--name-only",
-                "--include-untracked",
-                "-z",
-                "--no-relative",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-textconv",
-            ];
-            let (root, paths) = self.list_git_paths(&args, working_dir, &operation).await?;
-            return self.ensure_git_paths_allowed(&paths, &root, GitAccess::Write, &operation);
-        }
 
         let mut tracked_args: Vec<&str> = vec![
             "--no-optional-locks",
@@ -3052,15 +3083,51 @@ impl GitOperationsTool {
                 self.run_git_command(&cmd_refs, working_dir).await
             }
             "pop" => {
-                // `pop` always restores the entry's untracked half too.
+                // Pin the entry once: the preflight lists this commit id,
+                // `apply` restores it (untracked half included), and only
+                // that entry is dropped afterwards. A bare `stash pop` would
+                // select `stash@{0}` again, which another Git process can
+                // replace between the check and the write.
+                let stash_commit = match self
+                    .run_git_read_command(
+                        &[
+                            "--no-optional-locks",
+                            "rev-parse",
+                            "--verify",
+                            "--quiet",
+                            "refs/stash^{commit}",
+                        ],
+                        working_dir,
+                    )
+                    .await
+                {
+                    Ok(id) => id.trim().to_string(),
+                    Err(_) => {
+                        return Ok(ToolResult {
+                            success: false,
+                            output: ToolOutput::default(),
+                            error: Some(crate::i18n::get_required_tool_string(
+                                "tool-git-operations-error-stash-empty",
+                            )),
+                        });
+                    }
+                };
                 if let Some(refused) = preflight_outcome(
-                    self.preflight_stash(action, true, false, &[], working_dir)
-                        .await,
+                    self.preflight_stash_pop(&stash_commit, working_dir).await,
                     false,
                 )? {
                     return Ok(refused);
                 }
-                self.run_git_command(&["stash", "pop"], working_dir).await
+                let applied = self
+                    .run_git_command(&["stash", "apply", &stash_commit], working_dir)
+                    .await;
+                match applied {
+                    Ok(output) => self
+                        .drop_stash_entry(&stash_commit, working_dir)
+                        .await
+                        .map(|()| output),
+                    Err(e) => Err(e),
+                }
             }
             "list" => {
                 self.run_git_read_command(&["--no-optional-locks", "stash", "list"], working_dir)
@@ -8597,6 +8664,87 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&stashes.stdout).trim().is_empty(),
             "a blocked stash must not have created a stash entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_succeeds_in_a_write_grant_nested_in_a_read_grant() {
+        // `allow_read = [".", "<base>/data"]` with `allow_write = [".",
+        // "<base>/data/repo"]` puts the repository in the write-only tier by
+        // exact entry, although the policy reads and writes it; Git must
+        // still find it as a write-bounded repository.
+        let base = TempDir::new().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("ws")).unwrap();
+        let repo = root.join("data/repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        bootstrap_repo(&repo, &["notes.txt"]).await;
+        let mut profile = zeroclaw_config::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec![]);
+        profile.sandbox_policy.allow_read =
+            Some(vec![".".into(), root.join("data").display().to_string()]);
+        profile.sandbox_policy.allow_write = Some(vec![".".into(), repo.display().to_string()]);
+        let mut policy = SecurityPolicy::from_risk_profile(&profile, &root.join("ws"));
+        policy.autonomy = AutonomyLevel::Supervised;
+        assert!(policy.workspace_only);
+        let tool = test_tool_with_security(Arc::new(policy));
+        std::fs::write(repo.join("notes.txt"), "changed").unwrap();
+        let result = tool
+            .execute(
+                json!({"operation": "add", "paths": "notes.txt", "path": repo.to_str().unwrap()}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.success,
+            "git add in the nested write grant failed: {:?}",
+            result.error
+        );
+        assert!(run_git(&repo, &["diff", "--cached", "--name-only"]).contains("notes.txt"));
+    }
+
+    #[tokio::test]
+    async fn stash_pop_restores_only_the_entry_its_preflight_checked() {
+        // Another Git process stores a new entry between the preflight and
+        // the restore. A bare `stash pop` would select that new `stash@{0}`
+        // and write its `.env` change unchecked; the pinned restore applies
+        // the checked entry and drops only that one.
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &[".env", "notes.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        let ident = ["-c", "user.email=t@t", "-c", "user.name=t"];
+        std::fs::write(root.join(".env"), "SECRET=unchecked").unwrap();
+        let unchecked = run_git(&root, &[&ident[..], &["stash", "create"]].concat());
+        run_git(&root, &["checkout", "--", ".env"]);
+        std::fs::write(root.join("notes.txt"), "checked change").unwrap();
+        run_git(
+            &root,
+            &[&ident[..], &["stash", "push", "-m", "checked"]].concat(),
+        );
+
+        let tool = racing_tool(&root, &["stash", "store", "-m", "unchecked", &unchecked]);
+        let result = tool
+            .execute(json!({"operation": "stash", "action": "pop"}))
+            .await
+            .unwrap();
+        assert!(
+            result.success,
+            "pop of the checked entry failed: {:?}",
+            result.error
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".env")).unwrap(),
+            "initial",
+            "the entry stored after the preflight must not be restored"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "checked change"
+        );
+        assert_eq!(
+            run_git(&root, &["stash", "list", "--format=%H"]),
+            unchecked,
+            "only the restored entry is dropped"
         );
     }
 

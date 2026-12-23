@@ -7101,6 +7101,21 @@ impl SecurityPolicy {
                 }
             }
         }
+        // The tiers split `allow_read`/`allow_write` by exact entry, so a
+        // write grant nested in a broader read grant (`allow_read =
+        // ["/data"]`, `allow_write = ["/data/repo"]`) lands in the write-only
+        // tier although the policy reads and writes it. Such a root bounds
+        // read+write access like any read-write root; one the policy cannot
+        // read stays out, since discovery reads under it.
+        for root in &self.allowed_roots_write_only {
+            let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+            if resolved.starts_with(&canonical)
+                && !approved_roots.contains(&canonical)
+                && self.is_resolved_path_readable(&canonical)
+            {
+                approved_roots.push(canonical);
+            }
+        }
         approved_roots
     }
 
@@ -18741,6 +18756,41 @@ mod tests {
         assert_eq!(
             policy.approved_read_roots(&workspace_canon.join("doc.pdf")),
             vec![workspace_canon, parent_canon]
+        );
+    }
+
+    #[test]
+    fn approved_write_roots_include_a_write_grant_nested_in_a_read_grant() {
+        let base = tempfile::TempDir::new().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("ws")).unwrap();
+        std::fs::create_dir_all(root.join("data/repo")).unwrap();
+        std::fs::create_dir_all(root.join("drop")).unwrap();
+        let mut profile = crate::schema::RiskProfileConfig::default();
+        profile.sandbox_policy.deny_read = Some(vec![]);
+        profile.sandbox_policy.allow_read =
+            Some(vec![".".into(), root.join("data").display().to_string()]);
+        profile.sandbox_policy.allow_write = Some(vec![
+            ".".into(),
+            root.join("data/repo").display().to_string(),
+            root.join("drop").display().to_string(),
+        ]);
+        let policy = SecurityPolicy::from_risk_profile(&profile, &root.join("ws"));
+        let file = root.join("data/repo/file.txt");
+        assert!(policy.is_resolved_path_readable(&file));
+        assert!(policy.is_resolved_path_allowed(&file));
+        assert!(
+            policy
+                .approved_write_roots(&file)
+                .contains(&root.join("data/repo")),
+            "a readable write grant bounds write discovery"
+        );
+        // A write-only root the policy cannot read bounds nothing.
+        assert!(!policy.is_resolved_path_readable(&root.join("drop/file.txt")));
+        assert!(
+            policy
+                .approved_write_roots(&root.join("drop/file.txt"))
+                .is_empty()
         );
     }
 
