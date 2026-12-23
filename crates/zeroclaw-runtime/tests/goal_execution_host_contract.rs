@@ -58,6 +58,13 @@ impl GoalSessionExecutionLease for RecordingExecutionLease {
         Ok(format!("parent:{}", turn.objective))
     }
 
+    async fn checkpoint_refused_parent_turn(
+        &mut self,
+        _scope: &GoalExecutionScope,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("recording fixture does not execute tool turns")
+    }
+
     async fn run_verifier(
         &mut self,
         _scope: &GoalExecutionScope,
@@ -231,6 +238,13 @@ impl GoalSessionExecutionLease for ReconnectLease {
         _operation: &GoalExecutionScope,
         _turn: GoalParentTurn,
     ) -> anyhow::Result<String> {
+        anyhow::bail!("lease execution test does not run parent turns")
+    }
+
+    async fn checkpoint_refused_parent_turn(
+        &mut self,
+        _scope: &GoalExecutionScope,
+    ) -> anyhow::Result<()> {
         anyhow::bail!("lease execution test does not run parent turns")
     }
 
@@ -1639,6 +1653,7 @@ enum ScriptedStep {
     Append(String, TaskStatus, i64),
     Verifier(String),
     Resume(String),
+    Checkpoint(TaskStatus),
 }
 
 #[derive(Clone, Copy)]
@@ -1647,6 +1662,10 @@ enum ScriptedFault {
     ParentSpendRefusal,
     VerifierSpendRefusal,
     ParentUncleanSpendRefusal,
+    ParentPairedSpendRefusal,
+    ParentCheckpointFails,
+    ParentUncleanSpendRefusalWithUnknownUsage,
+    PauseDuringRefusalCheckpoint,
     ParentSpendRefusalWithUnknownUsage,
     PauseThenSpendRefusal,
     PauseDuringAppend,
@@ -2105,7 +2124,16 @@ impl GoalSessionExecutionLease for ScriptedLease {
             Some(ScriptedFault::ParentSpendRefusal) => {
                 return Err(Self::ordinary_spend_refusal(true));
             }
-            Some(ScriptedFault::ParentUncleanSpendRefusal) => {
+            Some(
+                ScriptedFault::ParentUncleanSpendRefusal
+                | ScriptedFault::ParentPairedSpendRefusal
+                | ScriptedFault::ParentCheckpointFails
+                | ScriptedFault::PauseDuringRefusalCheckpoint,
+            ) => {
+                return Err(Self::ordinary_spend_refusal(false));
+            }
+            Some(ScriptedFault::ParentUncleanSpendRefusalWithUnknownUsage) => {
+                self.settle_unknown(scope).await?;
                 return Err(Self::ordinary_spend_refusal(false));
             }
             Some(ScriptedFault::ParentSpendRefusalWithUnknownUsage) => {
@@ -2282,6 +2310,39 @@ impl GoalSessionExecutionLease for ScriptedLease {
             _ => {}
         }
         Ok(self.script.lock().unwrap().parents.pop_front().unwrap())
+    }
+
+    async fn checkpoint_refused_parent_turn(
+        &mut self,
+        scope: &GoalExecutionScope,
+    ) -> anyhow::Result<()> {
+        let fault = self.script.lock().unwrap().fault;
+        if matches!(fault, Some(ScriptedFault::PauseDuringRefusalCheckpoint)) {
+            self.pause(scope).await;
+            return Ok(());
+        }
+        if !matches!(fault, Some(ScriptedFault::ParentPairedSpendRefusal)) {
+            anyhow::bail!("fixture cannot checkpoint unpaired or failed history");
+        }
+        let task = self
+            .store
+            .current_goal_for_session(scope.session_id())
+            .await?
+            .unwrap();
+        assert!(self.sessions.append_exchange_is_atomic());
+        self.sessions.append_exchange(
+            scope.session_id(),
+            &[
+                ChatMessage::assistant("fixture tool call"),
+                ChatMessage::tool("fixture tool result"),
+            ],
+        )?;
+        self.script
+            .lock()
+            .unwrap()
+            .steps
+            .push(ScriptedStep::Checkpoint(task.status));
+        Ok(())
     }
 
     async fn run_verifier(
@@ -3618,6 +3679,104 @@ async fn engine_unclean_spend_refusal_remains_terminal() {
     let error = fixture.run().await.unwrap_err();
     assert!(format!("{error:#}").contains("fixture ordinary spend limit reached"));
     assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+}
+
+#[tokio::test]
+async fn engine_paired_spend_refusal_checkpoints_history_before_pause() {
+    let mut fixture = EngineFixture::new(
+        &["done"],
+        &[SCRIPTED_COMPLETE],
+        Some(ScriptedFault::ParentPairedSpendRefusal),
+    )
+    .await;
+    fixture.run().await.unwrap();
+    assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+    assert_eq!(
+        fixture.history(),
+        vec![
+            ("assistant".into(), "fixture tool call".into()),
+            ("tool".into(), "fixture tool result".into()),
+        ]
+    );
+    assert!(
+        fixture
+            .driver
+            .script
+            .lock()
+            .unwrap()
+            .steps
+            .contains(&ScriptedStep::Checkpoint(TaskStatus::Running))
+    );
+    fixture.driver.script.lock().unwrap().fault = None;
+    let (_, request) = fixture
+        .runtime
+        .submit(
+            &host_settings(&fixture.config),
+            matrix_ingress(),
+            fixture.driver.clone(),
+            GoalCommand::Resume { response: None },
+        )
+        .await
+        .unwrap()
+        .into_parts();
+    let request = request.unwrap();
+    fixture.scope = request.scope().clone();
+    fixture.request = Some(request);
+    fixture.run().await.unwrap();
+    assert_eq!(fixture.task().await.status, TaskStatus::Completed);
+    assert_eq!(
+        fixture.history(),
+        vec![
+            ("assistant".into(), "fixture tool call".into()),
+            ("tool".into(), "fixture tool result".into()),
+            ("assistant".into(), "done".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn engine_failed_refusal_checkpoint_preserves_budget_error_and_fails() {
+    let mut fixture =
+        EngineFixture::new(&[], &[], Some(ScriptedFault::ParentCheckpointFails)).await;
+    let error = fixture.run().await.unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("fixture ordinary spend limit reached"));
+    assert!(message.contains("fixture cannot checkpoint"));
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+}
+
+#[tokio::test]
+async fn engine_unclean_refusal_with_unknown_usage_never_checkpoints() {
+    let mut fixture = EngineFixture::new(
+        &[],
+        &[],
+        Some(ScriptedFault::ParentUncleanSpendRefusalWithUnknownUsage),
+    )
+    .await;
+    let error = fixture.run().await.unwrap_err();
+    assert!(format!("{error:#}").contains("outcome of an earlier Goal model call is unknown"));
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+    assert_eq!(
+        fixture.reason().await.as_deref(),
+        Some("accounting_missing_or_invalid")
+    );
+    assert!(!format!("{error:#}").contains("fixture cannot checkpoint"));
+    assert!(fixture.history().is_empty());
+}
+
+#[tokio::test]
+async fn engine_checkpoint_does_not_overwrite_a_concurrent_operator_pause() {
+    let mut fixture =
+        EngineFixture::new(&[], &[], Some(ScriptedFault::PauseDuringRefusalCheckpoint)).await;
+    fixture.run().await.unwrap();
+    assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+    let goal = fixture
+        .store
+        .get_goal_task(fixture.scope.task_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.pause_reason, Some(GoalPauseReason::OperatorPaused));
 }
 
 #[tokio::test]

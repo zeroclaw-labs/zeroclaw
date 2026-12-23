@@ -62,25 +62,24 @@ fn is_accounting_failure(error: &anyhow::Error) -> bool {
             .any(|cause| cause.is::<GoalAccountingFailure>())
 }
 
-fn is_clean_spend_refusal(error: &anyhow::Error) -> bool {
+fn spend_refusal_clean_tool_phase(error: &anyhow::Error) -> Option<bool> {
     use zeroclaw_api::turn_stop::{TurnStopCode, turn_stop};
 
     if !matches!(turn_stop(error), Some(stop) if stop.code == TurnStopCode::BudgetExhausted)
         || is_accounting_failure(error)
     {
-        return false;
+        return None;
     }
     let mut found = false;
+    let mut clean = true;
     for marker in error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<GoalOrdinarySpendRefusal>())
     {
         found = true;
-        if !marker.clean_tool_phase() {
-            return false;
-        }
+        clean &= marker.clean_tool_phase();
     }
-    found
+    found.then_some(clean)
 }
 
 #[derive(Debug)]
@@ -206,9 +205,14 @@ impl GoalExecutionEngine {
                     }
                 }
                 Err(error) => {
-                    if is_clean_spend_refusal(&error) {
+                    if let Some(clean) = spend_refusal_clean_tool_phase(&error) {
                         return self
-                            .pause_ordinary_spend_refusal(scope, accountant.as_ref(), error)
+                            .pause_ordinary_spend_refusal(
+                                scope,
+                                accountant.as_ref(),
+                                error,
+                                (!clean).then_some(&mut *lease),
+                            )
                             .await;
                     }
                     let (reason, error) = self
@@ -253,9 +257,9 @@ impl GoalExecutionEngine {
                     response
                 }
                 Err(error) => {
-                    if is_clean_spend_refusal(&error) {
+                    if spend_refusal_clean_tool_phase(&error) == Some(true) {
                         return self
-                            .pause_ordinary_spend_refusal(scope, accountant.as_ref(), error)
+                            .pause_ordinary_spend_refusal(scope, accountant.as_ref(), error, None)
                             .await;
                     }
                     let (reason, error) = self
@@ -300,6 +304,7 @@ impl GoalExecutionEngine {
         scope: &GoalExecutionScope,
         accountant: &dyn crate::accounting::GoalOperationAccounting,
         error: anyhow::Error,
+        checkpoint: Option<&mut dyn GoalSessionExecutionLease>,
     ) -> Result<GoalExecutionOutcome> {
         if let Err(accounting_error) = self.require_complete_accounting(scope, accountant).await {
             return Err(with_visible_context(
@@ -332,6 +337,20 @@ impl GoalExecutionEngine {
         };
         if !running {
             return Ok(GoalExecutionOutcome::Fenced);
+        }
+        if let Some(lease) = checkpoint
+            && let Err(checkpoint_error) = lease.checkpoint_refused_parent_turn(scope).await
+        {
+            return Err(self
+                .fail_with(
+                    scope,
+                    "parent_checkpoint_failed",
+                    with_visible_context(
+                        error,
+                        &format!("failed to checkpoint refused Goal turn: {checkpoint_error:#}"),
+                    ),
+                )
+                .await);
         }
         let pause = GoalPauseState {
             reason: GoalPauseReason::BudgetExhausted,
@@ -819,26 +838,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resumable_spend_refusal_requires_a_clean_marker_and_outer_budget_stop() {
+    fn spend_refusal_classification_preserves_tool_phase_and_outer_stop() {
         use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag};
 
         let budget = || anyhow::Error::new(TurnStop::fatal(TurnStopCode::BudgetExhausted, "spent"));
-        assert!(!is_clean_spend_refusal(&budget()));
-        assert!(is_clean_spend_refusal(&anyhow::Error::new(
-            GoalOrdinarySpendRefusal::new(budget(), true)
-        )));
-        assert!(!is_clean_spend_refusal(&anyhow::Error::new(
-            GoalOrdinarySpendRefusal::new(budget(), false)
-        )));
+        assert_eq!(spend_refusal_clean_tool_phase(&budget()), None);
+        assert_eq!(
+            spend_refusal_clean_tool_phase(&anyhow::Error::new(GoalOrdinarySpendRefusal::new(
+                budget(),
+                true
+            ))),
+            Some(true)
+        );
+        assert_eq!(
+            spend_refusal_clean_tool_phase(&anyhow::Error::new(GoalOrdinarySpendRefusal::new(
+                budget(),
+                false
+            ))),
+            Some(false)
+        );
         let mixed = anyhow::Error::new(GoalOrdinarySpendRefusal::new(budget(), false));
         let mixed = anyhow::Error::new(GoalOrdinarySpendRefusal::new(mixed, true));
-        assert!(!is_clean_spend_refusal(&mixed));
+        assert_eq!(spend_refusal_clean_tool_phase(&mixed), Some(false));
         let clean = anyhow::Error::new(GoalOrdinarySpendRefusal::new(budget(), true));
         let capped = tag(
             clean,
             TurnStop::close_out(TurnStopCode::MaxIterations, "limit"),
         );
-        assert!(!is_clean_spend_refusal(&capped));
+        assert_eq!(spend_refusal_clean_tool_phase(&capped), None);
     }
 
     #[test]

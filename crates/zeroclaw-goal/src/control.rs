@@ -510,6 +510,18 @@ pub trait GoalSessionExecutionLease: Send {
         scope: &GoalExecutionScope,
         turn: GoalParentTurn,
     ) -> Result<String>;
+    /// Verify that the refused parent turn has no unpaired tool calls and
+    /// durably persist its partial history in this exact session. Return only
+    /// after both conditions hold, with the checkpoint written atomically or
+    /// its complete state verified after a write error. An uncertain, stale,
+    /// or unpaired turn must return an error instead of authorizing a pause.
+    ///
+    /// Each host must implement this against its ordinary session-persistence
+    /// boundary and ensure the retained history remains valid for provider
+    /// replay and respects the surface's privacy rules. It must not report
+    /// success for an unverified checkpoint or deliver events already published
+    /// by the ordinary turn.
+    async fn checkpoint_refused_parent_turn(&mut self, scope: &GoalExecutionScope) -> Result<()>;
     /// Return the turn's error without replacing its error object. Context
     /// layers are allowed; the engine classifies Goal accounting failures by type.
     async fn run_verifier(

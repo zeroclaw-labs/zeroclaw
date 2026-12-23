@@ -5126,6 +5126,7 @@ impl Agent {
                         }),
                     },
                     Some(&repetition_guard),
+                    None,
                 )),
             ),
         );
@@ -5755,6 +5756,9 @@ impl Agent {
         // Provider-reported usage handed over by a run that yielded to
         // steering, so the resumed run keeps the same token calibration.
         let mut carried_reported_usage: Option<crate::agent::turn::ReportedRequestUsage> = None;
+        // A steering or model-switch re-entry is still the same parent turn.
+        // Never classify its later refusal as tool-free after an earlier batch.
+        let goal_tool_batch_started = std::sync::atomic::AtomicBool::new(false);
         for round in 0..self.config.resolved.max_tool_iterations {
             knobs.provider_attempt_allowlist = attempt_allowlist.clone();
             // Early exit if the caller cancelled this turn (e.g. user abort)
@@ -5932,6 +5936,7 @@ impl Agent {
                         carried_reported_usage.take(),
                         Some(&repetition_guard),
                         bridge_profile_effort,
+                        &goal_tool_batch_started,
                     )),
                 ),
             );

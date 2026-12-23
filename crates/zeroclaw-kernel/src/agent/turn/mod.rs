@@ -2032,6 +2032,7 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
     bridge_profile_effort: bool,
+    goal_tool_batch_started: &'a std::sync::atomic::AtomicBool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
         Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
@@ -2041,6 +2042,7 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
                 reported_usage,
                 repetition_guard,
                 bridge_profile_effort,
+                Some(goal_tool_batch_started),
             ),
         ))),
     ))
@@ -2049,10 +2051,18 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
 pub(crate) fn run_tool_call_loop_with_guard<'a>(
     p: ToolLoop<'a>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+    goal_tool_batch_started: Option<&'a std::sync::atomic::AtomicBool>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
         Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
-            run_tool_call_loop_impl(p, None, None, repetition_guard, false),
+            run_tool_call_loop_impl(
+                p,
+                None,
+                None,
+                repetition_guard,
+                false,
+                goal_tool_batch_started,
+            ),
         ))),
     ))
 }
@@ -2062,22 +2072,30 @@ pub fn run_tool_call_loop(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
     Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
         Box::pin(zeroclaw_tools::task_ssh::scope(Box::pin(
-            run_tool_call_loop_impl(p, None, None, None, false),
+            run_tool_call_loop_impl(p, None, None, None, false, None),
         ))),
     ))
 }
 
 /// Recovery evidence owned by one logical turn, including model switches.
-/// Contains only hashed completed-dispatch evidence, never tool arguments.
+/// Contains only hashed completed-dispatch evidence and whether a tool batch
+/// started; it never retains tool arguments.
 #[derive(Default)]
-pub struct ToolLoopRecovery(std::sync::Mutex<repetition::RepetitionGuard>);
+pub struct ToolLoopRecovery {
+    repetition: std::sync::Mutex<repetition::RepetitionGuard>,
+    goal_tool_batch_started: std::sync::atomic::AtomicBool,
+}
 
 /// Run a channel turn with the same result-aware recovery used by Agent APIs.
 pub fn run_tool_call_loop_with_recovery<'a>(
     p: ToolLoop<'a>,
     recovery: &'a ToolLoopRecovery,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
-    run_tool_call_loop_with_guard(p, Some(&recovery.0))
+    run_tool_call_loop_with_guard(
+        p,
+        Some(&recovery.repetition),
+        Some(&recovery.goal_tool_batch_started),
+    )
 }
 
 /// The link provenance store to scope over a turn, or `None` when its config
@@ -2107,6 +2125,7 @@ async fn run_tool_call_loop_impl<'a>(
     seed_reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
     bridge_profile_effort: bool,
+    goal_tool_batch_started: Option<&'a std::sync::atomic::AtomicBool>,
 ) -> Result<String> {
     let policy = p.exec.security.cloned().map(Arc::new);
     let store = link_provenance_for_turn(p.exec.config, None);
@@ -2121,6 +2140,7 @@ async fn run_tool_call_loop_impl<'a>(
                     seed_reported_usage,
                     repetition_guard,
                     bridge_profile_effort,
+                    goal_tool_batch_started,
                 )),
             ),
         )
@@ -2133,8 +2153,10 @@ async fn run_tool_call_loop_scoped<'a>(
     seed_reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
     bridge_profile_effort: bool,
+    goal_tool_batch_started: Option<&'a std::sync::atomic::AtomicBool>,
 ) -> Result<String> {
-    let mut goal_tool_batch_started = false;
+    let local_tool_batch_started = std::sync::atomic::AtomicBool::new(false);
+    let goal_tool_batch_started = goal_tool_batch_started.unwrap_or(&local_tool_batch_started);
     let model_switch_state = p
         .exec
         .model_switch_callback
@@ -3367,7 +3389,7 @@ async fn run_tool_call_loop_scoped<'a>(
             if crate::agent::cost::goal_operation_accounting_is_scoped() {
                 return Err(zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(
                     error,
-                    !goal_tool_batch_started,
+                    !goal_tool_batch_started.load(std::sync::atomic::Ordering::Relaxed),
                 )
                 .into());
             }
@@ -4325,8 +4347,10 @@ async fn run_tool_call_loop_scoped<'a>(
             refused: false,
         };
         let live_sop_queue = crate::ports::sop::new_live_action_queue();
-        if !cancelled_in_preparation && !executable_calls.is_empty() {
-            goal_tool_batch_started = true;
+        // Even a refused or skipped call has a tool-result transcript that
+        // must be preserved before a later budget pause can be resumed.
+        if !tool_calls.is_empty() {
+            goal_tool_batch_started.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let execution = crate::ports::sop::scope_live_action_queue(live_sop_queue.clone(), async {
             if allow_parallel_execution && executable_calls.len() > 1 {
@@ -11672,8 +11696,14 @@ mod tool_lifecycle_abandonment_tests {
             image_cache,
             event_tx,
             None,
+            None,
         )
         .await
+    }
+
+    enum FixtureLoopTracking<'a> {
+        Agent(&'a std::sync::atomic::AtomicBool),
+        Channel(&'a ToolLoopRecovery),
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11691,10 +11721,11 @@ mod tool_lifecycle_abandonment_tests {
         image_cache: Option<ToolLoopImageState<'_>>,
         event_tx: Option<tokio::sync::mpsc::Sender<TurnEvent>>,
         on_delta: Option<tokio::sync::mpsc::Sender<StreamDelta>>,
+        tracking: Option<FixtureLoopTracking<'_>>,
     ) -> anyhow::Result<String> {
         let mut crumb_present = false;
         let mut injected_preamble = None;
-        run_tool_call_loop(ToolLoop {
+        let turn = ToolLoop {
             parent_agent_alias: None,
             sop_reassembly: None,
             capability_binding: None,
@@ -11751,8 +11782,24 @@ mod tool_lifecycle_abandonment_tests {
             agent_alias: None,
             turn_id,
             served_route_sink: None,
-        })
-        .await
+        };
+        match tracking {
+            Some(FixtureLoopTracking::Agent(state)) => {
+                run_tool_call_loop_with_initial_ingress(
+                    turn,
+                    InitialIngressSubject::AlreadyAdmitted,
+                    None,
+                    None,
+                    false,
+                    state,
+                )
+                .await
+            }
+            Some(FixtureLoopTracking::Channel(state)) => {
+                run_tool_call_loop_with_recovery(turn, state).await
+            }
+            None => run_tool_call_loop(turn).await,
+        }
     }
 
     async fn run_loop_review_scenario(
@@ -12711,6 +12758,275 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
+    async fn goal_budget_refusal_remembers_tools_across_loop_reentry() {
+        for (channel, tool_name) in [
+            (false, "echo"),
+            (true, "echo"),
+            (false, "not-a-registered-tool"),
+            (true, "not-a-registered-tool"),
+        ] {
+            let provider = ScriptedProvider {
+                responses: Mutex::new(vec![
+                    ChatResponse {
+                        text: None,
+                        tool_calls: vec![tool_call("call-1", tool_name, serde_json::json!({}))],
+                        usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                            input_tokens: Some(2),
+                            output_tokens: Some(1),
+                            ..Default::default()
+                        }),
+                        reasoning_content: None,
+                    },
+                    ChatResponse {
+                        usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                            input_tokens: Some(2),
+                            output_tokens: Some(1),
+                            ..Default::default()
+                        }),
+                        ..text_response()
+                    },
+                ]),
+                calls: Mutex::new(0),
+            };
+            let tools = registry_with(vec![Box::new(EchoTool {
+                name: "echo".into(),
+            })]);
+            let observer = GateObserver::default();
+            let pacing = zeroclaw_config::schema::PacingConfig::default();
+            let mut history = vec![ChatMessage::user("hi")];
+            let agent_state = std::sync::atomic::AtomicBool::new(false);
+            let channel_state = ToolLoopRecovery::default();
+            let tracking = || {
+                if channel {
+                    FixtureLoopTracking::Channel(&channel_state)
+                } else {
+                    FixtureLoopTracking::Agent(&agent_state)
+                }
+            };
+            let accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+                Arc::new(GateAccounting::default());
+            zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(accounting.clone()),
+                    run_scripted_loop_with_events_and_delta(
+                        &provider,
+                        &tools,
+                        &observer,
+                        None,
+                        &pacing,
+                        "reentry",
+                        false,
+                        None,
+                        &mut history,
+                        100_000,
+                        None,
+                        None,
+                        None,
+                        Some(tracking()),
+                    ),
+                )
+                .await
+                .unwrap();
+            let calls_before = *provider.calls.lock().unwrap();
+            let directory = tempfile::TempDir::new().unwrap();
+            let tracker = Arc::new(
+                crate::cost::CostTracker::new(
+                    zeroclaw_config::schema::CostConfig {
+                        enabled: true,
+                        daily_limit_usd: -1.0,
+                        ..Default::default()
+                    },
+                    directory.path(),
+                )
+                .unwrap(),
+            );
+            let cost = crate::agent::cost::ToolLoopCostTrackingContext::new(
+                tracker,
+                Arc::new(std::collections::HashMap::new()),
+            );
+            let error = crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(
+                    Some(cost),
+                    zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING.scope(
+                        Some(accounting),
+                        run_scripted_loop_with_events_and_delta(
+                            &provider,
+                            &tools,
+                            &observer,
+                            None,
+                            &pacing,
+                            "reentry",
+                            false,
+                            None,
+                            &mut history,
+                            100_000,
+                            None,
+                            None,
+                            None,
+                            Some(tracking()),
+                        ),
+                    ),
+                )
+                .await
+                .unwrap_err();
+            let marker = error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                .unwrap();
+            assert!(
+                !marker.clean_tool_phase(),
+                "channel={channel}, tool={tool_name}"
+            );
+            assert_eq!(*provider.calls.lock().unwrap(), calls_before);
+        }
+    }
+
+    struct ReentryBudgetTool {
+        tracker: Arc<crate::cost::CostTracker>,
+        switch_model: bool,
+        steering: tokio::sync::mpsc::Sender<crate::agent::SteeringInput>,
+        executions: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    zeroclaw_api::mock_tool_attribution!(ReentryBudgetTool);
+
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for ReentryBudgetTool {
+        fn name(&self) -> &str {
+            "reentry_budget"
+        }
+        fn description(&self) -> &str {
+            "Changes a fixture budget after a tool call"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(&self, _: serde_json::Value) -> anyhow::Result<crate::tools::ToolResult> {
+            self.executions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut config = self.tracker.config();
+            config.daily_limit_usd = -1.0;
+            self.tracker.update_config(config);
+            if self.switch_model {
+                let switch = current_model_switch_state()?;
+                *switch.lock().unwrap() = Some(("ollama".into(), "llama3".into()));
+            } else {
+                self.steering.send("continue".into()).await?;
+            }
+            Ok(crate::tools::ToolResult {
+                success: true,
+                output: "done".into(),
+                error: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_budget_refusal_after_agent_steering_or_switch_retains_tool_history() {
+        use zeroclaw_api::model_provider::ConversationMessage;
+        use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalOperationAccounting};
+
+        for switch_model in [false, true] {
+            let directory = tempfile::TempDir::new().unwrap();
+            let tracker = Arc::new(
+                crate::cost::CostTracker::new(
+                    zeroclaw_config::schema::CostConfig {
+                        enabled: true,
+                        daily_limit_usd: 100.0,
+                        ..Default::default()
+                    },
+                    directory.path(),
+                )
+                .unwrap(),
+            );
+            let cost = crate::agent::cost::ToolLoopCostTrackingContext::new(
+                Arc::clone(&tracker),
+                Arc::new(std::collections::HashMap::new()),
+            );
+            let provider = Arc::new(ScriptedProvider {
+                responses: Mutex::new(vec![ChatResponse {
+                    text: None,
+                    tool_calls: vec![tool_call("call-1", "reentry_budget", serde_json::json!({}))],
+                    usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                        input_tokens: Some(2),
+                        output_tokens: Some(1),
+                        ..Default::default()
+                    }),
+                    reasoning_content: None,
+                }]),
+                calls: Mutex::new(0),
+            });
+            let (steering_tx, mut steering_rx) = tokio::sync::mpsc::channel(4);
+            let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tools = registry_with(vec![Box::new(ReentryBudgetTool {
+                tracker,
+                switch_model,
+                steering: steering_tx,
+                executions: Arc::clone(&executions),
+            })]);
+            let memory_cfg = zeroclaw_config::schema::MemoryConfig {
+                backend: "none".into(),
+                ..Default::default()
+            };
+            let memory = Arc::from(
+                zeroclaw_memory::create_memory(&memory_cfg, directory.path(), None).unwrap(),
+            );
+            let switch_config = crate::agent::agent::ProviderSwitchConfig {
+                config: Some(Arc::new(zeroclaw_config::schema::Config::default())),
+                live_config: None,
+                live: None,
+            };
+            let mut agent = crate::agent::Agent::builder()
+                .model_provider(Box::new(Arc::clone(&provider)))
+                .tools(tools)
+                .memory(memory)
+                .observer(Arc::new(GateObserver::default()))
+                .tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher))
+                .workspace_dir(directory.path().to_path_buf())
+                .model_provider_name("openai".into())
+                .model_name("gpt-4o-mini".into())
+                .provider_switch_config(switch_config)
+                .build()
+                .unwrap();
+            let accounting: Arc<dyn GoalOperationAccounting> = Arc::new(GateAccounting::default());
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel(128);
+            let result = crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT
+                .scope(
+                    Some(cost),
+                    GOAL_OPERATION_ACCOUNTING.scope(
+                        Some(accounting),
+                        agent.turn_streamed_with_steering_state(
+                            "work",
+                            event_tx,
+                            None,
+                            Some(&mut steering_rx),
+                        ),
+                    ),
+                )
+                .await
+                .expect_err("the second provider call must be refused");
+            let marker = result
+                .error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                .unwrap();
+            assert!(!marker.clean_tool_phase(), "switch_model={switch_model}");
+            assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(*provider.calls.lock().unwrap(), 1);
+            assert!(
+                result.new_messages.iter().any(|message| matches!(
+                    message,
+                    ConversationMessage::AssistantToolCalls { .. }
+                ))
+            );
+            assert!(
+                result
+                    .new_messages
+                    .iter()
+                    .any(|message| matches!(message, ConversationMessage::ToolResults(_)))
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn goal_turn_admitted_request_announces_before_dispatch() {
         let accounting = Arc::new(GateAccounting::default());
         let observer = GateObserver::default();
@@ -13027,6 +13343,7 @@ mod tool_lifecycle_abandonment_tests {
                     None,
                     None,
                     Some(delta_tx),
+                    None,
                 ),
             )
             .await
@@ -13955,6 +14272,7 @@ mod tool_lifecycle_abandonment_tests {
                         None,
                         Some(event_tx),
                         Some(delta_tx),
+                        None,
                     ),
                 )
                 .await
@@ -14021,6 +14339,7 @@ mod tool_lifecycle_abandonment_tests {
                     None,
                     Some(event_tx),
                     Some(delta_tx),
+                    None,
                 ),
             )
             .await
