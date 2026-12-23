@@ -3232,6 +3232,26 @@ impl Tool for DelegateTool {
             DelegateAction::Delegate => {}
         }
 
+        // Spawned tasks do not inherit the Goal's task-local accounting scope.
+        // Restore these forms only when each child is admitted and its usage is
+        // settled exactly once against the parent Goal.
+        let spawned = args
+            .get("parallel")
+            .is_some_and(serde_json::Value::is_array)
+            || args.get("background").and_then(serde_json::Value::as_bool) == Some(true);
+        if spawned
+            && (zeroclaw_providers::dispatch::goal_tool_usage_required()
+                || crate::agent::cost::goal_operation_accounting_is_scoped())
+        {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string(
+                    "delegate-goal-usage-unavailable",
+                )),
+            });
+        }
+
         // --- Parallel mode ---
         if let Some(parallel_agents) = args.get("parallel").and_then(|v| v.as_array()) {
             return self.execute_parallel(parallel_agents, &args).await;
@@ -23476,6 +23496,32 @@ command = "rm independent-delegate-marker"
             primary_requests.load(std::sync::atomic::Ordering::SeqCst),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn spawned_delegate_refuses_unaccounted_goal_before_request() {
+        for agentic in [false, true] {
+            let (primary, primary_requests) = start_failing_chat_server(503).await;
+            let backup = start_final_chat_server(vec!["unexpected"]).await;
+            let (config, _fixture_dir) =
+                fallback_delegate_config(primary.uri.clone(), backup.uri.clone(), agentic);
+            let tool = fallback_delegate_tool(config, None);
+            for args in [
+                json!({"agent": "target", "prompt": "respond", "background": true}),
+                json!({"parallel": ["target"], "prompt": "respond"}),
+            ] {
+                let result =
+                    zeroclaw_providers::dispatch::scope_goal_tool_usage(tool.execute(args))
+                        .await
+                        .unwrap();
+                assert!(!result.success, "agentic={agentic}: {result:?}");
+                assert!(result.error.unwrap().contains("No request was sent"));
+                assert_eq!(
+                    primary_requests.load(std::sync::atomic::Ordering::SeqCst),
+                    0
+                );
+            }
+        }
     }
 
     #[tokio::test]

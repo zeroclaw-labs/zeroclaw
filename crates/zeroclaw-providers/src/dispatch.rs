@@ -2128,7 +2128,12 @@ mod tests {
             assert!(is_unaccounted_goal_tool_call(&error));
             assert!(crate::reliable::is_non_retryable(&error));
             let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
-            assert!(dispatch.chat_with_attempt_budget(request, "m", None, ToolRoundPolicy::Batch, &budget).await.is_err());
+            assert!(
+                dispatch
+                    .chat_with_attempt_budget(request, "m", None, ToolRoundPolicy::Batch, &budget)
+                    .await
+                    .is_err()
+            );
             assert_eq!(budget.remaining(), 1);
             assert!(dispatch.chat_accounted(request, "m", None).await.is_err());
             assert!(dispatch.simple_chat("hello", "m", None).await.is_err());
