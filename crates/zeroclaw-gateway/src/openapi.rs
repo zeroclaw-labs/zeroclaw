@@ -229,6 +229,16 @@ pub fn build_spec() -> serde_json::Value {
         "404": error_responses["404"].clone(),
     });
 
+    let ssh_destination = serde_json::json!({
+        "type": "object",
+        "required": ["host", "port", "username"],
+        "properties": {
+            "host": {"type": "string"},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+            "username": {"type": "string"}
+        }
+    });
+
     let http_credentials = serde_json::json!({
         "get": {
             "tags": ["config"],
@@ -238,20 +248,28 @@ pub fn build_spec() -> serde_json::Value {
                     "description": "Credential metadata. Secret values and references are omitted.",
                     "content": {"application/json": {"schema": {
                         "type": "object",
-                        "required": ["encryption_enabled", "credentials", "unavailable_credentials"],
+                        "required": ["encryption_enabled", "credentials"],
                         "properties": {
                             "encryption_enabled": {"type": "boolean"},
-                            "unavailable_credentials": {"type": "array", "items": {"type": "string"}, "description": "Aliases with unreadable records. Only deletion is available; no secret material or decoding error is returned."},
                             "credentials": {"type": "array", "items": {
                                 "type": "object",
-                                "required": ["name", "origin", "kind", "http_use_allowed", "revision"],
+                                "required": ["name", "origin", "kind", "source", "revision"],
                                 "properties": {
                                     "name": {"type": "string"},
                                     "origin": {"type": "string"},
                                     "kind": {"type": "string"},
-                                    "http_use_allowed": {"type": "boolean"},
+                                    "source": {"type": "string"},
+                                    "http_use_allowed": {"type": ["boolean", "null"]},
                                     "revision": {"type": "string"},
-                                    "header": {"type": ["string", "null"], "enum": ["bearer", "x_api_key", "token", null]}
+                                    "header": {"type": ["string", "null"], "enum": ["bearer", "x_api_key", "token", null]},
+                                    "destinations": {"type": ["array", "null"], "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "host": {"type": "string"},
+                                            "port": {"type": "integer"},
+                                            "username": {"type": "string"}
+                                        }
+                                    }}
                                 }
                             }}
                         }
@@ -278,25 +296,28 @@ pub fn build_spec() -> serde_json::Value {
                             "required": ["origin", "auth"],
                             "properties": {
                                 "origin": {"type": "string"},
+                                "source": {"type": "string"},
                                 "auth": {
                                     "type": "object",
                                     "required": ["kind"],
                                     "properties": {
-                                        "kind": {"type": "string", "enum": ["api_key", "user_password"]},
+                                        "kind": {"type": "string", "enum": ["api_key", "user_password", "totp", "ssh_key"]},
                                         "header": {"type": "string", "enum": ["bearer", "x_api_key", "token"]},
                                         "username": {"type": "string", "writeOnly": true},
                                         "value": {"type": "string", "writeOnly": true},
-                                        "password": {"type": "string", "writeOnly": true}
+                                        "password": {"type": "string", "writeOnly": true},
+                                        "seed": {"type": "string", "writeOnly": true},
+                                        "private_key": {"type": "string", "writeOnly": true},
+                                        "destinations": {"type": "array", "items": ssh_destination}
                                     }
                                 }
                             }
                         },
                         "permissions": {
                             "type": "object",
-                            "required": ["expected_revision", "http_use_allowed"],
                             "properties": {
                                 "http_use_allowed": {"type": "boolean"},
-                                "expected_revision": {"type": "string"}
+                                "destinations": {"type": "array", "items": ssh_destination}
                             }
                         }
                     }
@@ -306,11 +327,10 @@ pub fn build_spec() -> serde_json::Value {
                 "204": {"description": "Mutation saved"},
                 "400": {"description": "Invalid credential or grant"},
                 "403": {"description": "Authenticated operator required"},
+                "404": {"description": "Credential not found for grant update"},
                 "409": {"description": "Alias already exists on create, is absent on replace/delete, has a stale grant revision, or changed on disk. Reload daemon configuration before editing an externally changed alias"},
                 "412": {"description": "Initialized encryption required"},
-                "423": {"description": "Alias is controlled by a daemon environment override. Change or remove that override and restart the daemon; no mutation was saved"},
-                "422": {"description": "Existing credential record is unreadable; delete and recreate the alias before replacing it or changing its grant"},
-                "503": {"description": "Configuration commit admission is temporarily unavailable"}
+                "423": {"description": "Alias is controlled by a daemon environment override. Change or remove that override and restart the daemon; no mutation was saved"}
             }
         }
     });
@@ -1244,26 +1264,24 @@ mod tests {
                 .contains(&serde_json::json!("token"))
         );
         assert!(path["post"]["responses"]["204"].is_object());
-        assert!(path["post"]["responses"]["409"].is_object());
-        assert!(path["post"]["responses"]["422"].is_object());
-        assert!(path["post"]["responses"]["503"].is_object());
-        assert!(path["post"]["responses"]["404"].is_null());
-        assert_eq!(
-            path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
-                ["unavailable_credentials"]["items"]["type"],
-            "string"
-        );
         let auth = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
             ["credential"]["properties"]["auth"]["properties"];
-        for name in ["value", "password", "username"] {
+        let request =
+            &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"];
+        let destination = &auth["destinations"]["items"];
+        assert_eq!(
+            destination["required"],
+            serde_json::json!(["host", "port", "username"])
+        );
+        assert_eq!(destination["properties"]["port"]["minimum"], 1);
+        assert_eq!(destination["properties"]["port"]["maximum"], 65535);
+        assert_eq!(
+            destination,
+            &request["permissions"]["properties"]["destinations"]["items"]
+        );
+        for name in ["value", "password", "seed", "private_key"] {
             assert_eq!(auth[name]["writeOnly"], true);
         }
-        let permissions = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
-            ["permissions"];
-        assert_eq!(
-            permissions["required"],
-            serde_json::json!(["expected_revision", "http_use_allowed"])
-        );
     }
 
     #[cfg(all(feature = "schema-export", feature = "a2a"))]

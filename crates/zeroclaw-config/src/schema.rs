@@ -10227,6 +10227,8 @@ pub struct ScopedHttpCredential {
     #[serde(default)]
     #[serde(alias = "http_allowed")]
     pub http_use_allowed: bool,
+    #[serde(default, skip_serializing_if = "ScopedCredentialSource::is_local")]
+    pub source: ScopedCredentialSource,
     pub auth: ScopedHttpAuth,
 }
 
@@ -10242,6 +10244,38 @@ pub enum ScopedHttpAuth {
         username: String,
         password: String,
     },
+    Totp {
+        seed: String,
+    },
+    SshKey {
+        private_key: String,
+        destinations: Vec<SshCredentialDestination>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshCredentialDestination {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+}
+
+impl SshCredentialDestination {
+    pub fn is_valid(&self) -> bool {
+        let identifier = |value: &str, extra: &[u8]| {
+            !value.is_empty()
+                && !value.starts_with('-')
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(&byte))
+        };
+        self.port != 0
+            && self.host.len() <= 253
+            && self.username.len() <= 64
+            && identifier(&self.host, b".-:")
+            && identifier(&self.username, b"_-")
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -10251,6 +10285,192 @@ pub enum ScopedApiKeyHeader {
     Bearer,
     XApiKey,
     Token,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopedCredentialSource {
+    #[default]
+    Local,
+    OpenBao,
+    OnePassword,
+    Azure,
+    Aws,
+    Google,
+}
+
+impl ScopedCredentialSource {
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+    /// Fixed read-only commands. All resource identifiers are passed as
+    /// arguments, and CLI authentication belongs to the host operator.
+    pub fn command(self, reference: &str) -> Option<(&'static str, Vec<String>)> {
+        let valid = |s: &str| {
+            !s.is_empty()
+                && !s.starts_with('-')
+                && s.len() <= 512
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-/.:+=@".contains(&b))
+        };
+        if !valid(reference) {
+            return None;
+        }
+        let parts = reference.split('/').collect::<Vec<_>>();
+        let (program, args) = match (self, parts.as_slice()) {
+            (Self::OnePassword, _) => {
+                let fields = reference
+                    .strip_prefix("op://")?
+                    .split('/')
+                    .collect::<Vec<_>>();
+                if fields.len() != 3 || !fields.iter().all(|field| valid(field)) {
+                    return None;
+                }
+                ("op", vec!["read".into(), reference.into()])
+            }
+            (Self::OpenBao, [mount, path @ .., field])
+                if !path.is_empty()
+                    && parts.iter().all(|p| valid(p) && !matches!(*p, "." | "..")) =>
+            {
+                (
+                    "bao",
+                    vec![
+                        "kv".into(),
+                        "get".into(),
+                        format!("-mount={mount}"),
+                        format!("-field={field}"),
+                        path.join("/"),
+                    ],
+                )
+            }
+            (Self::Azure, [vault, name])
+                if parts.iter().all(|p| {
+                    valid(p) && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }) =>
+            {
+                (
+                    "az",
+                    vec![
+                        "keyvault".into(),
+                        "secret".into(),
+                        "show".into(),
+                        format!("--vault-name={vault}"),
+                        format!("--name={name}"),
+                        "--query=value".into(),
+                        "--output=tsv".into(),
+                        "--only-show-errors".into(),
+                    ],
+                )
+            }
+            (Self::Aws, [region, id @ ..]) if !id.is_empty() && parts.iter().all(|p| valid(p)) => (
+                "aws",
+                vec![
+                    "secretsmanager".into(),
+                    "get-secret-value".into(),
+                    format!("--region={region}"),
+                    format!("--secret-id={}", id.join("/")),
+                    "--query=SecretString".into(),
+                    "--output=json".into(),
+                    "--no-cli-pager".into(),
+                    "--no-cli-auto-prompt".into(),
+                ],
+            ),
+            (Self::Google, [project, secret, version]) if parts.iter().all(|p| valid(p)) => (
+                "gcloud",
+                vec![
+                    "secrets".into(),
+                    "versions".into(),
+                    "access".into(),
+                    (*version).into(),
+                    format!("--project={project}"),
+                    format!("--secret={secret}"),
+                    "--out-file=-".into(),
+                    "--quiet".into(),
+                ],
+            ),
+            _ => return None,
+        };
+        Some((program, args))
+    }
+}
+
+#[cfg(test)]
+mod scoped_credential_source_tests {
+    #[test]
+    fn azure_arguments_cannot_reference_local_files() {
+        for reference in [
+            "@local-file/secret",
+            "vault/@local-file",
+            "vault:alias/secret",
+            "vault/name=value",
+        ] {
+            assert!(
+                super::ScopedCredentialSource::Azure
+                    .command(reference)
+                    .is_none()
+            );
+        }
+        assert!(
+            super::ScopedCredentialSource::Azure
+                .command("example-vault/secret-name")
+                .is_some()
+        );
+    }
+
+    use super::ScopedCredentialSource as Source;
+
+    #[test]
+    fn password_destinations_allow_directory_protocols_without_embedded_credentials() {
+        use super::ScopedHttpCredential;
+
+        for value in [
+            "https://api.example.com",
+            "ldaps://directory.example.com:636",
+            "kerberos://EXAMPLE.COM",
+            "ad://example.com",
+            "postgresql://db.example.com:5432",
+            "imap://mail.example.com",
+        ] {
+            assert_eq!(
+                ScopedHttpCredential::password_service(value).as_deref(),
+                Some(value)
+            );
+        }
+        for value in [
+            "Corporate directory",
+            "service:",
+            "service:ldaps://user:password@directory.example.com",
+            "ldaps://user:password@directory.example.com",
+            "ad://example.com/path",
+            "kerberos://EXAMPLE.COM?value=secret",
+        ] {
+            assert!(ScopedHttpCredential::password_service(value).is_none());
+        }
+    }
+
+    #[test]
+    fn external_reference_formats_use_fixed_read_commands() {
+        for (source, reference, program) in [
+            (Source::OnePassword, "op://vault/item/field", "op"),
+            (Source::OpenBao, "secret/team/service/password", "bao"),
+            (Source::Azure, "vault/secret", "az"),
+            (Source::Aws, "us-east-1/team/service", "aws"),
+            (Source::Google, "project/secret/latest", "gcloud"),
+        ] {
+            let (actual, args) = source.command(reference).unwrap();
+            assert_eq!(actual, program);
+            assert!(!args.is_empty());
+            assert!(source.command("--help").is_none());
+            assert!(source.command("invalid reference").is_none());
+        }
+        assert!(Source::OpenBao.command("secret/../password").is_none());
+        assert!(
+            Source::OnePassword
+                .command("op://vault//password")
+                .is_none()
+        );
+        assert!(Source::Local.command("value").is_none());
+    }
 }
 
 impl ScopedHttpCredential {
@@ -10275,6 +10495,32 @@ impl ScopedHttpCredential {
             return None;
         }
         Self::https_origin(raw)
+    }
+
+    pub fn password_service(raw: &str) -> Option<String> {
+        let (_, authority) = raw.split_once("://")?;
+        if authority.is_empty()
+            || authority.starts_with('/')
+            || authority.contains(['@', '\\'])
+            || raw.len() > 253
+            || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        let url = url::Url::parse(raw).ok()?;
+        if url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !matches!(url.path(), "" | "/")
+        {
+            return None;
+        }
+        if url.scheme() == "https" {
+            return Self::https_origin(raw);
+        }
+        Some(url.as_str().trim_end_matches('/').to_owned())
     }
 
     pub fn valid_name(name: &str) -> bool {
@@ -65088,8 +65334,10 @@ mod scoped_http_origin_regressions {
                 Some(expected)
             );
         }
-        assert!(
-            ScopedHttpCredential::configured_https_origin("https://api.example.com./v1").is_none()
+        assert!(ScopedHttpCredential::password_service("https://api.example.com./v1").is_none());
+        assert_eq!(
+            ScopedHttpCredential::password_service("https://api.example.com./").as_deref(),
+            Some("https://api.example.com")
         );
         assert!(ScopedHttpCredential::https_origin("https://./").is_none());
     }

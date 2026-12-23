@@ -109,6 +109,10 @@ and `structuredClone()`.
 - Firefox 113+
 - Safari 16.2+
 
+## OpenBao operator setup
+
+See [credential provisioning](../tools/overview.md#provisioning-openbao-secrets-from-the-dashboard) for deployment and writer-identity setup.
+
 ## Browser voice controls
 
 An OIDC session needs `features.config` to open **Config → Other → Browser
