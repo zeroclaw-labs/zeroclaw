@@ -476,10 +476,10 @@ async fn probe_resource(
             bail!("MCP OAuth resource probe forbids a configured Authorization header");
         }
         let name = HeaderName::from_bytes(key.as_bytes()).map_err(|_| {
-            anyhow::anyhow!("MCP OAuth resource probe has an invalid configured header name")
+            anyhow::Error::msg("MCP OAuth resource probe has an invalid configured header name")
         })?;
         let mut value = HeaderValue::from_str(value).map_err(|_| {
-            anyhow::anyhow!("MCP OAuth resource probe has an invalid configured header value")
+            anyhow::Error::msg("MCP OAuth resource probe has an invalid configured header value")
         })?;
         // Keep the discovery envelope fixed: a transport Accept set, JSON
         // on initialize, and no inherited session. All other valid configured
