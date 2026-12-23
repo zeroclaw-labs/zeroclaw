@@ -14,6 +14,30 @@ use zeroclaw_api::model_provider::{
 
 pub(crate) mod accounting;
 
+/// Mark a Goal-owned tool call as requiring accounted model usage.
+pub async fn scope_goal_tool_usage<F: Future>(future: F) -> F::Output {
+    accounting::scope_goal_tool_usage(future).await
+}
+
+/// Whether the current tool call belongs to a Goal requiring accounted usage.
+#[must_use]
+pub fn goal_tool_usage_required() -> bool {
+    accounting::goal_tool_usage_required()
+}
+
+/// Whether a provider error identifies a refused unaccounted Goal tool call.
+#[must_use]
+pub fn is_unaccounted_goal_tool_call(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<accounting::UnaccountedGoalToolCall>())
+}
+
+/// Refuse Goal tool model work unless an outer accounting collector is active.
+pub fn require_goal_tool_collector() -> anyhow::Result<()> {
+    accounting::require_goal_tool_collector().map_err(Into::into)
+}
+
 tokio::task_local! {
     static PROFILE_EFFORT_ENABLED: bool;
 }
@@ -660,6 +684,9 @@ where
     let mut recovery = None;
     let mut started = false;
     futures_util::future::poll_fn(move |cx| {
+        if let Err(error) = accounting::require_goal_tool_collector() {
+            return Poll::Ready(Err(error.into()));
+        }
         if structured && !started {
             started = true;
             match accounting::cap_recovery_for_chat(receiver, requested) {
@@ -699,6 +726,9 @@ where
     let mut future = Box::pin(future);
     let mut attempt = accounting::AttemptState::unstarted(provider_ref, model);
     futures_util::future::poll_fn(move |cx| {
+        if let Err(error) = accounting::require_goal_tool_collector() {
+            return Poll::Ready(Err(error.into()));
+        }
         attempt.start();
         let mut poll = || Pin::as_mut(&mut future).poll(cx);
         let result = match attempt.lease() {
@@ -831,6 +861,8 @@ where
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<AccountedChatResponse> {
+        // This private collector is not settled into a surrounding Goal.
+        accounting::refuse_goal_tool_private_collector()?;
         let scope = AccountedChatScope::new();
         let result = scope.scope(self.chat(request, model, temperature)).await;
         if result.is_ok() {
@@ -925,6 +957,14 @@ where
         options: StreamOptions,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        if let Err(error) = accounting::require_goal_tool_collector() {
+            return stream::once(async move {
+                Err(zeroclaw_api::model_provider::StreamError::Terminal(
+                    Box::new(error),
+                ))
+            })
+            .boxed();
+        }
         let attribution = zeroclaw_log::attribution_span!(&*self.inner);
         // Enter attribution synchronously so model_scope uses it as parent.
         // Enter model_scope while constructing the inner stream as well as while
@@ -990,6 +1030,14 @@ where
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
+        if let Err(error) = accounting::require_goal_tool_collector() {
+            return stream::once(async move {
+                Err(zeroclaw_api::model_provider::StreamError::Terminal(
+                    Box::new(error),
+                ))
+            })
+            .boxed();
+        }
         let provider_ref = provider_reference(&*self.inner);
         let model_name = model.to_string();
         let mut inner_stream = self.inner.call_target().stream_chat_with_system(
@@ -1026,6 +1074,14 @@ where
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
+        if let Err(error) = accounting::require_goal_tool_collector() {
+            return stream::once(async move {
+                Err(zeroclaw_api::model_provider::StreamError::Terminal(
+                    Box::new(error),
+                ))
+            })
+            .boxed();
+        }
         let provider_ref = provider_reference(&*self.inner);
         let model_name = model.to_string();
         let mut inner_stream = self.inner.call_target().stream_chat_with_history(
@@ -1151,6 +1207,8 @@ where
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<AccountedChatResponse> {
+        // Do not shadow an outer Goal collector with an unsettled private one.
+        accounting::refuse_goal_tool_private_collector()?;
         let scope = AccountedChatScope::new();
         let result = scope
             .scope(self.chat_with_tools(messages, tools, model, temperature))
@@ -2052,6 +2110,141 @@ mod tests {
             let chunks = [StreamChunk::delta("ok"), StreamChunk::final_chunk()];
             stream::iter(chunks.map(Ok)).boxed()
         }
+    }
+
+    #[tokio::test]
+    async fn goal_tool_dispatch_refuses_unaccounted_model_calls() {
+        let provider = EveryMethodFake;
+        let dispatch = ProviderDispatch::from_ref(&provider);
+        let history = [ChatMessage::user("hello")];
+        let request = ChatRequest {
+            messages: &history,
+            tools: None,
+            thinking_level: None,
+            thinking: None,
+        };
+        scope_goal_tool_usage(async {
+            let error = dispatch.chat(request, "m", None).await.unwrap_err();
+            assert!(is_unaccounted_goal_tool_call(&error));
+            assert!(crate::reliable::is_non_retryable(&error));
+            let budget = zeroclaw_api::model_provider::GenerationAttemptBudget::new(1);
+            assert!(dispatch.chat_with_attempt_budget(request, "m", None, ToolRoundPolicy::Batch, &budget).await.is_err());
+            assert_eq!(budget.remaining(), 1);
+            assert!(dispatch.chat_accounted(request, "m", None).await.is_err());
+            assert!(dispatch.simple_chat("hello", "m", None).await.is_err());
+            assert!(
+                dispatch
+                    .chat_with_history(&history, "m", None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                dispatch
+                    .chat_with_tools(&history, &[], "m", None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                dispatch
+                    .chat_with_tools_accounted(&history, &[], "m", None)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                dispatch
+                    .chat_with_system(None, "hello", "m", None)
+                    .await
+                    .is_err()
+            );
+            let mut stream = dispatch.stream_chat(request, "m", None, StreamOptions::new(true));
+            assert!(stream.next().await.unwrap().is_err());
+            let mut stream = dispatch.stream_chat_with_system(
+                None,
+                "hello",
+                "m",
+                None,
+                StreamOptions::new(true),
+            );
+            assert!(stream.next().await.unwrap().is_err());
+            let mut stream =
+                dispatch.stream_chat_with_history(&history, "m", None, StreamOptions::new(true));
+            assert!(stream.next().await.unwrap().is_err());
+            assert!(dispatch.list_models().await.is_ok());
+        })
+        .await;
+
+        assert!(dispatch.chat(request, "m", None).await.is_ok());
+        let scope = AccountedChatScope::new();
+        assert!(
+            scope_goal_tool_usage(scope.scope(dispatch.chat(request, "m", None)))
+                .await
+                .is_ok()
+        );
+        scope_goal_tool_usage(scope.scope(async {
+            assert!(dispatch.chat_accounted(request, "m", None).await.is_err());
+            assert!(
+                dispatch
+                    .chat_with_tools_accounted(&history, &[], "m", None)
+                    .await
+                    .is_err()
+            );
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_tool_stream_refusal_precedes_provider_stream_construction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EagerStream(Arc<AtomicUsize>);
+        impl Attributable for EagerStream {
+            fn role(&self) -> Role {
+                Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+            }
+            fn alias(&self) -> &str {
+                "eager"
+            }
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for EagerStream {
+            async fn chat_with_system(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok("ok".into())
+            }
+            fn stream_chat_with_tool_round_policy(
+                &self,
+                _: ChatRequest<'_>,
+                _: &str,
+                _: Option<f64>,
+                _: StreamOptions,
+                _: ToolRoundPolicy,
+            ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                stream::empty().boxed()
+            }
+        }
+
+        let constructions = Arc::new(AtomicUsize::new(0));
+        let provider = EagerStream(Arc::clone(&constructions));
+        let dispatch = ProviderDispatch::from_ref(&provider);
+        let request = ChatRequest {
+            messages: &[],
+            tools: None,
+            thinking_level: None,
+            thinking: None,
+        };
+        scope_goal_tool_usage(async {
+            let mut stream = dispatch.stream_chat(request, "m", None, StreamOptions::new(true));
+            assert_eq!(constructions.load(Ordering::SeqCst), 0);
+            assert!(stream.next().await.unwrap().is_err());
+        })
+        .await;
+        assert_eq!(constructions.load(Ordering::SeqCst), 0);
     }
 
     /// Runs one dispatcher call in its own accounting scope and summarises

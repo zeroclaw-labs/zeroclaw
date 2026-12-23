@@ -194,6 +194,17 @@ impl Tool for LlmTaskTool {
             prompt.to_string()
         };
 
+        // The factory may itself refresh credentials, so refuse before it runs.
+        if zeroclaw_providers::dispatch::require_goal_tool_collector().is_err() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_tool_string(
+                    "tool-model-call-gate-goal-unsupported",
+                )),
+            });
+        }
+
         // Create model_provider via the alias-aware factory.
         // The factory is dispatched on a blocking worker (see `build_model_provider`)
         // because it may synchronously drive `reqwest::blocking::Client`.
@@ -217,10 +228,15 @@ impl Tool for LlmTaskTool {
         {
             Ok(text) => text,
             Err(e) => {
+                let message = if zeroclaw_providers::dispatch::is_unaccounted_goal_tool_call(&e) {
+                    crate::i18n::get_required_tool_string("tool-model-call-gate-goal-unsupported")
+                } else {
+                    format!("LLM call failed: {e}")
+                };
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
-                    error: Some(format!("LLM call failed: {e}")),
+                    error: Some(message),
                 });
             }
         };
@@ -507,6 +523,20 @@ mod tests {
         let result = tool.execute(json!({"prompt": "  "})).await.unwrap();
         assert!(!result.success);
         assert!(result.error.as_deref().unwrap().contains("prompt"));
+    }
+
+    #[tokio::test]
+    async fn goal_llm_task_is_refused_before_provider_construction() {
+        let tool = default_tool();
+        let result = zeroclaw_providers::dispatch::scope_goal_tool_usage(
+            tool.execute(json!({"prompt": "hello"})),
+        )
+        .await
+        .unwrap();
+        assert!(!result.success);
+        let message = result.error.unwrap();
+        assert!(message.contains("No request was sent"), "{message}");
+        assert!(message.contains("Goal can continue"), "{message}");
     }
 
     #[tokio::test]

@@ -2156,3 +2156,4 @@ cli-history-restored = Restored. List versions to undo this change.
 cli-history-purge = Permanently remove all saved versions for both files and disable capture?
 cli-history-purged = History purged. Capture is off.
 cli-history-prune-error = Could not prune identity history. Check private storage permissions and integrity.
+delegate-goal-usage-unavailable = Single-call delegation is temporarily unavailable during a Goal because its usage cannot yet be accounted. No request was sent; the Goal can continue.

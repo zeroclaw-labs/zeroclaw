@@ -3597,6 +3597,15 @@ impl DelegateTool {
         agentic: bool,
         admission: DelegateAdmission,
     ) -> anyhow::Result<ToolResult> {
+        if !agentic && zeroclaw_providers::dispatch::require_goal_tool_collector().is_err() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string(
+                    "delegate-goal-usage-unavailable",
+                )),
+            });
+        }
         // Create model_provider for this agent
         let (model_provider, provider_type, model) = match self.build_target_provider_from_config(
             agent_name,
@@ -23447,6 +23456,26 @@ command = "rm independent-delegate-marker"
                 "agentic={agentic}: {stamp} is not the time of the call"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn single_call_delegate_refuses_unaccounted_goal_before_request() {
+        let (primary, primary_requests) = start_failing_chat_server(503).await;
+        let backup = start_final_chat_server(vec!["unexpected"]).await;
+        let (config, _fixture_dir) =
+            fallback_delegate_config(primary.uri.clone(), backup.uri.clone(), false);
+        let tool = fallback_delegate_tool(config, None);
+        let result = zeroclaw_providers::dispatch::scope_goal_tool_usage(
+            tool.execute(json!({"agent": "target", "prompt": "respond"})),
+        )
+        .await
+        .unwrap();
+        assert!(!result.success, "{result:?}");
+        assert!(result.error.unwrap().contains("No request was sent"));
+        assert_eq!(
+            primary_requests.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     #[tokio::test]

@@ -18,6 +18,12 @@ use std::sync::Arc;
 use zeroclaw_api::model_provider::AnthropicIncompleteError;
 
 tokio::task_local! {
+    // Goal-owned tools must not start model work whose usage the Goal cannot
+    // settle. This task-local requirement does not propagate to spawned work,
+    // which its owning host must separately refuse or account. Lift each
+    // temporary refusal only after admission and exactly-once usage settlement
+    // are proven for that caller; retain the dispatch check as a backstop.
+    static GOAL_TOOL_USAGE_REQUIRED: ();
     static ACTIVE_COLLECTOR: Arc<Mutex<CollectorState>>;
     static POLL_STACK: RefCell<Vec<(usize, DispatchNodeId)>>;
     static ROUTE_STACK: RefCell<Vec<(usize, Arc<RouteIdentity>)>>;
@@ -25,6 +31,41 @@ tokio::task_local! {
     static CAP_CHAT_INPUT: (usize, DispatchNodeId, RefCell<Option<CapRecovery>>);
     static CAP_CHAT_CURRENT: (usize, CapRecovery);
     static CAP_BRANCH: (usize, DispatchNodeId, Arc<Mutex<Option<DispatchNodeId>>>);
+}
+
+pub(super) async fn scope_goal_tool_usage<F: std::future::Future>(future: F) -> F::Output {
+    GOAL_TOOL_USAGE_REQUIRED.scope((), future).await
+}
+
+pub(super) fn goal_tool_usage_required() -> bool {
+    GOAL_TOOL_USAGE_REQUIRED.try_with(|()| ()).is_ok()
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Goal tool model call has no admitted usage collector")]
+pub(super) struct UnaccountedGoalToolCall;
+
+pub(super) fn require_goal_tool_collector() -> Result<(), crate::traits::NonRetryableProviderError>
+{
+    if goal_tool_usage_required() && ACTIVE_COLLECTOR.try_with(|_| ()).is_err() {
+        return Err(unaccounted_goal_tool_error());
+    }
+    Ok(())
+}
+
+pub(super) fn refuse_goal_tool_private_collector()
+-> Result<(), crate::traits::NonRetryableProviderError> {
+    if goal_tool_usage_required() {
+        return Err(unaccounted_goal_tool_error());
+    }
+    Ok(())
+}
+
+fn unaccounted_goal_tool_error() -> crate::traits::NonRetryableProviderError {
+    crate::traits::NonRetryableProviderError::with_source(
+        "Goal tool model call was not sent because its usage cannot be accounted",
+        UnaccountedGoalToolCall,
+    )
 }
 
 /// Immutable identity of a configured wrapper, independent of its display
