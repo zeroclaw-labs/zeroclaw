@@ -353,6 +353,8 @@ struct GenerateContentResponse {
 struct GeminiUsageMetadata {
     #[serde(default, rename = "promptTokenCount")]
     prompt_token_count: Option<u64>,
+    #[serde(default, rename = "toolUsePromptTokenCount")]
+    tool_use_prompt_token_count: Option<u64>,
     #[serde(default, rename = "candidatesTokenCount")]
     candidates_token_count: Option<u64>,
     #[serde(default, rename = "cachedContentTokenCount")]
@@ -2074,14 +2076,20 @@ impl GeminiModelProvider {
             (None, Some(t)) => Some(t),
             (None, None) => None,
         };
-        if usage.prompt_token_count.is_none()
+        let input_tokens = match (usage.prompt_token_count, usage.tool_use_prompt_token_count) {
+            (Some(prompt), Some(tool)) => prompt.checked_add(tool),
+            (Some(prompt), None) => Some(prompt),
+            (None, Some(tool)) => Some(tool),
+            (None, None) => None,
+        };
+        if input_tokens.is_none()
             && output_tokens.is_none()
             && usage.cached_content_token_count.is_none()
         {
             return None;
         }
         Some(TokenUsage {
-            input_tokens: usage.prompt_token_count,
+            input_tokens,
             output_tokens,
             cached_input_tokens: usage.cached_content_token_count,
             cache_creation_input_tokens: None,
