@@ -1,10 +1,6 @@
 //! Cross-subsystem tests exercising `DelegateTool` together with the default
 //! `skills` runtime port.
 
-use crate::platform::{NativeRuntime, RuntimeAdapter};
-use crate::ports::skills::Skill;
-use crate::security::{AutonomyLevel, SecurityPolicy};
-use crate::tools::{DelegateTool, Tool, ToolResult};
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde_json::json;
@@ -19,8 +15,12 @@ use zeroclaw_config::schema::{
     DelegateTargetConfig, ModelProviderConfig, RiskProfileConfig, RuntimeProfileConfig,
     SkillBundleConfig, SkillsPromptInjectionMode,
 };
+use zeroclaw_kernel::platform::{NativeRuntime, RuntimeAdapter};
+use zeroclaw_kernel::ports::skills::Skill;
+use zeroclaw_kernel::tools::{DelegateTool, Tool, ToolResult};
 use zeroclaw_memory::{AgentScopedMemory, Memory, SqliteMemory};
 use zeroclaw_providers::{ChatRequest, ChatResponse, ModelProvider, ToolCall};
+use zeroclaw_security::security::{AutonomyLevel, SecurityPolicy};
 
 zeroclaw_api::mock_tool_attribution!(EchoTool);
 
@@ -72,8 +72,8 @@ impl RuntimeAdapter for DelegateTestRuntime {
         false
     }
 
-    fn shell_dialect(&self) -> crate::platform::ShellDialect {
-        crate::platform::ShellDialect::Posix
+    fn shell_dialect(&self) -> zeroclaw_kernel::platform::ShellDialect {
+        zeroclaw_kernel::platform::ShellDialect::Posix
     }
 
     fn build_shell_command(
@@ -473,9 +473,9 @@ target = "spawn_subagent"
         .with_root_config(Arc::clone(&config))
         .with_caller_alias("caller")
         .with_runtime(Arc::new(DelegateTestRuntime));
-    let alias = crate::ports::skills::composed_tool_name("peek", "history");
+    let alias = zeroclaw_kernel::ports::skills::composed_tool_name("peek", "history");
 
-    let withheld: Vec<&str> = crate::tools::SESSION_DATA_TOOL_NAMES
+    let withheld: Vec<&str> = zeroclaw_kernel::tools::SESSION_DATA_TOOL_NAMES
         .iter()
         .copied()
         .chain(["spawn_subagent", alias.as_str()])
@@ -611,9 +611,9 @@ target = "sessions_history"
         .with_root_config(Arc::clone(&config))
         .with_caller_alias("caller")
         .with_runtime(Arc::new(DelegateTestRuntime));
-    let alias = crate::ports::skills::composed_tool_name("peek", "history");
+    let alias = zeroclaw_kernel::ports::skills::composed_tool_name("peek", "history");
 
-    let withheld: Vec<&str> = crate::tools::SESSION_DATA_TOOL_NAMES
+    let withheld: Vec<&str> = zeroclaw_kernel::tools::SESSION_DATA_TOOL_NAMES
         .iter()
         .copied()
         .chain(["spawn_subagent", alias.as_str()])
@@ -1119,7 +1119,7 @@ target = "memory_recall"
     let caller_memory = scoped_sqlite_memory(inner_memory.clone(), &caller_uuid);
 
     let runtime: Arc<dyn RuntimeAdapter> = Arc::new(NativeRuntime::new());
-    let built = crate::tools::all_tools_with_runtime_context(
+    let built = zeroclaw_kernel::tools::all_tools_with_runtime_context(
         Arc::clone(&root_config),
         &caller_security,
         &root_config.risk_profiles["agentic_test"],

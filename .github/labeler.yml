@@ -461,7 +461,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/skills/**"
-          - "crates/zeroclaw-runtime/src/skills/**"
+          - "crates/zeroclaw-skills/**"
 
 "tool":
   - changed-files:

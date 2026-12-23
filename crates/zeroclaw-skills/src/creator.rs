@@ -214,7 +214,7 @@ impl SkillCreator {
             ChatMessage::system(REFLECTION_SYSTEM_PROMPT),
             ChatMessage::user(prompt),
         ];
-        let access = crate::agent::loop_::ResolvedModelAccess {
+        let access = zeroclaw_kernel::agent::loop_::ResolvedModelAccess {
             model_provider,
             provider_name,
             model,
@@ -562,9 +562,9 @@ fn extract_skill_description(manifest: &std::path::Path, content: &str) -> Optio
 }
 
 fn scrub_secrets(s: &str) -> String {
-    match crate::security::LeakDetector::new().scan(s) {
-        crate::security::LeakResult::Clean => s.to_string(),
-        crate::security::LeakResult::Detected { redacted, .. } => redacted,
+    match zeroclaw_security::security::LeakDetector::new().scan(s) {
+        zeroclaw_security::security::LeakResult::Clean => s.to_string(),
+        zeroclaw_security::security::LeakResult::Detected { redacted, .. } => redacted,
     }
 }
 
@@ -1646,9 +1646,11 @@ tags = ["auto-generated"]
 
     #[tokio::test]
     async fn reflected_over_budget_skips_provider_call() {
-        use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
-        use crate::cost::CostTracker;
         use std::sync::Arc;
+        use zeroclaw_kernel::agent::cost::{
+            TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext,
+        };
+        use zeroclaw_observability::cost::CostTracker;
 
         let dir = tempfile::tempdir().unwrap();
         // A provider that WOULD succeed if reached; the already-exceeded budget
@@ -1667,7 +1669,7 @@ tags = ["auto-generated"]
         let tracker = Arc::new(CostTracker::new(cost_config, cost_dir.path()).unwrap());
         // Pre-record usage that already exceeds the daily limit.
         tracker
-            .record_usage(crate::cost::types::TokenUsage::new(
+            .record_usage(zeroclaw_observability::cost::types::TokenUsage::new(
                 "mock-model",
                 100_000,
                 50_000,

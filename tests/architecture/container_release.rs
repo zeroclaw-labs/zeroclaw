@@ -414,11 +414,11 @@ fn shell_free_release_image_smoke_stays_wired_and_selected() {
         ),
         (
             "- crates/zeroclaw-runtime/src/tools/mod.rs",
-            r"crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs",
+            r"crates/zeroclaw-runtime/src/tools/mod\.rs",
         ),
         (
-            "- crates/zeroclaw-runtime/src/skills/mod.rs",
-            r"crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs",
+            "- crates/zeroclaw-skills/src/lib.rs",
+            r"crates/zeroclaw-skills/src/lib\.rs",
         ),
         (
             "- crates/zeroclaw-kernel/src/tools/mod.rs",
@@ -452,7 +452,7 @@ fn shell_free_release_image_smoke_stays_wired_and_selected() {
     // build only the distroless image and skip the rest of the matrix.
     assert_eq!(
         capability_inputs.trim(),
-        r"shell_capability_inputs='^(scripts/ci/smoke_release_image_no_shell\.sh|scripts/ci/mock_chat_server\.py|crates/zeroclaw-config/src/platform/.*|crates/zeroclaw-runtime/src/(tools|skills)/mod\.rs|crates/zeroclaw-kernel/src/tools/mod\.rs|crates/zeroclaw-runtime/src/cron/port\.rs|crates/zeroclaw-api/src/runtime_traits\.rs)$'",
+        r"shell_capability_inputs='^(scripts/ci/smoke_release_image_no_shell\.sh|scripts/ci/mock_chat_server\.py|crates/zeroclaw-config/src/platform/.*|crates/zeroclaw-runtime/src/tools/mod\.rs|crates/zeroclaw-skills/src/lib\.rs|crates/zeroclaw-kernel/src/tools/mod\.rs|crates/zeroclaw-runtime/src/cron/port\.rs|crates/zeroclaw-api/src/runtime_traits\.rs)$'",
         "shell_capability_inputs must list exactly the shell-capability inputs"
     );
 

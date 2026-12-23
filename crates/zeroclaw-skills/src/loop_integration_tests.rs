@@ -1,8 +1,5 @@
 //! Cross-subsystem turn-loop + skills review/creation integration tests relocated from `zeroclaw-kernel`.
 
-use crate::composition::test_support::{
-    RecordingMemory, RecordingProviders, recording_capabilities,
-};
 use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -12,6 +9,9 @@ use zeroclaw_api::model_provider::{
 };
 use zeroclaw_config::schema::{
     AliasedAgentConfig, Config, ModelProviderConfig, OpenAIModelProviderConfig, RiskProfileConfig,
+};
+use zeroclaw_kernel::composition::test_support::{
+    RecordingMemory, RecordingProviders, recording_capabilities,
 };
 
 struct ScriptedModelProvider {
@@ -63,12 +63,12 @@ impl ::zeroclaw_api::attribution::Attributable for ScriptedModelProvider {
     }
 }
 
-fn review_test_pricing() -> crate::agent::cost::ModelProviderPricing {
+fn review_test_pricing() -> zeroclaw_kernel::agent::cost::ModelProviderPricing {
     use std::collections::HashMap;
     let mut model_pricing: HashMap<String, f64> = HashMap::new();
     model_pricing.insert("mock-model.input".to_string(), 3.0);
     model_pricing.insert("mock-model.output".to_string(), 15.0);
-    let mut pricing: crate::agent::cost::ModelProviderPricing = HashMap::new();
+    let mut pricing: zeroclaw_kernel::agent::cost::ModelProviderPricing = HashMap::new();
     pricing.insert("mock-provider".to_string(), model_pricing);
     pricing
 }
@@ -88,10 +88,10 @@ fn review_test_history() -> Vec<ChatMessage> {
 
 #[tokio::test]
 async fn skill_review_routes_vision_through_the_turns_binding() {
-    use crate::composition::test_support::{
+    use zeroclaw_kernel::composition::test_support::{
         IMAGE_TURN, VisionRouteProviders, capabilities_with_providers, counting_endpoint,
     };
-    use crate::observability::noop::NoopObserver;
+    use zeroclaw_observability::observability::noop::NoopObserver;
 
     let principal =
         zeroclaw_api::principal::PrincipalId::for_oidc("https://issuer.example", "subject-sr");
@@ -120,7 +120,7 @@ async fn skill_review_routes_vision_through_the_turns_binding() {
         } else {
             VisionRouteProviders::default()
         });
-        let bound = crate::composition::BoundCapabilities {
+        let bound = zeroclaw_kernel::composition::BoundCapabilities {
             capabilities: capabilities_with_providers(Arc::clone(&providers) as _),
             principal: Some(principal.clone()),
         };
@@ -142,7 +142,7 @@ async fn skill_review_routes_vision_through_the_turns_binding() {
             max_review_iterations: 2,
         };
 
-        crate::skills::review::maybe_run_skill_review(
+        crate::review::maybe_run_skill_review(
             Some(&config),
             workspace.path().to_path_buf(),
             review_config,
@@ -183,9 +183,11 @@ async fn skill_review_routes_vision_through_the_turns_binding() {
 
 #[tokio::test]
 async fn skill_review_fork_records_cost_usage_under_parent_scope() {
-    use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
-    use crate::cost::CostTracker;
-    use crate::observability::noop::NoopObserver;
+    use zeroclaw_kernel::agent::cost::{
+        TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext,
+    };
+    use zeroclaw_observability::cost::CostTracker;
+    use zeroclaw_observability::observability::noop::NoopObserver;
 
     // Fork's single provider turn returns "Nothing to save." with usage —
     // no tool calls, so the fork ends after one recorded provider call.
@@ -224,7 +226,7 @@ async fn skill_review_fork_records_cost_usage_under_parent_scope() {
     TOOL_LOOP_COST_TRACKING_CONTEXT
         .scope(
             Some(ctx),
-            crate::skills::review::maybe_run_skill_review(
+            crate::review::maybe_run_skill_review(
                 None,
                 workspace.path().to_path_buf(),
                 review_config,
@@ -258,9 +260,11 @@ async fn skill_review_fork_records_cost_usage_under_parent_scope() {
 
 #[tokio::test]
 async fn skill_review_fork_respects_budget_under_parent_scope() {
-    use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
-    use crate::cost::CostTracker;
-    use crate::observability::noop::NoopObserver;
+    use zeroclaw_kernel::agent::cost::{
+        TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext,
+    };
+    use zeroclaw_observability::cost::CostTracker;
+    use zeroclaw_observability::observability::noop::NoopObserver;
 
     // Provider that WOULD record usage if reached — but the pre-exceeded
     // budget must block the call before it happens.
@@ -289,7 +293,7 @@ async fn skill_review_fork_respects_budget_under_parent_scope() {
     let tracker = Arc::new(CostTracker::new(cost_config, workspace.path()).unwrap());
     // Record usage that already exceeds the daily limit.
     tracker
-        .record_usage(crate::cost::types::TokenUsage::new(
+        .record_usage(zeroclaw_observability::cost::types::TokenUsage::new(
             "mock-model",
             100_000,
             50_000,
@@ -313,7 +317,7 @@ async fn skill_review_fork_respects_budget_under_parent_scope() {
     TOOL_LOOP_COST_TRACKING_CONTEXT
         .scope(
             Some(ctx),
-            crate::skills::review::maybe_run_skill_review(
+            crate::review::maybe_run_skill_review(
                 None,
                 workspace.path().to_path_buf(),
                 review_config,
@@ -357,7 +361,7 @@ async fn skill_review_fork_respects_budget_under_parent_scope() {
 /// which panics with a slice-out-of-range message.
 #[tokio::test]
 async fn skill_review_fork_survives_history_trim_without_panic() {
-    use crate::observability::noop::NoopObserver;
+    use zeroclaw_observability::observability::noop::NoopObserver;
 
     // Three big user/assistant pairs plus one completed tool call (so
     // `should_trigger` at threshold 1 fires). The old code captured
@@ -424,7 +428,7 @@ async fn skill_review_fork_survives_history_trim_without_panic() {
         max_review_iterations: 2,
     };
 
-    crate::skills::review::maybe_run_skill_review(
+    crate::review::maybe_run_skill_review(
         None,
         workspace.path().to_path_buf(),
         review_config,
@@ -452,9 +456,11 @@ async fn skill_review_fork_survives_history_trim_without_panic() {
 
 #[tokio::test]
 async fn reflected_skill_creation_records_cost_usage_under_parent_scope() {
-    use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
-    use crate::cost::CostTracker;
-    use crate::skills::creator::{SkillCreator, ToolCallRecord};
+    use crate::creator::{SkillCreator, ToolCallRecord};
+    use zeroclaw_kernel::agent::cost::{
+        TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext,
+    };
+    use zeroclaw_observability::cost::CostTracker;
 
     // Reflection's single post-turn provider call returns a valid SKILL.md
     // with usage. It must go through `chat` (the scripted provider bails on
@@ -608,10 +614,10 @@ impl zeroclaw_api::attribution::Attributable for SkillHookProvider {
 
 struct SkillHookProviders(Arc<std::sync::atomic::AtomicUsize>, bool);
 
-impl crate::composition::ProviderSource for SkillHookProviders {
+impl zeroclaw_kernel::composition::ProviderSource for SkillHookProviders {
     fn model_provider(
         &self,
-        _request: &crate::composition::ProviderRequest<'_>,
+        _request: &zeroclaw_kernel::composition::ProviderRequest<'_>,
     ) -> anyhow::Result<Arc<dyn zeroclaw_api::model_provider::ModelProvider>> {
         Ok(Arc::new(SkillHookProvider {
             chats: Arc::clone(&self.0),
@@ -625,7 +631,7 @@ struct SkillProbeTool(Arc<std::sync::atomic::AtomicUsize>);
 zeroclaw_api::mock_tool_attribution!(SkillProbeTool);
 
 #[async_trait::async_trait]
-impl crate::tools::Tool for SkillProbeTool {
+impl zeroclaw_kernel::tools::Tool for SkillProbeTool {
     fn name(&self) -> &str {
         "skill_probe"
     }
@@ -655,20 +661,20 @@ struct SkillProbeTools {
     native: bool,
 }
 
-impl crate::composition::ToolSource for SkillProbeTools {
+impl zeroclaw_kernel::composition::ToolSource for SkillProbeTools {
     fn native_recipe<'s>(
         &'s self,
-        _request: &crate::composition::ToolRequest<'_>,
-    ) -> anyhow::Result<Option<&'s crate::composition::NativeRegistryRecipe>> {
+        _request: &zeroclaw_kernel::composition::ToolRequest<'_>,
+    ) -> anyhow::Result<Option<&'s zeroclaw_kernel::composition::NativeRegistryRecipe>> {
         Ok(self
             .native
-            .then_some(&crate::composition::defaults::native_compat_registry))
+            .then_some(&zeroclaw_kernel::composition::defaults::native_compat_registry))
     }
 
     fn tools(
         &self,
-        _request: &crate::composition::ToolRequest<'_>,
-    ) -> anyhow::Result<Vec<Box<dyn crate::tools::Tool>>> {
+        _request: &zeroclaw_kernel::composition::ToolRequest<'_>,
+    ) -> anyhow::Result<Vec<Box<dyn zeroclaw_kernel::tools::Tool>>> {
         Ok(vec![Box::new(SkillProbeTool(Arc::clone(&self.executions)))])
     }
 }
@@ -760,7 +766,7 @@ async fn run_skill_hook_turn(native: bool, native_calls: bool) -> (usize, usize,
 
     let reply = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        crate::agent::loop_::run_with_capabilities(
+        zeroclaw_kernel::agent::loop_::run_with_capabilities(
             config.clone(),
             capabilities,
             None,
@@ -774,7 +780,7 @@ async fn run_skill_hook_turn(native: bool, native_calls: bool) -> (usize, usize,
             None,
             None,
             TurnOrigin::Interactive,
-            crate::agent::loop_::AgentRunOverrides::default(),
+            zeroclaw_kernel::agent::loop_::AgentRunOverrides::default(),
         ),
     )
     .await
@@ -785,7 +791,7 @@ async fn run_skill_hook_turn(native: bool, native_calls: bool) -> (usize, usize,
     (
         chats.load(std::sync::atomic::Ordering::SeqCst),
         executions.load(std::sync::atomic::Ordering::SeqCst),
-        crate::skills::load_skills_for_agent_from_config(&config, "skill-agent")
+        crate::load_skills_for_agent_from_config(&config, "skill-agent")
             .iter()
             .filter(|skill| skill.name == "probe-the-supplied-tool-twice")
             .count(),

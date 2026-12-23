@@ -133,7 +133,7 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `zerocode` | `apps/zerocode/**` |
 | `provider` | `src/providers/**`, `crates/zeroclaw-providers/src/**` |
 | `service` | `src/service/**`, `crates/zeroclaw-service/**` |
-| `skills` | `src/skills/**`, `crates/zeroclaw-runtime/src/skills/**` |
+| `skills` | `src/skills/**`, `crates/zeroclaw-skills/**` |
 | `tool` | `src/tools/**`, `crates/zeroclaw-tools/src/**` |
 | `tunnel` | `src/tunnel/**`, `crates/zeroclaw-tunnel/**` |
 | `observability` | `src/observability/**`, `crates/zeroclaw-observability/src/observability/**` |

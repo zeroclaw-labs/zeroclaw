@@ -28,7 +28,7 @@ loose files in a skills directory.
 This guide is checked against the validation path in
 `crates/zeroclaw-plugins/src/host.rs` (`validate_skill_bundle`,
 `validate_skill_md_frontmatter`) and the loader in
-`crates/zeroclaw-runtime/src/skills/mod.rs`.
+`crates/zeroclaw-skills/src/lib.rs`.
 
 For what a skill itself is and how agents use them, read
 [Skills](../tools/skills.md) first. This page covers only the bundle
