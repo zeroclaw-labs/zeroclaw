@@ -48473,6 +48473,20 @@ mod tests {
             .clone()
     }
 
+    /// Save as the web dashboard and Quickstart do: through the same authority,
+    /// without naming the live sessions.
+    async fn save_outside_rpc(dispatcher: &RpcDispatcher, edit: impl FnOnce(&mut Config)) -> Value {
+        let authority = &dispatcher.ctx.config_authority;
+        let commit = authority.begin_config_commit().await.unwrap();
+        let revision = commit.next_revision().unwrap();
+        let mut config = commit.current_config();
+        edit(&mut config);
+        commit.publish(revision, config).unwrap();
+        json!(crate::config_application::PublishedConfigRevision::from(
+            revision
+        ))
+    }
+
     async fn knowledge_prompt(dispatcher: &RpcDispatcher, sid: &str) {
         // A deliberately failing fixture captures the final request including
         // tool schemas, without executing any external service or tool.
@@ -48984,6 +48998,219 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    fn live_store_fixture(tmp: &tempfile::TempDir, url: &str) -> Config {
+        let mut config = knowledge_fixture(tmp, url);
+        config
+            .providers
+            .models
+            .ensure("openai", "test-provider")
+            .unwrap()
+            .wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+        config.memory.backend = "sqlite".into();
+        config.memory.embedding_provider = "none".into();
+        config.memory.auto_save = true;
+        config.tools.optional.clear();
+        config
+    }
+
+    /// A running turn keeps the store it started with, so a pause saved during
+    /// it must stay unreported until that turn has ended. From then on neither
+    /// a tool call nor autosave may reach the paused store.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_pause_is_reported_only_once_no_turn_can_write() {
+        use axum::{Json, Router, routing::post};
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let stored = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        // Each turn makes one `memory_store` call. The first turn is held
+        // before its call until the pause has been saved.
+        let (entered, held, results) = (arrived.clone(), release.clone(), stored.clone());
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let (entered, held, results) = (entered.clone(), held.clone(), results.clone());
+                async move {
+                    let messages = body["messages"].as_array().unwrap();
+                    let last = messages.last().unwrap();
+                    if last["role"] == "tool" {
+                        results.lock().push(last["content"].to_string());
+                        return Json(json!({"choices":[{"message":{"content":"done"}}]}));
+                    }
+                    let key = if last["content"].to_string().contains("second") {
+                        "after_pause"
+                    } else {
+                        entered.notify_one();
+                        held.notified().await;
+                        "before_pause"
+                    };
+                    let arguments = json!({"key":key,"content":"from the model"}).to_string();
+                    Json(json!({"choices":[{"message":{"content":"","tool_calls":[{
+                        "id":key,
+                        "type":"function",
+                        "function":{"name":"memory_store","arguments":arguments}
+                    }]}}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = live_store_fixture(&tmp, &url);
+        config
+            .risk_profiles
+            .get_mut("test-profile")
+            .unwrap()
+            .auto_approve
+            .push("memory_store".into());
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let store = agent.lock().await.retained_store_for_test();
+        let (current, busy) = (dispatcher.spawn_handle(), sid.clone());
+        let turn = zeroclaw_spawn::spawn!(async move {
+            current
+                .handle_session_prompt(&json!({"session_id":busy,"prompt":"first"}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), arrived.notified())
+            .await
+            .unwrap();
+        let saved = dispatcher
+            .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+            .await
+            .unwrap();
+        assert!(agent.try_lock().is_err(), "the first turn is still running");
+        assert_eq!(
+            live_store_receipt(&dispatcher, &sid).await["outcome"],
+            "pending"
+        );
+        release.notify_one();
+        turn.await.unwrap().unwrap();
+        assert!(store.get("before_pause").await.unwrap().is_some());
+        assert_eq!(
+            live_store_receipt(&dispatcher, &sid).await["outcome"],
+            "pending",
+            "the turn wrote after the save, so nothing is paused yet"
+        );
+        dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"second"}))
+            .await
+            .unwrap();
+        let receipt = live_store_receipt(&dispatcher, &sid).await;
+        assert_eq!(receipt["outcome"], "applied_live");
+        assert_eq!(receipt["revision"], saved["revision"]);
+        assert_eq!(stored.lock().len(), 2, "both turns made their tool call");
+        assert!(store.get("after_pause").await.unwrap().is_none());
+        assert_eq!(
+            store.get("user_msg").await.unwrap().unwrap().content,
+            "first"
+        );
+        server.abort();
+    }
+
+    /// A session that cannot be paused has to stop. Carrying on would write to
+    /// the store its operator just turned off.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_stops_a_session_it_cannot_pause() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices":[{"message":{"content":"done"}}]})),
+            )
+            .mount(&server)
+            .await;
+        let mut config = live_store_fixture(&tmp, &server.uri());
+        config
+            .runtime_profiles
+            .get_mut("default")
+            .unwrap()
+            .deferred_builtin_tools = true;
+        config.agents.get_mut("test-agent").unwrap().runtime_profile = "default".into();
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let store = agent.lock().await.retained_store_for_test();
+        dispatcher
+            .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+            .await
+            .unwrap();
+        let refused = dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"must not run"}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, INVALID_PARAMS);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(store.get("user_msg").await.unwrap().is_none());
+        assert_eq!(
+            live_store_receipt(&dispatcher, &sid).await["outcome"],
+            "queued_for_reload"
+        );
+        dispatcher
+            .handle_config_set(&json!({"prop":"memory.backend","value":"sqlite"}))
+            .await
+            .unwrap();
+        dispatcher
+            .handle_session_prompt(&json!({"session_id":sid,"prompt":"allowed again"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get("user_msg").await.unwrap().unwrap().content,
+            "allowed again"
+        );
+    }
+
+    /// A pause saved in the web dashboard needs the same session outcome as one
+    /// saved over RPC. The agent may not use `knowledge`, so its earlier edit
+    /// must not turn up as this session's work.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_records_only_the_pause_saved_outside_rpc() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices":[{"message":{"content":"done"}}]})),
+            )
+            .mount(&server)
+            .await;
+        let (dispatcher, _rx, _sessions) =
+            make_dispatcher_with_capture(live_store_fixture(&tmp, &server.uri()));
+        set_knowledge(&dispatcher, true).await;
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        for backend in ["none", "sqlite"] {
+            let revision =
+                save_outside_rpc(&dispatcher, |config| config.memory.backend = backend.into())
+                    .await;
+            dispatcher
+                .handle_session_prompt(&json!({"session_id":sid,"prompt":"question"}))
+                .await
+                .unwrap();
+            let receipt = live_store_receipt(&dispatcher, &sid).await;
+            assert_eq!(receipt["outcome"], "applied_live");
+            assert_eq!(receipt["revision"], revision);
+        }
+        let status = dispatcher.handle_config_status().await.unwrap();
+        let paths: Vec<_> = status["application"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|record| record["target"]["id"] == sid)
+            .map(|record| record["path"].clone())
+            .collect();
+        assert_eq!(paths, [json!(["memory", "backend"])]);
+    }
+
     #[tokio::test]
     async fn live_knowledge_registry_rebuilds_on_the_same_session() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -49094,17 +49321,8 @@ mod tests {
         let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
         let handle = sessions.get_agent(&sid).await.unwrap();
         for enabled in [true, false] {
-            let commit = dispatcher
-                .ctx
-                .config_authority
-                .begin_config_commit()
-                .await
-                .unwrap();
-            let revision = commit.next_revision().unwrap();
-            let mut edited = commit.current_config();
-            edited.knowledge.enabled = enabled;
-            commit.publish(revision, edited).unwrap();
-            drop(commit);
+            let revision =
+                save_outside_rpc(&dispatcher, |config| config.knowledge.enabled = enabled).await;
             knowledge_prompt(&dispatcher, &sid).await;
             assert_eq!(
                 handle.lock().await.tool_names().contains(&"knowledge"),
@@ -49112,12 +49330,7 @@ mod tests {
             );
             let record = registry_state(&dispatcher, &sid).await;
             assert_eq!(record["outcome"], "applied_live");
-            assert_eq!(
-                record["revision"],
-                json!(crate::config_application::PublishedConfigRevision::from(
-                    revision
-                ))
-            );
+            assert_eq!(record["revision"], revision);
         }
     }
 
