@@ -170,20 +170,34 @@ impl WebSearchTool {
         Ok((key, search_type))
     }
 
-    /// Build the HTTP client. Redirects are disabled so a redirect cannot
-    /// replay the POST (query included) to another origin; it surfaces as
-    /// its own status and is classified like any other non-2xx answer.
-    fn exa_client(&self) -> reqwest::Result<reqwest::Client> {
+    /// Build the HTTP client.
+    ///
+    /// Redirects are disabled so a redirect cannot replay the POST (query
+    /// included) to another origin; it surfaces as its own status and is
+    /// classified like any other non-2xx answer. The runtime proxy is
+    /// applied with the fallible variant: an invalid proxy configuration
+    /// fails the search instead of silently sending the query direct. Only
+    /// the top-level proxy message is kept, because the error chain can
+    /// quote a proxy URL with credentials.
+    fn exa_client(&self) -> anyhow::Result<reqwest::Client> {
         let builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .redirect(reqwest::redirect::Policy::none());
-        zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search").build()
+        let builder =
+            zeroclaw_config::schema::try_apply_runtime_proxy_to_builder(builder, "tool.web_search")
+                .map_err(|err| anyhow::Error::msg(err.to_string()))?;
+        Ok(builder.build()?)
     }
 
     pub(super) async fn search_exa(&self, query: &str) -> anyhow::Result<String> {
+        self.search_exa_at(SEARCH_URL, query).await
+    }
+
+    /// Search `url` with a client built by [`Self::exa_client`], so tests
+    /// can point the production client policy at a local mock server.
+    async fn search_exa_at(&self, url: &str, query: &str) -> anyhow::Result<String> {
         let client = self.exa_client()?;
-        self.search_exa_with_client(&client, SEARCH_URL, query)
-            .await
+        self.search_exa_with_client(&client, url, query).await
     }
 
     /// Inner request, parameterized on the HTTP client and endpoint URL so
@@ -379,10 +393,12 @@ fn config_parse_attrs(config_path: &Path, line: Option<usize>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::RuntimeProxyStateGuard;
     use std::path::PathBuf;
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use zeroclaw_api::tool::Tool;
+    use zeroclaw_config::schema::{ProxyConfig, ProxyScope, set_runtime_proxy_config};
 
     const ENDPOINT_PATH: &str = "/search";
 
@@ -600,5 +616,133 @@ mod tests {
         );
         assert!(!msg.contains("private-body-text"), "{msg}");
         assert!(!msg.contains("private-query-marker"), "{msg}");
+    }
+
+    /// An invalid proxy config must fail the search before any request.
+    /// The best-effort proxy helper would send the query direct instead,
+    /// exposing the user's IP and query outside their chosen route.
+    #[tokio::test]
+    async fn invalid_proxy_config_fails_closed() {
+        let _guard = RuntimeProxyStateGuard::acquire().await;
+        let destination = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .expect(0)
+            .mount(&destination)
+            .await;
+        set_runtime_proxy_config(ProxyConfig {
+            enabled: true,
+            scope: ProxyScope::Services,
+            services: vec!["tool.web_search".into()],
+            all_proxy: Some("not a proxy url".into()),
+            no_proxy: vec!["127.0.0.1".into(), "localhost".into()],
+            ..Default::default()
+        });
+        let (_tmp, tool) = tool_with_config("[web_search]\nexa_api_key = \"exa-test-key\"\n");
+        let err = tool
+            .search_exa_at(&format!("{}{ENDPOINT_PATH}", destination.uri()), "rust")
+            .await
+            .expect_err("an invalid proxy config must fail the search");
+        assert_eq!(
+            err.to_string(),
+            "Invalid runtime proxy configuration for tool.web_search"
+        );
+        assert!(destination.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Encrypted keys decrypt at use time, and the same tool instance
+    /// picks up rotation and removal on disk without a restart. The
+    /// `x-api-key` header on the wire is what proves which key was used.
+    #[tokio::test]
+    async fn encrypted_key_decrypts_and_rotation_and_removal_take_effect() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(ENDPOINT_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(&server)
+            .await;
+        let url = format!("{}{ENDPOINT_PATH}", server.uri());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let store = zeroclaw_config::secrets::SecretStore::new(tmp.path(), true);
+        let encrypted = store.encrypt("exa-secret-key").unwrap();
+        std::fs::write(
+            &config_path,
+            format!("[web_search]\nexa_api_key = \"{encrypted}\"\n"),
+        )
+        .unwrap();
+        let tool = tool(config_path.clone(), true);
+        tool.search_exa_with_client(&test_client(), &url, "rust")
+            .await
+            .expect("encrypted key should decrypt and search");
+
+        // Rotation on disk is picked up by the same instance.
+        std::fs::write(
+            &config_path,
+            "[web_search]\nexa_api_key = \"rotated-key\"\n",
+        )
+        .unwrap();
+        tool.search_exa_with_client(&test_client(), &url, "rust")
+            .await
+            .expect("rotated key should search");
+
+        let recorded = server.received_requests().await.unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].headers["x-api-key"], "exa-secret-key");
+        assert_eq!(recorded[1].headers["x-api-key"], "rotated-key");
+
+        // Removal reports "not configured" and sends nothing.
+        std::fs::write(&config_path, "[web_search]\n").unwrap();
+        let err = tool
+            .search_exa_with_client(&test_client(), &url, "rust")
+            .await
+            .expect_err("a removed key must fail the search");
+        assert!(
+            err.to_string().contains("Exa API key not configured"),
+            "{err}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// An env override wins over the key on disk, and a blank override
+    /// suppresses the saved key instead of falling back to it.
+    #[tokio::test]
+    async fn env_override_wins_and_blank_override_suppresses_disk_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(ENDPOINT_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(&server)
+            .await;
+        let url = format!("{}{ENDPOINT_PATH}", server.uri());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "[web_search]\nexa_api_key = \"disk-key\"\n").unwrap();
+
+        let env_tool = tool(config_path.clone(), false)
+            .with_exa_api_key_override(Some(Some("env-key".to_string())));
+        env_tool
+            .search_exa_with_client(&test_client(), &url, "rust")
+            .await
+            .expect("env override key should search");
+        let recorded = server.received_requests().await.unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].headers["x-api-key"], "env-key");
+
+        for blank in [None, Some(String::new())] {
+            let blank_tool =
+                tool(config_path.clone(), false).with_exa_api_key_override(Some(blank));
+            let err = blank_tool
+                .search_exa_with_client(&test_client(), &url, "rust")
+                .await
+                .expect_err("a blank override must suppress the disk key");
+            assert!(
+                err.to_string().contains("Exa API key not configured"),
+                "{err}"
+            );
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }
