@@ -3115,23 +3115,23 @@ impl AnthropicModelProvider {
         ))
     }
 
-    fn reject_decoded_output_limit(
+    /// Settle a decoded output limit when the reply itself proves one unchained
+    /// attempt with both counters. Otherwise its usage stays a lower bound.
+    fn record_decoded_output_limit_usage(
         response: &NativeChatResponse,
-        native_thinking: bool,
         requested_model: &str,
-    ) -> Result<(), AnthropicIncompleteError> {
-        Self::check_output_limit(response, native_thinking).inspect_err(|error| {
-            if response
-                .usage
-                .as_ref()
-                .is_some_and(|usage| usage.input_tokens.is_some() && usage.output_tokens.is_some())
-                && Self::usage_chain(response, requested_model).is_none()
-            {
-                crate::dispatch::accounting::record_current_final_output_limit_usage(
-                    error.output_limit_usage().cloned(),
-                );
-            }
-        })
+        error: &AnthropicIncompleteError,
+    ) {
+        if response
+            .usage
+            .as_ref()
+            .is_some_and(|usage| usage.input_tokens.is_some() && usage.output_tokens.is_some())
+            && Self::usage_chain(response, requested_model).is_none()
+        {
+            crate::dispatch::accounting::record_current_final_output_limit_usage(
+                error.output_limit_usage().cloned(),
+            );
+        }
     }
 
     fn parse_native_response(response: NativeChatResponse) -> ProviderChatResponse {
@@ -4292,7 +4292,9 @@ impl AnthropicModelProvider {
             );
             return Err(anyhow::Error::new(refusal));
         }
-        Self::reject_decoded_output_limit(&native_response, request.thinking.is_some(), model)?;
+        Self::check_output_limit(&native_response, request.thinking.is_some()).inspect_err(
+            |error| Self::record_decoded_output_limit_usage(&native_response, model, error),
+        )?;
         let safeguard_notice = Self::server_fallback_notice(&native_response, model);
         let parsed = Self::parse_native_response(native_response);
         if !parsed.is_semantically_empty_terminal() {
@@ -4418,7 +4420,9 @@ impl ModelProvider for AnthropicModelProvider {
         commit_safeguard_fallback(None);
         Self::record_response_transformations(&chat_response);
         Self::check_refusal(&chat_response, model)?;
-        Self::reject_decoded_output_limit(&chat_response, false, model)?;
+        Self::check_output_limit(&chat_response, false).inspect_err(|error| {
+            Self::record_decoded_output_limit_usage(&chat_response, model, error);
+        })?;
         let safeguard_notice = Self::server_fallback_notice(&chat_response, model);
         let parsed = Self::parse_native_response(chat_response);
         let result = Self::require_terminal_text(parsed);
@@ -4742,7 +4746,10 @@ impl ModelProvider for AnthropicModelProvider {
                 Self::record_response_transformations(&parsed);
                 Self::check_refusal(&parsed, &requested_model)
                     .map_err(|refusal| StreamError::ModelRefusal(Box::new(refusal)))?;
-                Self::reject_decoded_output_limit(&parsed, true, &requested_model)
+                Self::check_output_limit(&parsed, true)
+                    .inspect_err(|error| {
+                        Self::record_decoded_output_limit_usage(&parsed, &requested_model, error);
+                    })
                     .map_err(|incomplete| StreamError::AnthropicIncomplete(Box::new(incomplete)))?;
                 let safeguard_notice = Self::server_fallback_notice(&parsed, &requested_model);
                 let response = Self::parse_native_response(parsed);
