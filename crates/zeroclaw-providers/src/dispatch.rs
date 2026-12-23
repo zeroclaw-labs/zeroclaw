@@ -910,7 +910,7 @@ impl ProviderDispatch {
     ) -> anyhow::Result<ChatResponse> {
         use zeroclaw_log::Instrument;
         let span = zeroclaw_log::attribution_span!(self.inner.as_ref());
-        let result = accounted_chat_call(
+        accounted_chat_call(
             &*self.inner,
             model,
             true,
@@ -939,8 +939,7 @@ impl ProviderDispatch {
             },
         )
         .instrument(span)
-        .await;
-        result
+        .await
     }
 
     /// Like [`Self::chat`], while retaining rejected Reliable-attempt usage in
