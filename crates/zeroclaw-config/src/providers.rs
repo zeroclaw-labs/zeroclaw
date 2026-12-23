@@ -30,10 +30,11 @@ use super::schema::{
     OvhModelProviderConfig, PerplexityModelProviderConfig, QianfanModelProviderConfig,
     QwenModelProviderConfig, RekaModelProviderConfig, SambanovaModelProviderConfig,
     SglangModelProviderConfig, SiliconflowModelProviderConfig, StandardComputeModelProviderConfig,
-    StepfunModelProviderConfig, SyntheticModelProviderConfig, TelnyxModelProviderConfig,
-    TogetherModelProviderConfig, UpstageModelProviderConfig, VeniceModelProviderConfig,
-    VercelModelProviderConfig, VllmModelProviderConfig, XaiModelProviderConfig,
-    YiModelProviderConfig, ZaiModelProviderConfig, ZerorouterModelProviderConfig,
+    StepfunModelProviderConfig, Synap402ModelProviderConfig, SyntheticModelProviderConfig,
+    TelnyxModelProviderConfig, TogetherModelProviderConfig, UpstageModelProviderConfig,
+    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
+    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    ZerorouterModelProviderConfig,
 };
 use super::schema::{
     AssemblyAiTranscriptionProviderConfig, DeepgramTranscriptionProviderConfig,
@@ -216,6 +217,7 @@ macro_rules! for_each_model_provider_slot {
             (martllm, "martllm", MartllmModelProviderConfig),
             (atmorouter, "atmorouter", AtmorouterModelProviderConfig),
             (aigrow, "aigrow", AigrowModelProviderConfig),
+            (synap402, "synap402", Synap402ModelProviderConfig),
             (ovh, "ovh", OvhModelProviderConfig),
             (copilot, "copilot", CopilotModelProviderConfig),
             (lmstudio, "lmstudio", LmstudioModelProviderConfig),

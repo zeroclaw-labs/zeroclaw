@@ -97,6 +97,9 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // AIGROW serves a no-auth OpenAI-compatible `/models` endpoint,
         // handled in `list_models_for_family`.
         "aigrow" => (None, None),
+        // Synap serves a no-auth OpenAI-compatible `/models` endpoint,
+        // handled in `list_models_for_family`.
+        "synap402" => (None, None),
         "synthetic" => (Some("synthetic"), None),
         "opencode" => (Some("opencode"), None),
         "atomic_chat" => (Some("atomic-chat"), None),
@@ -258,6 +261,13 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
         let url = format!(
             "{}/models",
             zeroclaw_config::schema::AigrowEndpoint::DEFAULT_URI
+        );
+        return list_public_openai_models(&url).await;
+    }
+    if family == "synap402" {
+        let url = format!(
+            "{}/models",
+            zeroclaw_config::schema::Synap402Endpoint::DEFAULT_URI
         );
         return list_public_openai_models(&url).await;
     }
@@ -626,6 +636,13 @@ mod tests {
     #[test]
     fn martllm_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("martllm").expect("martllm is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn synap402_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("synap402").expect("synap402 is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }
