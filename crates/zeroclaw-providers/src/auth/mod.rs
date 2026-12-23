@@ -1259,6 +1259,7 @@ pub struct AuthFlowContext<'a> {
     pub auth_service: &'a AuthService,
     pub client: &'a reqwest::Client,
     pub format_cli: &'a CliFormatter,
+    pub assume_yes: bool,
 }
 
 impl AuthFlowContext<'_> {
@@ -1591,9 +1592,11 @@ const GEMINI_PER_USER_QUOTA_NOTICE: &str = concat!(
     "and RFC 9449 DPoP device-bound tokens, routing requests through\n",
     "`POST /v1beta/interactions:createPerUserQuota`.\n",
     "\n",
-    "Requirements & Terms:\n",
-    "  - Requires a Google-allowlisted Desktop OAuth `oauth_client_id`.\n",
-    "  - Requires an eligible personal Google AI Ultra subscription.\n",
+    "Requirements & Terms (https://aistudio.google.com/docs/google-ai-plan-in-other-apps):\n",
+    "  - Google restricts this pilot to listed eligible apps, eligible personal\n",
+    "    Google AI Ultra accounts, and Google-allowlisted Desktop OAuth clients.\n",
+    "    ZeroClaw is not currently on Google's listed eligible-apps roster.\n",
+    "  - Proceeding does not confer Google approval or make an unlisted app eligible.\n",
     "  - Pilot requests draw from a separate monthly third-party allowance and are\n",
     "    governed by Google's Unpaid Services data terms (prompts/code may be used\n",
     "    to improve models; do not route confidential enterprise code here).\n",
@@ -1761,14 +1764,30 @@ impl AuthProviderFlow for GeminiFlow {
         import: Option<&std::path::Path>,
     ) -> Result<()> {
         if let Some(import_path) = import {
-            let fallback_client_id = Self::resolve_alias_entry(ctx.config, profile)
-                .and_then(|cfg| cfg.oauth_client_id.as_deref());
-            crate::auth::gemini_oauth::import_gemini_auth_profile_with_options(
-                ctx.auth_service,
-                profile,
+            let alias_cfg = Self::resolve_alias_entry(ctx.config, profile);
+            let fallback_client_id = alias_cfg.and_then(|cfg| cfg.oauth_client_id.as_deref());
+            let alias_is_per_user_quota = alias_cfg.is_some_and(|cfg| {
+                cfg.oauth_mode == Some(zeroclaw_config::schema::GeminiOAuthMode::PerUserQuota)
+            });
+            let parsed = crate::auth::gemini_oauth::parse_gemini_import_file(
                 import_path,
+                profile,
                 fallback_client_id,
                 Some(ctx.format_cli),
+            )?;
+            crate::auth::gemini_oauth::confirm_gemini_pilot_import_stdio(
+                &parsed,
+                import_path,
+                profile,
+                alias_is_per_user_quota,
+                ctx.assume_yes,
+                Some(ctx.format_cli),
+            )
+            .await?;
+            crate::auth::gemini_oauth::store_parsed_gemini_import(
+                ctx.auth_service,
+                profile,
+                parsed,
             )
             .await?;
             println!(
@@ -2924,5 +2943,78 @@ mod tests {
             persisted.oauth_client_secret.as_deref(),
             Some("imported-client-secret")
         );
+    }
+
+    #[tokio::test]
+    async fn gemini_flow_login_import_requires_confirmation_unless_assume_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_service = AuthService::new(dir.path(), true);
+        let config = Config::default();
+        let client = reqwest::Client::new();
+        let formatter = |key: &str, _args: &[(&str, &str)], _fallback: &str| format!("KEY:{key}");
+
+        let dpop = crate::auth::dpop::DpopKeyPair::generate().unwrap();
+        let import_file = dir.path().join("pilot_dpop.json");
+        std::fs::write(
+            &import_file,
+            serde_json::json!({
+                "access_token": "test-pilot-access",
+                "token_type": "DPoP",
+                "scope": gemini_oauth::GEMINI_PER_USER_QUOTA_SCOPES,
+                "dpop_private_key_pkcs8": dpop.to_pkcs8_b64(),
+                "expiry_date": (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp_millis(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Without assume_yes in non-interactive test runner, login --import fails closed
+        // and does not persist the profile.
+        let ctx_no_yes = AuthFlowContext {
+            config: &config,
+            auth_service: &auth_service,
+            client: &client,
+            format_cli: &formatter,
+            assume_yes: false,
+        };
+        let err = gemini_oauth::TEST_INTERACTIVE_TTY
+            .scope(
+                false,
+                GeminiFlow.login(&ctx_no_yes, "ultra", false, Some(&import_file)),
+            )
+            .await
+            .expect_err("non-interactive pilot import without --yes must fail closed");
+        assert_eq!(
+            err.to_string(),
+            "KEY:cli-auth-gemini-import-confirmation-required"
+        );
+        assert!(
+            auth_service
+                .get_gemini_profile(Some("ultra"))
+                .await
+                .unwrap()
+                .is_none(),
+            "aborted/unconfirmed import must not persist credentials"
+        );
+
+        // With assume_yes (--yes), login --import persists the DPoP profile.
+        let ctx_yes = AuthFlowContext {
+            config: &config,
+            auth_service: &auth_service,
+            client: &client,
+            format_cli: &formatter,
+            assume_yes: true,
+        };
+        GeminiFlow
+            .login(&ctx_yes, "ultra", false, Some(&import_file))
+            .await
+            .expect("pilot import with --yes should succeed");
+        let stored = auth_service
+            .get_valid_gemini_credentials(Some("ultra"), "", "")
+            .await
+            .unwrap()
+            .expect("stored pilot credentials expected");
+        assert_eq!(stored.access_token, "test-pilot-access");
+        assert!(stored.is_per_user_quota());
     }
 }

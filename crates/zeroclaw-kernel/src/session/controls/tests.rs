@@ -356,6 +356,7 @@ async fn complete_context_restores_tool_pairing_and_reasoning_without_disclosure
                 ConversationMessage::ToolResults(vec![ToolResultMessage {
                     success: None,
                     attachments: Vec::new(),
+                    session_prompt_tool_result: false,
                     tool_call_id: "call-1".into(),
                     tool_name: "file_read".into(),
                     content: "bytes".into(),

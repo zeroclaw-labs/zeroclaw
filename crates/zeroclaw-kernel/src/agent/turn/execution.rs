@@ -550,6 +550,7 @@ mod run_model_query_tests {
                     ..TokenUsage::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -660,6 +661,7 @@ mod run_model_query_tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }

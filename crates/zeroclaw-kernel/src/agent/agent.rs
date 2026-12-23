@@ -18442,6 +18442,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
 
@@ -19283,6 +19284,7 @@ mod tests {
                     .collect(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             });
         }
         responses.push(zeroclaw_providers::ChatResponse {
@@ -19290,6 +19292,7 @@ mod tests {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         });
         let memory_cfg = zeroclaw_config::schema::MemoryConfig {
             backend: "none".into(),
@@ -19860,6 +19863,7 @@ mod tests {
                             tool_calls: vec![],
                             usage: None,
                             reasoning_content: None,
+                            output_blocks: Vec::new(),
                         })
                         .collect(),
                 ),

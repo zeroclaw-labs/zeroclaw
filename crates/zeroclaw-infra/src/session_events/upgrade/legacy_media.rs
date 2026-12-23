@@ -9,6 +9,7 @@ pub(crate) fn upgrade_legacy_tool_carrier(message: &mut ChatMessage, ordinal: us
     if message.role == "user" {
         if let Some(body) = message.content.strip_prefix("[Tool results]\n") {
             *message = ChatMessage::tool_result(ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: format!("legacy-tool-{ordinal}"),
                 tool_name: String::new(),
                 success: None,
@@ -27,6 +28,7 @@ pub(crate) fn upgrade_legacy_tool_carrier(message: &mut ChatMessage, ordinal: us
     if message.role == "tool" {
         if let (Some(id), Some(body)) = (value["tool_call_id"].as_str(), value.get("content")) {
             *message = ChatMessage::tool_result(ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: id.into(),
                 content: body
                     .as_str()
@@ -162,13 +164,22 @@ fn parse_text(text: &str) -> (String, Vec<AttachmentReference>) {
     let mut output = String::new();
     let mut references = Vec::new();
     let mut cursor = 0;
-    while let Some(offset) = text[cursor..].find('[') {
+    while let Some(offset) = text.get(cursor..).and_then(|remaining| remaining.find('[')) {
         let start = cursor + offset;
-        let Some(end) = text[start..].find(']').map(|offset| start + offset + 1) else {
+        let Some(end) = text
+            .get(start..)
+            .and_then(|remaining| remaining.find(']'))
+            .map(|offset| start + offset + 1)
+        else {
             break;
         };
-        output.push_str(&text[cursor..start]);
-        let span = &text[start..end];
+        let Some(prefix) = text.get(cursor..start) else {
+            break;
+        };
+        let Some(span) = text.get(start..end) else {
+            break;
+        };
+        output.push_str(prefix);
         if let Some(reference) = parse_line(span).filter(|reference| {
             let target = reference.target.as_str();
             target.starts_with('/')
@@ -183,13 +194,19 @@ fn parse_text(text: &str) -> (String, Vec<AttachmentReference>) {
             .strip_prefix("[Document: ")
             .and_then(|value| value.strip_suffix(']'))
         {
-            let tail = &text[end..];
+            let Some(tail) = text.get(end..) else {
+                break;
+            };
             let leading = tail.len() - tail.trim_start_matches([' ', '\t']).len();
             let path_start = end + leading;
-            let path_end = text[path_start..]
+            let path_end = text
+                .get(path_start..)
+                .unwrap_or_default()
                 .find('\n')
                 .map_or(text.len(), |n| path_start + n);
-            let path = text[path_start..path_end].trim_end();
+            let Some(path) = text.get(path_start..path_end).map(str::trim_end) else {
+                break;
+            };
             if path.starts_with('/') || path.starts_with("http://") || path.starts_with("https://")
             {
                 references.push(AttachmentReference {
@@ -206,7 +223,7 @@ fn parse_text(text: &str) -> (String, Vec<AttachmentReference>) {
         }
         cursor = end;
     }
-    output.push_str(&text[cursor..]);
+    output.push_str(text.get(cursor..).unwrap_or_default());
     (output, references)
 }
 

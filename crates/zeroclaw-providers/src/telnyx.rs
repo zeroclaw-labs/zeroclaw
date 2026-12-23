@@ -270,7 +270,6 @@ impl ModelProvider for TelnyxModelProvider {
             .json(&request)
             .send()
             .await?;
-
         if !response.status().is_success() {
             let status = response.status();
             let error = response.text().await?;
@@ -279,8 +278,7 @@ impl ModelProvider for TelnyxModelProvider {
         }
 
         let chat_response: ChatResponse = response.json().await?;
-
-        chat_response
+        let text = chat_response
             .choices
             .into_iter()
             .next()
@@ -293,7 +291,18 @@ impl ModelProvider for TelnyxModelProvider {
                     "telnyx: empty choices in response"
                 );
                 anyhow::Error::msg("No response from Telnyx")
-            })
+            })?;
+        let observed = crate::traits::ChatResponse {
+            output_blocks: Vec::new(),
+            text: Some(text.clone()),
+            tool_calls: Vec::new(),
+            usage: None,
+            reasoning_content: None,
+        };
+        if observed.is_semantically_empty_terminal() {
+            return Err(crate::traits::SemanticEmptyTerminalCompletion.into());
+        }
+        Ok(text)
     }
 
     async fn warmup(&self) -> anyhow::Result<()> {

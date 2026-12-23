@@ -330,7 +330,7 @@ pub(crate) fn install_summary(
 }
 
 enum SummaryCall {
-    Done(anyhow::Result<zeroclaw_providers::ChatResponse>),
+    Done(anyhow::Result<Option<String>>),
     TimedOut,
     Cancelled,
 }
@@ -416,6 +416,7 @@ pub(crate) async fn compact_after_turn(
             ),
         );
         let bounded = async {
+            let query = async { query.await.map(|response| response.text) };
             if settings.timeout_secs == 0 {
                 SummaryCall::Done(query.await)
             } else {
@@ -437,9 +438,8 @@ pub(crate) async fn compact_after_turn(
     super::max_iter::emit_summary_attempt_usage(event_tx, &attempts).await;
 
     let failure = match call {
-        SummaryCall::Done(Ok(response)) => {
-            let summary = response
-                .text
+        SummaryCall::Done(Ok(text)) => {
+            let summary = text
                 .as_deref()
                 .map(|text| truncate_chars(text.trim(), settings.summary_max_chars).trim_end())
                 .filter(|text| !text.is_empty());
@@ -638,6 +638,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }),
                 Reply::Error => anyhow::bail!("upstream unavailable"),
                 Reply::Hang => std::future::pending().await,

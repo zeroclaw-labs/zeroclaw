@@ -225,6 +225,35 @@ const LARK_SUPPORTED_IMAGE_MIMES: &[&str] = &[
     "image/bmp",
 ];
 
+enum ReadBytesOutcome {
+    Complete(Vec<u8>),
+    TooLarge,
+}
+
+fn lark_is_image_content_type(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/"))
+}
+
+/// Stream response body bytes up to `max_bytes`, stopping before extending the
+/// buffer past the limit.
+async fn read_lark_body_with_limit(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<ReadBytesOutcome, reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = max_bytes.saturating_sub(body.len());
+        if chunk.len() > remaining {
+            return Ok(ReadBytesOutcome::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(ReadBytesOutcome::Complete(body))
+}
+
 /// Returns true when the WebSocket frame indicates live traffic that should
 /// refresh the heartbeat watchdog.
 fn should_refresh_last_recv(msg: &WsMsg) -> bool {
@@ -2113,8 +2142,21 @@ impl LarkChannel {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
 
-            let bytes = match resp.bytes().await {
-                Ok(b) => b,
+            let bytes = match read_lark_body_with_limit(resp, LARK_IMAGE_MAX_BYTES).await {
+                Ok(ReadBytesOutcome::Complete(b)) => b,
+                Ok(ReadBytesOutcome::TooLarge) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "image_key": image_key,
+                                "limit": LARK_IMAGE_MAX_BYTES,
+                            })),
+                        "image stream exceeded byte limit"
+                    );
+                    return None;
+                }
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -2129,15 +2171,12 @@ impl LarkChannel {
                 }
             };
 
-            if bytes.is_empty() || bytes.len() > LARK_IMAGE_MAX_BYTES {
+            if bytes.is_empty() {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                    &format!(
-                        "image body empty or too large for {image_key}: {} bytes",
-                        bytes.len()
-                    )
+                    &format!("image body empty for {image_key}")
                 );
                 return None;
             }
@@ -2217,21 +2256,6 @@ impl LarkChannel {
             return None;
         }
 
-        if let Some(cl) = resp.content_length()
-            && cl > LARK_FILE_MAX_BYTES as u64
-        {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"file_key": file_key, "cl": cl})),
-                "file too large for : bytes exceeds limit"
-            );
-            return Some(format!(
-                "[ATTACHMENT:{file_name} | size={cl} bytes | too large to inline]"
-            ));
-        }
-
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -2239,8 +2263,49 @@ impl LarkChannel {
             .unwrap_or("")
             .to_string();
 
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
+        let is_image_content_type = lark_is_image_content_type(&content_type);
+        let max_bytes = if is_image_content_type {
+            LARK_IMAGE_MAX_BYTES
+        } else {
+            LARK_FILE_MAX_BYTES
+        };
+
+        if let Some(cl) = resp.content_length()
+            && cl > max_bytes as u64
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "file_key": file_key,
+                        "cl": cl,
+                        "limit": max_bytes,
+                    })),
+                "file too large for : bytes exceeds limit"
+            );
+            return Some(format!(
+                "[ATTACHMENT:{file_name} | size={cl} bytes | too large to inline]"
+            ));
+        }
+
+        let bytes = match read_lark_body_with_limit(resp, max_bytes).await {
+            Ok(ReadBytesOutcome::Complete(b)) => b,
+            Ok(ReadBytesOutcome::TooLarge) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "file_key": file_key,
+                            "limit": max_bytes,
+                        })),
+                    "file stream exceeded byte limit"
+                );
+                return Some(format!(
+                    "[ATTACHMENT:{file_name} | size>{max_bytes} bytes | too large to inline]"
+                ));
+            }
             Err(e) => {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -2267,7 +2332,7 @@ impl LarkChannel {
         }
 
         // If the content is image-like, return as image marker
-        if content_type.starts_with("image/")
+        if is_image_content_type
             && bytes.len() <= LARK_IMAGE_MAX_BYTES
             && let Some(mime) = lark_detect_image_mime(Some(&content_type), &bytes)
             && LARK_SUPPORTED_IMAGE_MIMES.contains(&mime.as_str())
@@ -2389,15 +2454,15 @@ impl LarkChannel {
         }
     }
 
-    async fn stream_audio_bytes(mut resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            body.extend_from_slice(&chunk);
-            if body.len() as u64 > MAX_LARK_AUDIO_BYTES {
+    async fn stream_audio_bytes(resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+        let max_bytes = usize::try_from(MAX_LARK_AUDIO_BYTES)
+            .map_err(|_| anyhow::Error::msg("MAX_LARK_AUDIO_BYTES exceeds platform usize"))?;
+        match read_lark_body_with_limit(resp, max_bytes).await? {
+            ReadBytesOutcome::Complete(body) => Ok(body),
+            ReadBytesOutcome::TooLarge => {
                 anyhow::bail!("audio download exceeds {} byte limit", MAX_LARK_AUDIO_BYTES);
             }
         }
-        Ok(body)
     }
 
     async fn download_audio_resource(
@@ -6199,6 +6264,222 @@ mod tests {
             ch.file_download_url("om_msg123", "file_abc"),
             "https://open.larksuite.com/open-apis/im/v1/messages/om_msg123/resources/file_abc?type=file"
         );
+    }
+
+    #[test]
+    fn lark_is_image_content_type_ignores_case_and_params() {
+        assert!(lark_is_image_content_type("image/png"));
+        assert!(lark_is_image_content_type(" IMAGE/JPEG; charset=binary"));
+        assert!(!lark_is_image_content_type("application/octet-stream"));
+        assert!(!lark_is_image_content_type("text/plain"));
+        assert!(!lark_is_image_content_type(""));
+    }
+
+    async fn spawn_chunked_server(
+        content_type: &'static str,
+        chunks: Vec<Vec<u8>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = zeroclaw_spawn::spawn!(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            if socket.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            for chunk in chunks {
+                let prefix = format!("{:x}\r\n", chunk.len());
+                if socket.write_all(prefix.as_bytes()).await.is_err()
+                    || socket.write_all(&chunk).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_allows_image_over_file_limit_up_to_image_limit() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-file-img",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        png.resize(LARK_FILE_MAX_BYTES + 1024, 0u8);
+
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_img/resources/fk_img"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(png),
+            )
+            .mount(&server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_img", "fk_img", "photo.png")
+            .await
+            .expect("image file should return marker");
+        assert!(
+            result.starts_with("[IMAGE:data:image/png;base64,"),
+            "expected image marker, got prefix {:?}",
+            result.get(..64)
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_rejects_oversized_image_by_content_length() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-file-big-img",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let oversized_len = LARK_IMAGE_MAX_BYTES + 1;
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_big/resources/fk_big"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![0u8; oversized_len]),
+            )
+            .mount(&server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_big", "fk_big", "huge.png")
+            .await
+            .expect("oversized image should return attachment summary");
+        assert_eq!(
+            result,
+            format!("[ATTACHMENT:huge.png | size={oversized_len} bytes | too large to inline]")
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_rejects_non_image_over_file_limit() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-file-pdf",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let oversized_len = LARK_FILE_MAX_BYTES + 1;
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_pdf/resources/fk_pdf"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/pdf")
+                    .set_body_bytes(vec![0u8; oversized_len]),
+            )
+            .mount(&server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_pdf", "fk_pdf", "doc.pdf")
+            .await
+            .expect("oversized non-image should return attachment summary");
+        assert_eq!(
+            result,
+            format!("[ATTACHMENT:doc.pdf | size={oversized_len} bytes | too large to inline]")
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_caps_chunked_non_image_stream() {
+        let (uri, server_handle) = spawn_chunked_server(
+            "text/plain",
+            vec![vec![b'a'; 256 * 1024], vec![b'b'; 256 * 1024 + 1]],
+        )
+        .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(uri);
+        *ch.tenant_token.write().await = Some(CachedTenantToken {
+            value: "t-chunked-file".into(),
+            refresh_after: Instant::now() + Duration::from_secs(3600),
+        });
+
+        let result = ch
+            .download_file_as_content("om_chunked", "fk_chunked", "stream.txt")
+            .await
+            .expect("chunked oversized file should return summary");
+        assert_eq!(
+            result,
+            format!(
+                "[ATTACHMENT:stream.txt | size>{LARK_FILE_MAX_BYTES} bytes | too large to inline]"
+            )
+        );
+        let _ = server_handle.await;
+    }
+
+    #[tokio::test]
+    async fn lark_download_image_caps_chunked_stream() {
+        let chunk_size = 1024 * 1024;
+        let chunks = vec![vec![0x89u8; chunk_size]; 11];
+        let (uri, server_handle) = spawn_chunked_server("image/png", chunks).await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(uri);
+        *ch.tenant_token.write().await = Some(CachedTenantToken {
+            value: "t-chunked-img".into(),
+            refresh_after: Instant::now() + Duration::from_secs(3600),
+        });
+
+        let result = ch
+            .download_image_as_marker("om_chunked_img", "img_big")
+            .await;
+        assert!(result.is_none());
+        let _ = server_handle.await;
     }
 
     #[test]

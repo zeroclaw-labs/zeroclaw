@@ -48,6 +48,10 @@ impl ModelProvider for VisionOverrideProvider {
         true
     }
 
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        self.inner.supports_forced_tool_choice(model)
+    }
+
     fn supports_exact_request_replay(&self, request: ChatRequest<'_>, model: &str) -> bool {
         self.inner.supports_exact_request_replay(request, model)
     }
@@ -217,6 +221,20 @@ impl ModelProvider for VisionOverrideProvider {
         mark_current_dispatch_composite();
         ProviderDispatch::from_ref(&*self.inner)
             .chat_with_tool_round_policy(request, model, temperature, policy)
+            .await
+    }
+
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        mark_current_dispatch_composite();
+        ProviderDispatch::from_ref(&*self.inner)
+            .chat_with_attempt_budget(request, model, temperature, policy, budget)
             .await
     }
 
@@ -463,6 +481,7 @@ mod tests {
     #[test]
     fn exact_replay_preserves_inner_model_and_request_restrictions() {
         let request = ChatRequest {
+            thinking_level: None,
             messages: &[],
             tools: None,
             thinking: None,
@@ -556,6 +575,7 @@ mod tests {
         let outcome = ProviderDispatch::from_ref(&wrapped)
             .chat_accounted_outcome(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,

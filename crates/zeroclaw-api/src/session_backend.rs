@@ -13,9 +13,9 @@ pub enum SessionPromptSetOutcome {
     Created,
     Updated,
 }
+use crate::model_provider::ChatMessage;
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
-use zeroclaw_api::model_provider::ChatMessage;
 
 /// Opaque identity of the durable owner admitted for one primary turn.
 ///
@@ -28,6 +28,24 @@ pub struct SessionPromptOwner {
 }
 
 impl SessionPromptOwner {
+    /// Construct an owner proof returned by a concrete durable backend.
+    pub fn from_parts(session_key: String, incarnation: String) -> Self {
+        Self {
+            session_key,
+            incarnation,
+        }
+    }
+
+    /// The canonical session key covered by this owner proof.
+    pub fn session_key(&self) -> &str {
+        &self.session_key
+    }
+
+    /// The backend incarnation covered by this owner proof.
+    pub fn incarnation(&self) -> &str {
+        &self.incarnation
+    }
+
     /// Whether this owner was admitted for the caller's canonical session key.
     pub fn belongs_to(&self, session_key: &str) -> bool {
         self.session_key == session_key
@@ -96,7 +114,7 @@ impl SessionPromptTurn {
         TOOL_LOOP_SESSION_PROMPT_TURN
             .scope(
                 context,
-                zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(allowed, future),
+                crate::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(allowed, future),
             )
             .await
     }
@@ -1129,8 +1147,7 @@ pub trait SessionBackend: Send + Sync {
         Ok(())
     }
 
-    /// Persist a turn's session state, logging failures and retrying a
-    /// terminal state (`idle`, `error`) once.
+    /// Persist a turn's session state and retry a terminal state (`idle`, `error`) once.
     ///
     /// The terminal write is the only thing that clears a `running` row. When
     /// it is lost — a SQLite connection that stays busy past its timeout, for
@@ -1148,7 +1165,6 @@ pub trait SessionBackend: Send + Sync {
         match self.set_session_state(session_key, state, turn_id) {
             Ok(()) => Ok(()),
             Err(first) => {
-                log_session_state_failure(session_key, state, &first, terminal);
                 if !terminal {
                     return Err(first);
                 }
@@ -1194,23 +1210,6 @@ pub trait SessionBackend: Send + Sync {
     fn list_stuck_sessions(&self, _threshold_secs: u64) -> Vec<SessionMetadata> {
         Vec::new()
     }
-}
-
-/// Report a failed session-state write. A lost terminal write leaves the row
-/// at `running`, so the state and whether a retry follows belong in the log.
-fn log_session_state_failure(session_key: &str, state: &str, error: &std::io::Error, retry: bool) {
-    ::zeroclaw_log::record!(
-        WARN,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-            .with_attrs(::serde_json::json!({
-                "session_key": session_key,
-                "state": state,
-                "retry": retry,
-                "error": error.to_string(),
-            })),
-        "session state write failed"
-    );
 }
 
 /// Session state information.
