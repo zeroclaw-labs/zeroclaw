@@ -291,6 +291,13 @@ impl Sandbox for MismatchedRuntimeSandbox {
         Err(self.refusal())
     }
 
+    fn allows_unwrapped_runtime_cleanup(&self) -> bool {
+        // No command gets past `wrap_command`, so there is never anything to
+        // clean up. Answering `false` would only make the shell tool give the
+        // cleanup as its reason, not the mismatch.
+        true
+    }
+
     fn is_available(&self) -> bool {
         false
     }
@@ -549,6 +556,10 @@ impl<'a> GuardedShell<'a> {
         // Restore after the client overlay: neither the passthrough nor a
         // client can undo what the runtime set or removed.
         reapply_command_env(&mut cmd, builder_env);
+
+        // Nor can they hand over a task SSH identity. The shell tool gives a
+        // command its own turn's afterwards, when it may have one.
+        configure_task_ssh_environment(&mut cmd, self.sandbox, self.runtime.name(), None);
 
         // Android: platform tools (sh, getprop, am, dumpsys, content, pm, ...)
         // live in /system/bin and /system/xbin. The cleared+rebuilt PATH above
@@ -2147,6 +2158,70 @@ mod tests {
                     .iter()
                     .any(|line| line.starts_with("BASH_ENV=") || line.starts_with("ENV=")),
                 "a shell startup file reached the command: {output}"
+            );
+        }
+    }
+
+    /// A task SSH identity comes from the turn that owns it. One the daemon
+    /// inherited from an outer task, or a client forwarded, does not reach any
+    /// guarded command, although the passthrough names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guarded_shell_takes_no_task_ssh_identity_from_its_environment() {
+        const NAME: &str =
+            "tools::shell::tests::guarded_shell_takes_no_task_ssh_identity_from_its_environment";
+        const RESERVED: [&str; 2] = ["ZEROCLAW_SSH_TASK", "ZEROCLAW_SSH_STATE_DIR"];
+        const PASSED: (&str, &str) = ("ZC_GUARDED_PASSED_THROUGH", "passed-through");
+        if guarded_spawn_test_support::run_in_child_with_env(
+            NAME,
+            &[
+                (RESERVED[0], "outer-task"),
+                (RESERVED[1], "/nonexistent/outer-state"),
+                PASSED,
+            ],
+        )
+        .await
+        {
+            return;
+        }
+        assert_eq!(std::env::var(RESERVED[0]).as_deref(), Ok("outer-task"));
+        let workspace = tempfile::tempdir().unwrap();
+        let security = SecurityPolicy {
+            workspace_dir: workspace.path().to_path_buf(),
+            shell_env_passthrough: [RESERVED[0], RESERVED[1], PASSED.0]
+                .map(String::from)
+                .to_vec(),
+            ..SecurityPolicy::default()
+        };
+        let runtime = NativeRuntime::new();
+        let client = HashMap::from([(RESERVED[0].to_string(), "client-task".to_string())]);
+        for forwarded_env in [None, Some(&client)] {
+            let guarded = GuardedShell {
+                security: &security,
+                runtime: &runtime,
+                sandbox: &crate::security::NoopSandbox,
+                forwarded_env,
+            };
+            let shell = guarded.command_shell();
+            let checked = guarded
+                .check_paths("echo probe", shell)
+                .expect("no path argument to refuse");
+            let command = guarded
+                .build(checked)
+                .unwrap_or_else(|_| panic!("the command should build"));
+            let set: Vec<String> = command
+                .as_std()
+                .get_envs()
+                .filter(|(_, value)| value.is_some())
+                .map(|(key, _)| key.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                set.iter().any(|name| name == PASSED.0),
+                "the passthrough still reaches the command: {set:?}"
+            );
+            assert!(
+                !set.iter().any(|name| RESERVED.contains(&name.as_str())),
+                "a task SSH identity reached the command: {set:?}"
             );
         }
     }

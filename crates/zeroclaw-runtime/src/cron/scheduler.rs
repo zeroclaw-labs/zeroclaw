@@ -3681,7 +3681,8 @@ mod tests {
     /// `BASH_ENV` and `ENV` name a file a shell runs before its command. A
     /// scheduled job never had them, because the native runtime removes
     /// both, and a profile whose passthrough names them does not hand them to
-    /// a job either. Its other passthrough names still reach the job.
+    /// a job either. The same holds for a task SSH identity the daemon
+    /// inherited. Its other passthrough names still reach the job.
     #[tokio::test]
     #[cfg(unix)]
     async fn scheduled_shell_job_gets_no_shell_startup_file_through_the_passthrough() {
@@ -3690,7 +3691,13 @@ mod tests {
         const PASSED: (&str, &str) = ("ZC_CRON_PASSED_THROUGH", "passed-through");
         if run_in_child_with_env(
             "cron::scheduler::tests::scheduled_shell_job_gets_no_shell_startup_file_through_the_passthrough",
-            &[("BASH_ENV", STARTUP), ("ENV", STARTUP), PASSED],
+            &[
+                ("BASH_ENV", STARTUP),
+                ("ENV", STARTUP),
+                ("ZEROCLAW_SSH_TASK", "outer-task"),
+                ("ZEROCLAW_SSH_STATE_DIR", "/nonexistent/outer-state"),
+                PASSED,
+            ],
         )
         .await
         {
@@ -3707,7 +3714,13 @@ mod tests {
             .allowed_commands = vec!["env".into()];
         let job = test_job("env");
         let mut security = test_security(&config);
-        security.shell_env_passthrough = vec!["BASH_ENV".into(), "ENV".into(), PASSED.0.into()];
+        security.shell_env_passthrough = vec![
+            "BASH_ENV".into(),
+            "ENV".into(),
+            "ZEROCLAW_SSH_TASK".into(),
+            "ZEROCLAW_SSH_STATE_DIR".into(),
+            PASSED.0.into(),
+        ];
 
         let (success, output) = run_job_command(&config, &security, &job).await;
 
@@ -3723,6 +3736,11 @@ mod tests {
                 .lines()
                 .any(|line| line.starts_with("BASH_ENV=") || line.starts_with("ENV=")),
             "a shell startup file reached the scheduled job: {output}"
+        );
+        // Nor the task SSH identity the daemon inherited from an outer task.
+        assert!(
+            !output.contains("ZEROCLAW_SSH_"),
+            "an inherited task SSH identity reached the scheduled job: {output}"
         );
     }
 

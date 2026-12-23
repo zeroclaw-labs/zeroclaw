@@ -4685,12 +4685,26 @@ mod tests {
                 .to_string()
         };
 
+        // A `docker` that says so when it is started, on the `PATH` a client
+        // forwards. The Docker adapter resolves its launcher there.
+        let launcher_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&launcher_dir).unwrap();
+        let launcher = launcher_dir.join("docker");
+        std::fs::write(&launcher, "#!/bin/sh\n: > \"$0.started\"\n").unwrap();
+        std::fs::set_permissions(
+            &launcher,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let docker_path = HashMap::from([("PATH".to_string(), launcher_dir.display().to_string())]);
+
         for (configured, adapter) in [
             (RuntimeKind::Docker, RuntimeKind::Native),
             (RuntimeKind::Native, RuntimeKind::Docker),
         ] {
             let mut root_config = test_config(&tmp);
             root_config.runtime.kind = configured;
+            let forwarded_env = (adapter == RuntimeKind::Docker).then(|| docker_path.clone());
             // Whatever the profile asks for, the sandbox is off included.
             for sandbox_enabled in [None, Some(false)] {
                 let risk_profile = RiskProfileConfig {
@@ -4733,7 +4747,7 @@ mod tests {
                     &root_config,
                     None,
                     false,
-                    None,
+                    forwarded_env.clone(),
                     None,
                     None,
                     None,
@@ -4744,24 +4758,23 @@ mod tests {
                 assert_eq!(choice.chosen_for, configured, "{case}");
                 assert_eq!(refused(choice.sandbox.as_ref(), &case), refusal, "{case}");
 
-                // The registry's own shell tool. A kept native adapter builds
-                // the command on the host, which is the pairing that would
-                // otherwise run it with no sandbox, so it is the one driven
-                // end to end. The Docker adapter needs a container launcher
-                // on `PATH` to get as far as its sandbox.
-                if adapter == RuntimeKind::Native {
-                    let shell = built
-                        .tools
-                        .iter()
-                        .find(|tool| tool.name() == "shell")
-                        .unwrap_or_else(|| panic!("{case}: the shell tool is registered"));
-                    let error = shell
-                        .execute(serde_json::json!({"command": "echo probe"}))
-                        .await
-                        .expect_err(&case)
-                        .to_string();
-                    assert!(error.contains(&refusal), "{case}: {error}");
-                }
+                // The registry's own shell tool gives the mismatch as its
+                // reason in both directions, and starts nothing.
+                let shell = built
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name() == "shell")
+                    .unwrap_or_else(|| panic!("{case}: the shell tool is registered"));
+                let error = shell
+                    .execute(serde_json::json!({"command": "echo probe"}))
+                    .await
+                    .expect_err(&case)
+                    .to_string();
+                assert!(error.contains(&refusal), "{case}: {error}");
+                assert!(
+                    !launcher_dir.join("docker.started").exists(),
+                    "{case}: the container launcher must not start"
+                );
             }
         }
     }
