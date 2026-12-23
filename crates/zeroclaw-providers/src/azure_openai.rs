@@ -15,6 +15,9 @@ const DEFAULT_API_VERSION: &str = "2024-08-01-preview";
 // Azure added max_completion_tokens in the 2024-09-01-preview API.
 const COMPLETION_TOKEN_LIMIT_API_VERSION: &str = "2024-09-01";
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
+
 pub struct AzureOpenAiModelProvider {
     /// `[providers.models.azure.<alias>]` config-key alias.
     alias: String,
@@ -302,6 +305,9 @@ impl AzureOpenAiBuilder {
             alias: self.alias,
             credential: self.credential,
             api_version: version,
+            #[cfg(test)]
+            base_url: TEST_BASE_URL.try_with(Clone::clone).unwrap_or(base_url),
+            #[cfg(not(test))]
             base_url,
             reasoning_effort: self.reasoning_effort,
             max_tokens: self.max_tokens,
@@ -770,7 +776,7 @@ impl ::zeroclaw_api::attribution::Attributable for AzureOpenAiModelProvider {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]

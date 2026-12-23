@@ -3225,6 +3225,9 @@ impl AnthropicModelProvider {
                                 output_tokens,
                                 cached_input_tokens,
                                 cache_creation_input_tokens,
+                                reasoning_tokens: None,
+                                provider_total_tokens: None,
+                                provider_cost_usd: None,
                             })))
                             .await;
                     }
@@ -4644,6 +4647,7 @@ data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\"
         let messages = vec![ChatMessage::user("hi")];
         let mut stream = provider.stream_chat(
             ProviderChatRequest {
+                thinking_level: None,
                 messages: &messages,
                 tools: None,
                 thinking: None,
@@ -4825,6 +4829,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let p = AnthropicModelProvider::builder("test").build();
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: &messages,
             tools: None,
             thinking: None,
@@ -4842,6 +4847,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let p = AnthropicModelProvider::builder("test").build();
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: &messages,
             tools: None,
             thinking: None,
@@ -9934,6 +9940,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     fn exact_request_replay_rejects_effective_server_fallback() {
         let messages = [crate::traits::ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: &messages,
             tools: None,
             thinking: None,
@@ -10196,6 +10203,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
             let messages = vec![ChatMessage::user("hello")];
             let request = ProviderChatRequest {
+                thinking_level: None,
                 messages: messages.as_slice(),
                 tools: None,
                 thinking: None,
@@ -10231,6 +10239,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
             let messages = vec![ChatMessage::user("hello")];
             let request = ProviderChatRequest {
+                thinking_level: None,
                 messages: messages.as_slice(),
                 tools: None,
                 thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
@@ -10274,6 +10283,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
@@ -10316,6 +10326,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
@@ -10351,6 +10362,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
@@ -10377,6 +10389,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
@@ -10408,6 +10421,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
@@ -10571,6 +10585,7 @@ data: {\"type\":\"message_stop\"}\n\n";
 
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
@@ -10862,6 +10877,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let provider = refusal_test_provider(addr);
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
@@ -10901,6 +10917,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let provider = refusal_test_provider(addr);
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
@@ -10960,6 +10977,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
         let provider = refusal_test_provider(addr);
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
@@ -11004,6 +11022,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                 let dispatcher = crate::dispatch::ProviderDispatch::from_ref(&provider);
                 let mut stream = dispatcher.stream_chat(
                     ProviderChatRequest {
+                        thinking_level: None,
                         messages: &messages,
                         tools: None,
                         thinking: None,
@@ -11030,6 +11049,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                 dispatcher
                     .chat_after_stream_refusal(
                         ProviderChatRequest {
+                            thinking_level: None,
                             messages: &messages,
                             tools: None,
                             thinking: None,
@@ -11065,6 +11085,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usag
                     output_tokens: Some(0),
                     cached_input_tokens: Some(100),
                     cache_creation_input_tokens: Some(50),
+                    ..
                 })
             }
         ));
@@ -11471,6 +11492,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let messages = vec![ChatMessage::user("hi")];
         let mut stream = provider.stream_chat(
             ProviderChatRequest {
+                thinking_level: None,
                 messages: &messages,
                 tools: None,
                 thinking: Some(NativeThinkingParams {
@@ -11704,6 +11726,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let error = provider
             .chat(
                 crate::traits::ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,
@@ -12070,6 +12093,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let provider = binding_test_provider(addr, true);
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(adaptive_thinking_params(None)),
@@ -12091,6 +12115,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             let provider = binding_test_provider(addr, true);
             let messages = vec![ChatMessage::user("hello")];
             let request = ProviderChatRequest {
+                thinking_level: None,
                 messages: messages.as_slice(),
                 tools: None,
                 thinking: Some(adaptive_thinking_params(display)),
@@ -12123,6 +12148,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let provider = binding_test_provider(addr, false);
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(adaptive_thinking_params(None)),
@@ -12227,6 +12253,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let provider = binding_test_provider(addr, true);
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
@@ -12246,6 +12273,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let provider = binding_test_provider(addr, true);
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
@@ -12282,6 +12310,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             let provider = binding_test_provider(addr, true);
             let messages = vec![ChatMessage::user("hello")];
             let request = ProviderChatRequest {
+                thinking_level: None,
                 messages: messages.as_slice(),
                 tools: None,
                 thinking: None,
@@ -12308,6 +12337,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let provider = binding_test_provider(addr, true);
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: Some(adaptive_thinking_params(None)),
@@ -12335,6 +12365,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             .build();
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: None,
@@ -12374,6 +12405,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         let provider = binding_test_provider(addr, true);
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: messages.as_slice(),
             tools: None,
             thinking: None,

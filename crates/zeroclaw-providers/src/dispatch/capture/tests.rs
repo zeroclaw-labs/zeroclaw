@@ -469,6 +469,7 @@ async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
                         let error = dispatch
                             .chat(
                                 ChatRequest {
+                                    thinking_level: None,
                                     messages: &messages,
                                     tools: None,
                                     thinking: None,
@@ -507,6 +508,7 @@ async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
                             dispatch
                                 .chat(
                                     ChatRequest {
+                                        thinking_level: None,
                                         messages: &messages,
                                         tools: None,
                                         thinking: None,
@@ -729,6 +731,7 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
                     let result = ProviderDispatch::from_ref(provider.as_ref())
                         .chat(
                             ChatRequest {
+                                thinking_level: None,
                                 messages: &messages,
                                 tools: None,
                                 thinking: None,
@@ -814,6 +817,7 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
                             let error = provider
                                 .chat(
                                     ChatRequest {
+                                        thinking_level: None,
                                         messages: &messages,
                                         tools: None,
                                         thinking: None,
@@ -1000,6 +1004,7 @@ async fn chat_completions_wire_output_retains_content_usage_and_service_failures
                 scope_provider_capture(h.admission.clone(), async {
                     let dispatch = ProviderDispatch::from_ref(provider.as_ref());
                     let request = || ChatRequest {
+                        thinking_level: None,
                         messages: &messages,
                         tools: None,
                         thinking: None,
@@ -1328,6 +1333,7 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                         let response = dispatch
                             .chat(
                                 ChatRequest {
+                                    thinking_level: None,
                                     messages: &messages,
                                     tools: None,
                                     thinking: None,
@@ -1363,6 +1369,7 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                         let events = dispatch
                             .stream_chat(
                                 ChatRequest {
+                                    thinking_level: None,
                                     messages: &messages,
                                     tools: None,
                                     thinking: None,
@@ -2385,6 +2392,7 @@ async fn session_capture_forwards_and_freezes_tool_round_policy() {
                 }));
                 let messages = [ChatMessage::user("single tool fixture")];
                 let request = ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,
@@ -2491,6 +2499,7 @@ async fn session_capture_preserves_per_request_native_thinking_parameters() {
                     });
                     let messages = [ChatMessage::user("fixture")];
                     let request = ChatRequest {
+                        thinking_level: None,
                         messages: &messages,
                         tools: None,
                         thinking,
@@ -2576,6 +2585,7 @@ async fn session_capture_commits_start_and_preserves_callless_reasoning() {
             Arc::clone(&h.admission),
             ProviderDispatch::from_ref(&leaf).chat(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,
@@ -2628,6 +2638,7 @@ async fn session_capture_http_failure_is_definite_and_secrets_are_scrubbed() {
         Arc::clone(&h.admission),
         ProviderDispatch::from_ref(&leaf).chat(
             ChatRequest {
+                thinking_level: None,
                 messages: &messages,
                 tools: None,
                 thinking: None,
@@ -2673,6 +2684,7 @@ async fn session_capture_stream_checkpoints_precede_display() {
         scope_provider_capture(Arc::clone(&h.admission), async {
             let mut output = ProviderDispatch::from_ref(&leaf).stream_chat(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,
@@ -3085,6 +3097,7 @@ async fn streaming_capture_limit_retains_diagnostic_and_partial_before_returning
                 let mut output = if structured {
                     dispatch.stream_chat(
                         ChatRequest {
+                            thinking_level: None,
                             messages: &messages,
                             tools: None,
                             thinking: None,
@@ -3419,6 +3432,7 @@ async fn native_stream_does_not_dispatch_before_durable_admission_or_when_unpoll
             let make = || {
                 ProviderDispatch::from_ref(&provider).stream_chat(
                     ChatRequest {
+                        thinking_level: None,
                         messages: &messages,
                         tools: None,
                         thinking: None,
@@ -3645,6 +3659,7 @@ async fn native_codex_buffered_api_checkpoints_wire_reasoning_and_never_retries_
                         ProviderDispatch::from_ref(&provider)
                             .chat(
                                 ChatRequest {
+                                    thinking_level: None,
                                     messages: &messages,
                                     tools: None,
                                     thinking: None,
@@ -3920,6 +3935,7 @@ async fn native_anthropic_preserves_complete_and_interrupted_wire_observations()
                 ProviderDispatch::from_ref(&provider)
                     .stream_chat(
                         ChatRequest {
+                            thinking_level: None,
                             messages: &messages,
                             tools: None,
                             thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {

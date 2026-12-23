@@ -477,6 +477,7 @@ mod tests {
     #[test]
     fn exact_replay_preserves_inner_model_and_request_restrictions() {
         let request = ChatRequest {
+            thinking_level: None,
             messages: &[],
             tools: None,
             thinking: None,
@@ -570,6 +571,7 @@ mod tests {
         let outcome = ProviderDispatch::from_ref(&wrapped)
             .chat_accounted_outcome(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,

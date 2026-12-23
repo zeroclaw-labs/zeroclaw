@@ -83,6 +83,7 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap();
         let expected = project(&restored, false)[0].content.clone();
         let request = ChatRequest {
+            thinking_level: None,
             messages: &restored,
             tools: None,
             thinking: None,
@@ -161,6 +162,7 @@ mod tests {
             .build();
         let dispatch = ProviderDispatch::new(Arc::new(nested));
         let request = ChatRequest {
+            thinking_level: None,
             messages: &history,
             tools: None,
             thinking: None,

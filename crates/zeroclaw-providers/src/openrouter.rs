@@ -1298,6 +1298,7 @@ mod tests {
             .build();
         let messages = vec![ChatMessage::user("hello")];
         let request = ChatRequest {
+            thinking_level: None,
             messages: &messages,
             tools: None,
             thinking: None,
@@ -1336,6 +1337,7 @@ mod tests {
             .build();
         let messages = vec![ChatMessage::user("hello")];
         let request = ChatRequest {
+            thinking_level: None,
             messages: &messages,
             tools: None,
             thinking: None,
@@ -1413,6 +1415,7 @@ data: [DONE]
             .build();
         let messages = vec![ChatMessage::user("hello")];
         let request = crate::traits::ChatRequest {
+            thinking_level: None,
             messages: &messages,
             tools: None,
             thinking: None,
@@ -1640,6 +1643,7 @@ data: [DONE]
             .build();
         let messages = vec![ChatMessage::user("hello")];
         let request = ProviderChatRequest {
+            thinking_level: None,
             messages: &messages,
             tools: None,
             thinking: None,
@@ -1757,6 +1761,7 @@ data: [DONE]
             let native = provider
                 .chat(
                     ProviderChatRequest {
+                        thinking_level: None,
                         messages: &history,
                         tools: None,
                         thinking: None,
@@ -2758,6 +2763,7 @@ data: [DONE]
 
         let mut stream = model_provider.stream_chat(
             ChatRequest {
+                thinking_level: None,
                 messages: &messages,
                 tools: None,
                 thinking: None,

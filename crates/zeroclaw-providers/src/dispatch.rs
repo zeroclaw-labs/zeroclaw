@@ -839,6 +839,47 @@ impl ProviderDispatch {
         .await
     }
 
+    pub async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        use zeroclaw_log::Instrument;
+        let span = zeroclaw_log::attribution_span!(&*self.inner);
+        let result = accounted_chat_call(
+            &*self.inner,
+            model,
+            capture::intent(
+                &*self.inner,
+                model,
+                request.messages,
+                request.tools.map(serde_json::to_value).transpose()?,
+                temperature,
+                request.thinking,
+            ),
+            async move {
+                zeroclaw_log::scope!(
+                    model: model,
+                    => self.inner.chat_with_attempt_budget(request, model, temperature, policy, budget)
+                )
+                .await
+            },
+        )
+        .instrument(span)
+        .await;
+        if let Err(error) = &result
+            && error
+                .chain()
+                .any(|source| source.is::<zeroclaw_api::model_provider::BoundedChatUnsupported>())
+        {
+            accounting::suppress_current_attempt();
+        }
+        result
+    }
+
     /// Like [`Self::chat`], while retaining rejected Reliable-attempt usage in
     /// a separate accounting sidecar.
     pub async fn chat_accounted(

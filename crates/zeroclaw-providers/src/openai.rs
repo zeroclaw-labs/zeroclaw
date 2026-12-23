@@ -2714,6 +2714,7 @@ mod tests {
             std::time::Duration::from_secs(2),
             provider.chat(
                 ProviderChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,

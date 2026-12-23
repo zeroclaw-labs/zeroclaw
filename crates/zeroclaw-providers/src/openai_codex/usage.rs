@@ -1397,7 +1397,7 @@ mod tests {
     }
 
     async fn assert_search_http_error(status: StatusCode) {
-        use super::super::search::SearchError;
+        use super::search::SearchError;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let _proxy = crate::RuntimeProxyTestGuard::acquire().await;

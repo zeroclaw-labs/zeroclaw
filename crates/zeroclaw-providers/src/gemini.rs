@@ -24,6 +24,7 @@ pub struct GeminiModelProvider {
     alias: String,
     base_url: String,
     timeout_secs: u64,
+    max_output_tokens: u32,
     auth: Option<GeminiAuth>,
     oauth_project: Arc<tokio::sync::Mutex<Option<String>>>,
     oauth_project_seed: Option<String>,
@@ -541,6 +542,7 @@ pub struct GeminiBuilder {
     alias: String,
     base_url: Option<String>,
     timeout_secs: Option<u64>,
+    max_tokens: Option<u32>,
     api_key: Option<String>,
     auth_service: Option<AuthService>,
     profile_override: Option<String>,
@@ -569,6 +571,11 @@ impl GeminiBuilder {
         if secs > 0 {
             self.timeout_secs = Some(secs);
         }
+        self
+    }
+
+    pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.max_tokens = max_tokens.filter(|limit| *limit > 0);
         self
     }
     /// Explicit API key (from `[providers.models.gemini.<alias>] api_key`).
@@ -670,6 +677,9 @@ impl GeminiBuilder {
             alias: self.alias,
             base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
             timeout_secs: self.timeout_secs.unwrap_or(120),
+            max_output_tokens: self
+                .max_tokens
+                .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
             auth,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: self.oauth_project_seed,
@@ -699,6 +709,7 @@ impl GeminiModelProvider {
             alias: alias.to_string(),
             base_url: None,
             timeout_secs: None,
+            max_tokens: None,
             api_key: None,
             auth_service: None,
             profile_override: None,
@@ -957,7 +968,13 @@ impl GeminiModelProvider {
             }
             _ => {
                 let model_name = Self::format_model_name(model);
-                format!("{}/{model_name}:generateContent", self.base_url)
+                #[cfg(test)]
+                let base_url = tests::TEST_BASE_URL
+                    .try_with(Clone::clone)
+                    .unwrap_or_else(|_| self.base_url.clone());
+                #[cfg(not(test))]
+                let base_url = self.base_url.clone();
+                format!("{base_url}/{model_name}:generateContent")
             }
         }
     }
@@ -1304,7 +1321,7 @@ impl GeminiModelProvider {
             system_instruction,
             generation_config: GenerationConfig {
                 temperature,
-                max_output_tokens: 8192,
+                max_output_tokens: self.max_output_tokens,
             },
         };
 
@@ -1706,9 +1723,33 @@ impl ::zeroclaw_api::attribution::Attributable for GeminiModelProvider {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use reqwest::{StatusCode, header::AUTHORIZATION};
+
+    tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
+
+    pub(crate) async fn delayed_generate_content_server(
+        expected_requests: u64,
+    ) -> wiremock::MockServer {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/models/test-model:generateContent"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "candidates": [{"content": {"parts": [{"text": "ok"}]}}]
+                    }))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .expect(expected_requests)
+            .mount(&server)
+            .await;
+        server
+    }
 
     fn test_oauth_auth(token: &str) -> GeminiAuth {
         GeminiAuth::OAuthToken(Arc::new(tokio::sync::Mutex::new(OAuthTokenState {
@@ -1723,6 +1764,9 @@ mod tests {
     fn test_model_provider(auth: Option<GeminiAuth>) -> GeminiModelProvider {
         GeminiModelProvider {
             alias: "test".to_string(),
+            base_url: BASE_URL.to_string(),
+            timeout_secs: 120,
+            max_output_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             auth,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: None,
@@ -2643,6 +2687,9 @@ mod tests {
     async fn warmup_managed_oauth_requires_auth_service() {
         let model_provider = GeminiModelProvider {
             alias: "test".to_string(),
+            base_url: BASE_URL.to_string(),
+            timeout_secs: 120,
+            max_output_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
             auth: Some(GeminiAuth::ManagedOAuth),
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: None,

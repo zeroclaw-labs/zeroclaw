@@ -416,6 +416,7 @@ mod tests {
     #[test]
     fn exact_replay_uses_pinned_model_and_preserves_request_restrictions() {
         let request = ChatRequest {
+            thinking_level: None,
             messages: &[],
             tools: None,
             thinking: None,
@@ -491,6 +492,7 @@ mod tests {
         let outcome = ProviderDispatch::from_ref(&pinned)
             .chat_accounted_outcome(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,

@@ -22,7 +22,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
 use zeroclaw_api::tool::ToolSpec;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static COPILOT_TEST_CACHE_DIR: PathBuf;
+}
+
+fn configured_cache_location() -> Option<PathBuf> {
+    #[cfg(test)]
+    let scoped = COPILOT_TEST_CACHE_DIR.try_with(Clone::clone).ok();
+    #[cfg(not(test))]
+    let scoped = None;
+    scoped.or_else(project_cache_dir)
+}
 
 /// GitHub OAuth client ID for Copilot (VS Code extension).
 const GITHUB_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
@@ -268,7 +282,7 @@ impl CopilotBuilder {
             refresh_lock: Arc::new(Mutex::new(None)),
             token_dir: cache_result_or_warn(
                 CACHE_OPERATION_ADMIT_DIRECTORY,
-                cache_dir_from_location(project_cache_dir()),
+                cache_dir_from_location(configured_cache_location()),
             ),
         }
     }
@@ -990,8 +1004,72 @@ impl ::zeroclaw_api::attribution::Attributable for CopilotModelProvider {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) async fn assert_chat_options(
+        build_provider: impl FnOnce() -> Box<dyn ModelProvider>,
+        expected_max_tokens: Option<u32>,
+        expect_timeout: bool,
+    ) {
+        use serde_json::{Value, json};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::tempdir().expect("temporary Copilot cache directory");
+        let cache_path = temp.path().join("copilot");
+        let cache = admit_cache_dir(&cache_path).expect("admit Copilot cache directory");
+        let key = ApiKeyInfo {
+            token: "test-copilot-token".into(),
+            expires_at: i64::MAX,
+            endpoints: Some(ApiEndpoints {
+                api: Some(server.uri()),
+            }),
+        };
+        write_file_secure(
+            &cache,
+            "api-key.json",
+            &serde_json::to_string(&key).expect("serialize Copilot API key"),
+        )
+        .await
+        .expect("write Copilot API key");
+
+        let result = COPILOT_TEST_CACHE_DIR
+            .scope(cache_path, async move {
+                build_provider()
+                    .chat_with_system(None, "hello", "test-model", None)
+                    .await
+            })
+            .await;
+        let requests = server.received_requests().await.expect("recorded requests");
+        assert_eq!(requests.len(), 1);
+        let body: Value = requests[0].body_json().expect("JSON request body");
+        let timed_out = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout);
+        assert_eq!(
+            (body.get("max_tokens").cloned(), timed_out),
+            (expected_max_tokens.map(Value::from), expect_timeout),
+            "unexpected Copilot max_tokens or timeout result: {result:?}"
+        );
+        if !expect_timeout {
+            assert_eq!(result.expect("Copilot request"), "ok");
+        }
+    }
 
     #[test]
     fn new_without_token() {

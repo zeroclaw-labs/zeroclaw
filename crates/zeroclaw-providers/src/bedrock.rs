@@ -21,6 +21,9 @@ const ENDPOINT_PREFIX: &str = "bedrock-runtime";
 const SIGNING_SERVICE: &str = "bedrock";
 const DEFAULT_REGION: &str = "us-east-1";
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
+
 // ── Authentication ──────────────────────────────────────────────
 
 /// Authentication method for Bedrock: either SigV4 (AKSK) or Bearer token.
@@ -784,7 +787,7 @@ impl BedrockBuilder {
             timeout_secs: self.timeout_secs.unwrap_or(120),
             cred_cache: Mutex::new(None),
             #[cfg(test)]
-            test_endpoint: None,
+            test_endpoint: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 
@@ -806,7 +809,7 @@ impl BedrockBuilder {
             timeout_secs: self.timeout_secs.unwrap_or(120),
             cred_cache: Mutex::new(None),
             #[cfg(test)]
-            test_endpoint: None,
+            test_endpoint: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 }
@@ -1941,7 +1944,7 @@ impl ::zeroclaw_api::attribution::Attributable for BedrockModelProvider {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_util::{EnvGuard, env_lock};
     use crate::traits::ChatMessage;

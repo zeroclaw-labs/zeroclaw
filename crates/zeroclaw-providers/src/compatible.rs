@@ -589,6 +589,12 @@ pub struct OpenAiCompatibleBuilder {
 }
 
 impl OpenAiCompatibleBuilder {
+    /// Accept the provider-specific reasoning field override used by newer
+    /// factory configuration. Older compatible adapters keep their canonical
+    /// reasoning field and therefore ignore this optional hint.
+    pub fn reasoning_key(self, _key: Option<String>) -> Self {
+        self
+    }
     /// The configured `[multimodal]` policy this provider normalizes under.
     ///
     /// Defaults to `MultimodalConfig::default()`; `apply_compat_options`
