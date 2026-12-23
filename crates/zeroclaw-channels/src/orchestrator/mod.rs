@@ -878,6 +878,21 @@ impl Drop for ModelPickerDispatchOwnership {
     fn drop(&mut self) {}
 }
 
+/// Per-lane backlog reservation held while a turn is waiting in a lane's
+/// `mpsc` queue, local `pending_queue`, or an active turn's `SteeringSession`.
+/// Dropped as soon as the turn starts executing, is consumed by steering, or
+/// is cancelled/revoked.
+struct LaneBacklogPermit {
+    budget: Arc<tokio::sync::Semaphore>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl LaneBacklogPermit {
+    fn belongs_to(&self, budget: &Arc<tokio::sync::Semaphore>) -> bool {
+        Arc::ptr_eq(&self.budget, budget)
+    }
+}
+
 /// A turn waiting for its conversation lane.
 struct PendingTurn {
     ctx: Arc<ChannelRuntimeContext>,
@@ -904,6 +919,10 @@ struct PendingTurn {
     /// separate from the execution permit: waiting hooks and queued lanes do
     /// not consume execution capacity, but they still retain bounded memory.
     pending_work: tokio::sync::OwnedSemaphorePermit,
+    /// Per-lane backlog reservation held while this turn is waiting in a lane
+    /// queue or an active turn's steering queue, released when execution starts
+    /// or when the turn is consumed/dropped.
+    lane_backlog_permit: Option<LaneBacklogPermit>,
 }
 
 /// A turn waiting for debounce resolution and post-hook routing.
@@ -1175,7 +1194,7 @@ impl IngressTaskTracker {
 /// pending-work budget bounds the aggregate across distinct conversations.
 struct ConversationLaneHandle {
     tx: tokio::sync::mpsc::Sender<Box<PendingTurn>>,
-    retained_pending: Arc<std::sync::atomic::AtomicUsize>,
+    backlog_budget: Arc<tokio::sync::Semaphore>,
 }
 
 struct ConversationLaneRegistry {
@@ -1278,6 +1297,26 @@ impl ConversationLaneRegistry {
         self.next_admission_seq.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Reserve one backlog slot in `key`'s active lane before admitting a
+    /// mid-turn steering entry, so unconsumed steering turns can always settle
+    /// back into the lane without exceeding `CONVERSATION_LANE_BACKLOG_LIMIT`.
+    fn try_reserve_lane_backlog(&self, key: &str) -> Result<Option<LaneBacklogPermit>, ()> {
+        let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = lanes.get(key) else {
+            return Ok(None);
+        };
+        if handle.tx.is_closed() {
+            return Ok(None);
+        }
+        match Arc::clone(&handle.backlog_budget).try_acquire_owned() {
+            Ok(permit) => Ok(Some(LaneBacklogPermit {
+                budget: Arc::clone(&handle.backlog_budget),
+                _permit: permit,
+            })),
+            Err(_) => Err(()),
+        }
+    }
+
     /// Append a turn to its conversation lane, starting the lane if idle.
     ///
     /// The send happens while the registry lock is held so it cannot race a
@@ -1314,30 +1353,51 @@ impl ConversationLaneRegistry {
         {
             registration.lane_admission_seq = Some(self.next_admission_seq());
         }
-        let turn = match lanes.get(key) {
-            Some(handle) => {
-                // Count turns retained locally in the lane runner's
-                // `pending_queue` alongside turns still buffered in `rx` so
-                // draining `rx` during steering settlement never frees extra
-                // backlog capacity beyond `CONVERSATION_LANE_BACKLOG_LIMIT`.
-                if !handle.tx.is_closed()
-                    && handle.retained_pending.load(Ordering::Acquire) >= handle.tx.capacity()
+        let mut turn = match lanes.get(key) {
+            Some(handle) if !handle.tx.is_closed() => {
+                // Every waiting turn in this lane (buffered in `rx`, retained
+                // in `pending_queue`, or parked in `SteeringSession`) holds
+                // one permit from `handle.backlog_budget`. Reuse an existing
+                // reservation for this lane if steering pre-reserved it.
+                if turn
+                    .lane_backlog_permit
+                    .as_ref()
+                    .is_none_or(|permit| !permit.belongs_to(&handle.backlog_budget))
                 {
-                    return LaneAdmission::Refused(turn);
+                    turn.lane_backlog_permit = None;
+                    let Ok(permit) = Arc::clone(&handle.backlog_budget).try_acquire_owned() else {
+                        return LaneAdmission::Refused(turn);
+                    };
+                    turn.lane_backlog_permit = Some(LaneBacklogPermit {
+                        budget: Arc::clone(&handle.backlog_budget),
+                        _permit: permit,
+                    });
                 }
                 match handle.tx.try_send(turn) {
                     Ok(()) => return LaneAdmission::Enqueued,
                     // The bounded backlog is the point: a full lane refuses the
                     // turn instead of retaining unbounded pending work.
                     Err(TrySendError::Full(returned)) => return LaneAdmission::Refused(returned),
-                    Err(TrySendError::Closed(returned)) => returned,
+                    Err(TrySendError::Closed(mut returned)) => {
+                        returned.lane_backlog_permit = None;
+                        returned
+                    }
                 }
             }
-            None => turn,
+            Some(_) | None => {
+                turn.lane_backlog_permit = None;
+                turn
+            }
         };
 
         let (tx, rx) = tokio::sync::mpsc::channel(CONVERSATION_LANE_BACKLOG_LIMIT);
-        let retained_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backlog_budget = Arc::new(tokio::sync::Semaphore::new(CONVERSATION_LANE_BACKLOG_LIMIT));
+        if let Ok(permit) = Arc::clone(&backlog_budget).try_acquire_owned() {
+            turn.lane_backlog_permit = Some(LaneBacklogPermit {
+                budget: Arc::clone(&backlog_budget),
+                _permit: permit,
+            });
+        }
         // A closed lane can only appear here if its runner retired between the
         // lookup and now, which the registry lock prevents; re-inserting keeps
         // the invariant that a registered lane always has a live runner.
@@ -1345,13 +1405,12 @@ impl ConversationLaneRegistry {
             key.to_string(),
             ConversationLaneHandle {
                 tx: tx.clone(),
-                retained_pending: Arc::clone(&retained_pending),
+                backlog_budget,
             },
         );
         let registry = Arc::clone(self);
         let lane_key = key.to_string();
-        self.tasks
-            .spawn(registry.run_lane(lane_key, rx, retained_pending));
+        self.tasks.spawn(registry.run_lane(lane_key, rx));
 
         // Re-send after the lane exists. A runner cannot retire while this
         // lock is held, so the only way this fails is a runtime already
@@ -1376,19 +1435,19 @@ impl ConversationLaneRegistry {
         self: Arc<Self>,
         key: String,
         mut rx: tokio::sync::mpsc::Receiver<Box<PendingTurn>>,
-        retained_pending: Arc<std::sync::atomic::AtomicUsize>,
     ) {
         let mut pending_queue: std::collections::VecDeque<Box<PendingTurn>> =
             std::collections::VecDeque::new();
         loop {
-            let turn = if let Some(turn) = pending_queue.pop_front() {
-                retained_pending.store(pending_queue.len(), Ordering::Release);
-                turn
-            } else if let Some(turn) = self.next_slot(&key, &mut rx) {
-                turn
-            } else {
+            let Some(mut turn) = pending_queue
+                .pop_front()
+                .or_else(|| self.next_slot(&key, &mut rx))
+            else {
                 break;
             };
+            // Release the per-lane backlog reservation now that this turn is
+            // being processed rather than waiting in the backlog.
+            turn.lane_backlog_permit = None;
 
             let steering_session = turn
                 .registration
@@ -1414,20 +1473,16 @@ impl ConversationLaneRegistry {
             if let Some(session) = steering_session {
                 let same_lane_settled = self.settle_unconsumed_steering(&session, &key).await;
                 if !same_lane_settled.is_empty() {
-                    // Drain every currently queued turn from this lane under
-                    // the registry lock and update `retained_pending`
-                    // atomically so `enqueue` never sees freed channel slots
-                    // while those turns are still waiting in `pending_queue`.
-                    // Merge in post-hook lane-admission order without making
-                    // already-accepted turns compete for a bounded slot.
+                    // Drain every currently queued turn from this lane and
+                    // merge with retained steering turns in post-hook
+                    // lane-admission order. Each turn already carries its
+                    // `lane_backlog_permit`, so draining `rx` never frees
+                    // extra backlog capacity and settled turns never compete
+                    // for a bounded channel slot.
                     let mut merged: Vec<Box<PendingTurn>> =
                         pending_queue.drain(..).chain(same_lane_settled).collect();
-                    {
-                        let _lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
-                        while let Ok(queued) = rx.try_recv() {
-                            merged.push(queued);
-                        }
-                        retained_pending.store(merged.len(), Ordering::Release);
+                    while let Ok(queued) = rx.try_recv() {
+                        merged.push(queued);
                     }
                     merged.sort_by_key(|turn| {
                         turn.registration
@@ -1805,9 +1860,15 @@ async fn route_inbound_slot(
             explicit_steering.is_some() || !turn.msg.content.trim_start().starts_with('/');
         if should_try_steering {
             let scope_key = runtime_interruption_scope_key(turn.ctx.as_ref(), &turn.msg);
+            // If `try_reserve_lane_backlog` returns `Err(())`, the destination
+            // lane is already at `CONVERSATION_LANE_BACKLOG_LIMIT`; fall
+            // through to `lanes.enqueue` so the turn receives the standard busy
+            // refusal without entering steering.
             if let Some(channel) =
                 find_channel_for_message(&turn.ctx.channels_by_name, &turn.msg).cloned()
+                && let Ok(reserved_backlog) = lanes.try_reserve_lane_backlog(&routed_key)
             {
+                turn.lane_backlog_permit = reserved_backlog;
                 match try_steer_running_turn(
                     &steering_routes,
                     &scope_key,
@@ -15236,6 +15297,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                             dispatch_ownership,
                             registration,
                             pending_work,
+                            lane_backlog_permit: None,
                         }),
                         order: ingress_order.register(&source_key),
                     };
@@ -15319,6 +15381,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                     dispatch_ownership,
                     registration,
                     pending_work,
+                    lane_backlog_permit: None,
                 }),
                 order: ingress_order.register(&source_key),
             }),
@@ -32119,6 +32182,7 @@ api_key = "anthropic-key"
                 dispatch_ownership: ModelPickerDispatchOwnership::hold("queued"),
                 registration: Some(registration),
                 pending_work: budget.clone().try_acquire_owned().unwrap(),
+                lane_backlog_permit: None,
             };
             let generation = CancellationToken::new();
             if shutdown {
@@ -49705,6 +49769,7 @@ api_key = "other-key"
             ingress_receipt: None,
             registration: Some(registration),
             pending_work,
+            lane_backlog_permit: None,
         });
 
         match lanes.enqueue("conversation", turn) {
@@ -49777,6 +49842,7 @@ api_key = "other-key"
             ingress_receipt: None,
             registration: None,
             pending_work: Arc::clone(&budget).try_acquire_owned().unwrap(),
+            lane_backlog_permit: None,
         });
         assert!(matches!(
             lanes.enqueue("conversation", turn),
@@ -54587,6 +54653,7 @@ api_key = "other-key"
             ingress_receipt: None,
             registration: Some(registration),
             pending_work,
+            lane_backlog_permit: None,
         });
         let lanes = ConversationLaneRegistry::new(
             Arc::new(tokio::sync::Semaphore::new(1)),
@@ -64040,6 +64107,14 @@ This is an example JSON object for profile settings."#;
             .try_acquire_owned()
             .expect("single pending work permit");
         assert_eq!(pending_budget.available_permits(), 0);
+        let lane_backlog_budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let lane_backlog_permit = LaneBacklogPermit {
+            budget: Arc::clone(&lane_backlog_budget),
+            _permit: Arc::clone(&lane_backlog_budget)
+                .try_acquire_owned()
+                .expect("single lane backlog permit"),
+        };
+        assert_eq!(lane_backlog_budget.available_permits(), 0);
 
         let session = SteeringSession::new();
         let _guard = session.start();
@@ -64062,6 +64137,7 @@ This is an example JSON object for profile settings."#;
             dispatch_ownership: ModelPickerDispatchOwnership::hold("m2"),
             registration: None,
             pending_work: permit,
+            lane_backlog_permit: Some(lane_backlog_permit),
         });
         let channel_dyn: Arc<dyn Channel> = channel;
         assert!(
@@ -64075,8 +64151,10 @@ This is an example JSON object for profile settings."#;
             )
             .is_ok()
         );
-        // Still queued, so permit is held until the kernel consumes it.
+        // Still queued, so both global and lane backlog permits are held until
+        // the kernel consumes the steering entry.
         assert_eq!(pending_budget.available_permits(), 0);
+        assert_eq!(lane_backlog_budget.available_permits(), 0);
 
         let mut rx = session.take_receiver().expect("steering receiver");
         let input = rx.try_recv().expect("queued steering input");
@@ -64084,9 +64162,10 @@ This is an example JSON object for profile settings."#;
             input.admit(),
             zeroclaw_runtime::agent::SteeringAdmission::Admitted(_)
         ));
-        // Consumed input releases its PendingTurn and permit immediately while
-        // the running turn is still active.
+        // Consumed input releases its PendingTurn and both permits immediately
+        // while the running turn is still active.
         assert_eq!(pending_budget.available_permits(), 1);
+        assert_eq!(lane_backlog_budget.available_permits(), 1);
         let (_, remaining) = session.take_settlement();
         assert!(remaining.is_empty());
     }
@@ -64642,17 +64721,75 @@ This is an example JSON object for profile settings."#;
         }
     }
 
+    struct TwoStalledTurnsBacklogProvider {
+        calls: Arc<AtomicUsize>,
+        first_started: tokio::sync::mpsc::Sender<()>,
+        second_started: tokio::sync::mpsc::Sender<()>,
+        seen_prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for TwoStalledTurnsBacklogProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "TwoStalledTurnsBacklogProvider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for TwoStalledTurnsBacklogProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            if message.starts_with("Decide whether the assistant should send any visible reply") {
+                return Ok("REPLY".to_string());
+            }
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.seen_prompts.lock().unwrap().push(message.to_string());
+            if call == 1 {
+                let _ = self.first_started.send(()).await;
+                std::future::pending::<anyhow::Result<String>>().await
+            } else if call == 2 {
+                let _ = self.second_started.send(()).await;
+                std::future::pending::<anyhow::Result<String>>().await
+            } else {
+                Ok("ok".to_string())
+            }
+        }
+    }
+
     #[tokio::test]
     async fn steering_settlement_counts_retained_turns_toward_lane_backlog_limit() {
         let allowed = Arc::new(AtomicBool::new(true));
+        let steering_checks = Arc::new(AtomicUsize::new(0));
+        let check_notify = Arc::new(tokio::sync::Notify::new());
         let channel = Arc::new(SteeringWeChatMockChannel {
             allowed,
             sent_messages: tokio::sync::Mutex::new(Vec::new()),
-            steering_checks: Arc::new(AtomicUsize::new(0)),
-            check_notify: Arc::new(tokio::sync::Notify::new()),
+            steering_checks: Arc::clone(&steering_checks),
+            check_notify: Arc::clone(&check_notify),
         });
-        let provider = Arc::new(DummyModelProvider);
-        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (first_started_tx, mut first_started_rx) = tokio::sync::mpsc::channel(1);
+        let (second_started_tx, mut second_started_rx) = tokio::sync::mpsc::channel(1);
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(TwoStalledTurnsBacklogProvider {
+            calls: Arc::clone(&calls),
+            first_started: first_started_tx,
+            second_started: second_started_tx,
+            seen_prompts: Arc::clone(&seen_prompts),
+        });
+        let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
             channel.clone(),
             provider,
             zeroclaw_config::schema::Config::default(),
@@ -64660,180 +64797,121 @@ This is an example JSON object for profile settings."#;
             "test-provider",
             None,
         );
-        let pending_budget = Arc::new(tokio::sync::Semaphore::new(
-            CONVERSATION_LANE_BACKLOG_LIMIT + 10,
-        ));
-        let execution_sem = Arc::new(tokio::sync::Semaphore::new(1));
-        let cancel = CancellationToken::new();
-        let lanes = ConversationLaneRegistry::new(
-            Arc::clone(&execution_sem),
-            zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator::default(),
-            cancel.clone(),
-        );
-        let lane_key = "wechat_wx-user";
-
-        let make_turn = |id: &str,
-                         task_id: u64,
-                         seq: Option<u64>,
-                         gate: Option<Arc<InFlightTaskCompletion>>,
-                         steering: Option<Arc<SteeringSession>>| {
-            let permit = Arc::clone(&pending_budget)
-                .try_acquire_owned()
-                .expect("pending budget permit");
-            let superseded = gate.map(|completion| InFlightSenderTaskState {
-                task_id: 0,
-                cancellation: CancellationToken::new(),
-                completion,
-                debounce_key: String::new(),
-                superseded_completions: Vec::new(),
-            });
-            Box::new(PendingTurn {
-                ctx: Arc::clone(&ctx),
-                agent_generation: 0,
-                msg: ChannelMessage::new(id, "wx-user", "wx-user", id, "wechat", task_id),
-                delivery_message_id: id.to_string(),
-                ingress_receipt: None,
-                inbound_content: id.to_string(),
-                dispatch_ownership: ModelPickerDispatchOwnership::hold(id),
-                registration: Some(TurnRegistration {
-                    scope_key: lane_key.to_string(),
-                    task_id,
-                    lane_admission_seq: seq,
-                    cancellation: CancellationToken::new(),
-                    steering,
-                    steering_scope_key: None,
-                    steering_routes: Arc::new(Mutex::new(HashMap::new())),
-                    completion: Arc::new(InFlightTaskCompletion::new()),
-                    superseded,
-                    in_flight: Arc::new(Mutex::new(HashMap::new())),
-                }),
-                pending_work: permit,
-            })
-        };
-
-        let head_gate = Arc::new(InFlightTaskCompletion::new());
-        let settled_gate = Arc::new(InFlightTaskCompletion::new());
-        let session = SteeringSession::new();
-        let guard = session.start();
-        let steering_routes = Arc::new(Mutex::new(HashMap::from([(
-            lane_key.to_string(),
-            vec![InFlightSteeringState {
-                task_id: 1,
-                cancellation: CancellationToken::new(),
-                steering: Arc::clone(&session),
-            }],
-        )])));
-        let channel_dyn: Arc<dyn Channel> = channel;
-        assert!(
-            try_steer_running_turn(
-                &steering_routes,
-                lane_key,
-                lane_key,
-                &channel_dyn,
-                make_turn(
-                    "settled-1",
-                    2,
-                    Some(2),
-                    Some(Arc::clone(&settled_gate)),
-                    None
-                ),
-                "settled-1",
-            )
-            .is_ok()
-        );
-        drop(guard);
-
-        let head_turn = make_turn(
-            "head",
-            1,
-            Some(1),
-            Some(Arc::clone(&head_gate)),
-            Some(Arc::clone(&session)),
-        );
-        assert!(matches!(
-            lanes.enqueue(lane_key, head_turn),
-            LaneAdmission::Enqueued
-        ));
-        // Wait until the lane runner pops `head` and parks on `head_gate`,
-        // leaving all 32 `rx` slots free for the backlog fill.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let cap = lanes
-                    .lanes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(lane_key)
-                    .map(|handle| handle.tx.capacity())
-                    .unwrap_or(0);
-                if cap == CONVERSATION_LANE_BACKLOG_LIMIT {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("lane runner should pop head turn");
-
-        for index in 0..CONVERSATION_LANE_BACKLOG_LIMIT {
-            assert!(matches!(
-                lanes.enqueue(
-                    lane_key,
-                    make_turn(
-                        &format!("queued-{index}"),
-                        10 + index as u64,
-                        Some(10 + index as u64),
-                        None,
-                        None,
-                    ),
-                ),
-                LaneAdmission::Enqueued
-            ));
+        {
+            let ctx_mut = Arc::get_mut(&mut ctx).expect("unique test runtime context");
+            ctx_mut.message_timeout_secs = 2;
+            ctx_mut.max_tool_iterations = 1;
         }
 
-        // Prevent `head` from consuming the queued steering entry inside its
-        // tool loop so settlement drains it into `same_lane_settled`, mirroring
-        // an in-flight turn timeout before the next steering check.
-        let _unused_steering_rx = session.take_receiver();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let loop_handle =
+            zeroclaw_spawn::spawn!(run_message_dispatch_loop(rx, AgentRouter::single(ctx), 2,));
 
-        // Release `head` so it finishes, settles `settled-1`, drains all 32
-        // turns from `rx` into `pending_queue`, pops `settled-1` (leaving 32
-        // locally retained turns), and parks on `settled_gate`.
-        head_gate.mark_done();
-
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let retained = lanes
-                    .lanes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(lane_key)
-                    .map(|handle| handle.retained_pending.load(Ordering::Acquire))
-                    .unwrap_or(0);
-                if retained == CONVERSATION_LANE_BACKLOG_LIMIT {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
+        // Start turn 0 and wait until it is stalled in the provider call.
+        tx.send(ChannelMessage::new(
+            "m0",
+            "wx-user",
+            "wx-user",
+            "initial stalled turn",
+            "wechat",
+            0,
+        ))
         .await
-        .expect("lane should settle steering and retain full backlog locally");
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_started_rx.recv())
+            .await
+            .expect("initial turn should start")
+            .expect("first_started signal should remain open");
 
-        // Even though `rx` is now empty, local `pending_queue` still holds
-        // CONVERSATION_LANE_BACKLOG_LIMIT waiting turns, so new work must be refused.
-        assert!(
-            matches!(
-                lanes.enqueue(
-                    lane_key,
-                    make_turn("overflow-extra", 999, Some(999), None, None)
-                ),
-                LaneAdmission::Refused(_)
-            ),
-            "locally retained pending turns must count toward CONVERSATION_LANE_BACKLOG_LIMIT"
+        // While turn 0 is stalled, send 40 corrections through the steering
+        // path. Because steering reserves from CONVERSATION_LANE_BACKLOG_LIMIT
+        // (32), at most 32 total turns (4 in steering + 28 queued) are admitted
+        // and the remaining 8 are refused.
+        let batch1_total = CONVERSATION_LANE_BACKLOG_LIMIT + 8;
+        for index in 1..=batch1_total {
+            tx.send(ChannelMessage::new(
+                format!("b1-{index}"),
+                "wx-user",
+                "wx-user",
+                format!("/steer [batch1-item-{index}]"),
+                "wechat",
+                index as u64,
+            ))
+            .await
+            .unwrap();
+        }
+
+        // Turn 0 times out and settles its 4 steering turns alongside the 28
+        // queued turns (32 total). Starting turn 1 (`batch1-item-1`) releases
+        // 1 backlog slot, leaving 31 waiting in `pending_queue`.
+        tokio::time::timeout(std::time::Duration::from_secs(6), second_started_rx.recv())
+            .await
+            .expect("second stalled turn should start after first timeout")
+            .expect("second_started signal should remain open");
+
+        // While turn 1 is stalled with its own steering queue open, send 4
+        // more corrections through the steering path. Only 1 slot is free
+        // (31 + 1 == 32), so `batch2-item-1` enters steering and 2..=4 are
+        // refused rather than expanding the lane past 32.
+        for index in 1..=4 {
+            tx.send(ChannelMessage::new(
+                format!("b2-{index}"),
+                "wx-user",
+                "wx-user",
+                format!("/steer [batch2-item-{index}]"),
+                "wechat",
+                (batch1_total + index) as u64,
+            ))
+            .await
+            .unwrap();
+        }
+        drop(tx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), loop_handle)
+            .await
+            .expect("dispatch loop should finish after two stalled turns")
+            .expect("dispatch loop task should not panic");
+
+        let prompts = seen_prompts.lock().unwrap().clone();
+        // Turn 0 + 32 accepted from batch 1 + 1 accepted from batch 2 = 34.
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            CONVERSATION_LANE_BACKLOG_LIMIT + 2,
+            "lane backlog must stay bounded across repeated timeouts: {prompts:?}"
         );
-
-        cancel.cancel();
-        settled_gate.mark_done();
-        lanes.wait_drained().await;
+        for index in 1..=CONVERSATION_LANE_BACKLOG_LIMIT {
+            let marker = format!("[batch1-item-{index}]");
+            let count = prompts
+                .iter()
+                .filter(|prompt| prompt.contains(&marker))
+                .count();
+            assert_eq!(
+                count, 1,
+                "accepted correction {marker} must run exactly once: {prompts:?}"
+            );
+        }
+        for index in (CONVERSATION_LANE_BACKLOG_LIMIT + 1)..=batch1_total {
+            let marker = format!("[batch1-item-{index}]");
+            assert!(
+                prompts.iter().all(|prompt| !prompt.contains(&marker)),
+                "refused overflow {marker} must not run: {prompts:?}"
+            );
+        }
+        assert_eq!(
+            prompts
+                .iter()
+                .filter(|prompt| prompt.contains("[batch2-item-1]"))
+                .count(),
+            1,
+            "single accepted batch2 steering correction must run exactly once: {prompts:?}"
+        );
+        for index in 2..=4 {
+            let marker = format!("[batch2-item-{index}]");
+            assert!(
+                prompts.iter().all(|prompt| !prompt.contains(&marker)),
+                "refused second-turn steering {marker} must not expand lane beyond limit: {prompts:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -64939,6 +65017,7 @@ This is an example JSON object for profile settings."#;
                     in_flight: Arc::new(Mutex::new(HashMap::new())),
                 }),
                 pending_work: permit,
+                lane_backlog_permit: None,
             })
         };
 
