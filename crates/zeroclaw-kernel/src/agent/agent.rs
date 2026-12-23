@@ -20837,8 +20837,8 @@ mod tests {
                             && message.content.contains(FIXTURE_SECRET)
                     ))
                     .count(),
-                usize::from(delivered),
-                "retain the scrubbed immutable chunk exactly once and only on a successful send"
+                1,
+                "retain the raw immutable chunk exactly once regardless of live delivery"
             );
 
             assert_eq!(agent.turn("second prompt").await.unwrap(), "next answer");
