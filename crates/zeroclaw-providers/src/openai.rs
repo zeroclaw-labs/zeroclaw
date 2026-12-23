@@ -1448,8 +1448,12 @@ impl OpenAiResponsesModelProvider {
             request.reasoning = Some(ResponsesApiReasoning {
                 effort: effort.as_str().to_owned(),
             });
-            request.temperature = profile_temperature(request.temperature, Some(effort));
         }
+        let effective_effort = request
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| NativeEffort::from_catalog(&reasoning.effort));
+        request.temperature = profile_temperature(request.temperature, effective_effort);
     }
 
     /// Entry point. Only `alias` is required; every other field is set
