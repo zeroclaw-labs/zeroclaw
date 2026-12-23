@@ -5101,6 +5101,18 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         Ok(legacy_history_text(&message))
     }
 
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, Some(budget))
+            .await
+    }
+
     async fn chat_with_history(
         &self,
         messages: &[ChatMessage],
@@ -5238,174 +5250,6 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         Ok(result)
     }
 
-    async fn chat_inner(
-        &self,
-        request: ProviderChatRequest<'_>,
-        model: &str,
-        temperature: Option<f64>,
-        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
-    ) -> anyhow::Result<ProviderChatResponse> {
-        if let Some(budget) = budget {
-            budget.ensure_available()?;
-        }
-        let exact_request_replay = exact_request_replay_active();
-        let credential = self.resolve_credential().await?;
-
-        let normalized = self
-            .normalize_messages_for_upstream(request.messages)
-            .await?;
-        let merge = self.effective_merge_system(model);
-        let (effective_messages, system_merged) = Self::flatten_system_messages(&normalized, merge);
-        let effective_messages = if self.native_tool_calling {
-            effective_messages
-        } else {
-            self.strip_native_tool_messages(&effective_messages)
-        };
-
-        let tools = self.convert_tool_specs_for_model(request.tools, model);
-        let prepared_contents = self
-            .prepare_message_contents(&effective_messages, model, !merge)
-            .await;
-        let native_request = self.build_native_tool_chat_request(
-            &effective_messages,
-            tools,
-            model,
-            temperature,
-            !merge,
-            system_merged,
-            request.thinking,
-            Some(prepared_contents),
-        );
-        let mut payload = serde_json::to_value(native_request)?;
-        let tools_count = payload
-            .get("tools")
-            .and_then(serde_json::Value::as_array)
-            .map_or(0, Vec::len);
-        let reasoning_effort_omitted = (self.reasoning_effort.is_some()
-            || zeroclaw_api::reasoning_effort_override().is_some())
-            && payload.get("reasoning_effort").is_none();
-        let reasoning_effort_omission_reason =
-            reasoning_effort_omitted.then_some("model_ineligible");
-        if ::zeroclaw_log::debug_enabled() {
-            ::zeroclaw_log::record!(
-                DEBUG,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
-                    .with_attrs(::serde_json::json!({
-                        "provider": &self.name,
-                        "alias": &self.alias,
-                        "request_api": "chat_completions",
-                        "model": model,
-                        "stream": false,
-                        "native_tool_calling": self.native_tool_calling,
-                        "tools_count": tools_count,
-                        "tool_choice": payload.get("tool_choice"),
-                        "reasoning_effort_omitted": reasoning_effort_omitted,
-                        "reasoning_effort_omission_reason": reasoning_effort_omission_reason,
-                    })),
-                "compatible provider request prepared"
-            );
-        }
-
-        let url = self.chat_completions_url();
-        let mut previous_error = None;
-        let response = loop {
-            let request = self.apply_opencode_session_header(self.apply_auth_header(
-                self.http_client().post(&url).json(&payload),
-                credential.as_deref(),
-            )?);
-            let response = match budget {
-                Some(budget) => {
-                    crate::bounded::send(request, Some(budget), previous_error.take()).await
-                }
-                None => request.send().await.map_err(anyhow::Error::from),
-            };
-            let response = match response {
-                Ok(response) => response,
-                Err(chat_error) => return Err(chat_error),
-            };
-            if response.status().is_success() {
-                break response;
-            }
-
-            let status = response.status();
-            let error = response.text().await?;
-            let sanitized = super::sanitize_api_error(&error);
-
-            if !exact_request_replay
-                && tools_count > 0
-                && super::rejects_tools_with_reasoning_effort(status, &error)
-                && ensure_reasoning_effort_none(&mut payload)
-            {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({
-                            "provider": &self.name,
-                            "alias": &self.alias,
-                            "request_api": "chat_completions",
-                            "model": model,
-                            "stream": false,
-                            "tools_count": tools_count,
-                            "reasoning_effort_overridden": true,
-                            "reasoning_effort_fallback": "none",
-                            "reasoning_effort_override_reason": "endpoint_rejected_tools_with_reasoning",
-                            "status": status.as_u16(),
-                        })),
-                    "compatible provider retrying with reasoning effort disabled after endpoint capability rejection"
-                );
-                if budget.is_some() {
-                    previous_error = Some(provider_http_error(&self.name, status, &error));
-                }
-                continue;
-            }
-
-            if !exact_request_replay
-                && tools_count > 0
-                && Self::is_native_tool_schema_unsupported(status, &sanitized)
-            {
-                let fallback_messages =
-                    Self::with_prompt_guided_tool_instructions(request.messages, request.tools);
-                let (message, usage) = self
-                    .chat_with_history_inner(
-                        &fallback_messages,
-                        model,
-                        temperature,
-                        request.thinking,
-                    )
-                    .await?;
-                let mut response = self.parse_native_response(message);
-                response.usage = usage;
-                return Ok(response);
-            }
-
-            return Err(provider_http_error(&self.name, status, &error));
-        };
-
-        let body = response.text().await?;
-        let native_response = parse_chat_response_body(&self.name, &body)?;
-        let usage = native_response.usage.map(UsageInfo::into_provider_usage);
-        let message = native_response
-            .choices
-            .into_iter()
-            .next()
-            .map(Choice::into_message)
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"model_provider": &self.name})),
-                    "compatible: empty choices in response"
-                );
-                anyhow::Error::msg(format!("No response from {}", self.name))
-            })?;
-
-        let mut result = self.parse_native_response(message);
-        result.usage = usage;
-        Ok(result)
-    }
-
     async fn chat(
         &self,
         request: ProviderChatRequest<'_>,
@@ -5413,18 +5257,6 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
         self.chat_inner(request, model, temperature, None).await
-    }
-
-    async fn chat_with_attempt_budget(
-        &self,
-        request: ProviderChatRequest<'_>,
-        model: &str,
-        temperature: Option<f64>,
-        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
-        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
-    ) -> anyhow::Result<ProviderChatResponse> {
-        self.chat_inner(request, model, temperature, Some(budget))
-            .await
     }
 
     fn supports_native_tools(&self) -> bool {
@@ -6057,6 +5889,176 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         // Drain without retaining the catalog so HTTP/1 connections can be reused.
         while response.chunk().await?.is_some() {}
         Ok(())
+    }
+}
+
+impl OpenAiCompatibleModelProvider {
+    async fn chat_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        let exact_request_replay = exact_request_replay_active();
+        let credential = self.resolve_credential().await?;
+
+        let normalized = self
+            .normalize_messages_for_upstream(request.messages)
+            .await?;
+        let merge = self.effective_merge_system(model);
+        let (effective_messages, system_merged) = Self::flatten_system_messages(&normalized, merge);
+        let effective_messages = if self.native_tool_calling {
+            effective_messages
+        } else {
+            self.strip_native_tool_messages(&effective_messages)
+        };
+
+        let tools = self.convert_tool_specs_for_model(request.tools, model);
+        let prepared_contents = self
+            .prepare_message_contents(&effective_messages, model, !merge)
+            .await;
+        let native_request = self.build_native_tool_chat_request(
+            &effective_messages,
+            tools,
+            model,
+            temperature,
+            !merge,
+            system_merged,
+            request.thinking,
+            Some(prepared_contents),
+        );
+        let mut payload = serde_json::to_value(native_request)?;
+        let tools_count = payload
+            .get("tools")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        let reasoning_effort_omitted = (self.reasoning_effort.is_some()
+            || zeroclaw_api::reasoning_effort_override().is_some())
+            && payload.get("reasoning_effort").is_none();
+        let reasoning_effort_omission_reason =
+            reasoning_effort_omitted.then_some("model_ineligible");
+        if ::zeroclaw_log::debug_enabled() {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
+                    .with_attrs(::serde_json::json!({
+                        "provider": &self.name,
+                        "alias": &self.alias,
+                        "request_api": "chat_completions",
+                        "model": model,
+                        "stream": false,
+                        "native_tool_calling": self.native_tool_calling,
+                        "tools_count": tools_count,
+                        "tool_choice": payload.get("tool_choice"),
+                        "reasoning_effort_omitted": reasoning_effort_omitted,
+                        "reasoning_effort_omission_reason": reasoning_effort_omission_reason,
+                    })),
+                "compatible provider request prepared"
+            );
+        }
+
+        let url = self.chat_completions_url();
+        let mut previous_error = None;
+        let response = loop {
+            let request = self.apply_opencode_session_header(self.apply_auth_header(
+                self.http_client().post(&url).json(&payload),
+                credential.as_deref(),
+            )?);
+            let response = match budget {
+                Some(budget) => {
+                    crate::bounded::send(request, Some(budget), previous_error.take()).await
+                }
+                None => request.send().await.map_err(anyhow::Error::from),
+            };
+            let response = match response {
+                Ok(response) => response,
+                Err(chat_error) => return Err(chat_error),
+            };
+            if response.status().is_success() {
+                break response;
+            }
+
+            let status = response.status();
+            let error = response.text().await?;
+            let sanitized = super::sanitize_api_error(&error);
+
+            if !exact_request_replay
+                && tools_count > 0
+                && super::rejects_tools_with_reasoning_effort(status, &error)
+                && ensure_reasoning_effort_none(&mut payload)
+            {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "provider": &self.name,
+                            "alias": &self.alias,
+                            "request_api": "chat_completions",
+                            "model": model,
+                            "stream": false,
+                            "tools_count": tools_count,
+                            "reasoning_effort_overridden": true,
+                            "reasoning_effort_fallback": "none",
+                            "reasoning_effort_override_reason": "endpoint_rejected_tools_with_reasoning",
+                            "status": status.as_u16(),
+                        })),
+                    "compatible provider retrying with reasoning effort disabled after endpoint capability rejection"
+                );
+                if budget.is_some() {
+                    previous_error = Some(provider_http_error(&self.name, status, &error));
+                }
+                continue;
+            }
+
+            if !exact_request_replay
+                && tools_count > 0
+                && Self::is_native_tool_schema_unsupported(status, &sanitized)
+            {
+                let fallback_messages =
+                    Self::with_prompt_guided_tool_instructions(request.messages, request.tools);
+                let (message, usage) = self
+                    .chat_with_history_inner(
+                        &fallback_messages,
+                        model,
+                        temperature,
+                        request.thinking,
+                    )
+                    .await?;
+                let mut response = self.parse_native_response(message);
+                response.usage = usage;
+                return Ok(response);
+            }
+
+            return Err(provider_http_error(&self.name, status, &error));
+        };
+
+        let body = response.text().await?;
+        let native_response = parse_chat_response_body(&self.name, &body)?;
+        let usage = native_response.usage.map(UsageInfo::into_provider_usage);
+        let message = native_response
+            .choices
+            .into_iter()
+            .next()
+            .map(Choice::into_message)
+            .ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"model_provider": &self.name})),
+                    "compatible: empty choices in response"
+                );
+                anyhow::Error::msg(format!("No response from {}", self.name))
+            })?;
+
+        let mut result = self.parse_native_response(message);
+        result.usage = usage;
+        Ok(result)
     }
 }
 
