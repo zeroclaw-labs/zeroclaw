@@ -306,6 +306,7 @@ tool-web-search-tool-error-codex-incomplete = Codex search did not complete.
 tool-web-search-tool-error-codex-uncited = Codex did not return a completed search with a cited answer.
 tool-web-search-tool-error-goal-usage-unavailable = Codex search is temporarily unavailable during a Goal because its usage cannot yet be accounted. No request was sent; the Goal can continue.
 tool-model-call-gate-goal-unsupported = This tool is temporarily unavailable during a Goal because its model usage cannot yet be accounted. No request was sent; the Goal can continue.
+tool-pipeline-goal-parallel-unavailable = Parallel pipelines are unavailable during a Goal. Run the steps sequentially instead.
 tool-model-call-gate-goal-probe-unsupported = The model was not checked because this Goal cannot yet account for the probe's usage. No request was sent; the Goal can continue.
 tool-web-search-tool-error-codex-failed = Codex search failed.
 tool-web-search-tool-error-codex-reload = The Codex billing profile changed. Reload before searching; no request was sent.
