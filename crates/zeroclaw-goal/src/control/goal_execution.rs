@@ -39,7 +39,7 @@ pub(super) const MAX_VERIFIER_BLOCKER_PAYLOAD_BYTES: usize = 4_096;
 pub enum GoalExecutionOutcome {
     Completed,
     VerifierBlocked,
-    /// A fully accounted ordinary spend limit refused further work.
+    /// A fully accounted spend limit refused further work.
     BudgetPaused,
     /// A competing lifecycle transition ended this execution epoch.
     Fenced,
@@ -207,7 +207,7 @@ impl GoalExecutionEngine {
                 Err(error) => {
                     if let Some(clean) = spend_refusal_clean_tool_phase(&error) {
                         return self
-                            .pause_ordinary_spend_refusal(
+                            .pause_spend_refusal(
                                 scope,
                                 accountant.as_ref(),
                                 error,
@@ -259,7 +259,7 @@ impl GoalExecutionEngine {
                 Err(error) => {
                     if spend_refusal_clean_tool_phase(&error) == Some(true) {
                         return self
-                            .pause_ordinary_spend_refusal(scope, accountant.as_ref(), error, None)
+                            .pause_spend_refusal(scope, accountant.as_ref(), error, None)
                             .await;
                     }
                     let (reason, error) = self
@@ -299,7 +299,7 @@ impl GoalExecutionEngine {
         }
     }
 
-    async fn pause_ordinary_spend_refusal(
+    async fn pause_spend_refusal(
         &self,
         scope: &GoalExecutionScope,
         accountant: &dyn crate::accounting::GoalOperationAccounting,
@@ -352,12 +352,20 @@ impl GoalExecutionEngine {
                 )
                 .await);
         }
+        let own_budget = error
+            .chain()
+            .any(|cause| cause.is::<crate::accounting::GoalBudgetExhausted>());
         let pause = GoalPauseState {
             reason: GoalPauseReason::BudgetExhausted,
-            description: None,
+            description: own_budget
+                .then(|| "Goal usage has reached its effective budget".to_owned()),
             blockers: vec![GoalBlocker {
                 kind: GoalBlockerKind::Budget,
-                message: error.to_string(),
+                message: if own_budget {
+                    "Increase the Goal budget, then resume explicitly.".to_owned()
+                } else {
+                    error.to_string()
+                },
                 payload: None,
             }],
         };

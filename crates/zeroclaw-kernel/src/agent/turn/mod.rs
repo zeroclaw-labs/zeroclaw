@@ -3438,7 +3438,13 @@ async fn run_tool_call_loop_scoped<'a>(
             ctx.provider_name,
             provider_request_model,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            crate::agent::cost::mark_goal_budget_refusal(
+                error,
+                !goal_tool_batch_started.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        })?;
         let llm_started_at = announce_llm_request(
             &ctx,
             &provider_request_messages,
@@ -3502,6 +3508,10 @@ async fn run_tool_call_loop_scoped<'a>(
             match gated {
                 Ok(start) => start,
                 Err(error) => {
+                    let error = crate::agent::cost::mark_goal_budget_refusal(
+                        error,
+                        !goal_tool_batch_started.load(std::sync::atomic::Ordering::Relaxed),
+                    );
                     let release =
                         crate::agent::cost::release_unstarted_goal_operation_if_scoped().await;
                     record_llm_failure(
@@ -12033,6 +12043,7 @@ mod tool_lifecycle_abandonment_tests {
         sequence: Arc<Mutex<Vec<&'static str>>>,
         refusal: Option<bool>,
         fail_begin: bool,
+        budget_begin: bool,
         fail_release: bool,
         cancel_on_begin: Option<CancellationToken>,
         releases: std::sync::atomic::AtomicUsize,
@@ -12051,7 +12062,7 @@ mod tool_lifecycle_abandonment_tests {
             self.sequence.lock().unwrap().push("admit");
             match self.refusal {
                 Some(true) => Err(anyhow::Error::new(
-                    zeroclaw_goal::accounting::GoalOperationFenced::BUDGET_EXHAUSTED,
+                    zeroclaw_goal::accounting::GoalBudgetExhausted::default(),
                 )),
                 Some(false) => Err(anyhow::Error::new(
                     zeroclaw_goal::accounting::GoalAccountingFailure::incomplete(
@@ -12067,6 +12078,11 @@ mod tool_lifecycle_abandonment_tests {
             self.sequence.lock().unwrap().push("begin");
             if self.fail_begin {
                 anyhow::bail!("fixture dispatch read failed");
+            }
+            if self.budget_begin {
+                return Err(anyhow::Error::new(
+                    zeroclaw_goal::accounting::GoalBudgetExhausted::default(),
+                ));
             }
             if let Some(token) = &self.cancel_on_begin {
                 token.cancel();
@@ -12663,8 +12679,8 @@ mod tool_lifecycle_abandonment_tests {
             if budget {
                 assert!(
                     error
-                        .downcast_ref::<zeroclaw_goal::accounting::GoalOperationFenced>()
-                        .is_some()
+                        .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                        .is_some_and(|refusal| refusal.clean_tool_phase())
                 );
             } else {
                 assert!(
@@ -12754,6 +12770,49 @@ mod tool_lifecycle_abandonment_tests {
                 .unwrap()
                 .request_count,
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_own_budget_refusal_marks_prior_tool_phase_unclean() {
+        let provider = GateProvider(Arc::new(Mutex::new(Vec::new())));
+        let tools = registry_with(Vec::new());
+        let observer = GateObserver::default();
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::user("hi")];
+        let started = std::sync::atomic::AtomicBool::new(true);
+        let accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
+            Arc::new(GateAccounting {
+                refusal: Some(true),
+                ..Default::default()
+            });
+        let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accounting),
+                run_scripted_loop_with_events_and_delta(
+                    &provider,
+                    &tools,
+                    &observer,
+                    None,
+                    &pacing,
+                    "own-budget-reentry",
+                    false,
+                    None,
+                    &mut history,
+                    100_000,
+                    None,
+                    None,
+                    None,
+                    Some(FixtureLoopTracking::Agent(&started)),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                .expect("own-budget refusal must retain tool-phase evidence")
+                .clean_tool_phase()
         );
     }
 
@@ -13059,6 +13118,62 @@ mod tool_lifecycle_abandonment_tests {
         assert_eq!(
             settlements[0].accounting_state,
             zeroclaw_goal::GoalAccountingState::Complete
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_budget_dispatch_refusal_is_marked_and_released_once() {
+        use std::sync::atomic::Ordering;
+
+        let accounting = Arc::new(GateAccounting {
+            budget_begin: true,
+            ..Default::default()
+        });
+        let observer = GateObserver::default();
+        let (result, _) = run_goal_gate_fixture(
+            Some(accounting.clone()),
+            Arc::clone(&accounting.sequence),
+            None,
+            false,
+            &observer,
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(!accounting.sequence.lock().unwrap().contains(&"provider"));
+        assert_eq!(accounting.releases.load(Ordering::SeqCst), 1);
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                .is_some_and(|marker| marker.clean_tool_phase())
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_budget_dispatch_refusal_preserves_release_failure() {
+        use std::sync::atomic::Ordering;
+
+        let accounting = Arc::new(GateAccounting {
+            budget_begin: true,
+            fail_release: true,
+            ..Default::default()
+        });
+        let observer = GateObserver::default();
+        let (result, _) = run_goal_gate_fixture(
+            Some(accounting.clone()),
+            Arc::clone(&accounting.sequence),
+            None,
+            false,
+            &observer,
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(!accounting.sequence.lock().unwrap().contains(&"provider"));
+        assert_eq!(accounting.releases.load(Ordering::SeqCst), 1);
+        assert!(error.to_string().contains("fixture release failed"));
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<zeroclaw_goal::accounting::GoalBudgetExhausted>())
         );
     }
 

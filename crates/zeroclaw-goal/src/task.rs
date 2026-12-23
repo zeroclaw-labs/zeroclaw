@@ -557,6 +557,7 @@ pub trait GoalTaskRegistry: Send + Sync {
     ) -> anyhow::Result<GoalTransitionResult>;
 
     /// Atomically replace both effective limits for a running or paused Goal.
+    /// Serialize updates against the same session's provider dispatch entry.
     async fn update_session_goal_limits(
         &self,
         task_id: &str,

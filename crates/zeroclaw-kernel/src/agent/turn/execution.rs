@@ -276,8 +276,9 @@ impl ResolvedModelAccess<'_> {
         }
         // Admission may commit a durable pending marker. Do not race and drop
         // that future: after it completes, release it if no dispatch began.
-        let _goal_admission =
-            admit_goal_operation_if_scoped(self.provider_name, self.model).await?;
+        let _goal_admission = admit_goal_operation_if_scoped(self.provider_name, self.model)
+            .await
+            .map_err(|error| crate::agent::cost::mark_goal_budget_refusal(error, true))?;
         if let Some(interruption) = control.current() {
             release_unstarted_goal_operation_if_scoped()
                 .await
@@ -293,6 +294,7 @@ impl ResolvedModelAccess<'_> {
             let start = match crate::agent::cost::begin_goal_dispatch_if_scoped().await {
                 Ok(start) => start,
                 Err(error) => {
+                    let error = crate::agent::cost::mark_goal_budget_refusal(error, true);
                     let release = release_unstarted_goal_operation_if_scoped().await;
                     return Err(match release {
                         Ok(()) => error,
@@ -756,6 +758,89 @@ mod run_model_query_tests {
                 reasoning_content: None,
             })
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_shot_goal_lowered_budget_refuses_before_provider_and_releases() {
+        use crate::goal_accounting::tests::{DispatchProbe, DispatchProbeMode};
+        use zeroclaw_goal::GoalAccountingState;
+        use zeroclaw_goal::accounting::{
+            GoalOperationAccountingFactory, GoalOperationRequest, GoalOperationSettlement,
+            GoalUsageEvent, GoalUsagePricing,
+        };
+
+        let (store, factory, _tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        accountant
+            .settle(GoalOperationSettlement {
+                accounting_state: GoalAccountingState::Complete,
+                events: vec![GoalUsageEvent {
+                    provider_ref: "fallback".into(),
+                    model: "model".into(),
+                    usage: TokenUsage {
+                        input_tokens: Some(2),
+                        output_tokens: Some(1),
+                        cached_input_tokens: Some(0),
+                        cache_creation_input_tokens: Some(0),
+                        ..Default::default()
+                    },
+                    pricing: GoalUsagePricing::RateSheet,
+                }],
+            })
+            .await
+            .unwrap();
+        let probe = Arc::new(DispatchProbe::new(
+            accountant,
+            Arc::clone(&store),
+            scope.clone(),
+            DispatchProbeMode::LowerBudgetBeforeStart,
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = OneShotFenceProvider {
+            store,
+            scope,
+            calls: Arc::clone(&calls),
+        };
+        let messages = [ChatMessage::user("hi")];
+        let mut summaries = Vec::new();
+        let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(Some(probe.clone()), async {
+                ResolvedModelAccess {
+                    model_provider: &provider,
+                    provider_name: "fallback",
+                    model: "model",
+                    dispatch_model: "model",
+                    temperature: None,
+                }
+                .run_model_query_controlled(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking_level: None,
+                        thinking: None,
+                    },
+                    &mut summaries,
+                    super::ModelQueryControl {
+                        deadline: None,
+                        cancellation_token: None,
+                    },
+                )
+                .await
+            })
+            .await;
+        let error = result.expect_err("lowered budget must prevent one-shot dispatch");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.releases.load(Ordering::SeqCst), 1);
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                .is_some_and(|marker| marker.clean_tool_phase())
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

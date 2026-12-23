@@ -16,14 +16,13 @@ use zeroclaw_config::cost::{CostTracker, types::TokenUsage as CostTokenUsage};
 use zeroclaw_goal::{
     GoalAccountingState, GoalExecutionScope, GoalTaskRegistry, GoalTransitionResult,
     accounting::{
-        GoalAbandonmentSettlement, GoalAccountingFailure, GoalOperationAccounting,
-        GoalOperationAccountingFactory, GoalOperationFenced, GoalOperationGuard,
-        GoalOperationRequest, GoalOperationSettlement, GoalUnsettledOperation, GoalUsageEvent,
-        GoalUsagePrice, GoalUsagePricer, GoalUsagePricing, combine_accounting_state,
+        GoalAbandonmentSettlement, GoalAccountingFailure, GoalBudgetExhausted,
+        GoalOperationAccounting, GoalOperationAccountingFactory, GoalOperationFenced,
+        GoalOperationGuard, GoalOperationRequest, GoalOperationSettlement, GoalUnsettledOperation,
+        GoalUsageEvent, GoalUsagePrice, GoalUsagePricer, GoalUsagePricing,
+        combine_accounting_state,
     },
-    task::{
-        GoalBlocker, GoalBlockerKind, GoalDispatchStart, GoalPauseReason, GoalPauseState, TaskGoal,
-    },
+    task::{GoalDispatchStart, GoalTaskRecord, TaskGoal},
 };
 
 use crate::agent::cost::{ModelProviderPricing, cost_usage_with_pricing};
@@ -128,6 +127,9 @@ struct OperationProgress {
 
 struct AdmittedOperation {
     id: String,
+    tokens: u64,
+    cost: f64,
+    pricing_complete: bool,
     _permit: OwnedSemaphorePermit,
     progress: Arc<OperationProgress>,
 }
@@ -442,31 +444,25 @@ impl GoalOperationAccountant {
         Ok(TaskGoal::new(task, extension))
     }
 
-    async fn pause_budget_exhausted(&self) -> Result<()> {
-        let pause = GoalPauseState {
-            reason: GoalPauseReason::BudgetExhausted,
-            description: Some("Goal usage has reached its effective budget".to_owned()),
-            blockers: vec![GoalBlocker {
-                kind: GoalBlockerKind::Budget,
-                message: "Increase the Goal budget, then resume explicitly.".to_owned(),
-                payload: None,
-            }],
-        };
-        match self
-            .registry
-            .pause_session_goal(
-                self.scope.task_id(),
-                self.scope.session_id(),
-                self.scope.execution_epoch(),
-                pause,
-            )
-            .await?
+    fn check_budget(
+        goal: &GoalTaskRecord,
+        tokens: u64,
+        cost: f64,
+        pricing_complete: bool,
+    ) -> Result<()> {
+        if goal
+            .effective_token_limit
+            .is_some_and(|limit| tokens >= limit)
+            || goal
+                .effective_cost_limit_usd
+                .is_some_and(|limit| cost >= limit)
         {
-            GoalTransitionResult::Applied => Ok(()),
-            GoalTransitionResult::Stale | GoalTransitionResult::Missing => {
-                bail!("Goal budget pause lost its execution fence")
-            }
+            return Err(GoalBudgetExhausted::default().into());
         }
+        if goal.effective_cost_limit_usd.is_some() && !pricing_complete {
+            bail!("Goal cost budget lacks complete pricing for the configured route");
+        }
+        Ok(())
     }
 
     async fn strict_totals(&self) -> Result<(u64, f64, bool)> {
@@ -750,19 +746,7 @@ impl GoalOperationAccounting for GoalOperationAccountant {
             .context("Goal already has a pending operation"));
         }
         let (tokens, cost, pricing_complete) = self.strict_totals().await?;
-        if goal
-            .goal()
-            .effective_token_limit
-            .is_some_and(|limit| tokens >= limit)
-            || goal
-                .goal()
-                .effective_cost_limit_usd
-                .is_some_and(|limit| cost >= limit)
-        {
-            drop(permit);
-            self.pause_budget_exhausted().await?;
-            return Err(anyhow::Error::new(GoalOperationFenced::BUDGET_EXHAUSTED));
-        }
+        Self::check_budget(goal.goal(), tokens, cost, pricing_complete)?;
         let configured_route_usage = TokenUsage {
             input_tokens: Some(1),
             output_tokens: Some(1),
@@ -775,11 +759,8 @@ impl GoalOperationAccounting for GoalOperationAccountant {
             &request.model,
             &configured_route_usage,
         )?;
-        if goal.goal().effective_cost_limit_usd.is_some()
-            && (!pricing_complete || !configured_route_pricing.pricing_available)
-        {
-            bail!("Goal cost budget lacks complete pricing for the configured route");
-        }
+        let pricing_complete = pricing_complete && configured_route_pricing.pricing_available;
+        Self::check_budget(goal.goal(), tokens, cost, pricing_complete)?;
 
         tokio::runtime::Handle::try_current().context("Goal admission has no active runtime")?;
         let owner = self
@@ -824,6 +805,9 @@ impl GoalOperationAccounting for GoalOperationAccountant {
                     debug_assert!(admitted.is_none());
                     *admitted = Some(AdmittedOperation {
                         id: operation_id,
+                        tokens,
+                        cost,
+                        pricing_complete,
                         _permit: permit,
                         progress: Arc::clone(&progress),
                     });
@@ -892,13 +876,21 @@ impl GoalOperationAccounting for GoalOperationAccountant {
     }
 
     async fn begin_dispatch(&self) -> Result<GoalDispatchStart> {
-        let id = self
+        let (id, tokens, cost, pricing_complete) = self
             .admitted
             .lock()
             .as_ref()
-            .map(|operation| operation.id.clone())
+            .map(|operation| {
+                (
+                    operation.id.clone(),
+                    operation.tokens,
+                    operation.cost,
+                    operation.pricing_complete,
+                )
+            })
             .context("Goal operation dispatch began without a matching admission")?;
-        self.registry
+        let guard = self
+            .registry
             .begin_operation_dispatch(
                 self.scope.task_id(),
                 self.scope.session_id(),
@@ -906,7 +898,14 @@ impl GoalOperationAccounting for GoalOperationAccountant {
                 &id,
             )
             .await?
-            .ok_or_else(|| anyhow::Error::new(GoalOperationFenced::ADMISSION_FENCE_LOST))
+            .ok_or_else(|| anyhow::Error::new(GoalOperationFenced::ADMISSION_FENCE_LOST))?;
+        let goal = self
+            .registry
+            .get_goal_task(self.scope.task_id())
+            .await?
+            .context("Goal task extension is missing")?;
+        Self::check_budget(&goal, tokens, cost, pricing_complete)?;
+        Ok(guard)
     }
 
     async fn settle(&self, settlement: GoalOperationSettlement) -> Result<()> {
@@ -951,7 +950,7 @@ pub(crate) mod tests {
     use crate::control_plane::{SqliteTaskStore, TaskKind, TaskRecord};
     use std::collections::HashMap;
     use tempfile::TempDir;
-    use zeroclaw_goal::GoalTaskRecord;
+    use zeroclaw_goal::task::{GoalPauseReason, GoalPauseState};
 
     #[derive(Clone, Copy)]
     enum AdmissionFault {
@@ -1344,6 +1343,7 @@ pub(crate) mod tests {
         ObserveOnly,
         FenceBeforeStart,
         QueueFenceAfterStart,
+        LowerBudgetBeforeStart,
     }
 
     pub(crate) struct DispatchProbe {
@@ -1401,6 +1401,20 @@ pub(crate) mod tests {
         }
 
         async fn begin_dispatch(&self) -> Result<GoalDispatchStart> {
+            if matches!(self.mode, DispatchProbeMode::LowerBudgetBeforeStart) {
+                assert_eq!(
+                    self.store
+                        .update_session_goal_limits(
+                            self.scope.task_id(),
+                            self.scope.session_id(),
+                            self.scope.execution_epoch(),
+                            Some(1),
+                            None,
+                        )
+                        .await?,
+                    GoalTransitionResult::Applied
+                );
+            }
             if matches!(self.mode, DispatchProbeMode::FenceBeforeStart) {
                 assert_eq!(
                     self.store
@@ -1723,6 +1737,9 @@ pub(crate) mod tests {
         let fixture_permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
         *accountant.admitted.lock() = Some(AdmittedOperation {
             id: "fixture-existing-operation".to_owned(),
+            tokens: 0,
+            cost: 0.0,
+            pricing_complete: true,
             _permit: fixture_permit,
             progress: Arc::new(OperationProgress::default()),
         });
@@ -2824,7 +2841,281 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn an_exhausted_budget_is_a_committed_execution_fence_refusal() {
+    async fn exhausted_budget_refuses_before_a_pause_is_committed() {
+        let (store, factory, tracker, scope, _directory) = fixture().await;
+        assert_eq!(
+            store
+                .update_session_goal_limits(scope.task_id(), scope.session_id(), 1, Some(1), None)
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        accountant
+            .settle(GoalOperationSettlement {
+                accounting_state: GoalAccountingState::Complete,
+                events: vec![GoalUsageEvent {
+                    provider_ref: "fallback".to_owned(),
+                    model: "model".to_owned(),
+                    usage: usage(10, 2),
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
+                }],
+            })
+            .await
+            .unwrap();
+        let before = tracker
+            .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+            .unwrap();
+
+        let error = accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Goal budget is exhausted");
+        let task = store
+            .current_goal_for_session(scope.session_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.status, zeroclaw_api::task::TaskStatus::Running);
+        assert_eq!(task.execution_epoch, scope.execution_epoch());
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert!(goal.pending_call_id.is_none());
+        assert!(goal.pending_call_epoch.is_none());
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_goal_cost_budget_refuses_without_pausing() {
+        let (store, factory, _tracker, scope, _directory) = fixture().await;
+        assert_eq!(
+            store
+                .update_session_goal_limits(
+                    scope.task_id(),
+                    scope.session_id(),
+                    scope.execution_epoch(),
+                    None,
+                    Some(0.000001),
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        accountant
+            .settle(GoalOperationSettlement {
+                accounting_state: GoalAccountingState::Complete,
+                events: vec![GoalUsageEvent {
+                    provider_ref: "fallback".into(),
+                    model: "model".into(),
+                    usage: usage(10, 2),
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
+                }],
+            })
+            .await
+            .unwrap();
+        let error = accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Goal budget is exhausted");
+        let task = store
+            .current_goal_for_session(scope.session_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.status, zeroclaw_api::task::TaskStatus::Running);
+        assert_eq!(task.execution_epoch, scope.execution_epoch());
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert!(goal.pending_call_id.is_none());
+        assert!(goal.pending_call_epoch.is_none());
+    }
+
+    #[tokio::test]
+    async fn lowered_goal_budget_refuses_a_previously_admitted_dispatch() {
+        let (store, factory, _tracker, scope, _directory) = fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        accountant
+            .settle(GoalOperationSettlement {
+                accounting_state: GoalAccountingState::Complete,
+                events: vec![GoalUsageEvent {
+                    provider_ref: "fallback".to_owned(),
+                    model: "model".to_owned(),
+                    usage: usage(10, 2),
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
+                }],
+            })
+            .await
+            .unwrap();
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .update_session_goal_limits(scope.task_id(), scope.session_id(), 1, Some(1), None)
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let refused = accountant.begin_dispatch().await;
+        assert!(
+            refused.is_err(),
+            "a lowered limit must fence unstarted work"
+        );
+        accountant.release_unstarted().await.unwrap();
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert!(goal.pending_call_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn raising_goal_budget_after_admission_keeps_dispatch_available() {
+        let (store, factory, _tracker, scope, _directory) = fixture().await;
+        assert_eq!(
+            store
+                .update_session_goal_limits(
+                    scope.task_id(),
+                    scope.session_id(),
+                    scope.execution_epoch(),
+                    Some(100),
+                    None,
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .update_session_goal_limits(
+                    scope.task_id(),
+                    scope.session_id(),
+                    scope.execution_epoch(),
+                    Some(200),
+                    None,
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let dispatch = accountant
+            .begin_dispatch()
+            .await
+            .expect("raised limit must permit dispatch");
+        drop(dispatch);
+        accountant.release_unstarted().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adding_cost_limit_after_admission_refuses_unpriced_usage() {
+        let (store, factory, _tracker, scope, _directory) = fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        accountant
+            .settle(GoalOperationSettlement {
+                accounting_state: GoalAccountingState::Complete,
+                events: vec![GoalUsageEvent {
+                    provider_ref: "fallback".into(),
+                    model: "model".into(),
+                    usage: usage(10, 2),
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::Untrusted,
+                }],
+            })
+            .await
+            .unwrap();
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .update_session_goal_limits(
+                    scope.task_id(),
+                    scope.session_id(),
+                    scope.execution_epoch(),
+                    None,
+                    Some(100.0),
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let result = accountant.begin_dispatch().await;
+        assert!(
+            result.is_err(),
+            "a new cost limit must reject unpriced past usage"
+        );
+        accountant.release_unstarted().await.unwrap();
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert!(goal.pending_call_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn goal_budget_update_waits_for_dispatch_boundary() {
+        let (store, factory, _tracker, scope, _directory) = fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        let dispatch = accountant.begin_dispatch().await.unwrap();
+        let update_store = Arc::clone(&store);
+        let update_scope = scope.clone();
+        let mut update = ::zeroclaw_spawn::spawn!(async move {
+            update_store
+                .update_session_goal_limits(
+                    update_scope.task_id(),
+                    update_scope.session_id(),
+                    update_scope.execution_epoch(),
+                    Some(1),
+                    None,
+                )
+                .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut update)
+                .await
+                .is_err(),
+            "budget update must wait while dispatch holds the boundary"
+        );
+        drop(dispatch);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), update)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        accountant.release_unstarted().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_budget_is_an_uncommitted_refusal() {
         let (store, factory, _tracker, scope, _directory) = fixture().await;
         assert_eq!(
             store
@@ -2855,13 +3146,9 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "Goal budget is exhausted");
-        assert_eq!(
-            error.to_string(),
-            GoalOperationFenced::BUDGET_EXHAUSTED.to_string()
-        );
         assert!(
-            error.downcast_ref::<GoalOperationFenced>().is_some(),
-            "a successfully committed budget pause must retain its fence identity"
+            error.downcast_ref::<GoalOperationFenced>().is_none(),
+            "a refusal is not an already committed execution fence"
         );
         let task = store
             .current_goal_for_session(scope.session_id())
@@ -2869,8 +3156,8 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(task.id, scope.task_id());
-        assert_eq!(task.status, zeroclaw_api::task::TaskStatus::Paused);
-        assert_eq!(task.execution_epoch, scope.execution_epoch() + 1);
+        assert_eq!(task.status, zeroclaw_api::task::TaskStatus::Running);
+        assert_eq!(task.execution_epoch, scope.execution_epoch());
         let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
         assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
         assert!(goal.pending_call_id.is_none());
@@ -2882,7 +3169,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .unwrap()
                 .pause_reason,
-            Some(GoalPauseReason::BudgetExhausted)
+            None
         );
     }
 
@@ -3619,20 +3906,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn failed_budget_pause_does_not_carry_a_committed_fence_identity() {
-        for (fault, expected) in [
-            (
-                AdmissionFault::Pause(GoalTransitionResult::Stale),
-                "Goal budget pause lost its execution fence",
-            ),
-            (
-                AdmissionFault::Pause(GoalTransitionResult::Missing),
-                "Goal budget pause lost its execution fence",
-            ),
-            (
-                AdmissionFault::PauseStoreFailure,
-                "fixture registry pause failed",
-            ),
+    async fn budget_refusal_does_not_call_pause_during_admission() {
+        for fault in [
+            AdmissionFault::Pause(GoalTransitionResult::Stale),
+            AdmissionFault::Pause(GoalTransitionResult::Missing),
+            AdmissionFault::PauseStoreFailure,
         ] {
             let (store, factory, _tracker, scope, _directory) = fixture().await;
             let accountant = factory.for_scope(scope.clone());
@@ -3670,7 +3948,7 @@ pub(crate) mod tests {
                 .admit(GoalOperationRequest::new("fallback", "model"))
                 .await
                 .unwrap_err();
-            assert_untyped_refusal(&error, expected);
+            assert_eq!(error.to_string(), "Goal budget is exhausted");
             let task = store
                 .current_goal_for_session(scope.session_id())
                 .await

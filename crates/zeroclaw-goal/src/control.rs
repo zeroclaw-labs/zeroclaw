@@ -510,7 +510,8 @@ pub trait GoalSessionExecutionLease: Send {
         scope: &GoalExecutionScope,
         turn: GoalParentTurn,
     ) -> Result<String>;
-    /// Verify that the refused parent turn has no unpaired tool calls and
+    /// For either ordinary spend limits or the Goal budget, verify that the
+    /// refused parent turn has no unpaired tool calls and
     /// durably persist its partial history in this exact session. Return only
     /// after both conditions hold, with the checkpoint written atomically or
     /// its complete state verified after a write error. An uncertain, stale,

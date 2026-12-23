@@ -1661,8 +1661,19 @@ enum ScriptedFault {
     FailAppend,
     ParentSpendRefusal,
     VerifierSpendRefusal,
+    VerifierOwnBudget,
     ParentUncleanSpendRefusal,
     ParentPairedSpendRefusal,
+    ParentOwnBudgetAfterTools,
+    ParentOwnBudgetCheckpointFails,
+    ParentOwnBudgetUnknown,
+    ParentOwnBudgetBeforeWork,
+    PauseDuringOwnBudgetCheckpoint,
+    CancelDuringOwnBudgetCheckpoint,
+    ReplaceDuringOwnBudgetCheckpoint,
+    RealOwnBudgetToolTurn,
+    RealOwnBudgetNestedTool,
+    RealOwnBudgetBadHistory(ReplayFault),
     ParentCheckpointFails,
     ParentUncleanSpendRefusalWithUnknownUsage,
     PauseDuringRefusalCheckpoint,
@@ -1709,12 +1720,150 @@ enum AnthropicCase {
     AllRefused(&'static str),
 }
 
+#[derive(Clone, Copy)]
+enum ReplayFault {
+    Missing,
+    Duplicate,
+    Stray,
+    Reordered,
+    SaveFail,
+    SaveUnknown,
+}
+
 struct ExecutionScript {
     parents: VecDeque<String>,
     verifiers: VecDeque<String>,
     steps: Vec<ScriptedStep>,
     events: Vec<zeroclaw_api::agent::TurnEvent>,
     fault: Option<ScriptedFault>,
+    provider_requests: Vec<Vec<ChatMessage>>,
+    tool_executions: usize,
+    tool_names: Vec<String>,
+    nested_task_status: Option<TaskStatus>,
+}
+
+struct GoalReplayProvider(Arc<StdMutex<ExecutionScript>>);
+
+impl zeroclaw_api::attribution::Attributable for GoalReplayProvider {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        use zeroclaw_api::attribution::{ModelProviderKind, ProviderKind, Role};
+        Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+    }
+    fn alias(&self) -> &str {
+        "goal-replay-provider"
+    }
+}
+
+#[async_trait]
+impl zeroclaw_api::model_provider::ModelProvider for GoalReplayProvider {
+    fn supports_native_tools(&self) -> bool {
+        true
+    }
+    async fn chat_with_system(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: Option<f64>,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("fixture expects structured chat")
+    }
+    async fn chat(
+        &self,
+        request: zeroclaw_api::model_provider::ChatRequest<'_>,
+        _: &str,
+        _: Option<f64>,
+    ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+        use zeroclaw_api::model_provider::{ChatResponse, TokenUsage, ToolCall};
+        let mut script = self.0.lock().unwrap();
+        script.provider_requests.push(request.messages.to_vec());
+        let call_number = script.provider_requests.len();
+        Ok(ChatResponse {
+            text: (call_number > 2).then(|| "done".to_owned()),
+            tool_calls: match call_number {
+                1 => vec![ToolCall {
+                    id: "private-call-1".into(),
+                    name: "session_prompt_list".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                2 => vec![ToolCall {
+                    id: "fixture-call-1".into(),
+                    name: "fixture_tool".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                _ => Vec::new(),
+            },
+            usage: Some(TokenUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(2),
+                cached_input_tokens: Some(0),
+                cache_creation_input_tokens: Some(0),
+                ..Default::default()
+            }),
+            reasoning_content: None,
+        })
+    }
+}
+
+struct GoalReplayTool {
+    script: Arc<StdMutex<ExecutionScript>>,
+    name: &'static str,
+    store: Arc<SqliteTaskStore>,
+    scope: GoalExecutionScope,
+}
+zeroclaw_api::mock_tool_attribution!(GoalReplayTool);
+
+#[async_trait]
+impl zeroclaw_api::tool::Tool for GoalReplayTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn description(&self) -> &str {
+        "fixture tool"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+    async fn execute(
+        &self,
+        _: serde_json::Value,
+    ) -> anyhow::Result<zeroclaw_api::tool::ToolResult> {
+        let nested = {
+            let mut script = self.script.lock().unwrap();
+            script.tool_executions += 1;
+            script.tool_names.push(self.name.to_owned());
+            self.name == "fixture_tool"
+                && matches!(script.fault, Some(ScriptedFault::RealOwnBudgetNestedTool))
+        };
+        if nested {
+            let accountant = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .try_with(Clone::clone)?
+                .expect("fixture requires Goal accounting");
+            let result = accountant
+                .admit(GoalOperationRequest::new("fallback", "model"))
+                .await;
+            let task = self
+                .store
+                .current_goal_for_session(self.scope.session_id())
+                .await?
+                .unwrap();
+            self.script.lock().unwrap().nested_task_status = Some(task.status);
+            result?;
+            accountant.release_unstarted().await?;
+        }
+        Ok(zeroclaw_api::tool::ToolResult {
+            success: true,
+            output: if self.name == "session_prompt_list" {
+                "PRIVATE_FIXTURE"
+            } else {
+                "fixture result"
+            }
+            .into(),
+            error: None,
+        })
+    }
 }
 
 struct ScriptedDriver {
@@ -1734,9 +1883,158 @@ struct ScriptedLease {
     scope: Option<GoalExecutionScope>,
     control_db: PathBuf,
     ledger_file: PathBuf,
+    partial_history: Vec<ChatMessage>,
+    partial_input_len: usize,
 }
 
 impl ScriptedLease {
+    async fn run_real_budget_tool_loop(
+        &mut self,
+        mut history: Vec<ChatMessage>,
+    ) -> anyhow::Result<String> {
+        use zeroclaw_runtime::agent::turn::{
+            LoopKnobs, ResolvedAgentExecution, ResolvedModelAccess, ToolLoop, run_tool_call_loop,
+        };
+        use zeroclaw_runtime::tools::scoped::{ScopedAssembly, ScopedToolRegistry};
+
+        if history.is_empty() {
+            history.push(ChatMessage::user("perform the fixture work"));
+        }
+        self.partial_input_len = history.len();
+        let provider = GoalReplayProvider(Arc::clone(&self.script));
+        let config = Config::default();
+        let security = Arc::new(zeroclaw_runtime::security::SecurityPolicy::default());
+        let registry = ScopedToolRegistry::assemble(ScopedAssembly {
+            config: &config,
+            agent_alias: "main",
+            security: &security,
+            built: zeroclaw_runtime::tools::AllToolsResult::from_prebuilt_tools(vec![
+                Box::new(GoalReplayTool {
+                    script: Arc::clone(&self.script),
+                    name: "session_prompt_list",
+                    store: Arc::clone(&self.store),
+                    scope: self.scope.clone().unwrap(),
+                }),
+                Box::new(GoalReplayTool {
+                    script: Arc::clone(&self.script),
+                    name: "fixture_tool",
+                    store: Arc::clone(&self.store),
+                    scope: self.scope.clone().unwrap(),
+                }),
+            ]),
+            skills: &[],
+            runtime: Arc::new(zeroclaw_runtime::platform::NativeRuntime::new()),
+            caller_allowed: None,
+            connect_mcp: false,
+            connect_peripherals: false,
+            exclude_memory: true,
+            acp_delivery: false,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: None,
+        })
+        .await
+        .registry;
+        let observer = zeroclaw_runtime::observability::NoopObserver {};
+        let multimodal = zeroclaw_config::schema::MultimodalConfig::default();
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let knobs = LoopKnobs::default();
+        let mut breadcrumb = false;
+        let mut preamble = None;
+        let result =
+            zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+                .scope(
+                    true,
+                    run_tool_call_loop(ToolLoop {
+                        exec: ResolvedAgentExecution {
+                            model_access: ResolvedModelAccess {
+                                model_provider: &provider,
+                                provider_name: "fallback",
+                                model: "model",
+                                dispatch_model: "model",
+                                temperature: None,
+                            },
+                            tools_registry: &registry,
+                            observer: &observer,
+                            silent: true,
+                            approval: None,
+                            multimodal_config: &multimodal,
+                            config: None,
+                            max_tool_iterations: 3,
+                            hooks: None,
+                            excluded_tools: &[],
+                            dedup_exempt_tools: &[],
+                            activated_tools: None,
+                            model_switch_callback: None,
+                            pacing: &pacing,
+                            strict_tool_parsing: false,
+                            parallel_tools: false,
+                            max_tool_result_chars: 0,
+                            keep_tool_context_turns: 2,
+                            context_limits:
+                                zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(
+                                    100_000,
+                                ),
+                            context_limits_resolver: None,
+                            receipt_generator: None,
+                            knobs: &knobs,
+                            security: None,
+                        },
+                        history: &mut history,
+                        history_has_trim_breadcrumb: &mut breadcrumb,
+                        injected_memory_preamble: &mut preamble,
+                        channel_name: "test",
+                        channel_reply_target: None,
+                        cancellation_token: None,
+                        on_delta: None,
+                        shared_budget: None,
+                        channel: None,
+                        collected_receipts: None,
+                        event_tx: None,
+                        steering: None,
+                        new_messages_out: None,
+                        image_cache: None,
+                        memory: None,
+                        ingress: zeroclaw_api::ingress::IngressContext::sub_turn(),
+                        agent_alias: None,
+                        parent_agent_alias: None,
+                        turn_id: "goal-replay-test",
+                        served_route_sink: None,
+                        sop_reassembly: None,
+                        capability_binding: None,
+                    }),
+                )
+                .await;
+        if let Some(ScriptedFault::RealOwnBudgetBadHistory(fault)) =
+            self.script.lock().unwrap().fault
+        {
+            let positions: Vec<usize> = history
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| (row.role == "tool").then_some(index))
+                .collect();
+            match fault {
+                ReplayFault::Missing if !positions.is_empty() => {
+                    history.remove(*positions.last().unwrap());
+                }
+                ReplayFault::Duplicate if !positions.is_empty() => {
+                    let index = positions[0];
+                    history.insert(index + 1, history[index].clone());
+                }
+                ReplayFault::Stray if !positions.is_empty() => {
+                    history[positions[0]] =
+                        ChatMessage::tool(r#"{"tool_call_id":"stray","content":"fixture result"}"#);
+                }
+                ReplayFault::Reordered if positions.len() >= 2 => {
+                    history.swap(positions[0], positions[1])
+                }
+                _ => {}
+            }
+        }
+        self.partial_history = history;
+        result
+    }
+
     fn ordinary_spend_refusal(clean_tool_phase: bool) -> anyhow::Error {
         use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
         use zeroclaw_goal::accounting::GoalOrdinarySpendRefusal;
@@ -2075,6 +2373,8 @@ impl GoalSessionDriver for ScriptedDriver {
             scope: None,
             control_db: self.control_db.clone(),
             ledger_file: self.ledger_file.clone(),
+            partial_history: Vec::new(),
+            partial_input_len: 0,
         }))
     }
 }
@@ -2107,6 +2407,7 @@ impl GoalSessionExecutionLease for ScriptedLease {
         scope: &GoalExecutionScope,
         turn: GoalParentTurn,
     ) -> anyhow::Result<String> {
+        let real_history = turn.working_history.clone();
         if self.scope.is_none() {
             self.scope = Some(scope.clone());
         }
@@ -2121,8 +2422,82 @@ impl GoalSessionExecutionLease for ScriptedLease {
             script.fault
         };
         match fault {
+            Some(
+                ScriptedFault::RealOwnBudgetToolTurn
+                | ScriptedFault::RealOwnBudgetNestedTool
+                | ScriptedFault::RealOwnBudgetBadHistory(_),
+            ) => return self.run_real_budget_tool_loop(real_history).await,
             Some(ScriptedFault::ParentSpendRefusal) => {
                 return Err(Self::ordinary_spend_refusal(true));
+            }
+            Some(ScriptedFault::ParentOwnBudgetBeforeWork) => {
+                let accountant = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                    .try_with(Clone::clone)?
+                    .expect("fixture requires Goal accounting");
+                if let Err(error) = accountant
+                    .admit(GoalOperationRequest::new("fallback", "model"))
+                    .await
+                {
+                    return Err(zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(
+                        error, true,
+                    )
+                    .into());
+                }
+                accountant.release_unstarted().await?;
+            }
+            Some(
+                ScriptedFault::ParentOwnBudgetAfterTools
+                | ScriptedFault::ParentOwnBudgetCheckpointFails
+                | ScriptedFault::ParentOwnBudgetUnknown
+                | ScriptedFault::PauseDuringOwnBudgetCheckpoint
+                | ScriptedFault::CancelDuringOwnBudgetCheckpoint
+                | ScriptedFault::ReplaceDuringOwnBudgetCheckpoint,
+            ) => {
+                let accountant = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                    .try_with(Clone::clone)?
+                    .expect("fixture requires Goal accounting");
+                accountant
+                    .admit(GoalOperationRequest::new("fallback", "model"))
+                    .await?;
+                accountant
+                    .settle(GoalOperationSettlement {
+                        accounting_state: GoalAccountingState::Complete,
+                        events: vec![zeroclaw_goal::accounting::GoalUsageEvent {
+                            provider_ref: "fallback".into(),
+                            model: "model".into(),
+                            usage: zeroclaw_api::model_provider::TokenUsage {
+                                input_tokens: Some(10),
+                                output_tokens: Some(2),
+                                cached_input_tokens: Some(0),
+                                cache_creation_input_tokens: Some(0),
+                                ..Default::default()
+                            },
+                            pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
+                        }],
+                    })
+                    .await?;
+                assert_eq!(
+                    self.store
+                        .update_session_goal_limits(
+                            scope.task_id(),
+                            scope.session_id(),
+                            scope.execution_epoch(),
+                            Some(1),
+                            None,
+                        )
+                        .await?,
+                    GoalTransitionResult::Applied
+                );
+                if matches!(fault, Some(ScriptedFault::ParentOwnBudgetUnknown)) {
+                    self.settle_unknown(scope).await?;
+                }
+                let error = accountant
+                    .admit(GoalOperationRequest::new("fallback", "model"))
+                    .await
+                    .expect_err("fixture must reach its Goal limit");
+                return Err(
+                    zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(error, false).into(),
+                );
             }
             Some(
                 ScriptedFault::ParentUncleanSpendRefusal
@@ -2317,11 +2692,149 @@ impl GoalSessionExecutionLease for ScriptedLease {
         scope: &GoalExecutionScope,
     ) -> anyhow::Result<()> {
         let fault = self.script.lock().unwrap().fault;
-        if matches!(fault, Some(ScriptedFault::PauseDuringRefusalCheckpoint)) {
+        if matches!(
+            fault,
+            Some(
+                ScriptedFault::RealOwnBudgetToolTurn
+                    | ScriptedFault::RealOwnBudgetNestedTool
+                    | ScriptedFault::RealOwnBudgetBadHistory(_)
+            )
+        ) {
+            let raw = &self.partial_history[self.partial_input_len..];
+            let mut index = 0;
+            let mut seen_calls = std::collections::HashSet::new();
+            while index < raw.len() {
+                let row = &raw[index];
+                anyhow::ensure!(row.role != "tool", "stray fixture tool result");
+                let parsed = serde_json::from_str::<serde_json::Value>(&row.content).ok();
+                let calls = parsed
+                    .as_ref()
+                    .and_then(|value| value.get("tool_calls"))
+                    .and_then(|value| value.as_array());
+                if let Some(calls) = calls {
+                    for call in calls {
+                        let id = call
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| anyhow::Error::msg("missing fixture tool call ID"))?;
+                        anyhow::ensure!(
+                            seen_calls.insert(id.to_owned()),
+                            "duplicate fixture tool call ID"
+                        );
+                        index += 1;
+                        let result = raw
+                            .get(index)
+                            .ok_or_else(|| anyhow::Error::msg("missing fixture tool result"))?;
+                        let result_value: serde_json::Value =
+                            serde_json::from_str(&result.content)?;
+                        anyhow::ensure!(
+                            result.role == "tool"
+                                && result_value.get("tool_call_id") == call.get("id"),
+                            "unpaired fixture tool result"
+                        );
+                    }
+                }
+                index += 1;
+            }
+            let history =
+                zeroclaw_runtime::agent::prompt::redact_session_prompt_tool_exchanges_for_export(
+                    raw,
+                );
+            anyhow::ensure!(
+                history
+                    .iter()
+                    .all(|message| !message.content.contains("PRIVATE_FIXTURE")),
+                "private fixture data survived export"
+            );
+            let task = self
+                .store
+                .current_goal_for_session(scope.session_id())
+                .await?
+                .unwrap();
+            if matches!(
+                fault,
+                Some(ScriptedFault::RealOwnBudgetBadHistory(
+                    ReplayFault::SaveFail
+                ))
+            ) {
+                anyhow::bail!("fixture checkpoint write failed");
+            }
+            self.sessions
+                .append_exchange(scope.session_id(), &history)?;
+            if matches!(
+                fault,
+                Some(ScriptedFault::RealOwnBudgetBadHistory(
+                    ReplayFault::SaveUnknown
+                ))
+            ) {
+                anyhow::bail!("fixture checkpoint outcome unknown");
+            }
+            self.script
+                .lock()
+                .unwrap()
+                .steps
+                .push(ScriptedStep::Checkpoint(task.status));
+            return Ok(());
+        }
+        if matches!(
+            fault,
+            Some(
+                ScriptedFault::CancelDuringOwnBudgetCheckpoint
+                    | ScriptedFault::ReplaceDuringOwnBudgetCheckpoint
+            )
+        ) {
+            assert_eq!(
+                self.store
+                    .finish_session_goal(
+                        scope.task_id(),
+                        scope.session_id(),
+                        scope.execution_epoch(),
+                        TaskStatus::Cancelled,
+                        None,
+                    )
+                    .await?,
+                GoalTransitionResult::Applied
+            );
+            if matches!(fault, Some(ScriptedFault::ReplaceDuringOwnBudgetCheckpoint)) {
+                let mut task = self
+                    .store
+                    .current_goal_for_session(scope.session_id())
+                    .await?
+                    .unwrap();
+                task.id = "fixture-replacement-goal".to_owned();
+                task.status = TaskStatus::Running;
+                task.execution_epoch = 1;
+                task.finished_at = None;
+                let goal = GoalTaskRecord {
+                    task_id: task.id.clone(),
+                    objective: "replacement".into(),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    self.store
+                        .create_or_replace_session_goal(task, goal)
+                        .await?,
+                    GoalTransitionResult::Applied
+                );
+            }
+            return Ok(());
+        }
+        if matches!(
+            fault,
+            Some(
+                ScriptedFault::PauseDuringRefusalCheckpoint
+                    | ScriptedFault::PauseDuringOwnBudgetCheckpoint
+            )
+        ) {
             self.pause(scope).await;
             return Ok(());
         }
-        if !matches!(fault, Some(ScriptedFault::ParentPairedSpendRefusal)) {
+        if !matches!(
+            fault,
+            Some(
+                ScriptedFault::ParentPairedSpendRefusal | ScriptedFault::ParentOwnBudgetAfterTools
+            )
+        ) {
             anyhow::bail!("fixture cannot checkpoint unpaired or failed history");
         }
         let task = self
@@ -2356,6 +2869,50 @@ impl GoalSessionExecutionLease for ScriptedLease {
             script.fault
         };
         match fault {
+            Some(ScriptedFault::VerifierOwnBudget) => {
+                let accountant = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                    .try_with(Clone::clone)?
+                    .expect("fixture requires Goal accounting");
+                accountant
+                    .admit(GoalOperationRequest::new("fallback", "model"))
+                    .await?;
+                accountant
+                    .settle(GoalOperationSettlement {
+                        accounting_state: GoalAccountingState::Complete,
+                        events: vec![zeroclaw_goal::accounting::GoalUsageEvent {
+                            provider_ref: "fallback".into(),
+                            model: "model".into(),
+                            usage: zeroclaw_api::model_provider::TokenUsage {
+                                input_tokens: Some(10),
+                                output_tokens: Some(2),
+                                cached_input_tokens: Some(0),
+                                cache_creation_input_tokens: Some(0),
+                                ..Default::default()
+                            },
+                            pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
+                        }],
+                    })
+                    .await?;
+                assert_eq!(
+                    self.store
+                        .update_session_goal_limits(
+                            scope.task_id(),
+                            scope.session_id(),
+                            scope.execution_epoch(),
+                            Some(1),
+                            None,
+                        )
+                        .await?,
+                    GoalTransitionResult::Applied
+                );
+                let error = accountant
+                    .admit(GoalOperationRequest::new("fallback", "model"))
+                    .await
+                    .expect_err("fixture must reach its Goal limit");
+                return Err(
+                    zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(error, true).into(),
+                );
+            }
             Some(ScriptedFault::VerifierSpendRefusal) => {
                 return Err(Self::ordinary_spend_refusal(true));
             }
@@ -2614,6 +3171,10 @@ impl EngineFixture {
                 steps: Vec::new(),
                 events: Vec::new(),
                 fault,
+                provider_requests: Vec::new(),
+                tool_executions: 0,
+                tool_names: Vec::new(),
+                nested_task_status: None,
             })),
             control_db: directory.path().join("control/control_plane.db"),
             ledger_file: directory.path().join("state/costs.jsonl"),
@@ -3591,6 +4152,612 @@ async fn engine_unknown_outcome_does_not_overwrite_winning_pause() {
         1
     );
     assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+}
+
+#[tokio::test]
+async fn engine_nested_goal_budget_refusal_does_not_pause_inside_tool() {
+    let mut fixture =
+        EngineFixture::new(&[], &[], Some(ScriptedFault::RealOwnBudgetNestedTool)).await;
+    fixture
+        .driver
+        .sessions
+        .append(
+            fixture.scope.session_id(),
+            &ChatMessage::user("perform fixture work"),
+        )
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .update_session_goal_limits(
+                fixture.scope.task_id(),
+                fixture.scope.session_id(),
+                fixture.scope.execution_epoch(),
+                Some(20),
+                None,
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+    let (_tracker, factory) = real_goal_accounting(&fixture);
+    let _result = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await;
+    let script = fixture.driver.script.lock().unwrap();
+    assert_eq!(script.provider_requests.len(), 2);
+    assert_eq!(script.nested_task_status, Some(TaskStatus::Running));
+}
+
+#[tokio::test]
+async fn engine_real_tool_checkpoint_rejects_invalid_or_uncertain_history() {
+    for fault in [
+        ReplayFault::Missing,
+        ReplayFault::Duplicate,
+        ReplayFault::Stray,
+        ReplayFault::Reordered,
+        ReplayFault::SaveFail,
+        ReplayFault::SaveUnknown,
+    ] {
+        let mut fixture = EngineFixture::new(
+            &[],
+            &[],
+            Some(ScriptedFault::RealOwnBudgetBadHistory(fault)),
+        )
+        .await;
+        fixture
+            .driver
+            .sessions
+            .append(
+                fixture.scope.session_id(),
+                &ChatMessage::user("perform fixture work"),
+            )
+            .unwrap();
+        assert_eq!(
+            fixture
+                .store
+                .update_session_goal_limits(
+                    fixture.scope.task_id(),
+                    fixture.scope.session_id(),
+                    fixture.scope.execution_epoch(),
+                    Some(20),
+                    None,
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let (_tracker, factory) = real_goal_accounting(&fixture);
+        let error = fixture
+            .runtime
+            .execution_engine(factory)
+            .run(
+                &host_settings(&fixture.config),
+                fixture.request.take().unwrap(),
+            )
+            .await
+            .unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("Goal budget is exhausted"));
+        assert!(!rendered.contains("PRIVATE_FIXTURE"));
+        assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+        assert_eq!(
+            fixture.reason().await.as_deref(),
+            Some("parent_checkpoint_failed")
+        );
+    }
+}
+
+#[tokio::test]
+async fn engine_real_tool_turn_checkpoints_before_goal_budget_pause() {
+    let mut fixture = EngineFixture::new(
+        &[],
+        &[SCRIPTED_COMPLETE],
+        Some(ScriptedFault::RealOwnBudgetToolTurn),
+    )
+    .await;
+    fixture
+        .driver
+        .sessions
+        .append(
+            fixture.scope.session_id(),
+            &ChatMessage::user("perform fixture work"),
+        )
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .update_session_goal_limits(
+                fixture.scope.task_id(),
+                fixture.scope.session_id(),
+                fixture.scope.execution_epoch(),
+                Some(20),
+                None,
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+    let (tracker, factory) = real_goal_accounting(&fixture);
+    let result = fixture
+        .runtime
+        .execution_engine(factory.clone())
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await;
+    {
+        let script = fixture.driver.script.lock().unwrap();
+        assert_eq!(script.provider_requests.len(), 2);
+        assert!((1..=2).contains(&script.tool_executions));
+        assert_eq!(
+            script
+                .tool_names
+                .iter()
+                .filter(|name| *name == "fixture_tool")
+                .count(),
+            1
+        );
+        assert!(
+            script
+                .tool_names
+                .iter()
+                .filter(|name| *name == "session_prompt_list")
+                .count()
+                <= 1
+        );
+    }
+    let outcome = result.unwrap();
+    assert!(matches!(
+        outcome,
+        zeroclaw_goal::GoalExecutionOutcome::BudgetPaused
+    ));
+    assert!(
+        fixture
+            .steps()
+            .contains(&ScriptedStep::Checkpoint(TaskStatus::Running))
+    );
+    assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+    assert_eq!(
+        tracker
+            .get_strict_usage_totals_for_task_with_pricing(fixture.scope.task_id())
+            .unwrap()
+            .0,
+        24
+    );
+    {
+        let script = fixture.driver.script.lock().unwrap();
+        assert_eq!(script.provider_requests.len(), 2);
+        assert!((1..=2).contains(&script.tool_executions));
+    }
+    let history = fixture.history();
+    assert!(
+        history
+            .iter()
+            .all(|(_, body)| !body.contains("PRIVATE_FIXTURE") && !body.contains("private-call-1"))
+    );
+    assert!(
+        history
+            .iter()
+            .any(|(role, body)| role == "assistant" && body.contains("fixture-call-1"))
+    );
+    assert!(
+        history
+            .iter()
+            .any(|(role, body)| role == "tool" && body.contains("fixture-call-1"))
+    );
+    for raise in [false, true] {
+        if raise {
+            assert_eq!(
+                fixture
+                    .store
+                    .update_session_goal_limits(
+                        fixture.scope.task_id(),
+                        fixture.scope.session_id(),
+                        fixture.task().await.execution_epoch,
+                        Some(100),
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                GoalTransitionResult::Applied
+            );
+        }
+        let (_, request) = fixture
+            .runtime
+            .submit(
+                &host_settings(&fixture.config),
+                matrix_ingress(),
+                fixture.driver.clone(),
+                GoalCommand::Resume { response: None },
+            )
+            .await
+            .unwrap()
+            .into_parts();
+        let request = request.unwrap();
+        fixture.scope = request.scope().clone();
+        fixture
+            .runtime
+            .execution_engine(factory.clone())
+            .run(&host_settings(&fixture.config), request)
+            .await
+            .unwrap();
+        if !raise {
+            assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+            assert_eq!(
+                fixture
+                    .driver
+                    .script
+                    .lock()
+                    .unwrap()
+                    .provider_requests
+                    .len(),
+                2
+            );
+        }
+    }
+    {
+        let script = fixture.driver.script.lock().unwrap();
+        assert_eq!(script.provider_requests.len(), 3);
+        assert!((1..=2).contains(&script.tool_executions));
+        assert_eq!(
+            script
+                .tool_names
+                .iter()
+                .filter(|name| *name == "fixture_tool")
+                .count(),
+            1
+        );
+        assert!(
+            script
+                .tool_names
+                .iter()
+                .filter(|name| *name == "session_prompt_list")
+                .count()
+                <= 1
+        );
+        let replay = &script.provider_requests[2];
+        assert!(
+            replay
+                .iter()
+                .all(|message| !message.content.contains("PRIVATE_FIXTURE")
+                    && !message.content.contains("private-call-1"))
+        );
+        let calls = replay
+            .iter()
+            .filter(|message| {
+                message.role == "assistant" && message.content.contains("fixture-call-1")
+            })
+            .count();
+        let results = replay
+            .iter()
+            .filter(|message| message.role == "tool" && message.content.contains("fixture-call-1"))
+            .count();
+        assert_eq!((calls, results), (1, 1));
+    }
+    assert_eq!(fixture.task().await.status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn engine_own_budget_verifier_refusal_keeps_candidate() {
+    let mut fixture =
+        EngineFixture::new(&["answer"], &[], Some(ScriptedFault::VerifierOwnBudget)).await;
+    let (_tracker, factory) = real_goal_accounting(&fixture);
+    let outcome = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        zeroclaw_goal::GoalExecutionOutcome::BudgetPaused
+    ));
+    assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+    assert_eq!(
+        fixture.history(),
+        vec![("assistant".into(), "answer".into())]
+    );
+}
+
+#[tokio::test]
+async fn engine_own_budget_resume_rechecks_limit() {
+    let mut fixture = EngineFixture::new(
+        &["done"],
+        &[SCRIPTED_COMPLETE],
+        Some(ScriptedFault::ParentOwnBudgetAfterTools),
+    )
+    .await;
+    let (tracker, factory) = real_goal_accounting(&fixture);
+    fixture
+        .runtime
+        .execution_engine(factory.clone())
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+    fixture.driver.script.lock().unwrap().fault = Some(ScriptedFault::ParentOwnBudgetBeforeWork);
+    for raise in [false, true] {
+        if raise {
+            assert_eq!(
+                fixture
+                    .store
+                    .update_session_goal_limits(
+                        fixture.scope.task_id(),
+                        fixture.scope.session_id(),
+                        fixture.task().await.execution_epoch,
+                        Some(100),
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                GoalTransitionResult::Applied
+            );
+        }
+        let (_, request) = fixture
+            .runtime
+            .submit(
+                &host_settings(&fixture.config),
+                matrix_ingress(),
+                fixture.driver.clone(),
+                GoalCommand::Resume { response: None },
+            )
+            .await
+            .unwrap()
+            .into_parts();
+        let request = request.unwrap();
+        fixture.scope = request.scope().clone();
+        fixture
+            .runtime
+            .execution_engine(factory.clone())
+            .run(&host_settings(&fixture.config), request)
+            .await
+            .unwrap();
+        if !raise {
+            assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(fixture.scope.task_id())
+                    .unwrap()
+                    .0,
+                12
+            );
+        }
+    }
+    assert_eq!(fixture.task().await.status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn engine_own_budget_stale_pause_preserves_refusal() {
+    let mut fixture =
+        EngineFixture::new(&[], &[], Some(ScriptedFault::ParentOwnBudgetAfterTools)).await;
+    rusqlite::Connection::open(&fixture.driver.control_db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER ignore_fixture_pause BEFORE UPDATE OF status ON tasks \
+         WHEN NEW.status = 'paused' BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .unwrap();
+    let (_tracker, factory) = real_goal_accounting(&fixture);
+    let error = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await
+        .unwrap_err();
+    let rendered = format!("{error:#}");
+    assert!(rendered.contains("Goal budget is exhausted"));
+    assert!(rendered.contains("Goal budget pause lost its execution fence"));
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+}
+
+#[tokio::test]
+async fn engine_own_budget_pause_write_failure_preserves_refusal() {
+    let mut fixture =
+        EngineFixture::new(&[], &[], Some(ScriptedFault::ParentOwnBudgetAfterTools)).await;
+    fixture.reject_status_write("paused");
+    let (_tracker, factory) = real_goal_accounting(&fixture);
+    let error = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await
+        .unwrap_err();
+    let rendered = format!("{error:#}");
+    assert!(rendered.contains("Goal budget is exhausted"));
+    assert!(rendered.contains("fixture status write failed"));
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+}
+
+#[tokio::test]
+async fn engine_own_budget_checkpoint_preserves_replacement() {
+    let mut fixture = EngineFixture::new(
+        &[],
+        &[],
+        Some(ScriptedFault::ReplaceDuringOwnBudgetCheckpoint),
+    )
+    .await;
+    let (_tracker, factory) = real_goal_accounting(&fixture);
+    let outcome = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        zeroclaw_goal::GoalExecutionOutcome::Fenced
+    ));
+    let current = fixture.task().await;
+    assert_eq!(current.id, "fixture-replacement-goal");
+    assert_eq!(current.status, TaskStatus::Running);
+}
+
+#[tokio::test]
+async fn engine_own_budget_checkpoint_preserves_competing_cancel() {
+    let mut fixture = EngineFixture::new(
+        &[],
+        &[],
+        Some(ScriptedFault::CancelDuringOwnBudgetCheckpoint),
+    )
+    .await;
+    let (_tracker, factory) = real_goal_accounting(&fixture);
+    let outcome = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        zeroclaw_goal::GoalExecutionOutcome::Fenced
+    ));
+    assert_eq!(fixture.task().await.status, TaskStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn engine_own_budget_checkpoint_preserves_competing_pause() {
+    let mut fixture = EngineFixture::new(
+        &[],
+        &[],
+        Some(ScriptedFault::PauseDuringOwnBudgetCheckpoint),
+    )
+    .await;
+    let (_tracker, factory) = real_goal_accounting(&fixture);
+    let outcome = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        zeroclaw_goal::GoalExecutionOutcome::Fenced
+    ));
+    assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+    let goal = fixture
+        .store
+        .get_goal_task(fixture.scope.task_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.pause_reason, Some(GoalPauseReason::OperatorPaused));
+}
+
+#[tokio::test]
+async fn engine_own_budget_unknown_usage_never_checkpoints() {
+    let mut fixture =
+        EngineFixture::new(&[], &[], Some(ScriptedFault::ParentOwnBudgetUnknown)).await;
+    let (_tracker, factory) = real_goal_accounting(&fixture);
+    let error = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("accounting"));
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+    assert_eq!(
+        fixture.reason().await.as_deref(),
+        Some("accounting_missing_or_invalid")
+    );
+    assert!(
+        !fixture
+            .steps()
+            .iter()
+            .any(|step| matches!(step, ScriptedStep::Checkpoint(_)))
+    );
+}
+
+#[tokio::test]
+async fn engine_own_budget_checkpoint_failure_fails_with_original_detail() {
+    let mut fixture = EngineFixture::new(
+        &[],
+        &[],
+        Some(ScriptedFault::ParentOwnBudgetCheckpointFails),
+    )
+    .await;
+    let (_tracker, factory) = real_goal_accounting(&fixture);
+    let error = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("Goal budget is exhausted"));
+    assert!(message.contains("fixture cannot checkpoint"));
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+    assert_eq!(
+        fixture.reason().await.as_deref(),
+        Some("parent_checkpoint_failed")
+    );
+}
+
+#[tokio::test]
+async fn engine_own_budget_refusal_checkpoints_before_pause() {
+    let mut fixture =
+        EngineFixture::new(&[], &[], Some(ScriptedFault::ParentOwnBudgetAfterTools)).await;
+    let (_tracker, factory) = real_goal_accounting(&fixture);
+    let outcome = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        zeroclaw_goal::GoalExecutionOutcome::BudgetPaused
+    ));
+    assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+    assert!(
+        fixture
+            .steps()
+            .contains(&ScriptedStep::Checkpoint(TaskStatus::Running))
+    );
+    assert_eq!(
+        fixture.history(),
+        vec![
+            ("assistant".into(), "fixture tool call".into()),
+            ("tool".into(), "fixture tool result".into()),
+        ]
+    );
 }
 
 #[tokio::test]

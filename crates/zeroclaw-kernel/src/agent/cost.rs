@@ -260,6 +260,25 @@ pub(crate) fn goal_operation_accounting_is_scoped() -> bool {
         .unwrap_or(false)
 }
 
+/// Mark a Goal budget refusal only when accounting itself remains trustworthy.
+pub(crate) fn mark_goal_budget_refusal(
+    error: anyhow::Error,
+    clean_tool_phase: bool,
+) -> anyhow::Error {
+    use zeroclaw_goal::accounting::{
+        GoalAccountingFailure, GoalBudgetExhausted, GoalOrdinarySpendRefusal,
+    };
+    if error.chain().any(|cause| cause.is::<GoalBudgetExhausted>())
+        && !error
+            .chain()
+            .any(|cause| cause.is::<GoalAccountingFailure>())
+    {
+        GoalOrdinarySpendRefusal::new(error, clean_tool_phase).into()
+    } else {
+        error
+    }
+}
+
 /// Mark dispatch entry before a provider future can perform any work.
 pub(crate) fn mark_goal_dispatch_entered() {
     if let Some(accounting) = GOAL_OPERATION_ACCOUNTING

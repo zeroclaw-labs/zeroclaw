@@ -1059,6 +1059,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exhausted_goal_budget_skips_compaction_without_pausing_or_changing_history() {
+        use zeroclaw_goal::accounting::{
+            GoalOperationAccountingFactory, GoalOperationRequest, GoalOperationSettlement,
+            GoalUsageEvent, GoalUsagePricing,
+        };
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry, GoalTransitionResult};
+
+        let (store, factory, _tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        accountant
+            .settle(GoalOperationSettlement {
+                accounting_state: GoalAccountingState::Complete,
+                events: vec![GoalUsageEvent {
+                    provider_ref: "fallback".into(),
+                    model: "model".into(),
+                    usage: zeroclaw_api::model_provider::TokenUsage {
+                        input_tokens: Some(10),
+                        output_tokens: Some(2),
+                        cached_input_tokens: Some(0),
+                        cache_creation_input_tokens: Some(0),
+                        ..Default::default()
+                    },
+                    pricing: GoalUsagePricing::RateSheet,
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .update_session_goal_limits(
+                    scope.task_id(),
+                    scope.session_id(),
+                    scope.execution_epoch(),
+                    Some(1),
+                    None
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let provider = ScriptedProvider::new(Reply::Text("summary".into()));
+        let mut history = conversation(6);
+        let before = snapshot(&history);
+        let mut crumb = false;
+        let mut memory = None;
+        let outcome = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                run(Run {
+                    provider: &provider,
+                    history: &mut history,
+                    crumb: &mut crumb,
+                    memory: &mut memory,
+                    reported: 6_000,
+                    budget: 10_000,
+                    cancel: None,
+                    events: None,
+                }),
+            )
+            .await;
+        assert_eq!(outcome, CompactionOutcome::Failed);
+        assert_eq!(snapshot(&history), before);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        let task = store
+            .current_goal_for_session(scope.session_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.status, zeroclaw_api::task::TaskStatus::Running);
+    }
+
+    #[tokio::test]
     async fn failed_summary_leaves_history_untouched() {
         for reply in [Reply::Error, Reply::Text("   ".into())] {
             let provider = ScriptedProvider::new(reply);

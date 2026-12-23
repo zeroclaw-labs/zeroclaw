@@ -1305,6 +1305,7 @@ impl GoalTaskRegistry for SqliteTaskStore {
         cost_limit_usd: Option<f64>,
     ) -> Result<GoalTransitionResult> {
         let (tokens, cost) = goal_limits_to_db(token_limit, cost_limit_usd)?;
+        let _dispatch_gate = self.goal_dispatch_gates.gate(session_id).lock_owned().await;
         let conn = self.conn.lock();
         let updated = conn.execute(
             "UPDATE goal_tasks

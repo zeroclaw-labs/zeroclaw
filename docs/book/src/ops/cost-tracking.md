@@ -235,8 +235,10 @@ missing rate dimensions and generate a new request before relying on cap
 enforcement; existing ledger rows are never retroactively repriced.
 
 Goal execution also respects ordinary daily and monthly limits. A clean,
-fully accounted refusal before dispatch pauses the Goal; after the limit is
-raised or resets, an operator can resume it. If a parent turn has requested
+fully accounted refusal by either those limits or the Goal budget pauses the
+Goal; after the limit is raised or resets, an operator can resume it. A lower
+Goal budget applies before dispatch; an already-dispatched call may finish and
+exceed it, with its usage settled. If a parent turn has requested
 tools, its host must verify their pairing and durably checkpoint its partial
 session history before that pause. Incomplete usage and an unverified tool
 phase still follow their own failure policies.
@@ -255,6 +257,13 @@ Parallel pipelines are likewise unavailable during Goal execution; sequential
 pipelines retain their normal behavior. SOP steps that invoke a model still
 need Goal accounting or a pre-dispatch refusal in the receiving host before
 that host can enable Goal execution.
+
+The execution contracts described here do not by themselves enable a Goal
+host. Before enabling one, the host must durably fence a tool phase until its
+validated history is saved. Otherwise a crash after a tool runs but before its
+history is saved could leave a resumable Goal without that history. Private
+session-prompt exchanges must be omitted as complete inseparable blocks from
+replayed Goal context; separable results and stored history must be preserved.
 
 ## Per-agent attribution
 

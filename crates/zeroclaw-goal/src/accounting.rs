@@ -10,9 +10,7 @@ use crate::task::GoalDispatchStart;
 
 /// A Goal operation was refused because its exact execution scope is no longer
 /// running. The committed lifecycle transition, not this refusal, decides the
-/// execution outcome. This includes a budget-exhaustion pause committed by the
-/// accountant itself. Failed pause transitions and other admission failures
-/// must not use this marker.
+/// execution outcome. Budget refusals do not themselves commit a transition.
 #[derive(Clone, Copy, Debug)]
 pub struct GoalOperationFenced {
     message: &'static str,
@@ -43,11 +41,6 @@ impl GoalOperationFenced {
     pub const ADMISSION_FENCE_LOST: Self = Self {
         message: "Goal operation admission lost its execution fence",
     };
-
-    /// The accountant committed a budget-exhaustion pause before refusing work.
-    pub const BUDGET_EXHAUSTED: Self = Self {
-        message: "Goal budget is exhausted",
-    };
 }
 
 impl std::fmt::Display for GoalOperationFenced {
@@ -58,7 +51,36 @@ impl std::fmt::Display for GoalOperationFenced {
 
 impl std::error::Error for GoalOperationFenced {}
 
-/// Evidence that the ordinary spend gate refused a Goal operation before
+/// The Goal's own budget refused an operation without changing its lifecycle.
+#[derive(Debug)]
+pub struct GoalBudgetExhausted {
+    source: zeroclaw_api::turn_stop::TurnStop,
+}
+
+impl Default for GoalBudgetExhausted {
+    fn default() -> Self {
+        Self {
+            source: zeroclaw_api::turn_stop::TurnStop::fatal(
+                zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted,
+                "Goal usage has reached its effective budget",
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for GoalBudgetExhausted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Goal budget is exhausted")
+    }
+}
+
+impl std::error::Error for GoalBudgetExhausted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Evidence that a spend gate refused a Goal operation before
 /// dispatch. A clean tool phase means no tool batch has started in this turn.
 #[derive(Debug)]
 pub struct GoalOrdinarySpendRefusal {
@@ -377,6 +399,7 @@ pub trait GoalOperationAccounting: Send + Sync {
     /// Once the durable admission starts, dropping the future does not cancel it.
     /// An undelivered applied admission is released, a definite refusal is left
     /// unchanged, and an uncertain failure is retained with scrubbed detail.
+    /// May refuse an exhausted Goal budget without committing a pause.
     async fn admit(&self, request: GoalOperationRequest) -> anyhow::Result<()>;
     /// Obtain the witness immediately after admission, before yielding. Hold it
     /// through settlement or release, including if the caller is cancelled.
@@ -397,7 +420,8 @@ pub trait GoalOperationAccounting: Send + Sync {
     /// additional operation permit. On error the caller must not dispatch and
     /// must release the unstarted admission. The guard orders dispatch entry,
     /// not physical transmission, against fences using the same registry
-    /// instance. Retries and fallback within an entered operation are not gated.
+    /// instance. Budget exhaustion refuses without changing lifecycle state.
+    /// Retries and fallback within an entered operation are not gated.
     async fn begin_dispatch(&self) -> anyhow::Result<GoalDispatchStart>;
     /// Persist known usage and its accounting classification before reopening
     /// admission. `Ok` means settlement is durable and no accounting error was

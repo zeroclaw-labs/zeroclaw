@@ -1352,6 +1352,74 @@ mod graceful_summary_metering_tests {
     }
 
     #[tokio::test]
+    async fn graceful_summary_goal_budget_refusal_keeps_outer_limit_without_pausing() {
+        use zeroclaw_goal::accounting::{
+            GoalOperationAccountingFactory, GoalOperationRequest, GoalOperationSettlement,
+            GoalUsageEvent, GoalUsagePricing,
+        };
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry, GoalTransitionResult};
+
+        let (store, factory, _tracker, scope, _directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        accountant
+            .settle(GoalOperationSettlement {
+                accounting_state: GoalAccountingState::Complete,
+                events: vec![GoalUsageEvent {
+                    provider_ref: "fallback".into(),
+                    model: "model".into(),
+                    usage: TokenUsage {
+                        input_tokens: Some(10),
+                        output_tokens: Some(2),
+                        cached_input_tokens: Some(0),
+                        cache_creation_input_tokens: Some(0),
+                        ..Default::default()
+                    },
+                    pricing: GoalUsagePricing::RateSheet,
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .update_session_goal_limits(
+                    scope.task_id(),
+                    scope.session_id(),
+                    scope.execution_epoch(),
+                    Some(1),
+                    None
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = CountingUsageProvider {
+            calls: Arc::clone(&calls),
+            delay: Duration::ZERO,
+        };
+        let error = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(Some(accountant), run_summary(&provider))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            zeroclaw_api::turn_stop::turn_stop(&error).unwrap().code,
+            zeroclaw_api::turn_stop::TurnStopCode::MaxIterations
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let task = store
+            .current_goal_for_session(scope.session_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.status, zeroclaw_api::task::TaskStatus::Running);
+    }
+
+    #[tokio::test]
     async fn graceful_summary_goal_plain_failure_keeps_limit_as_display() {
         let accountant = Arc::new(SummaryAccounting::default());
         let accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
