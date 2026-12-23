@@ -231,7 +231,9 @@ impl RouteId {
 /// Structural security invariant: `UntrustedIntent` is a display aid only and
 /// must never be hashed into an [`ActionFingerprint`] or used as an
 /// authorization input.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Deserialization applies the same display limits as [`Self::sanitize`] and
+/// rejects an intent that is blank after sanitization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct UntrustedIntent(String);
 
@@ -259,13 +261,25 @@ impl UntrustedIntent {
         if trimmed.is_empty() {
             return None;
         }
-        let clamped: String = trimmed.chars().take(Self::MAX_CHARS).collect();
+        let mut clamped: String = trimmed.chars().take(Self::MAX_CHARS).collect();
+        clamped.truncate(clamped.trim_end().len());
         Some(Self(clamped))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for UntrustedIntent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::sanitize(&raw)
+            .ok_or_else(|| serde::de::Error::custom("untrusted intent is blank after sanitization"))
     }
 }
 
@@ -481,6 +495,41 @@ mod tests {
             sanitized.as_str().chars().count(),
             UntrustedIntent::MAX_CHARS
         );
+    }
+
+    #[test]
+    fn untrusted_intent_deserialization_applies_display_limits() {
+        let raw = "  \n\tOpen\x1b\tfile  ";
+        let wire = serde_json::to_string(raw).expect("serialize raw intent");
+        let parsed: UntrustedIntent = serde_json::from_str(&wire).expect("deserialize intent");
+        assert_eq!(parsed.as_str(), "Open file");
+        assert_eq!(
+            serde_json::to_string(&parsed).expect("serialize intent"),
+            "\"Open file\""
+        );
+
+        let raw = "界".repeat(UntrustedIntent::MAX_CHARS + 1);
+        let wire = serde_json::to_string(&raw).expect("serialize long intent");
+        let parsed: UntrustedIntent = serde_json::from_str(&wire).expect("deserialize long intent");
+        assert_eq!(parsed.as_str(), "界".repeat(UntrustedIntent::MAX_CHARS));
+    }
+
+    #[test]
+    fn untrusted_intent_deserialization_rejects_blank_values() {
+        for raw in ["", "  \n\t\x1b  "] {
+            let wire = serde_json::to_string(raw).expect("serialize blank intent");
+            assert!(serde_json::from_str::<UntrustedIntent>(&wire).is_err());
+        }
+    }
+
+    #[test]
+    fn untrusted_intent_clamped_at_whitespace_roundtrips() {
+        let raw = format!("{} suffix", "界".repeat(UntrustedIntent::MAX_CHARS - 1));
+        let intent = UntrustedIntent::sanitize(&raw).expect("non-empty intent");
+        assert_eq!(intent.as_str(), "界".repeat(UntrustedIntent::MAX_CHARS - 1));
+        let wire = serde_json::to_string(&intent).expect("serialize intent");
+        let parsed: UntrustedIntent = serde_json::from_str(&wire).expect("deserialize intent");
+        assert_eq!(parsed, intent);
     }
 
     #[test]
