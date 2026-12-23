@@ -7920,8 +7920,8 @@ pub struct PacingConfig {
     #[serde(default = "default_loop_detection_enabled")]
     pub loop_detection_enabled: bool,
 
-    /// Sliding window size for the pattern-based loop detector.
-    /// Defaults to 20.
+    /// Recent-call lookback for exact-repeat and no-progress loop detection.
+    /// Defaults to 20. Ping-pong detection may retain more calls for escalation.
     #[serde(default = "default_loop_detection_window_size")]
     pub loop_detection_window_size: usize,
 
@@ -7935,6 +7935,14 @@ pub struct PacingConfig {
     /// caps at Block — it never terminates the turn. Defaults to 5.
     #[serde(default = "default_loop_detection_no_progress_min_calls")]
     pub loop_detection_no_progress_min_calls: usize,
+
+    /// Full A↔B tool-name cycles before the first ping-pong Warning. Block
+    /// escalates at `min + 1`, Break at `min + 2`. Defaults to 8 so ordinary
+    /// multi-file read/write workflows are not aborted at six cycles.
+    /// Runtime retains at least `2 * (min + 2)` calls so Break stays reachable,
+    /// without widening the other detectors' `loop_detection_window_size`.
+    #[serde(default = "default_loop_detection_ping_pong_min_cycles")]
+    pub loop_detection_ping_pong_min_cycles: usize,
 }
 
 fn default_loop_detection_enabled() -> bool {
@@ -7953,6 +7961,10 @@ fn default_loop_detection_no_progress_min_calls() -> usize {
     5
 }
 
+fn default_loop_detection_ping_pong_min_cycles() -> usize {
+    8
+}
+
 impl Default for PacingConfig {
     fn default() -> Self {
         Self {
@@ -7964,6 +7976,7 @@ impl Default for PacingConfig {
             loop_detection_window_size: default_loop_detection_window_size(),
             loop_detection_max_repeats: default_loop_detection_max_repeats(),
             loop_detection_no_progress_min_calls: default_loop_detection_no_progress_min_calls(),
+            loop_detection_ping_pong_min_cycles: default_loop_detection_ping_pong_min_cycles(),
         }
     }
 }
@@ -55459,12 +55472,17 @@ channel = "notion"
             from_toml.loop_detection_no_progress_min_calls,
             manual.loop_detection_no_progress_min_calls
         );
+        assert_eq!(
+            from_toml.loop_detection_ping_pong_min_cycles,
+            manual.loop_detection_ping_pong_min_cycles
+        );
 
         // Verify concrete values so a silent change to the defaults is caught.
         assert!(from_toml.loop_detection_enabled, "default should be true");
         assert_eq!(from_toml.loop_detection_window_size, 20);
         assert_eq!(from_toml.loop_detection_max_repeats, 3);
         assert_eq!(from_toml.loop_detection_no_progress_min_calls, 5);
+        assert_eq!(from_toml.loop_detection_ping_pong_min_cycles, 8);
     }
 
     // ── Docker baked config template ────────────────────────────
