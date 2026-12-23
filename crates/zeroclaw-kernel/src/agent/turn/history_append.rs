@@ -8,13 +8,10 @@
 //! none) and a `[Tool attachments: N]` count line plus N marker lines in the
 //! prompt-mode carrier (N aggregated across the round's tools).
 
-use zeroclaw_api::tool_carrier::{
-    marker_line, parse_marker_line, render_native_attachments, render_prompt_tool_carrier,
-};
+use zeroclaw_api::tool_carrier::{render_native_attachments, render_prompt_tool_carrier};
 use zeroclaw_providers::{ChatMessage, ToolCall};
 
 use super::results_collect::ToolRoundResult;
-use crate::agent::prompt::{SESSION_PROMPT_HISTORY_RESULT_KEY, SESSION_PROMPT_TEXT_RESULT_MARKER};
 
 pub(crate) fn append_tool_round_to_history(
     history: &mut Vec<ChatMessage>,
@@ -39,39 +36,12 @@ pub(crate) fn append_tool_round_to_history(
                 ));
             }
         } else {
-            let sensitive = individual_results
-                .iter()
-                .any(|result| result.sensitive_session_prompt);
-            // Keep the attachment declaration at its fixed header position.
-            // Sensitivity travels in the body, which media rewrites preserve,
-            // so sliced exports remain private without breaking media parsing.
-            let marker = if sensitive {
-                SESSION_PROMPT_TEXT_RESULT_MARKER
-            } else {
-                ""
-            };
             let round_attachments: Vec<_> = individual_results
                 .iter()
                 .flat_map(|result| result.attachments.iter())
-                // The line-based carrier writes attachment targets verbatim.
-                // An LF or invalid marker demotes the whole
-                // round to legacy text, hiding its sensitivity marker below.
-                // Until the shared grammar can encode these targets, sensitive
-                // rounds omit only unrepresentable text-mode attachments, not
-                // the tool body. Ordinary rounds retain upstream behavior;
-                // native JSON attachments are unaffected. Parsing the unsplit
-                // marker alone is insufficient because it accepts embedded LF.
-                .filter(|marker| {
-                    if !sensitive {
-                        return true;
-                    }
-                    let line = marker_line(marker);
-                    !line.contains('\n') && parse_marker_line(&line).as_ref() == Some(*marker)
-                })
                 .cloned()
                 .collect();
-            let content =
-                render_prompt_tool_carrier(&format!("{marker}{tool_results}"), &round_attachments);
+            let content = render_prompt_tool_carrier(tool_results, &round_attachments);
             history.push(ChatMessage::user(content));
         }
     } else {
@@ -89,14 +59,11 @@ pub(crate) fn append_tool_round_to_history(
 }
 
 fn native_result_message(result: &ToolRoundResult, tool_call_id: Option<&str>) -> ChatMessage {
-    let mut envelope = serde_json::json!({
+    let envelope = serde_json::json!({
         "tool_call_id": tool_call_id,
         "content": result.output,
         "attachments": render_native_attachments(&result.attachments),
     });
-    if result.sensitive_session_prompt {
-        envelope[SESSION_PROMPT_HISTORY_RESULT_KEY] = serde_json::json!(true);
-    }
     ChatMessage::tool(envelope.to_string())
 }
 
@@ -123,7 +90,6 @@ mod tests {
             &[ToolRoundResult {
                 tool_call_id: None,
                 output: result.clone(),
-                sensitive_session_prompt: true,
                 attachments: Vec::new(),
             }],
             &result,
@@ -155,13 +121,11 @@ mod tests {
             ToolRoundResult {
                 tool_call_id: None,
                 output: "synthetic-private-prompt".into(),
-                sensitive_session_prompt: true,
                 attachments: Vec::new(),
             },
             ToolRoundResult {
                 tool_call_id: Some("ordinary-id".into()),
                 output: "ordinary-output".into(),
-                sensitive_session_prompt: false,
                 attachments: Vec::new(),
             },
         ];
@@ -224,7 +188,6 @@ mod tests {
             &[ToolRoundResult {
                 tool_call_id: None,
                 output: marker.into(),
-                sensitive_session_prompt: true,
                 attachments: Vec::new(),
             }],
             marker,
@@ -279,7 +242,6 @@ mod tests {
             tool_call_id: id.map(str::to_string),
             output: output.to_string(),
             attachments,
-            sensitive_session_prompt: false,
         }
     }
 
@@ -322,7 +284,6 @@ mod tests {
                 private,
                 vec![image("/tmp/synthetic-carrier.png")],
             );
-            sensitive.sensitive_session_prompt = true;
             let mut history = Vec::new();
             append_tool_round_to_history(
                 &mut history,
@@ -383,7 +344,6 @@ mod tests {
                 };
                 let media = result(None, "ordinary media output", vec![invalid, valid.clone()]);
                 let mut prompt = result(None, private, Vec::new());
-                prompt.sensitive_session_prompt = true;
                 let mut history = Vec::new();
                 append_tool_round_to_history(
                     &mut history,
@@ -450,7 +410,6 @@ mod tests {
         let private = "synthetic-native-private-prompt";
         let attachment = image("/tmp/shot\nimage.png");
         let mut prompt = result(Some("prompt-call"), private, vec![attachment.clone()]);
-        prompt.sensitive_session_prompt = true;
         let mut history = Vec::new();
         append_tool_round_to_history(
             &mut history,

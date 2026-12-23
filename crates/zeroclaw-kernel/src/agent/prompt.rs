@@ -2297,7 +2297,6 @@ mod tests {
                     tool_call_id: native.then(|| "call-1".into()),
                     output: "PRIVATE_CANARY".into(),
                     attachments: Vec::new(),
-                    sensitive_session_prompt: true,
                 }],
                 "PRIVATE_CANARY",
                 native,

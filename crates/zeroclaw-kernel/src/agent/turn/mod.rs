@@ -4369,21 +4369,6 @@ async fn run_tool_call_loop_scoped<'a>(
             repetition::RepetitionDisposition::default()
         };
 
-        // Executor provenance distinguishes actual dispatches from approval,
-        // deduplication and recovery skips. Keep the prepared arguments.
-        let mut detection_calls = vec![None; tool_calls.len()];
-        for ((index, call), completed) in executed_completed_indices
-            .iter()
-            .zip(&executed_completed_calls)
-            .zip(&executed_completed_outcomes)
-        {
-            if let Some(name) = &completed.executed_tool_name {
-                let mut actual = call.clone();
-                actual.name = name.clone();
-                detection_calls[*index] = Some(actual);
-            }
-        }
-
         let completed_metadata = post_exec::store_executed_outcomes(
             &executed_completed_indices,
             &executed_completed_calls,
@@ -4413,8 +4398,8 @@ async fn run_tool_call_loop_scoped<'a>(
         }
 
         let collected = collect_tool_results(
-            &ordered_results,
-            &detection_calls,
+            ordered_results.clone(),
+            tool_calls,
             turn_state.history,
             &mut loop_detector,
             &loop_ignore_tools,
@@ -4425,11 +4410,7 @@ async fn run_tool_call_loop_scoped<'a>(
             turn_id,
         )
         .and_then(|collected| {
-            if !cancelled_mid_batch
-                && !preflight_loop_stopped
-                && !collected.loop_stopped
-                && repetition_guard.is_none()
-            {
+            if !cancelled_mid_batch && !preflight_loop_stopped && repetition_guard.is_none() {
                 check_identical_output_abort(
                     &collected.detection_relevant_output,
                     loop_started_at,
@@ -4454,8 +4435,7 @@ async fn run_tool_call_loop_scoped<'a>(
             );
         }
 
-        let loop_stopped =
-            preflight_loop_stopped || collected.as_ref().is_ok_and(|result| result.loop_stopped);
+        let loop_stopped = preflight_loop_stopped;
 
         // Record executed calls even when a detector stops the turn.
         record_executed_outcomes(
@@ -9981,7 +9961,6 @@ mod sop_step_reassembly_tests {
                 tool_call_id: None,
                 output: "LIST_CANARY".into(),
                 attachments: Vec::new(),
-                sensitive_session_prompt: true,
             }],
             "LIST_CANARY",
             false,
@@ -10039,7 +10018,6 @@ mod sop_step_reassembly_tests {
                 tool_call_id: Some("old-list".into()),
                 output: "RETENTION_LIST_CANARY".into(),
                 attachments: Vec::new(),
-                sensitive_session_prompt: true,
             }],
             "RETENTION_LIST_CANARY",
             true,

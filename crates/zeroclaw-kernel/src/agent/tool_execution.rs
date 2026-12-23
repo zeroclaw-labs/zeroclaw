@@ -3461,8 +3461,8 @@ mod tests {
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let ignore: HashSet<&str> = HashSet::new();
         let collected = collect_tool_results(
-            &ordered,
-            &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
+            ordered,
+            &tool_calls,
             &mut history,
             &mut detector,
             &ignore,
@@ -3515,7 +3515,6 @@ mod tests {
             output: collected.individual_results[0].output.clone(),
             success: false,
             attachments: Vec::new(),
-            sensitive_session_prompt: collected.individual_results[0].sensitive_session_prompt,
         }];
         let mut prompt_history: Vec<ChatMessage> = Vec::new();
         append_tool_round_to_history(

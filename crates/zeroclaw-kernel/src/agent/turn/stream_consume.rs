@@ -26,6 +26,17 @@ pub(crate) struct StreamProviderFailure {
     replay_safe: bool,
 }
 
+pub(crate) fn safe_incomplete_text(
+    text: &str,
+    guard_tools: Option<&[crate::tools::ToolSpec]>,
+) -> Option<String> {
+    let plain = StreamThinkTagStripper::default().push(text);
+    let response = StreamTerminalMarkerStripper::new().push(&plain);
+    let released = StreamTextGuard::new(guard_tools).push(&response)?;
+    let cleaned = super::redact::scrub_credentials(&crate::security::scrub(&released));
+    (!cleaned.trim().is_empty()).then_some(cleaned)
+}
+
 impl StreamProviderFailure {
     pub(crate) fn usage(&self) -> Option<zeroclaw_providers::traits::TokenUsage> {
         self.usage.clone()
@@ -96,6 +107,7 @@ pub(crate) async fn consume_provider_streaming_response(
         ChatRequest {
             messages,
             tools: request_tools,
+            thinking_level: zeroclaw_api::current_native_thinking_level(),
             thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
                 .try_with(Clone::clone)
                 .ok()
@@ -446,7 +458,7 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
         }
     }
 
-    if let Some(forward_text) = text_guard.finish() {
+    if let Some(forward_text) = text_guard.finish_with_context(&outcome.response_text) {
         forward_visible!(forward_text, false);
     }
     // Final forward may null delta_sender on send failure; mark it read.
@@ -835,6 +847,9 @@ mod tests {
                                 output_tokens: Some(5),
                                 cached_input_tokens: None,
                                 cache_creation_input_tokens: None,
+                                reasoning_tokens: None,
+                                provider_total_tokens: None,
+                                provider_cost_usd: None,
                             })),
                             1,
                         )),
@@ -1797,6 +1812,9 @@ mod tests {
             output_tokens: Some(15),
             cached_input_tokens: Some(50),
             cache_creation_input_tokens: None,
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
         };
         let provider = VisibleOutputThenRefusalProvider {
             refusal: zeroclaw_api::model_provider::ModelRefusalError {
