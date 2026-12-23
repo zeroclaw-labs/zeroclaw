@@ -500,6 +500,8 @@ async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
                         content: "done".into(),
                         success: Some(true),
                         attachments: Vec::new(),
+
+                        session_prompt_tool_result: false,
                     },
                 ));
             }
@@ -4003,6 +4005,8 @@ async fn native_anthropic_preserves_complete_and_interrupted_wire_observations()
                     content: "done".into(),
                     success: Some(false),
                     attachments: Vec::new(),
+
+                    session_prompt_tool_result: false,
                 }),
             ];
             let events = scope_provider_capture(h.admission.clone(), async {

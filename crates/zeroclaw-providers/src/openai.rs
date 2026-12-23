@@ -2297,6 +2297,8 @@ mod tool_round_policy_tests {
                         .into(),
                     success: Some(false),
                     attachments: Vec::new(),
+
+                    session_prompt_tool_result: false,
                 }),
             ]
         } else {

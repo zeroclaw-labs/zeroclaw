@@ -1261,6 +1261,8 @@ pub(crate) mod tests {
                 content: literal.into(),
                 success: Some(true),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
 

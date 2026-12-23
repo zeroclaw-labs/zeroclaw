@@ -1829,7 +1829,7 @@ fn warn_on_legacy_carrier_markers(messages: &[ChatMessage]) {
 /// that produced them; they are stripped once the next user message
 /// arrives, so a tool image is never replayed on every later request
 /// forever.
-fn current_turn_tool_result_indices(messages: &[ChatMessage]) -> HashSet<usize> {
+pub(crate) fn current_turn_tool_result_indices(messages: &[ChatMessage]) -> HashSet<usize> {
     let current_turn_start = messages
         .iter()
         .rposition(|message| message.role == "user" && !is_tool_result_message(message));
@@ -14354,6 +14354,8 @@ mod tests {
                 target: image.display().to_string(),
                 kind: AttachmentKind::Image,
             }],
+
+            session_prompt_tool_result: false,
         });
         let messages = vec![ChatMessage::user("next turn"), result.clone()];
         assert_eq!(count_image_markers(&messages), 1);
@@ -14392,6 +14394,8 @@ mod tests {
                 image_marker("/tmp/absent-old-attachment.png"),
                 image_marker(image.display().to_string()),
             ],
+
+            session_prompt_tool_result: false,
         });
         let config = MultimodalConfig {
             max_images: 1,
@@ -14426,6 +14430,8 @@ mod tests {
             success: Some(true),
             content: body.clone(),
             attachments: Vec::new(),
+
+            session_prompt_tool_result: false,
         });
         assert_eq!(count_image_markers(std::slice::from_ref(&message)), 0);
         assert_eq!(strip_message_media(&message).content, body);

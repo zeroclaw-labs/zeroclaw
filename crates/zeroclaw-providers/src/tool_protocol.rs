@@ -114,6 +114,8 @@ mod tests {
                     target: format!("{id}.png"),
                     kind: AttachmentKind::Image,
                 }],
+
+                session_prompt_tool_result: false,
             })
         };
         vec![

@@ -401,6 +401,8 @@ mod tests {
                 content: "done".into(),
                 success: Some(true),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
             ChatMessage::assistant("complete"),
             ChatMessage::user("new turn"),

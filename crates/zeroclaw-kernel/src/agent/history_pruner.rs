@@ -294,6 +294,8 @@ mod tests {
                 content: "new result".into(),
                 success: Some(true),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         assert_eq!(strip_orphaned_tool_calls_from_assistants(&mut messages), 1);
@@ -325,6 +327,8 @@ mod tests {
                 content: literal.into(),
                 success: Some(false),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         assert!(remove_orphaned_tool_messages(&mut messages).is_empty());

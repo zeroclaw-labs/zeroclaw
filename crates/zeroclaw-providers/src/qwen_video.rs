@@ -20,7 +20,7 @@ pub async fn with_video_read_policy<F: std::future::Future>(
 pub(crate) fn current_read_policy() -> Option<Arc<SecurityPolicy>> {
     VIDEO_READ_POLICY.try_with(Clone::clone).ok().flatten()
 }
-use zeroclaw_api::media::MarkerKind;
+use zeroclaw_api::media::AttachmentKind;
 use zeroclaw_api::model_provider::ChatMessage;
 use zeroclaw_api::tool_carrier::{classify, is_tool_result_carrier, rebuild_carrier};
 
@@ -74,14 +74,14 @@ pub(crate) async fn prepare_messages(
                 || !carrier
                     .attachments
                     .iter()
-                    .any(|a| a.kind == MarkerKind::Video)
+                    .any(|a| a.kind == AttachmentKind::Video)
             {
                 prepared.push(result);
                 continue;
             }
             let mut attachments = Vec::with_capacity(carrier.attachments.len());
             for mut attachment in std::mem::take(&mut carrier.attachments) {
-                if attachment.kind != MarkerKind::Video {
+                if attachment.kind != AttachmentKind::Video {
                     attachments.push(attachment);
                     continue;
                 }

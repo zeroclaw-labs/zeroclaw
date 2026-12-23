@@ -19,7 +19,7 @@ use reqwest::{
     header::{HeaderMap, HeaderValue, USER_AGENT},
 };
 use serde::{Deserialize, Serialize};
-use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MarkerKind, RenderedMarker};
+use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
 use zeroclaw_api::tool_carrier::{
     CarrierParts, classify, is_tool_result_carrier, rebuild_carrier, render_prompt_tool_carrier,
 };
@@ -1634,7 +1634,7 @@ impl OpenAiCompatibleModelProvider {
             .zip(prepared_contents)
             .map(|(m, content)| Message {
                 role: m.role.clone(),
-                content: self.message_content_for_role(m, !merge),
+                content,
                 thinking_blocks: self.fallback_thinking_replay(m),
             })
             .collect();
@@ -2212,6 +2212,25 @@ fn normalize_token_count_float(value: f64) -> Option<u64> {
 #[derive(Debug, Deserialize)]
 struct Choice {
     message: ResponseMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+impl Choice {
+    fn into_message(mut self) -> ResponseMessage {
+        if let Some(reason) = self.finish_reason {
+            self.message.output_blocks.push(
+                zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                    metadata: serde_json::json!({
+                        "kind": "finish",
+                        "protocol": "chat_completions",
+                        "finish_reason": reason,
+                    }),
+                },
+            );
+        }
+        self.message
+    }
 }
 
 /// OpenAI Chat Completions may return assistant `message.content` as a string,
@@ -3522,9 +3541,7 @@ impl OpenAiCompatibleModelProvider {
         if !allow || !matches!(self.name.as_str(), "Qwen" | "Qwen Code") {
             return messages
                 .iter()
-                .map(|message| {
-                    self.message_content_for_role(&message.role, &message.content, allow)
-                })
+                .map(|message| self.message_content_for_role(message, allow))
                 .collect();
         }
         let prepared = crate::qwen_video::prepare_messages(messages, model).await;
@@ -3532,7 +3549,11 @@ impl OpenAiCompatibleModelProvider {
             .iter()
             .zip(prepared)
             .map(|(message, prepared)| {
-                let content = self.message_content_for_role(&message.role, &prepared.text, allow);
+                let prepared_message = ChatMessage {
+                    content: prepared.text,
+                    ..message.clone()
+                };
+                let content = self.message_content_for_role(&prepared_message, allow);
                 if prepared.videos.is_empty() {
                     return content;
                 }
@@ -3682,7 +3703,11 @@ impl OpenAiCompatibleModelProvider {
         let media_parts: Vec<MessagePart> = attachments
             .iter()
             .filter(|marker| marker.kind == AttachmentKind::Image)
-            .map(|marker| marker.target.as_str())
+            .map(|marker| MessagePart::ImageUrl {
+                image_url: ImageUrlPart {
+                    url: marker.target.clone(),
+                },
+            })
             .collect();
         if media_parts.is_empty() {
             return MessageContent::Text(body.to_string());
@@ -3705,7 +3730,7 @@ impl OpenAiCompatibleModelProvider {
         let before = parts.attachments.len();
         parts
             .attachments
-            .retain(|marker| marker.kind != MarkerKind::Image);
+            .retain(|marker| marker.kind != AttachmentKind::Image);
         if parts.attachments.len() == before {
             return false;
         }
@@ -3780,7 +3805,9 @@ impl OpenAiCompatibleModelProvider {
             let retained: Vec<_> = carrier
                 .attachments
                 .iter()
-                .filter(|marker| !matches!(marker.kind, MarkerKind::Image | MarkerKind::Video))
+                .filter(|marker| {
+                    !matches!(marker.kind, AttachmentKind::Image | AttachmentKind::Video)
+                })
                 .cloned()
                 .collect();
             let text = render_prompt_tool_carrier(&carrier.text, &retained);
@@ -4025,7 +4052,9 @@ impl OpenAiCompatibleModelProvider {
                 }).flatten();
                 NativeMessage {
                     role: message.role.clone(),
-                    content: Some(self.message_content_for_role(message, allow_user_image_parts)),
+                    content: prepared.or_else(|| {
+                        Some(self.message_content_for_role(message, allow_user_image_parts))
+                    }),
                     tool_call_id: recovered_tool_call_id,
                     tool_calls: None,
                     reasoning_content: None,
@@ -4706,7 +4735,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             };
             messages.push(Message {
                 role: "user".to_string(),
-                content: self.message_content_for_role("user", &content, !merge),
+                content: self.message_content_for_role(&ChatMessage::user(content), !merge),
                 thinking_blocks: None,
             });
         } else {
@@ -5318,7 +5347,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 };
                 messages.push(Message {
                     role: "user".to_string(),
-                    content: provider.message_content_for_role("user", &content, !merge),
+                    content: provider.message_content_for_role(&ChatMessage::user(content), !merge),
                     thinking_blocks: None,
                 });
             } else {
@@ -12606,6 +12635,8 @@ mod tests {
                     } else {
                         Vec::new()
                     },
+
+                    session_prompt_tool_result: false,
                 }));
             }
             let original = serde_json::to_value(&messages).unwrap();

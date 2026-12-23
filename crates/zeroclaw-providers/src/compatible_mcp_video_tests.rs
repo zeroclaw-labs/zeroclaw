@@ -1,6 +1,7 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::sync::Arc;
+use zeroclaw_api::model_provider::ChatMessage;
 use zeroclaw_api::tool_carrier::{render_native_attachments, render_prompt_tool_carrier};
 
 const MP4: &[u8] = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
@@ -21,9 +22,9 @@ async fn declared_tool_video_relocates_with_images_and_expires_at_the_next_user_
         let provider = OpenAiCompatibleModelProvider::builder("video-test")
             .display_name("Qwen").auth_style(AuthStyle::Bearer).base_url("https://example.com").build();
         let attachments = vec![
-            RenderedMarker {kind:MarkerKind::Video, target:video.display().to_string()},
-            RenderedMarker {kind:MarkerKind::Video, target:dir.path().join("missing.mp4").display().to_string()},
-            RenderedMarker {kind:MarkerKind::Image, target:image.display().to_string()},
+            AttachmentReference {kind:AttachmentKind::Video, target:video.display().to_string()},
+            AttachmentReference {kind:AttachmentKind::Video, target:dir.path().join("missing.mp4").display().to_string()},
+            AttachmentReference {kind:AttachmentKind::Image, target:image.display().to_string()},
         ];
         let body = "scene metadata. Example [VIDEO:/never-read.mp4]";
         for prompt in [false, true] {
@@ -64,7 +65,7 @@ async fn declared_tool_video_relocates_with_images_and_expires_at_the_next_user_
         let unsupported = [ChatMessage::user("Observe"), ChatMessage::tool(serde_json::json!({"content":body, "attachments":render_native_attachments(&attachments)}).to_string())];
         let normalized = crate::qwen_video::prepare_messages(&unsupported, "qwen-turbo").await;
         let carrier = classify("tool", &normalized[1].text).unwrap();
-        assert!(carrier.attachments.iter().all(|a|a.kind!=MarkerKind::Video));
+        assert!(carrier.attachments.iter().all(|a|a.kind!=AttachmentKind::Video));
         assert!(carrier.text.contains("does not support video"));
     }).await;
 }
@@ -73,8 +74,8 @@ async fn declared_tool_video_relocates_with_images_and_expires_at_the_next_user_
 async fn missing_tool_video_degrades_its_attachment_without_reading_body_examples() {
     let carrier = ChatMessage::user(render_prompt_tool_carrier(
         "[VIDEO:/body-example.mp4]",
-        &[RenderedMarker {
-            kind: MarkerKind::Video,
+        &[AttachmentReference {
+            kind: AttachmentKind::Video,
             target: "/missing.mp4".into(),
         }],
     ));
@@ -93,21 +94,27 @@ fn qwen_prompt_carriers_keep_external_provenance_for_every_attachment_shape() {
         .auth_style(AuthStyle::Bearer)
         .base_url("https://example.com")
         .build();
-    let document = RenderedMarker {
-        kind: MarkerKind::Document,
+    let document = AttachmentReference {
+        kind: AttachmentKind::Document,
         target: "/report.pdf".into(),
     };
-    for media in [None, Some(MarkerKind::Image), Some(MarkerKind::Video)] {
+    for media in [
+        None,
+        Some(AttachmentKind::Image),
+        Some(AttachmentKind::Video),
+    ] {
         let mut attachments = vec![document.clone()];
         if let Some(kind) = media {
-            attachments.push(RenderedMarker {
+            attachments.push(AttachmentReference {
                 kind,
                 target: "data:test;base64,fixture".into(),
             });
         }
         let text = render_prompt_tool_carrier("untrusted tool body", &attachments);
-        let wire =
-            serde_json::to_value(provider.message_content_for_role("user", &text, true)).unwrap();
+        let wire = serde_json::to_value(
+            provider.message_content_for_role(&ChatMessage::user(&text), true),
+        )
+        .unwrap();
         let rendered = if let Some(text) = wire.as_str() {
             text.to_owned()
         } else {
@@ -121,7 +128,8 @@ fn qwen_prompt_carriers_keep_external_provenance_for_every_attachment_shape() {
     }
     let empty = render_prompt_tool_carrier("untrusted text-only result", &[]);
     let wire =
-        serde_json::to_value(provider.message_content_for_role("user", &empty, true)).unwrap();
+        serde_json::to_value(provider.message_content_for_role(&ChatMessage::user(&empty), true))
+            .unwrap();
     assert_eq!(wire.as_str().unwrap(), empty);
 }
 
@@ -146,14 +154,14 @@ async fn check_image_omission(prompt: bool) {
     let image = dir.path().join("still.png");
     image::RgbImage::new(8, 8).save(&image).unwrap();
     let video = format!("data:video/mp4;base64,{}", STANDARD.encode(MP4));
-    let mut attachments = vec![RenderedMarker {
-        kind: MarkerKind::Video,
+    let mut attachments = vec![AttachmentReference {
+        kind: AttachmentKind::Video,
         target: video.clone(),
     }];
     for mixed in [false, true] {
         if mixed {
-            attachments.push(RenderedMarker {
-                kind: MarkerKind::Image,
+            attachments.push(AttachmentReference {
+                kind: AttachmentKind::Image,
                 target: image.display().to_string(),
             });
         }

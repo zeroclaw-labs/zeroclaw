@@ -2882,6 +2882,8 @@ data: [DONE]
                     kind: zeroclaw_api::media::AttachmentKind::Image,
                     target: data_uri.into(),
                 }],
+
+                session_prompt_tool_result: false,
             }),
         ];
 

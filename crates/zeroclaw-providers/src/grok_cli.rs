@@ -2112,6 +2112,8 @@ while IFS= read -r line; do :; done
                         success: Some(false),
                         content: content.into(),
                         attachments,
+
+                        session_prompt_tool_result: false,
                     })
                 };
                 let history = vec![

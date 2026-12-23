@@ -55,6 +55,12 @@ pub enum AttachmentKind {
     Document,
 }
 
+/// Whether bytes carry an ISO Base Media File Format `ftyp` box for MP4.
+/// Providers that accept only MP4 containers use this before encoding bytes.
+pub fn is_mp4_container(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
+}
+
 impl AttachmentKind {
     /// Whether a later enrichment stage must defer to this rendered marker
     /// rather than re-deciding the attachment's kind from its payload.

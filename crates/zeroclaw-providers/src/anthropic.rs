@@ -5093,9 +5093,6 @@ data: {\"type\":\"message_stop\"}\n\n"
                 Ok(StreamEvent::ToolCall(_)) => "tool_call",
                 Ok(StreamEvent::PreExecutedToolCall { .. }) => "pre_tool_call",
                 Ok(StreamEvent::PreExecutedToolResult { .. }) => "pre_tool_result",
-                Ok(StreamEvent::ContentPosition(_)) => "content_position",
-                Ok(StreamEvent::OutputBlock(_)) => "output_block",
-                Ok(StreamEvent::ProtocolMetadata(_)) => "protocol_metadata",
                 Ok(StreamEvent::Usage(_)) => "usage",
                 Ok(StreamEvent::Final) => "final",
                 Err(_) => "err",
@@ -7053,6 +7050,8 @@ data: {\"type\":\"message_stop\"}\n\n";
                 content: literal.into(),
                 success: Some(false),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         let (_, native) = AnthropicModelProvider::convert_messages(&messages, CacheTtl::default());
@@ -7083,6 +7082,8 @@ data: {\"type\":\"message_stop\"}\n\n";
                 content: content.into(),
                 success,
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             })
         };
         for (first, second, expected_error) in [

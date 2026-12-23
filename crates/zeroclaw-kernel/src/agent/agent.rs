@@ -6642,6 +6642,8 @@ mod tests {
                 target: "declared.png".into(),
                 kind: AttachmentKind::Image,
             }],
+
+            session_prompt_tool_result: false,
         });
         let mut dated = result.clone();
         dated.timestamp = Some(42);
@@ -19133,6 +19135,8 @@ mod tests {
                 content: r#"{"tool_call_id":"literal body"}"#.into(),
                 success: Some(true),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         let structured_key = agent

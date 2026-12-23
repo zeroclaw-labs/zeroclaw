@@ -1002,7 +1002,7 @@ auth_method = "managed_identity"
     async fn sends_inline_user_images_and_preserves_tool_result_text() -> anyhow::Result<()> {
         use axum::{Json, Router, routing::post};
         use serde_json::{Value, json};
-        use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+        use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
 
         const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1045,9 +1045,9 @@ auth_method = "managed_identity"
         let tool_text = format!("Marker from tool output: [IMAGE:{IMAGE}]");
         let prompt_tool = zeroclaw_api::tool_carrier::render_prompt_tool_carrier(
             &tool_text,
-            &[RenderedMarker {
+            &[AttachmentReference {
                 target: IMAGE.to_string(),
-                kind: MarkerKind::Image,
+                kind: AttachmentKind::Image,
             }],
         );
         let messages = [
@@ -2274,6 +2274,8 @@ auth_method = "managed_identity"
                 content: literal.into(),
                 success: Some(true),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
 
@@ -2281,7 +2283,10 @@ auth_method = "managed_identity"
         let tool_calls = native[0].tool_calls.as_ref().unwrap();
         assert_eq!(tool_calls[0].function.arguments, r#"{"command":"pwd"}"#);
         assert_eq!(native[1].tool_call_id.as_deref(), Some("call_ok"));
-        assert_eq!(native[1].content.as_deref(), Some(literal));
+        assert!(matches!(
+            &native[1].content,
+            MessageContent::Text(value) if value == literal
+        ));
     }
 
     #[test]
