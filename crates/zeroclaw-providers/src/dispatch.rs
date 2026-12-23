@@ -923,23 +923,23 @@ impl ProviderDispatch {
                 request.thinking,
             ),
             async move {
-                zeroclaw_log::scope!(
+                let result = zeroclaw_log::scope!(
                     model: model,
                     => self.inner.chat_with_attempt_budget(request, model, temperature, policy, budget)
                 )
-                .await
+                .await;
+                if let Err(error) = &result
+                    && error.chain().any(|source| {
+                        source.is::<zeroclaw_api::model_provider::BoundedChatUnsupported>()
+                    })
+                {
+                    accounting::suppress_current_attempt();
+                }
+                result
             },
         )
         .instrument(span)
-        .await;
-        if let Err(error) = &result
-            && error
-                .chain()
-                .any(|source| source.is::<zeroclaw_api::model_provider::BoundedChatUnsupported>())
-        {
-            accounting::suppress_current_attempt();
-        }
-        result
+        .await
     }
 
     /// Like [`Self::chat`], while retaining rejected Reliable-attempt usage in
