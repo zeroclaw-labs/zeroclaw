@@ -4094,6 +4094,9 @@ impl OpenAiCompatibleModelProvider {
         let native: Vec<NativeMessage> = messages
             .iter()
             .map(|message| {
+                if message.role != "tool" {
+                    last_assistant_tool_call_ids.clear();
+                }
                 let prepared = contents.as_mut().and_then(Iterator::next);
                 if message.role == "assistant"
                     && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
