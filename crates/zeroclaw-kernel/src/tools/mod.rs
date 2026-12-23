@@ -2992,6 +2992,8 @@ fn all_tools_with_runtime_on_thread(
         );
     }
 
+    // select_tool! reserves the built-in name even when the runtime or
+    // sandbox prevents construction. Keep it before the registration gate.
     // Claude Code delegation tool
     #[cfg(not(feature = "tool-claude-code"))]
     warn_tool_compiled_out(
@@ -2999,7 +3001,7 @@ fn all_tools_with_runtime_on_thread(
         zeroclaw_config::opt_in_tools::OptInTool::ClaudeCode,
     );
     #[cfg(feature = "tool-claude-code")]
-    if root_config.claude_code.enabled && register_coding_cli_tools && select_tool!("claude_code") {
+    if root_config.claude_code.enabled && select_tool!("claude_code") && register_coding_cli_tools {
         register_tool!(
             "claude_code",
             Arc::new(RateLimitedTool::new(
@@ -3045,7 +3047,7 @@ fn all_tools_with_runtime_on_thread(
         zeroclaw_config::opt_in_tools::OptInTool::CodexCli,
     );
     #[cfg(feature = "tool-codex-cli")]
-    if root_config.codex_cli.enabled && register_coding_cli_tools && select_tool!("codex_cli") {
+    if root_config.codex_cli.enabled && select_tool!("codex_cli") && register_coding_cli_tools {
         register_tool!(
             "codex_cli",
             Arc::new(RateLimitedTool::new(
@@ -3066,7 +3068,7 @@ fn all_tools_with_runtime_on_thread(
         zeroclaw_config::opt_in_tools::OptInTool::OpenCodeCli,
     );
     #[cfg(feature = "tool-opencode-cli")]
-    if root_config.opencode_cli.enabled && register_coding_cli_tools && select_tool!("opencode_cli")
+    if root_config.opencode_cli.enabled && select_tool!("opencode_cli") && register_coding_cli_tools
     {
         register_tool!(
             "opencode_cli",
@@ -6043,7 +6045,7 @@ permissions = ["http_client"]
             ..zeroclaw_config::schema::RiskProfileConfig::default()
         };
 
-        let tools = all_tools_with_runtime(
+        let registry = all_tools_with_runtime(
             Arc::new(cfg.clone()),
             &security,
             &risk,
@@ -6068,11 +6070,14 @@ permissions = ["http_client"]
             None,
             None,
         )
-        .expect("tool registry builds")
-        .tools;
-        let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+        .expect("tool registry builds");
+        let names: Vec<&str> = registry.tools.iter().map(|tool| tool.name()).collect();
 
         for tool_name in ["claude_code", "codex_cli", "opencode_cli"] {
+            assert!(
+                registry.reserved_host_names.contains(tool_name),
+                "{tool_name} must remain reserved when omitted"
+            );
             assert!(
                 !names.contains(&tool_name),
                 "{tool_name} must not register with mount_workspace={mount_workspace} and sandbox={backend}"
