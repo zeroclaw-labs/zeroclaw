@@ -201,6 +201,9 @@ pub enum OrphanedRunSettlement {
     /// A reload aborted the run's driver mid-drive. Settled `Failed`: the step
     /// was underway and did not finish.
     DriverAborted,
+    /// Recovery reserved an expired operator request. Its authority is
+    /// limited to this store revision, including after a queue handoff.
+    AbandonedPause { revision: u64 },
     /// Execution authority rejected the next step before its target ran.
     /// Settled `Cancelled`: the driver stopped without executing that step.
     ExecutionRejected,
@@ -1751,7 +1754,7 @@ impl SopEngine {
         } else {
             // Only an expired or missing lease at this exact revision permits
             // recovery. The ordinary orphan queue owns terminal-write retries.
-            self.settle_orphaned_run(id, OrphanedRunSettlement::DriverAborted)?;
+            self.settle_orphaned_run(id, OrphanedRunSettlement::AbandonedPause { revision })?;
         }
         Ok(())
     }
@@ -4311,9 +4314,11 @@ impl SopEngine {
                 (true, OrphanedRunSettlement::DrainedBeforeAdmission) => {
                     self.settle_run_for_drained_generation(run_id)
                 }
-                (true, OrphanedRunSettlement::DriverAborted) => {
-                    self.settle_run_for_aborted_driver(run_id)
-                }
+                (
+                    true,
+                    OrphanedRunSettlement::DriverAborted
+                    | OrphanedRunSettlement::AbandonedPause { .. },
+                ) => self.settle_run_for_aborted_driver(run_id),
                 (true, OrphanedRunSettlement::ExecutionRejected) => {
                     self.settle_run_for_rejected_execution(run_id)
                 }
@@ -4347,13 +4352,31 @@ impl SopEngine {
                 self.adopt_terminal_record(run_id, stored.run);
                 return Ok(false);
             } else {
-                let needs_settlement = matches!(
-                    stored.run.status,
-                    SopRunStatus::Running
-                        | SopRunStatus::PauseRequested
-                        | SopRunStatus::CancelRequested
-                ) || (kind == OrphanedRunSettlement::DrainedBeforeAdmission
-                    && stored.run.status == SopRunStatus::Pending);
+                // The old driver can finish parking and a successor can
+                // resume between reservation and either the first read or
+                // a retry. Never broaden a reservation to that successor.
+                // A change after this read is fenced by the terminal CAS.
+                let needs_settlement = match kind {
+                    OrphanedRunSettlement::AbandonedPause { revision } => {
+                        let request = matches!(
+                            stored.run.status,
+                            SopRunStatus::PauseRequested | SopRunStatus::CancelRequested
+                        );
+                        if request && stored.revision != revision {
+                            self.observed_pauses.insert(run_id.to_owned());
+                        }
+                        request && stored.revision == revision
+                    }
+                    _ => {
+                        matches!(
+                            stored.run.status,
+                            SopRunStatus::Running
+                                | SopRunStatus::PauseRequested
+                                | SopRunStatus::CancelRequested
+                        ) || (kind == OrphanedRunSettlement::DrainedBeforeAdmission
+                            && stored.run.status == SopRunStatus::Pending)
+                    }
+                };
                 if needs_settlement || self.active_runs.contains_key(run_id) {
                     self.note_run_revision(run_id, stored.revision);
                     self.active_runs.insert(run_id.to_string(), stored.run);
@@ -4361,7 +4384,11 @@ impl SopEngine {
                 return Ok(needs_settlement);
             }
         }
-        Ok(self.active_runs.contains_key(run_id))
+        // A cache entry alone cannot prove that a reservation is current.
+        Ok(
+            !matches!(kind, OrphanedRunSettlement::AbandonedPause { .. })
+                && self.active_runs.contains_key(run_id),
+        )
     }
 
     /// Hand this engine the retry for runs a previous engine could not settle.
@@ -10966,6 +10993,84 @@ mod tests {
         ] {
             assert_eq!(events.iter().filter(|ev| ev.kind == kind).count(), 1);
         }
+    }
+
+    #[test]
+    fn operator_pause_reservation_cannot_follow_a_later_pause() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("later", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        let first = driver.start_run("later", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        driver.request_pause(id, None).unwrap();
+        let revision = store.load_run(id).unwrap().unwrap().revision;
+        store.expire_claim_now(id);
+        assert!(
+            store
+                .try_claim_abandoned_pause(id, "later", revision)
+                .unwrap()
+        );
+        driver.advance_step(id, completed(1, "once")).unwrap();
+        driver.resume_operator_pause(id, None).unwrap();
+        driver.request_pause(id, None).unwrap();
+        let mut observer = engine_with_sops(vec![sop]).with_store(store.clone());
+        observer.restore_runs();
+        assert_eq!(
+            observer
+                .settle_orphaned_run(id, OrphanedRunSettlement::AbandonedPause { revision })
+                .unwrap(),
+            None
+        );
+        observer.run_maintenance_tick();
+        let run = store.load_run(id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::PauseRequested);
+        assert_eq!(run.current_step, 2);
+        assert_eq!(store.claim_counts("later").unwrap(), (1, 1));
+        assert!(!observer.has_pending_orphan_settlement(id));
+    }
+
+    #[test]
+    fn operator_pause_abandoned_retry_cannot_finish_a_resumed_run() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("late", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        let first = driver.start_run("late", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        driver.request_pause(id, None).unwrap();
+        store.expire_claim_now(id);
+        store
+            .fail_finish
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut observer = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        observer.restore_runs();
+        assert!(observer.has_pending_orphan_settlement(id));
+        store
+            .fail_finish
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // The delayed driver parks after recovery reserved the original
+        // revision. A fresh driver now owns the very same run ID.
+        driver.advance_step(id, completed(1, "once")).unwrap();
+        driver.resume_operator_pause(id, None).unwrap();
+        let mut replacement = engine_with_sops(vec![sop]).with_store(store.clone());
+        replacement.adopt_orphaned_run_settlement_queue(observer.orphaned_run_settlement_queue());
+        replacement.restore_runs();
+        replacement.run_maintenance_tick();
+        assert!(!observer.has_pending_orphan_settlement(id));
+        let run = store.load_run(id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::Running);
+        assert_eq!(run.current_step, 2);
+        assert_eq!(store.claim_counts("late").unwrap(), (1, 1));
+        assert!(
+            !store
+                .list_events(id)
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "run_pause_request_lost")
+        );
+        assert!(matches!(
+            driver.advance_step(id, completed(2, "done")).unwrap(),
+            SopRunAction::Completed { .. }
+        ));
     }
 
     #[test]
