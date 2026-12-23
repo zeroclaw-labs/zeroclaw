@@ -61,7 +61,9 @@ pub(crate) fn append_tool_round_to_history(
 fn native_result_message(result: &ToolRoundResult, tool_call_id: Option<&str>) -> ChatMessage {
     let envelope = serde_json::json!({
         "tool_call_id": tool_call_id,
+        "tool_name": result.tool_name,
         "content": result.output,
+        "success": result.success,
         "attachments": render_native_attachments(&result.attachments),
     });
     ChatMessage::tool(envelope.to_string())
