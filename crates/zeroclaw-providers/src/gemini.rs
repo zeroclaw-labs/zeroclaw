@@ -5860,10 +5860,10 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 events.last(),
-                Some(Err(StreamError::Http(msg)))
-                    if msg.contains("truncated") && msg.contains("finishReason")
+                Some(Err(StreamError::MissingFinal(signal)))
+                    if signal == "finishReason"
             ),
-            "expected truncation StreamError::Http, got: {events:?}"
+            "expected truncation StreamError::MissingFinal, got: {events:?}"
         );
     }
 
