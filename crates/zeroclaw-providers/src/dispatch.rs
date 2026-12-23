@@ -911,7 +911,7 @@ impl ProviderDispatch {
         budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
     ) -> anyhow::Result<ChatResponse> {
         use zeroclaw_log::Instrument;
-        let span = zeroclaw_log::attribution_span!(self.inner);
+        let span = zeroclaw_log::attribution_span!(self.inner.as_ref());
         let result = accounted_chat_call(
             &*self.inner,
             model,
@@ -1511,7 +1511,7 @@ impl<'a> ProviderDispatchRef<'a> {
         budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
     ) -> anyhow::Result<ChatResponse> {
         use zeroclaw_log::Instrument;
-        let span = zeroclaw_log::attribution_span!(&*self.inner);
+        let span = zeroclaw_log::attribution_span!(self.inner);
         let mut intent = capture::intent(
             self.inner,
             model,
