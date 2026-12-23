@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 mod cloudflare;
 mod custom;
 mod ngrok;
@@ -151,6 +153,18 @@ pub async fn kill_shared(proc: &SharedProcess) -> Result<()> {
     Ok(())
 }
 
+/// The text after the first `marker` in a line of tunnel output, up to the
+/// next whitespace. Tunnel binaries print their public URL inside free-form
+/// log lines; this cuts it out without byte offsets into the line.
+pub(crate) fn token_after<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+    let (_, after) = line.split_once(marker)?;
+    Some(
+        after
+            .split_once(char::is_whitespace)
+            .map_or(after, |(token, _)| token),
+    )
+}
+
 // ── Factory ──────────────────────────────────────────────────────
 
 /// Create a tunnel from config. Returns `None` for tunnel_provider "none".
@@ -293,6 +307,20 @@ mod tests {
             ),
             Ok(_) => panic!("Expected error containing \"{needle}\", but got Ok"),
         }
+    }
+
+    #[test]
+    fn token_after_cuts_at_whitespace_and_keeps_multibyte_text() {
+        assert_eq!(
+            token_after("Visit https://日本.example/路径 now", "https://"),
+            Some("日本.example/路径")
+        );
+        assert_eq!(
+            token_after("é url=https://a.ngrok-free.app\tnext", "url=https://"),
+            Some("a.ngrok-free.app")
+        );
+        assert_eq!(token_after("ends with https://", "https://"), Some(""));
+        assert_eq!(token_after("no address here", "https://"), None);
     }
 
     #[test]

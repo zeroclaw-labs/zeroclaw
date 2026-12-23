@@ -336,7 +336,7 @@ bundle (`validate_manifest_shape` in `host.rs`).
 
 Be aware of the gap between declared and enforced: in the component host today
 `config_read`, `http_client`, `socket_client`, `websocket_client`, `state_read`,
-`state_write`, and `agent_dispatch` have behavioral effect. Requesting
+`state_write`, `agent_dispatch`, and `caller_identity` have behavioral effect. Requesting
 `config_read` requires a `config_schema`, and declaring that schema without the
 permission is also rejected. Before a tool or channel component is used, the
 host resolves its effective grant, materializes the plugin's operator values to
@@ -398,6 +398,17 @@ imports one without the grant fails to instantiate. The required
 world are listed in the world's doc comment in its `.wit` file.
 
 ### `tool` interface
+
+The host reserves the top-level JSON field `__agent`. It always removes an
+argument supplied under that name. During `execute`, a tool with the
+`caller_identity` permission receives `__agent` as a string when the host has
+bound an effective agent alias to the call; otherwise the key is absent. The
+alias is case-preserving and identifies the executing agent, including in a
+nested turn, not the registry owner, delegator, session principal, or sender
+in the prompt. Do not add it to the model-facing parameter schema or accept a
+user-supplied fallback. A tool that requires identity should reject calls
+without it and must target a host that implements this contract. The permission
+does not grant wake dispatch or expand any tool or principal policy.
 
 `wit/v0/tool.wit` defines the single-tool surface. The host calls `name`,
 `description`, and `parameters-schema` once at load time, then dispatches
