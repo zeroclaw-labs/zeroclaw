@@ -17,7 +17,7 @@ use std::collections::HashMap;
 /// make the model answer more creatively. (Default: 0.8)".
 const TEMPERATURE_DEFAULT: f64 = 0.8;
 /// Local inference is CPU/GPU-bound; give it more headroom than cloud calls.
-const TIMEOUT_SECS_DEFAULT: u64 = 600;
+pub(crate) const TIMEOUT_SECS_DEFAULT: u64 = 600;
 /// Ollama's standard localhost endpoint. Overrideable via
 /// `model_providers.<name>.base-url` for remote GPU boxes or non-default ports.
 pub(crate) const BASE_URL: &str = "http://localhost:11434";
@@ -203,7 +203,7 @@ impl OllamaModelProvider {
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.ollama",
-            300,
+            TIMEOUT_SECS_DEFAULT,
             10,
         )
     }
@@ -258,10 +258,12 @@ impl OllamaModelProvider {
         let mut result = String::with_capacity(s.len());
         let mut rest = s;
         loop {
-            if let Some(start) = rest.find("<think>") {
-                result.push_str(&rest[..start]);
-                if let Some(end) = rest[start..].find("</think>") {
-                    rest = &rest[start + end + "</think>".len()..];
+            if let Some((before, after_open)) = rest.split_once("<think>") {
+                result.push_str(before);
+                // `</think>` cannot begin inside `<think>`, so searching after
+                // the opening tag finds the same closing tag.
+                if let Some((_, after_close)) = after_open.split_once("</think>") {
+                    rest = after_close;
                 } else {
                     // Unclosed tag: drop the rest to avoid leaking partial reasoning.
                     break;
@@ -529,6 +531,7 @@ impl OllamaModelProvider {
                 output_tokens: response.eval_count,
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             })
         } else {
             None
@@ -1232,6 +1235,7 @@ mod tests {
                 ChatRequest {
                     messages: &messages,
                     tools: Some(&tools),
+                    thinking_level: None,
                     thinking: None,
                 },
                 "llama3",
