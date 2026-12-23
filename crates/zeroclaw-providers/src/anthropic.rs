@@ -375,6 +375,7 @@ async fn flush_streaming_thinking_block(
     thinking_signature: &mut String,
     thinking_block_active: &mut bool,
     reasoning_block_emitted: &mut bool,
+    capture: bool,
     tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
 ) -> bool {
     if !*thinking_block_active {
@@ -396,7 +397,7 @@ async fn flush_streaming_thinking_block(
     payload
         .push_str(&serde_json::json!({ "thinking": thinking, "signature": signature }).to_string());
     *reasoning_block_emitted = true;
-    if tx.send(Ok(signed_replay_block(&payload))).await.is_err() {
+    if capture && tx.send(Ok(signed_replay_block(&payload))).await.is_err() {
         return false;
     }
     tx.send(Ok(StreamEvent::ReasoningFinalized(payload)))
@@ -2695,6 +2696,7 @@ impl AnthropicModelProvider {
     fn check_output_limit(
         response: &NativeChatResponse,
         native_thinking: bool,
+        capture: bool,
     ) -> Result<(), AnthropicIncompleteError> {
         if response.stop_reason.as_deref() != Some("max_tokens") {
             return Ok(());
@@ -3109,6 +3111,7 @@ impl AnthropicModelProvider {
         requested_model: &str,
         observation: Option<NativeIncompleteObserver>,
         native_thinking: bool,
+        capture: bool,
     ) {
         use tokio_util::io::StreamReader;
 
@@ -3116,7 +3119,15 @@ impl AnthropicModelProvider {
             .bytes_stream()
             .map(|result| result.map_err(std::io::Error::other));
         let reader = StreamReader::new(byte_stream);
-        Self::read_anthropic_sse(reader, tx, requested_model, observation, native_thinking).await;
+        Self::read_anthropic_sse(
+            reader,
+            tx,
+            requested_model,
+            observation,
+            native_thinking,
+            capture,
+        )
+        .await;
     }
 
     #[cfg(test)]
@@ -3127,7 +3138,7 @@ impl AnthropicModelProvider {
     ) where
         R: tokio::io::AsyncBufRead + Unpin,
     {
-        Self::read_anthropic_sse(reader, tx, requested_model, None, false).await;
+        Self::read_anthropic_sse(reader, tx, requested_model, None, false, false).await;
     }
 
     async fn read_anthropic_sse<R>(
@@ -3306,21 +3317,23 @@ impl AnthropicModelProvider {
             match event_type {
                 "message_start" => {
                     let opening = event.get("message");
-                    for metadata in response_metadata(
-                        event
-                            .pointer("/message/id")
-                            .and_then(serde_json::Value::as_str),
-                        event
-                            .pointer("/message/model")
-                            .and_then(serde_json::Value::as_str),
-                        None,
-                    ) {
-                        if tx
-                            .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
-                            .await
-                            .is_err()
-                        {
-                            return;
+                    if capture {
+                        for metadata in response_metadata(
+                            event
+                                .pointer("/message/id")
+                                .and_then(serde_json::Value::as_str),
+                            event
+                                .pointer("/message/model")
+                                .and_then(serde_json::Value::as_str),
+                            None,
+                        ) {
+                            if tx
+                                .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
                     }
                     recovery_veto |= received_opening
@@ -3396,46 +3409,51 @@ impl AnthropicModelProvider {
                             &mut thinking_signature,
                             &mut thinking_block_active,
                             &mut reasoning_block_emitted,
+                            capture,
                             tx,
                         )
                         .await
                         {
                             return;
                         }
-                        let position = ProviderContentPosition {
-                            output_index: 0,
-                            content_index: event.get("index").and_then(serde_json::Value::as_u64),
-                        };
-                        if tx
-                            .send(Ok(StreamEvent::ContentPosition(position)))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        if let Some(ProviderOutputBlock::ProtocolMetadata { mut metadata }) =
-                            crate::output::content_metadata(block)
-                        {
-                            metadata["position"] = serde_json::json!({
-                                "output_index": 0, "content_index": event.get("index"),
-                            });
+                        if capture {
+                            let position = ProviderContentPosition {
+                                output_index: 0,
+                                content_index: event
+                                    .get("index")
+                                    .and_then(serde_json::Value::as_u64),
+                            };
                             if tx
-                                .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
+                                .send(Ok(StreamEvent::ContentPosition(position)))
                                 .await
                                 .is_err()
                             {
                                 return;
                             }
-                        }
-                        if !matches!(block_type, "text" | "thinking" | "tool_use")
-                            && tx
-                                .send(Ok(StreamEvent::OutputBlock(crate::output::content_block(
-                                    block,
-                                ))))
-                                .await
-                                .is_err()
-                        {
-                            return;
+                            if let Some(ProviderOutputBlock::ProtocolMetadata { mut metadata }) =
+                                crate::output::content_metadata(block)
+                            {
+                                metadata["position"] = serde_json::json!({
+                                    "output_index": 0, "content_index": event.get("index"),
+                                });
+                                if tx
+                                    .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            if !matches!(block_type, "text" | "thinking" | "tool_use")
+                                && tx
+                                    .send(Ok(StreamEvent::OutputBlock(
+                                        crate::output::content_block(block),
+                                    )))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
                         }
                         if block_type == "redacted_thinking" {
                             let mut payload = if reasoning_block_emitted {
@@ -3496,33 +3514,37 @@ impl AnthropicModelProvider {
                             .get("type")
                             .and_then(|t| t.as_str())
                             .unwrap_or_default();
-                        let position = ProviderContentPosition {
-                            output_index: 0,
-                            content_index: event.get("index").and_then(serde_json::Value::as_u64),
-                        };
-                        if tx
-                            .send(Ok(StreamEvent::ContentPosition(position)))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        if !matches!(delta_type, "text_delta" | "thinking_delta") {
-                            let component = if delta_type == "signature_delta" {
-                                "reasoning"
-                            } else {
-                                "opaque"
+                        if capture {
+                            let position = ProviderContentPosition {
+                                output_index: 0,
+                                content_index: event
+                                    .get("index")
+                                    .and_then(serde_json::Value::as_u64),
                             };
-                            let metadata = serde_json::json!({
-                                "kind": "partial_content", "protocol": "anthropic",
-                                "component": component, "type_name": delta_type, "activity": event,
-                            });
                             if tx
-                                .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
+                                .send(Ok(StreamEvent::ContentPosition(position)))
                                 .await
                                 .is_err()
                             {
                                 return;
+                            }
+                            if !matches!(delta_type, "text_delta" | "thinking_delta") {
+                                let component = if delta_type == "signature_delta" {
+                                    "reasoning"
+                                } else {
+                                    "opaque"
+                                };
+                                let metadata = serde_json::json!({
+                                    "kind": "partial_content", "protocol": "anthropic",
+                                    "component": component, "type_name": delta_type, "activity": event,
+                                });
+                                if tx
+                                    .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
                         }
                         match delta_type {
@@ -3578,6 +3600,7 @@ impl AnthropicModelProvider {
                         &mut thinking_signature,
                         &mut thinking_block_active,
                         &mut reasoning_block_emitted,
+                        capture,
                         tx,
                     )
                     .await
@@ -3617,13 +3640,15 @@ impl AnthropicModelProvider {
                         }
                     }
                     let stop_reason = reason.and_then(|s| s.as_str());
-                    for metadata in response_metadata(None, None, stop_reason) {
-                        if tx
-                            .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
-                            .await
-                            .is_err()
-                        {
-                            return;
+                    if capture {
+                        for metadata in response_metadata(None, None, stop_reason) {
+                            if tx
+                                .send(Ok(StreamEvent::ProtocolMetadata(metadata)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
                     }
                     if incomplete.is_some() {
@@ -3710,6 +3735,7 @@ impl AnthropicModelProvider {
                         &mut thinking_signature,
                         &mut thinking_block_active,
                         &mut reasoning_block_emitted,
+                        capture,
                         tx,
                     )
                     .await
@@ -4425,6 +4451,37 @@ impl ModelProvider for AnthropicModelProvider {
                 Ok(response)
             })
             .flat_map(|result| match result {
+                Ok(resp)
+                    if zeroclaw_api::session_events::capture::current_provider_admission()
+                        .is_none() =>
+                {
+                    let mut events: Vec<StreamResult<StreamEvent>> = Vec::new();
+                    if let Some(rc) = resp.reasoning_content {
+                        // Readable thinking progress (transient): the raw
+                        // text without the signed JSON envelope. Visible
+                        // thinking must never carry the signature payload.
+                        for part in rc.split('\n') {
+                            if let Ok(block) = serde_json::from_str::<serde_json::Value>(part)
+                                && let Some(text) = block.get("thinking").and_then(|t| t.as_str())
+                                && !text.is_empty()
+                            {
+                                events.push(Ok(StreamEvent::ThinkingDelta(text.to_string())));
+                            }
+                        }
+                        events.push(Ok(StreamEvent::ReasoningFinalized(rc)));
+                    }
+                    if let Some(text) = resp.text.filter(|t| !t.is_empty()) {
+                        events.push(Ok(StreamEvent::TextDelta(StreamChunk::delta(text))));
+                    }
+                    for tc in resp.tool_calls {
+                        events.push(Ok(StreamEvent::ToolCall(tc)));
+                    }
+                    if let Some(usage) = resp.usage {
+                        events.push(Ok(StreamEvent::Usage(usage)));
+                    }
+                    events.push(Ok(StreamEvent::Final));
+                    stream::iter(events)
+                }
                 Ok(resp) => {
                     let mut events: Vec<StreamResult<StreamEvent>> = Vec::new();
                     let mut reasoning_emitted = false;
@@ -4555,7 +4612,7 @@ impl ModelProvider for AnthropicModelProvider {
         let requested_model = model.to_string();
         let native_thinking = request.thinking.is_some();
 
-        let parse = move |observation, tx: tokio::sync::mpsc::Sender<_>| async move {
+        let parse = move |observation, capture, tx: tokio::sync::mpsc::Sender<_>| async move {
             let mut req = client
                 .post(&url)
                 .header("anthropic-version", "2023-06-01")
@@ -4627,6 +4684,7 @@ impl ModelProvider for AnthropicModelProvider {
                 &requested_model,
                 observation,
                 native_thinking,
+                capture,
             )
             .await;
         };
@@ -4637,7 +4695,9 @@ impl ModelProvider for AnthropicModelProvider {
         stream::once(async move {
             let observation = NativeIncompleteObserver::current();
             let (tx, rx) = tokio::sync::mpsc::channel(64);
-            let handle = ::zeroclaw_spawn::spawn!(parse(observation, tx));
+            let capture =
+                zeroclaw_api::session_events::capture::current_provider_admission().is_some();
+            let handle = ::zeroclaw_spawn::spawn!(parse(observation, capture, tx));
             let guard = AbortOnDrop::new(handle.abort_handle());
             stream::unfold((rx, guard), |(mut rx, guard)| async move {
                 rx.recv().await.map(|event| (event, (rx, guard)))
@@ -5296,7 +5356,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
         assert!(!saw_final, "truncated stream must not emit Final");
         let err = last_err.expect("truncated stream must emit a StreamError");
         assert!(
-            matches!(err, StreamError::Http(ref m) if m.contains("truncated")),
+            matches!(err, StreamError::MissingFinal(ref signal) if signal == "message_stop"),
             "expected truncation error, got: {err:?}"
         );
     }
@@ -11967,6 +12027,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                     "model-a",
                     Some(observer),
                     false,
+                    false,
                 )
                 .await;
             })
@@ -12048,7 +12109,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 writer.write_all(frames.as_bytes()).await.unwrap();
                 let (tx, mut rx) = tokio::sync::mpsc::channel(1);
                 let mut parser = Box::pin(AnthropicModelProvider::read_anthropic_sse(
-                    BufReader::new(reader), &tx, "model-a", Some(observer), false,
+                    BufReader::new(reader), &tx, "model-a", Some(observer), false, false,
                 ));
                 // The cap is observed and the stop data has arrived, but the
                 // envelope is still open. No event has reached a consumer.

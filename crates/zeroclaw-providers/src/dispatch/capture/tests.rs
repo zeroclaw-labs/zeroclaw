@@ -1717,7 +1717,13 @@ async fn gemini_wire_decoder_captures_full_content_before_text_projection() {
             .await
             .expect("decoded response");
             assert_eq!(response.text.as_deref(), Some("answer"));
-            assert_eq!(response.reasoning_content.as_deref(), Some("consider"));
+            let replay = crate::gemini::interactions::decode_replay_thoughts(
+                response
+                    .reasoning_content
+                    .as_deref()
+                    .expect("Gemini replay"),
+            );
+            assert_eq!(replay[0].text.as_deref(), Some("consider"));
             if text_projection {
                 // Match a public text-only return after the adapter observed
                 // the complete response. Completion must not lose or duplicate it.

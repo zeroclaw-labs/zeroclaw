@@ -800,9 +800,7 @@ where
         {
             match result {
                 Ok(_) => lease.finish_missing_response(),
-                Err(error) => {
-                    lease.finish_error_with_usage(crate::reliable::terminal_error_usage(error))
-                }
+                Err(error) => finish_provider_error(lease, error),
             }
         }
         result
