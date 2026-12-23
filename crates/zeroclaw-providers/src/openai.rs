@@ -1448,12 +1448,8 @@ impl OpenAiResponsesModelProvider {
             request.reasoning = Some(ResponsesApiReasoning {
                 effort: effort.as_str().to_owned(),
             });
+            request.temperature = profile_temperature(request.temperature, Some(effort));
         }
-        let effective_effort = request
-            .reasoning
-            .as_ref()
-            .and_then(|reasoning| NativeEffort::from_catalog(&reasoning.effort));
-        request.temperature = profile_temperature(request.temperature, effective_effort);
     }
 
     /// Entry point. Only `alias` is required; every other field is set
@@ -4293,7 +4289,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_responses_turn_reasoning_omits_temperature() {
+    async fn custom_responses_turn_reasoning_preserves_configured_temperature() {
         let provider = OpenAiResponsesModelProvider::builder("custom")
             .reasoning_effort(Some("none".to_string()))
             .build();
@@ -4307,7 +4303,7 @@ mod tests {
             .scope(Some("high"), async {
                 let req = request("gpt-5.1");
                 assert_eq!(req.reasoning.unwrap().effort, "high");
-                assert_eq!(req.temperature, None);
+                assert_eq!(req.temperature, Some(0.4));
                 assert_eq!(request("gpt-4o").temperature, Some(0.4));
             })
             .await;
