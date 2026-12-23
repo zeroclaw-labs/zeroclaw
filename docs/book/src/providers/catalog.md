@@ -846,6 +846,18 @@ model = "zai/glm-5.4"
 api_key = "..."
 ```
 
+**AIGROW**: slot `aigrow`. Independent reseller of prepaid API access to
+Claude, GPT, Gemini, Grok, Qwen and Kimi models, with no free tier.
+OpenAI-compatible endpoint `https://aigrow.gg/v1` with bearer-token auth.
+`GET https://aigrow.gg/v1/models` lists available model IDs without a key.
+Model IDs have no vendor prefix, for example `claude-sonnet-5.5`.
+
+```toml
+[providers.models.aigrow.default]
+model = "claude-sonnet-5.5"
+api_key = "..."
+```
+
 **Synap**: slot `synap402`. OpenAI-compatible endpoint
 `https://synap402.com/v1` with bearer-token auth.
 `GET https://synap402.com/v1/models` lists available model IDs without a

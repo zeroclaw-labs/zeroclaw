@@ -14620,6 +14620,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-desktop-proto"
+version = "0.9.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "zeroclaw-dist"
 version = "0.9.1"
 
