@@ -739,6 +739,10 @@ pub enum SopRunStatus {
     /// remains active and keeps its admission claim until the driver reaches
     /// the next supported step boundary.
     CancelRequested,
+    /// The current driver still owns the step and its execution claim.
+    PauseRequested,
+    /// The next executable step is parked without an approval decision.
+    PausedByOperator,
     WaitingApproval,
     /// Paused at a checkpoint in a deterministic workflow.
     PausedCheckpoint,
@@ -753,6 +757,8 @@ impl fmt::Display for SopRunStatus {
             Self::Pending => write!(f, "pending"),
             Self::Running => write!(f, "running"),
             Self::CancelRequested => write!(f, "cancel_requested"),
+            Self::PauseRequested => write!(f, "pause_requested"),
+            Self::PausedByOperator => write!(f, "paused_by_operator"),
             Self::WaitingApproval => write!(f, "waiting_approval"),
             Self::PausedCheckpoint => write!(f, "paused_checkpoint"),
             Self::Completed => write!(f, "completed"),
@@ -1168,7 +1174,7 @@ pub enum SopRunAction {
         step: SopStep,
         state_file: PathBuf,
     },
-    /// No immediate execution is available. This covers dependency waits and
+    /// No immediate execution is available. This covers operator pauses, dependency waits and
     /// fail-closed lifecycle retries where the canonical run remains active
     /// until persistence or maintenance reconciles it.
     Pending {
@@ -1483,6 +1489,15 @@ condition = "$.event_type == \"pull_request.opened\""
     #[test]
     fn trigger_source_filesystem_display() {
         assert_eq!(SopTriggerSource::Filesystem.to_string(), "filesystem");
+    }
+
+    #[test]
+    fn operator_pause_wire_states_are_distinct() {
+        for name in ["pause_requested", "paused_by_operator"] {
+            let status: SopRunStatus = serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(status.to_string(), name);
+            assert_eq!(serde_json::to_value(status).unwrap(), name);
+        }
     }
 
     #[test]

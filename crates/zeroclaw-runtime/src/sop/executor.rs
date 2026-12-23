@@ -936,16 +936,23 @@ async fn drive_headless_run(
                     .map(|admission| admission.alias().to_string())
                     .map(Ok)
                     .unwrap_or(selected_agent);
-                let cancel_at_boundary = {
+                let (boundary, released) = {
                     let mut guard = match engine.lock() {
                         Ok(g) => g,
                         Err(poisoned) => poisoned.into_inner(),
                     };
-                    guard.finish_requested_cancellation(&run_id)
+                    let boundary = guard.before_driver_step(&run_id);
+                    let released = if matches!(&boundary, Ok(Some(_))) {
+                        release_driver_lease(&mut guard, &mut lease)
+                    } else {
+                        None
+                    };
+                    (boundary, released)
                 };
-                match cancel_at_boundary {
-                    Ok(Some(cancelled)) => {
-                        action = cancelled;
+                drop(released);
+                match boundary {
+                    Ok(Some(stop)) => {
+                        action = stop;
                         continue;
                     }
                     Ok(None) => {}
@@ -961,7 +968,7 @@ async fn drive_headless_run(
                                 "run_id": run_id,
                                 "error": e.to_string(),
                             })),
-                            "SOP headless driver: failed to finish requested cancellation"
+                            "SOP headless driver: failed to settle control request at step boundary"
                         );
                         return;
                     }
@@ -1245,7 +1252,7 @@ async fn drive_headless_run(
                             "step": step,
                             "reason": reason,
                         })),
-                    "SOP headless driver: run pending on dependencies"
+                    "SOP headless driver: no executable step"
                 );
                 return;
             }
@@ -2151,6 +2158,39 @@ mod tests {
             HeadlessDriverLease::acquire(&engine, "run-1").is_some(),
             "the lease is released when the driver ends"
         );
+    }
+
+    #[tokio::test]
+    async fn operator_pause_before_a_headless_step_returns_the_driver_lease() {
+        let mut engine = SopEngine::new(SopConfig::default());
+        engine.set_sops_for_test(vec![test_sop("pause-before-drive")]);
+        let first = engine
+            .start_run("pause-before-drive", manual_event())
+            .unwrap();
+        let id = extract_run_id(&first);
+        engine.request_pause(&id, None).unwrap();
+        let shared = Arc::new(Mutex::new(engine));
+        let lease = HeadlessDriverLease::acquire(&shared, &id).unwrap();
+        drive_headless_run(
+            zeroclaw_config::schema::Config::default(),
+            Arc::clone(&shared),
+            None,
+            first,
+            Some(lease),
+            None,
+        )
+        .await;
+        {
+            let mut engine = shared.lock().unwrap();
+            let run = engine.get_run(&id).unwrap();
+            assert!(run.step_results.is_empty());
+            assert_eq!(run.status, SopRunStatus::PausedByOperator);
+            assert!(matches!(
+                engine.resume_operator_pause(&id, None).unwrap(),
+                SopRunAction::ExecuteStep { .. }
+            ));
+        }
+        assert!(HeadlessDriverLease::acquire(&shared, &id).is_some());
     }
 
     /// A driver that produces an action it will not keep driving must hand the
