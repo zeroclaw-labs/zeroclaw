@@ -519,6 +519,7 @@ mod tests {
                     output_tokens: Some(2),
                     cached_input_tokens: Some(0),
                     cache_creation_input_tokens: Some(0),
+                    ..Default::default()
                 },
                 priceable: false,
             }],

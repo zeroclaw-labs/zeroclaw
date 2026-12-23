@@ -2072,6 +2072,7 @@ impl GoalSessionExecutionLease for ScriptedLease {
                             output_tokens: Some(output),
                             cached_input_tokens: Some(0),
                             cache_creation_input_tokens: Some(0),
+                            ..Default::default()
                         },
                         priceable: true,
                     };
@@ -2122,6 +2123,7 @@ impl GoalSessionExecutionLease for ScriptedLease {
                                 output_tokens: Some(2),
                                 cached_input_tokens: Some(0),
                                 cache_creation_input_tokens: Some(0),
+                                ..Default::default()
                             },
                             priceable: true,
                         }],
@@ -2153,6 +2155,7 @@ impl GoalSessionExecutionLease for ScriptedLease {
                             output_tokens: Some(2),
                             cached_input_tokens: Some(0),
                             cache_creation_input_tokens: Some(0),
+                            ..Default::default()
                         },
                         priceable: true,
                     }],
