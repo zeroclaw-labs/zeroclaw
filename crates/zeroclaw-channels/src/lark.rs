@@ -1980,6 +1980,21 @@ impl LarkChannel {
                         seen.insert(lark_msg.message_id.clone(), now);
                     }
 
+                    // Check group mention requirement before downloading/persisting non-post attachments.
+                    // `post` messages are checked after JSON parsing so `post_mentioned_open_ids` are honored.
+                    let bot_open_id = self.resolved_bot_open_id();
+                    if lark_msg.chat_type == "group"
+                        && lark_msg.message_type != "post"
+                        && !should_respond_in_group(
+                            self.mention_only,
+                            bot_open_id.as_deref(),
+                            &lark_msg.mentions,
+                            &[],
+                        )
+                    {
+                        continue;
+                    }
+
                     // Decode content by type (mirrors clawdbot-feishu parsing)
                     let (text, post_mentioned_open_ids) = match lark_msg.message_type.as_str() {
                         "text" => {
@@ -2530,14 +2545,15 @@ impl LarkChannel {
             return None;
         }
 
-        // If the content is image-like, persist when workspace is configured or fall back to data URI
+        // If the content is image-like, persist with a marker-safe generated name matching the detected MIME
         if is_image_content_type
             && bytes.len() <= LARK_IMAGE_MAX_BYTES
             && let Some(mime) = lark_detect_image_mime(Some(&content_type), &bytes)
             && LARK_SUPPORTED_IMAGE_MIMES.contains(&mime.as_str())
         {
+            let synth_name = format!("image.{}", lark_image_extension(&mime));
             if let Some((path, _)) = self
-                .persist_inbound_file(message_id, file_key, file_name, &bytes)
+                .persist_inbound_file(message_id, file_key, &synth_name, &bytes)
                 .await
             {
                 return Some(format!("[IMAGE:{}]", path.display()));
@@ -3150,6 +3166,16 @@ impl LarkChannel {
             .pointer("/message/message_id")
             .and_then(|m| m.as_str())
             .unwrap_or("");
+
+        // Check group mention requirement before downloading/persisting non-post attachments.
+        // `post` messages are checked after JSON parsing so `post_mentioned_open_ids` are honored.
+        let bot_open_id = self.resolved_bot_open_id();
+        if chat_type == "group"
+            && msg_type != "post"
+            && !should_respond_in_group(self.mention_only, bot_open_id.as_deref(), &mentions, &[])
+        {
+            return messages;
+        }
 
         let (text, post_mentioned_open_ids): (String, Vec<String>) = match msg_type {
             "text" => {
@@ -6980,6 +7006,110 @@ mod tests {
         assert!(rest.starts_with("[FILE:big.txt]\n```txt\n"));
         assert!(rest.contains("[truncated]"));
         assert_eq!(std::fs::read(saved_path).expect("read full text"), large);
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_image_uses_marker_safe_name_and_detected_mime_ext() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let png = vec![
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 9, 8, 7, 6,
+        ];
+
+        // Case 1: sender filename contains `]` which would close `[IMAGE:...]` early.
+        let server_bracket =
+            mount_lark_resource_mock("om_img_br", "fk_img_br", "image/png", png.clone()).await;
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server_bracket.uri());
+
+        let result_bracket = ch
+            .download_file_as_content("om_img_br", "fk_img_br", "photo]1.png")
+            .await
+            .expect("image file should return IMAGE marker");
+        assert_eq!(
+            result_bracket.matches(']').count(),
+            1,
+            "marker must not contain stray closing bracket: {result_bracket}"
+        );
+        let saved_bracket = result_bracket
+            .strip_prefix("[IMAGE:")
+            .and_then(|s| s.strip_suffix(']'))
+            .expect("expected [IMAGE:<path>] marker");
+        assert_eq!(
+            PathBuf::from(saved_bracket)
+                .extension()
+                .and_then(|e| e.to_str()),
+            Some("png")
+        );
+        assert_eq!(std::fs::read(saved_bracket).expect("read png"), png);
+
+        // Case 2: PNG bytes disguised with a `.jpg` filename must persist with `.png`.
+        let server_mismatch =
+            mount_lark_resource_mock("om_img_ext", "fk_img_ext", "image/png", png.clone()).await;
+        ch.api_base_override = Some(server_mismatch.uri());
+
+        let result_mismatch = ch
+            .download_file_as_content("om_img_ext", "fk_img_ext", "photo.jpg")
+            .await
+            .expect("mismatched image file should return IMAGE marker");
+        let saved_mismatch = result_mismatch
+            .strip_prefix("[IMAGE:")
+            .and_then(|s| s.strip_suffix(']'))
+            .expect("expected [IMAGE:<path>] marker");
+        assert_eq!(
+            PathBuf::from(saved_mismatch)
+                .extension()
+                .and_then(|e| e.to_str()),
+            Some("png"),
+            "saved extension must follow detected MIME, not sender filename"
+        );
+        assert_eq!(std::fs::read(saved_mismatch).expect("read png"), png);
+    }
+
+    #[tokio::test]
+    async fn lark_ignored_group_file_mention_only_skips_download_and_persist() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/.*/resources/.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"%PDF-1.7"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut ch = with_bot_open_id(
+            make_channel().with_workspace_dir(workspace.path().to_path_buf()),
+            "ou_bot_self",
+        );
+        ch.mention_only = true;
+        ch.api_base_override = Some(server.uri());
+
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1", "event_id": "evt_grp_file_1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_id": "om_grp_file_1",
+                    "chat_id": "oc_group_1",
+                    "chat_type": "group",
+                    "message_type": "file",
+                    "content": serde_json::json!({
+                        "file_key": "fk_ignored",
+                        "file_name": "secret.pdf"
+                    }).to_string(),
+                    "mentions": []
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert!(msgs.is_empty(), "unmentioned group file must be ignored");
+        assert!(
+            !workspace.path().join("lark_files").exists(),
+            "ignored group file must not persist to workspace"
+        );
     }
 
     #[test]
