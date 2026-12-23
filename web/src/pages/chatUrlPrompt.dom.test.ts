@@ -94,7 +94,8 @@ globalThis.fetch = async (input, init) => {
   } else if (fixture && path === `${prefix}/api/agents/ops/workspace/read`) {
     const file = new URL(url, dom.location.href).searchParams.get('path')!;
     fixture.workspaceReads.push(file);
-    body = { path: file, is_text: true, content: `Preview: ${file}`, size: 24, encoding: 'utf8' };
+    const content = `Preview: ${file}`;
+    body = { path: file, is_text: true, content, size: Buffer.byteLength(content), encoding: 'utf8' };
   } else if (fixture && sessionRequest) {
     const id = sessionRequest[1]!;
     if (sessionRequest[2] === 'state') body = { session_id: id, state: 'idle' };
