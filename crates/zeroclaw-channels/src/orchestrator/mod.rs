@@ -72233,7 +72233,7 @@ Done."#;
                                 if role == "tool" {
                                     m.tool_result
                                         .as_ref()
-                                        .is_some_and(|result| result.tool_call_id == id)
+                                        .is_some_and(|result| result.tool_call_id == *id)
                                 } else {
                                     m.role == role && m.content.contains(id)
                                 }
