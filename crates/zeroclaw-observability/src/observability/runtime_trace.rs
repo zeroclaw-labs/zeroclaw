@@ -101,8 +101,54 @@ mod tests {
     use super::*;
     use zeroclaw_config::{live::LiveConfig, schema::Config};
 
+    /// A caller can wait for the writer while it holds a config read, with a
+    /// publisher queued behind that read. The writer has to get past the row
+    /// without the config, or the three wait on each other.
+    #[test]
+    fn the_writer_does_not_wait_for_a_queued_publisher() {
+        let _writer = zeroclaw_log::__private_test_writer_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: dir.path().to_owned(),
+            ..Default::default()
+        };
+        config.observability.log_persistence_max_entries = 3;
+        init_from_config(&config.observability, dir.path());
+        let live = LiveConfig::new(config);
+        bind_rolling_limit(live.handle()).unwrap();
+        let path = zeroclaw_log::active_log_path().unwrap();
+        let append = || {
+            zeroclaw_log::record_event(LogEvent::new(
+                zeroclaw_log::Severity::Info,
+                "fixture",
+                zeroclaw_log::EventCategory::Agent,
+            ));
+            zeroclaw_log::flush_within(std::time::Duration::from_secs(10)).unwrap();
+            std::fs::read_to_string(&path).unwrap().lines().count()
+        };
+        assert_eq!(append(), 1);
+        assert_eq!(append(), 2);
+
+        let handle = live.handle();
+        std::thread::scope(|scope| {
+            let read = handle.read();
+            let mut next = (*read).clone();
+            next.observability.log_persistence_max_entries = 1;
+            let revision = live.next_revision().unwrap();
+            let publisher = live.clone();
+            scope.spawn(move || publisher.publish(revision, next).unwrap());
+            while handle.try_read().is_some() {
+                std::thread::yield_now();
+            }
+            assert_eq!(append(), 3, "the last applied cap stays in force");
+            drop(read);
+        });
+        assert_eq!(append(), 1, "the next row applies the published cap");
+    }
+
     #[test]
     fn existing_rolling_writer_follows_published_limit_only_for_its_own_file() {
+        let _writer = zeroclaw_log::__private_test_writer_lock();
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config {
             data_dir: dir.path().to_owned(),

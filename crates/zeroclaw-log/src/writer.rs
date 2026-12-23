@@ -3360,6 +3360,36 @@ mod tests {
         state.worker_dead.store(false, Ordering::Release);
     }
 
+    /// The worker also writes rows no producer queued. One of those trimming
+    /// by the cap this writer started with would discard history that a
+    /// raised limit keeps, and nothing can restore it.
+    #[test]
+    fn rows_from_outside_the_queue_follow_a_raised_limit() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 4);
+        let path = runtime_trace_path().unwrap();
+        bind_rolling_limit(&path, || Some(100)).unwrap();
+        for i in 0..10 {
+            emit(&format!("event-{i}"));
+        }
+
+        let state = current_state().unwrap();
+        state
+            .tx
+            .send(WriterJob::RecordHere(event_value("from-the-worker")))
+            .unwrap();
+        state.shared.lost.add(LostReason::WriterStalled);
+        flush_for_test().unwrap();
+
+        let logged = logged_messages(&path);
+        for expected in messages("event", 0..=9) {
+            assert!(logged.contains(&expected), "{expected}: {logged:?}");
+        }
+        assert!(logged.iter().any(|m| m == "from-the-worker"), "{logged:?}");
+        assert_eq!(lost_event_notices(&path).len(), 1);
+    }
+
     #[test]
     fn append_and_rolling_keeps_only_max_entries() {
         let _guard = WRITER_TEST_LOCK.lock();
