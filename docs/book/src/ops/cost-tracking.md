@@ -213,8 +213,15 @@ model calls in every mode. It does not cover a sub-agent the delegated agent
 starts with `spawn_subagent`: that sub-agent runs on the process-wide tracker,
 so today only the shared limits check its calls. Under `warn`, each model call
 past a shared limit logs a warn-level `cost limit exceeded` event and nothing
-stops the spend. Any value other than `warn`, `block` or `route_down` is
-enforced as `block`.
+stops the spend. Values are case-sensitive: anything other than `warn`, `block`
+or `route_down` is enforced as `block`.
+
+**Upgrading a config first written before v0.8.0 (schema V3).** Those releases
+saved every default to `config.toml`, so the file may contain `mode = "warn"`
+even if you never chose it. The line had no effect while the mode was ignored,
+and an exceeded limit still stopped the request. It now lets requests through
+past `daily_limit_usd` and `monthly_limit_usd`. To keep the stop, delete the
+line or set `mode = "block"`.
 
 ## Per-agent attribution
 
