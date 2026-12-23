@@ -10,7 +10,7 @@ import { RelayNotice } from '@/components/auth/RelayNotice';
  */
 export function MainColumn({ viaRelay, children }: { viaRelay: boolean; children: ReactNode }) {
   return (
-    <div className="flex flex-col flex-1 min-w-0 h-screen md:ml-14 ml-0">
+    <div className="flex flex-col flex-1 min-w-0 h-full md:ml-14 ml-0">
       {viaRelay && <RelayNotice bar />}
       {children}
     </div>
