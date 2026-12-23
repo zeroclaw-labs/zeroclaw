@@ -1622,14 +1622,25 @@ struct HttpCredentialMutation {
     name: String,
     operation: CredentialOperation,
     credential: Option<zeroclaw_config::schema::ScopedHttpCredential>,
-    permissions: Option<HttpCredentialGrant>,
+    permissions: Option<HttpCredentialPermissions>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HttpCredentialGrant {
+struct HttpCredentialPermissions {
     expected_revision: Option<String>,
-    http_use_allowed: bool,
+    http_use_allowed: Option<bool>,
+    destinations: Option<Vec<zeroclaw_config::schema::SshCredentialDestination>>,
+}
+
+fn scoped_credential_kind(auth: &zeroclaw_config::schema::ScopedHttpAuth) -> &'static str {
+    use zeroclaw_config::schema::ScopedHttpAuth;
+    match auth {
+        ScopedHttpAuth::ApiKey { .. } => "api_key",
+        ScopedHttpAuth::UserPassword { .. } => "user_password",
+        ScopedHttpAuth::SshKey { .. } => "ssh_key",
+        ScopedHttpAuth::Totp { .. } => "totp",
+    }
 }
 
 struct ScopedCredentialAudit {
@@ -1759,25 +1770,24 @@ pub async fn list_http_credentials(
                 let Ok(record) = decoded.and_then(|value| {
                     serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
                 }) else {
-                    // Report only the alias: never expose ciphertext or parser errors.
-                    // The operator can delete it without decoding the stored record.
                     unavailable.push(name);
                     continue;
                 };
-                let kind = match &record.auth {
-                    ScopedHttpAuth::ApiKey { .. } => "api_key",
-                    ScopedHttpAuth::UserPassword { .. } => "user_password",
-                };
+                let kind = scoped_credential_kind(&record.auth);
                 let header = match &record.auth {
                     ScopedHttpAuth::ApiKey { header, .. } => Some(header),
-                    ScopedHttpAuth::UserPassword { .. } => None,
+                    _ => None,
                 };
+                let destinations = match &record.auth {
+                    ScopedHttpAuth::SshKey { destinations, .. } => Some(destinations),
+                    _ => None,
+                };
+                let http_use_allowed = record.origin.starts_with("https://")
+                    .then_some(record.http_use_allowed);
                 rows.push((
                     name,
                     serde_json::json!({
-                        "name": name, "origin": record.origin, "kind": kind,
-                        "header": header, "http_use_allowed": record.http_use_allowed,
-                        "revision": credential_revision_token(guard.published_revision())
+                        "name": name, "revision": credential_revision_token(guard.published_revision()), "origin": record.origin, "kind": kind, "source": record.source, "destinations": destinations, "header": header, "http_use_allowed": http_use_allowed
                     }),
                 ));
             }
@@ -1802,7 +1812,7 @@ pub async fn mutate_http_credential(
     credential_no_store(
         async {
             use zeroclaw_config::{
-                schema::{ScopedHttpAuth, ScopedHttpCredential},
+                schema::{ScopedCredentialSource, ScopedHttpAuth, ScopedHttpCredential},
                 secrets::SecretStore,
             };
             let Ok(guard) = state.begin_config_commit().await else {
@@ -1850,83 +1860,210 @@ pub async fn mutate_http_credential(
             }
             let credentials = &mut config.http_request.scoped_credentials;
             let present = credentials.contains_key(&mutation.name);
-            let edit = match (mutation.operation, present) {
-                (CredentialOperation::Create, false) => (Verb::Create, "create"),
-                (CredentialOperation::Replace, true) => (Verb::Update, "replace"),
-                (CredentialOperation::Delete, true) => (Verb::Delete, "delete"),
+            if let Some(permissions) = mutation.permissions {
+                if mutation.credential.is_some()
+                    || !matches!(mutation.operation, CredentialOperation::Replace)
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                let Some(stored) = credentials.get(&mutation.name) else {
+                    return StatusCode::CONFLICT.into_response();
+                };
+                let store = SecretStore::new(dir, true);
+                let decoded = if stored.starts_with("enc2:") {
+                    store.decrypt(stored)
+                } else {
+                    Ok(stored.clone())
+                };
+                let Ok(mut record) = decoded.and_then(|value| {
+                    serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
+                }) else {
+                    return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                };
+                if permissions.expected_revision.as_deref()
+                    != Some(credential_revision_token(guard.published_revision()).as_str())
+                {
+                    return StatusCode::CONFLICT.into_response();
+                }
+                let grant = serde_json::json!({
+                    "http_use_allowed": permissions.http_use_allowed,
+                    "ssh_destination_count": permissions.destinations.as_ref().map(Vec::len),
+                });
+                match (
+                    &mut record.auth,
+                    permissions.http_use_allowed,
+                    permissions.destinations,
+                ) {
+                    (ScopedHttpAuth::SshKey { destinations, .. }, None, Some(grants))
+                        if grants.len() <= 32 && grants.iter().all(|grant| grant.is_valid()) =>
+                    {
+                        *destinations = grants
+                    }
+                    (
+                        ScopedHttpAuth::UserPassword { .. } | ScopedHttpAuth::ApiKey { .. },
+                        Some(allowed),
+                        None,
+                    ) if ScopedHttpCredential::https_origin(&record.origin).is_some() => {
+                        record.http_use_allowed = allowed
+                    }
+                    _ => return StatusCode::BAD_REQUEST.into_response(),
+                }
+                let Ok(ciphertext) = serde_json::to_string(&record)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|value| store.encrypt(&value))
+                else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                credentials.insert(mutation.name.clone(), ciphertext);
+                let path = format!("http_request.scoped_credentials.{}", mutation.name);
+                config.mark_dirty(&path);
+                let authorization = match authorize_config_write(
+                    &principal,
+                    ConfigWriteSet::default().with(path, Verb::Update),
+                    &guard,
+                ) {
+                    Ok(authorization) => authorization,
+                    Err(denied) => return denied.into_response(),
+                };
+                let audit = ScopedCredentialAudit {
+                    actor: crate::principal_gate::request_principal_id(&principal)
+                        .map(str::to_owned),
+                    name: mutation.name,
+                    kind: Some(scoped_credential_kind(&record.auth)),
+                    operation: "update_grant",
+                    grant: Some(grant),
+                };
+                let saved = persist_and_swap_retaining(
+                    &state,
+                    authorization,
+                    config,
+                    guard,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(audit),
+                )
+                .await;
+                return match saved {
+                    Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                    Err(error) => error,
+                };
+            }
+            let verb = match (mutation.operation, &mutation.credential, present) {
+                (CredentialOperation::Create, Some(_), false) => Verb::Create,
+                (CredentialOperation::Replace, Some(_), true) => Verb::Update,
+                (CredentialOperation::Delete, None, true) => Verb::Delete,
                 _ => return StatusCode::CONFLICT.into_response(),
             };
-            let store = SecretStore::new(dir, true);
-            let existing = || {
-                let stored = credentials.get(&mutation.name)?;
-                let decoded = if stored.starts_with("enc2:") {
-                    store.decrypt(stored).ok()?
-                } else {
-                    stored.clone()
-                };
-                serde_json::from_str::<ScopedHttpCredential>(&decoded).ok()
+            let operation = match mutation.operation {
+                CredentialOperation::Create => "create",
+                CredentialOperation::Replace => "replace",
+                CredentialOperation::Delete => "delete",
             };
-            let (record, operation, grant) = match (mutation.credential, mutation.permissions) {
-                (None, Some(permissions)) if edit.1 == "replace" => {
-                    let Some(mut record) = existing() else {
+            let kind;
+            if let Some(mut credential) = mutation.credential {
+                kind = Some(scoped_credential_kind(&credential.auth));
+                credential.http_use_allowed = false;
+                if let Some(previous) = credentials.get(&mutation.name) {
+                    let store = SecretStore::new(dir, true);
+                    let decoded = if previous.starts_with("enc2:") {
+                        store.decrypt(previous)
+                    } else {
+                        Ok(previous.clone())
+                    };
+                    let Ok(previous) = decoded.and_then(|value| {
+                        serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
+                    }) else {
                         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                     };
-                    if permissions.expected_revision.as_deref()
-                        != Some(credential_revision_token(guard.published_revision()).as_str())
+                    let same_kind = std::mem::discriminant(&previous.auth)
+                        == std::mem::discriminant(&credential.auth);
+                    if !same_kind
+                        && !matches!(
+                            (&previous.auth, &credential.auth),
+                            (ScopedHttpAuth::ApiKey { .. }, ScopedHttpAuth::UserPassword { .. })
+                                | (ScopedHttpAuth::UserPassword { .. }, ScopedHttpAuth::ApiKey { .. })
+                        )
                     {
-                        return StatusCode::CONFLICT.into_response();
+                        return StatusCode::BAD_REQUEST.into_response();
                     }
-                    record.http_use_allowed = permissions.http_use_allowed;
-                    (
-                        Some(record),
-                        "update_grant",
-                        Some(serde_json::json!(permissions.http_use_allowed)),
-                    )
+                    credential.http_use_allowed = same_kind && previous.http_use_allowed
+                        && (previous.origin == credential.origin
+                            || ScopedHttpCredential::https_origin(&credential.origin)
+                                .is_some_and(|origin| origin == previous.origin));
+                    if let (
+                        ScopedHttpAuth::SshKey {
+                            destinations: current,
+                            ..
+                        },
+                        ScopedHttpAuth::SshKey {
+                            destinations: prior,
+                            ..
+                        },
+                    ) = (&mut credential.auth, previous.auth)
+                    {
+                        *current = prior;
+                    }
                 }
-                (Some(mut record), None) if edit.1 != "delete" => {
-                    // Creation always starts denied. Rotation preserves the prior grant.
-                    record.http_use_allowed = if present {
-                        let Some(prior) = existing() else {
-                            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-                        };
-                        ScopedHttpCredential::https_origin(&record.origin).as_deref()
-                            == Some(prior.origin.as_str())
-                            && std::mem::discriminant(&record.auth)
-                                == std::mem::discriminant(&prior.auth)
-                            && prior.http_use_allowed
-                    } else {
-                        false
-                    };
-                    (Some(record), edit.1, None)
-                }
-                (None, None) if edit.1 == "delete" => (None, edit.1, None),
-                _ => return StatusCode::BAD_REQUEST.into_response(),
-            };
-            let prior = if record.is_none() { existing() } else { None };
-            let kind = record
-                .as_ref()
-                .or(prior.as_ref())
-                .map(|record| match &record.auth {
-                    ScopedHttpAuth::ApiKey { .. } => "api_key",
-                    ScopedHttpAuth::UserPassword { .. } => "user_password",
-                });
-            if let Some(mut credential) = record {
-                let Some(origin) =
-                    ScopedHttpCredential::configured_https_origin(&credential.origin)
-                else {
+                let destination = match &credential.auth {
+                    ScopedHttpAuth::SshKey { .. } | ScopedHttpAuth::Totp { .. } => {
+                        credential.origin.is_empty().then(String::new)
+                    }
+                    ScopedHttpAuth::UserPassword { .. } => {
+                        ScopedHttpCredential::password_service(&credential.origin)
+                    }
+                    ScopedHttpAuth::ApiKey { .. } => {
+                        ScopedHttpCredential::configured_https_origin(&credential.origin)
+                    }
+                };
+                let Some(destination) = destination else {
                     return StatusCode::BAD_REQUEST.into_response();
                 };
-                credential.origin = origin;
+                credential.origin = destination;
                 let valid = |value: &str| {
                     !value.trim().is_empty()
                         && value.len() <= 4096
                         && !value.chars().any(char::is_control)
                         && reject_masked_secret_value("", true, value).is_ok()
                 };
+                let valid_secret = |value: &str| match credential.source {
+                    ScopedCredentialSource::Local => valid(value),
+                    source => source.command(value).is_some(),
+                };
                 let valid_auth = match &credential.auth {
-                    ScopedHttpAuth::ApiKey { value, .. } => valid(value) && value.is_ascii(),
+                    ScopedHttpAuth::ApiKey { value, .. } => valid_secret(value) && value.is_ascii(),
                     ScopedHttpAuth::UserPassword { username, password } => {
-                        valid(username) && !username.contains(':') && valid(password)
+                        valid(username)
+                            && (!credential.origin.starts_with("https://")
+                                || !username.contains(':'))
+                            && valid_secret(password)
+                    }
+                    ScopedHttpAuth::Totp { seed } => match credential.source {
+                        ScopedCredentialSource::Local => {
+                            (16..=256).contains(&seed.len())
+                                && matches!(seed.len() % 8, 0 | 2 | 4 | 5 | 7)
+                                && seed
+                                    .bytes()
+                                    .all(|byte| matches!(byte, b'A'..=b'Z' | b'2'..=b'7'))
+                        }
+                        source => source.command(seed).is_some(),
+                    },
+                    ScopedHttpAuth::SshKey {
+                        private_key,
+                        destinations,
+                    } => {
+                        let key = private_key.trim();
+                        let valid_key = match credential.source {
+                            ScopedCredentialSource::Local => {
+                                key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+                                    && key.ends_with("-----END OPENSSH PRIVATE KEY-----")
+                            }
+                            source => source.command(key).is_some(),
+                        };
+                        valid_key
+                            && destinations.len() <= 32
+                            && destinations
+                                .iter()
+                                .all(|destination| destination.is_valid())
                     }
                 };
                 if !valid_auth {
@@ -1940,13 +2077,21 @@ pub async fn mutate_http_credential(
                 };
                 credentials.insert(mutation.name.clone(), ciphertext);
             } else {
-                credentials.remove(&mutation.name);
+                kind = credentials.remove(&mutation.name).and_then(|stored| {
+                    let value = if stored.starts_with("enc2:") {
+                        SecretStore::new(dir, true).decrypt(&stored).ok()?
+                    } else {
+                        stored
+                    };
+                    let record: ScopedHttpCredential = serde_json::from_str(&value).ok()?;
+                    Some(scoped_credential_kind(&record.auth))
+                });
             }
             let path = credential_path;
             config.mark_dirty(&path);
             let authorization = match authorize_config_write(
                 &principal,
-                ConfigWriteSet::default().with(path, edit.0),
+                ConfigWriteSet::default().with(path, verb),
                 &guard,
             ) {
                 Ok(authorization) => authorization,
@@ -1957,9 +2102,9 @@ pub async fn mutate_http_credential(
                 name: mutation.name,
                 kind,
                 operation,
-                grant,
+                grant: None,
             };
-            if let Err(response) = persist_and_swap_retaining(
+            let saved = persist_and_swap_retaining(
                 &state,
                 authorization,
                 config,
@@ -1968,11 +2113,11 @@ pub async fn mutate_http_credential(
                 Vec::new(),
                 Some(audit),
             )
-            .await
-            {
-                return response;
+            .await;
+            match saved {
+                Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                Err(error) => error,
             }
-            StatusCode::NO_CONTENT.into_response()
         }
         .await,
     )
