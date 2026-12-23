@@ -415,6 +415,14 @@ pub struct SecurityPolicy {
     pub tracker: PerSenderTracker,
 }
 
+/// Private operator storage, reserved even under an explicit broad root grant.
+pub const IDENTITY_HISTORY_DIR: &str = ".zeroclaw-identity-history-v1";
+
+fn is_identity_history(path: &Path) -> bool {
+    path.iter()
+        .any(|part| part.eq_ignore_ascii_case(IDENTITY_HISTORY_DIR))
+}
+
 impl SecurityPolicy {
     /// True when `name` is admissible under the current policy.
     /// `allowed_tools = None` is unrestricted; `Some(list)` is the
@@ -6203,6 +6211,9 @@ impl SecurityPolicy {
 
     /// Check if a file path is allowed (no path traversal, within workspace)
     pub fn is_path_allowed(&self, path: &str) -> bool {
+        if is_identity_history(Path::new(path)) {
+            return false;
+        }
         // Block null bytes (can truncate paths in C-backed syscalls)
         if path.contains('\0') {
             return false;
@@ -6314,6 +6325,9 @@ impl SecurityPolicy {
             return false;
         };
         let resolved = resolved_path.as_path();
+        if is_identity_history(resolved) {
+            return false;
+        }
 
         // Universal POSIX device files: any operator running on Linux,
         // macOS, or BSD expects these to be readable. Adding them to
@@ -6546,6 +6560,9 @@ impl SecurityPolicy {
             return false;
         };
         let resolved = resolved_path.as_path();
+        if is_identity_history(resolved) {
+            return false;
+        }
 
         if is_null_device(resolved) {
             return true;

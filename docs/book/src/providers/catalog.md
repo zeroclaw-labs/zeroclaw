@@ -45,7 +45,7 @@ remain unsupported.
 Google's Gemini API (`generateContent` and the modern **Interactions API**). Supports native function calling (with Gemini 3/4 `thoughtSignature` round-tripping), native SSE streaming (`:streamGenerateContent?alt=sse` and Interactions `stream: true`), extended thinking (`thinkingConfig` / `thinking_level` and `thinking_summaries`), vision, implicit prompt caching (`cachedContentTokenCount` / `total_cached_tokens`), and OAuth:
 
 - **API key** (`auth_mode = "api_key"`, default): sends `x-goog-api-key` against `https://generativelanguage.googleapis.com/v1beta` (or custom `uri`). Set `api_mode = "interactions"` to target `/v1beta/interactions` instead of `:generateContent`.
-- **Personal OAuth (Google AI Ultra 30-day pilot)** (`auth_mode = "o_auth"`, `oauth_mode = "per_user_quota"`): requests the `https://www.googleapis.com/auth/generative-language.peruserquota` scope using PKCE and RFC 9449 DPoP (ES256 device-bound tokens, private key stored encrypted in `auth-profiles.json`), and routes inference through `POST /v1beta/interactions:createPerUserQuota`. Requires a Google-allowlisted Desktop OAuth `oauth_client_id` (`oauth_client_secret` is optional).
+- **Personal OAuth (Google AI Ultra 30-day pilot)** (`auth_mode = "o_auth"`, `oauth_mode = "per_user_quota"`): requests the `https://www.googleapis.com/auth/generative-language.peruserquota` scope using PKCE and RFC 9449 DPoP (ES256 device-bound tokens, private key stored encrypted in `auth-profiles.json`), and routes inference through `POST /v1beta/interactions:createPerUserQuota`. Google restricts the [Google AI plan in other apps](https://aistudio.google.com/docs/google-ai-plan-in-other-apps) pilot to listed eligible apps as well as eligible accounts and Google-allowlisted Desktop OAuth clients (`oauth_client_id`; `oauth_client_secret` is optional), and ZeroClaw is not currently on Google's listed eligible-apps roster. Importing an existing personal or pilot token via `zeroclaw auth login --model-provider gemini --import <path>` displays a warning covering app and account eligibility and prompts for local confirmation (or accepts `--yes` / `-y` for non-interactive scripts); acknowledging the warning does not confer Google approval or make an unlisted app eligible.
 - **Enterprise Code Assist OAuth** (`auth_mode = "o_auth"`, `oauth_mode = "code_assist"`): uses `cloud-platform` scope against `cloudcode-pa.googleapis.com/v1internal` for accounts licensed for Gemini Code Assist Standard or Enterprise.
 
 ```toml
@@ -843,6 +843,29 @@ key. Model IDs carry a route prefix, for example `zai/glm-5.4`.
 ```toml
 [providers.models.atmorouter.default]
 model = "zai/glm-5.4"
+api_key = "..."
+```
+
+**AIGROW**: slot `aigrow`. Independent reseller of prepaid API access to
+Claude, GPT, Gemini, Grok, Qwen and Kimi models, with no free tier.
+OpenAI-compatible endpoint `https://aigrow.gg/v1` with bearer-token auth.
+`GET https://aigrow.gg/v1/models` lists available model IDs without a key.
+Model IDs have no vendor prefix, for example `claude-sonnet-5.5`.
+
+```toml
+[providers.models.aigrow.default]
+model = "claude-sonnet-5.5"
+api_key = "..."
+```
+
+**Synap**: slot `synap402`. OpenAI-compatible endpoint
+`https://synap402.com/v1` with bearer-token auth.
+`GET https://synap402.com/v1/models` lists available model IDs without a
+key. Model IDs carry a vendor prefix, for example `deepseek/deepseek-v4-flash`.
+
+```toml
+[providers.models.synap402.default]
+model = "deepseek/deepseek-v4-flash"
 api_key = "..."
 ```
 
