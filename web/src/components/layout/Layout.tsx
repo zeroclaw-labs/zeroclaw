@@ -42,6 +42,8 @@ export default function Layout() {
   const access = navAccessFor(session);
   const routeAccess = pathAccess(pathname, access);
   const home = homePathFor(access);
+  // Only the transcript scrolls in chat. The workspace explorer still needs page scrolling.
+  const isChat = routeAccess === 'allowed' && /^\/agent\/[^/]+(?:\/new)?\/*$/i.test(pathname);
 
   // Close the mobile drawer on route change.
   useEffect(() => {
@@ -65,7 +67,7 @@ export default function Layout() {
   }, [pathname]);
 
   return (
-    <div className="min-h-screen bg-pc-base text-pc-text">
+    <div className="h-[100dvh] overflow-hidden bg-pc-base text-pc-text">
       {/* Fixed slim icon rail (desktop) + drawer (mobile). */}
       <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
 
@@ -85,7 +87,7 @@ export default function Layout() {
             changes within a page (e.g. /config/providers → /config/browser).
             Keying on the full pathname remounted the entire route tree
             on every section click and reset scroll/state. */}
-        <main className="flex-1 overflow-y-auto min-h-0">
+        <main className={`flex-1 min-h-0 ${isChat ? 'overflow-hidden' : 'overflow-y-auto'}`}>
           <ErrorBoundary key={pathname.split('/')[1] ?? ''}>
             {pathname === '/' && !access.operatorPages && home ? (
               <Navigate to={home} replace />

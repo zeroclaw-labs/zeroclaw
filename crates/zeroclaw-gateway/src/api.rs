@@ -2189,16 +2189,36 @@ pub async fn handle_api_session_message_post(
             .into_response();
     };
 
-    let session_key = resolve_gateway_session_key(&id, |key| backend.session_exists(key));
-    if !backend.session_exists(&session_key) {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Session not found"})),
+    let raw_gateway = format!("{GW_SESSION_PREFIX}{id}");
+    let normalized_gateway = gateway_session_key(&id);
+    let keys: &[&str] = if id.starts_with(GW_SESSION_PREFIX) {
+        &[&id]
+    } else {
+        &[&id, &raw_gateway, &normalized_gateway]
+    };
+    let admission = match std::sync::Arc::clone(backend).admit_existing_append(
+        keys,
+        zeroclaw_infra::session_backend::AppendKeyLookup::Addressed,
+    ) {
+        Ok(Some(admission)) => admission,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Session not found"})),
+            )
+                .into_response();
+        }
+        Err(error) => return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("Failed to admit session message: {error}")})),
         )
-            .into_response();
-    }
+            .into_response(),
+    };
+    let session_key = admission.key();
 
-    let _session_guard = match state.session_queue.acquire(&session_key).await {
+    let (expected_generation, _session_lifecycle_lease) =
+        state.session_queue.capture_generation(session_key).await;
+    let _session_guard = match state.session_queue.acquire(session_key).await {
         Ok(guard) => guard,
         Err(crate::session_queue::SessionQueueError::QueueFull { .. }) => {
             return (
@@ -2216,20 +2236,35 @@ pub async fn handle_api_session_message_post(
         }
     };
 
+    if state.session_queue.lifecycle_generation(session_key).await != expected_generation {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "Session not found"})),
+        )
+            .into_response();
+    }
+
     let message = zeroclaw_providers::ChatMessage::assistant(&body.content);
-    if let Err(e) = backend.append(&session_key, &message) {
+    if let Err(e) = admission.append(&message, &|_| Ok(Box::new(())), false, &mut || {}) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Session not found"})),
+            )
+                .into_response();
+        }
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": format!("Failed to append session message: {e}")})),
         )
             .into_response();
     }
-    state.session_queue.advance_generation(&session_key);
+    state.session_queue.advance_generation(session_key);
 
     // Match WS `?session_id=` / `event_matches_session` (display id), not the
     // path string — callers that pass the full `session_key` must still notify
     // the connected WebSocket.
-    let display_session_id = gateway_display_session_id(&session_key);
+    let display_session_id = gateway_display_session_id(session_key);
     let event = serde_json::json!({
         "type": "message",
         "session_id": display_session_id,
@@ -2252,6 +2287,17 @@ pub async fn handle_api_session_message_post(
     .into_response()
 }
 
+#[cfg(test)]
+type DeleteCommitTestPause = (
+    String,
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+);
+
+#[cfg(test)]
+static DELETE_COMMIT_TEST_PAUSE: std::sync::Mutex<Option<DeleteCommitTestPause>> =
+    std::sync::Mutex::new(None);
+
 /// DELETE /api/sessions/{id} — delete a gateway session
 pub async fn handle_api_session_delete(
     State(state): State<AppState>,
@@ -2262,7 +2308,7 @@ pub async fn handle_api_session_delete(
         return e.into_response();
     }
 
-    let Some(ref backend) = state.session_backend else {
+    let Some(backend) = state.session_backend.clone() else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "Session persistence is disabled"})),
@@ -2270,33 +2316,120 @@ pub async fn handle_api_session_delete(
             .into_response();
     };
 
-    let session_key = resolve_gateway_session_key(&id, |key| backend.session_exists(key));
-
-    let cancellation = {
-        let mut tokens = state
-            .cancel_tokens
-            .lock()
-            .expect("cancel_tokens lock poisoned");
-        resolve_gateway_cancel_key(&id, |key| tokens.contains_key(key))
-            .and_then(|cancel_key| tokens.remove(&cancel_key).map(|token| (cancel_key, token)))
+    // The Dashboard passes the exact storage key from its session list.
+    // Keep a prefixed key literal even when its row has already disappeared.
+    let admission_id = id.clone();
+    let authorize = |_: &[zeroclaw_infra::session_backend::SessionDeletionCandidate]| -> std::io::Result<
+        Box<dyn zeroclaw_infra::session_backend::SessionEffectGuard>,
+    > { Ok(Box::new(())) };
+    let admission = match tokio::task::spawn_blocking(move || {
+        if admission_id.starts_with(GW_SESSION_PREFIX) {
+            return backend.admit_session_deletion(&[&admission_id], &authorize);
+        }
+        let gateway_raw = format!("gw_{admission_id}");
+        let gateway_normalized = gateway_session_key(&admission_id);
+        let candidates = [
+            admission_id.as_str(),
+            gateway_raw.as_str(),
+            gateway_normalized.as_str(),
+        ];
+        backend.admit_session_deletion(&candidates, &authorize)
+    })
+    .await
+    {
+        Ok(Ok(admission)) => admission,
+        Ok(Err(_)) => return (
+            StatusCode::CONFLICT,
+            Json(
+                serde_json::json!({"error": "Session deletion target is ambiguous or unavailable"}),
+            ),
+        )
+            .into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    if let Some((cancel_key, token)) = cancellation {
-        token.cancel();
+    let Some(session_key) = admission.selected_key().map(str::to_owned) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "Session not found"})),
+        )
+            .into_response();
+    };
+    // This route can fence gateway queues only. A raw non-gateway row may
+    // belong to a channel or RPC lifecycle whose owner is not established here.
+    if !session_key.starts_with("gw_") {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "Session lifecycle identity cannot be established"})),
+        )
+            .into_response();
+    }
+    if !admission.queue_identity_is_exact() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "Gateway session lifecycle identity is ambiguous"})),
+        )
+            .into_response();
+    }
+    let (expected_generation, _session_lifecycle_lease) =
+        state.session_queue.capture_generation(&session_key).await;
+
+    // Do not remove the token before finalization: the active turn owns that
+    // registration and will clean it up. Cancellation is bound to the queue
+    // incarnation captured above, so a stale DELETE cannot affect a same-ID
+    // successor that has registered its own token.
+    let request_cancelled = tokio_util::sync::CancellationToken::new();
+    let _request_guard = request_cancelled.clone().drop_guard();
+    let cancellation_request = request_cancelled.clone();
+    let cancellation_key = session_key.clone();
+    let cancellation_state = state.clone();
+    let (admission, deletion_cancellation) = match tokio::task::spawn_blocking(move || {
+        let mut deletion_cancellation = None;
+        admission.with_current(&authorize, &mut || {
+            if cancellation_request.is_cancelled() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "session deletion request cancelled",
+                ));
+            }
+            deletion_cancellation = Some(signal_gateway_deletion_at_generation(
+                &cancellation_state,
+                &cancellation_key,
+                expected_generation,
+            ));
+            Ok(())
+        })?;
+        Ok::<_, std::io::Error>((
+            admission,
+            deletion_cancellation.expect("validated callback supplies a cancellation guard"),
+        ))
+    })
+    .await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": "Session deletion target changed"})),
+            )
+                .into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    if deletion_cancellation.cancelled_active_turn {
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
                 ::serde_json::json!({
                     "session_key": session_key,
-                    "cancel_key": cancel_key,
                 })
             ),
             "cancelled in-flight turn for deleted session"
         );
     }
 
-    // Take the same permit turns hold. The cancel above makes a running turn
-    // unwind; waiting here means neither a turn nor a reconnecting socket's
-    // history refresh can straddle the delete.
+    // Wait for the cancelled turn's finalization path before deleting durable
+    // state. Reconnecting sockets' history refreshes use the same permit, so
+    // neither a turn nor a refresh can straddle the deletion.
     let _session_guard = match state.session_queue.acquire(&session_key).await {
         Ok(guard) => guard,
         Err(crate::session_queue::SessionQueueError::QueueFull { .. }) => {
@@ -2315,24 +2448,103 @@ pub async fn handle_api_session_delete(
         }
     };
 
-    match backend.delete_session(&session_key) {
-        Ok(true) => {
-            // A connection still holding the deleted conversation must not
-            // mistake a recreation under the same key for its own history.
-            state.session_queue.advance_generation(&session_key);
-            Json(serde_json::json!({"deleted": true, "session_id": id})).into_response()
+    // Once storage commits, both fences must be published even if the HTTP
+    // request times out or disconnects. Move the permit and deletion latch
+    // into the settling task; cancellation before commit still stops it.
+    let queue = state.session_queue.clone();
+    let settlement = zeroclaw_spawn::spawn!(async move {
+        let _guards = (
+            _session_guard,
+            _session_lifecycle_lease,
+            deletion_cancellation,
+        );
+        if queue.lifecycle_generation(&session_key).await != expected_generation {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Session not found"})),
+            )
+                .into_response();
         }
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Session not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("Failed to delete session: {e}")})),
-        )
-            .into_response(),
-    }
+        if request_cancelled.is_cancelled() {
+            return StatusCode::REQUEST_TIMEOUT.into_response();
+        }
+        let deletion = tokio::task::spawn_blocking(move || {
+            admission.delete(&|current| {
+                if request_cancelled.is_cancelled() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "session deletion request cancelled",
+                    ));
+                }
+                authorize(current)
+            })
+        })
+        .await;
+        let Ok(deletion) = deletion else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        match deletion {
+            Ok(true) => {
+                #[cfg(test)]
+                {
+                    let pause = {
+                        let mut slot = DELETE_COMMIT_TEST_PAUSE.lock().unwrap();
+                        if slot.as_ref().is_some_and(|(key, _, _)| key == &session_key) {
+                            slot.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((_, arrived, release)) = pause {
+                        arrived.notify_one();
+                        release.notified().await;
+                    }
+                }
+                // Invalidate every already-connected holder only after durable
+                // deletion succeeds. A successor that later reuses this ID gets
+                // the new incarnation.
+                queue.invalidate(&session_key).await;
+                // A connection still holding the deleted conversation must not
+                // mistake a recreation under the same key for its own history.
+                queue.advance_generation(&session_key);
+                Json(serde_json::json!({"deleted": true, "session_id": id})).into_response()
+            }
+            Ok(false) => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Session not found"})),
+            )
+                .into_response(),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                StatusCode::REQUEST_TIMEOUT.into_response()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": "Session deletion target changed"})),
+            )
+                .into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": format!("Failed to delete session: {e}")})),
+            )
+                .into_response(),
+        }
+    });
+    settlement
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Signal deletion through the shared gateway lifecycle authority.
+pub(crate) fn signal_gateway_deletion_at_generation(
+    state: &AppState,
+    session_key: &str,
+    expected_generation: u64,
+) -> zeroclaw_infra::gateway_session::GatewayDeletionCancellation {
+    zeroclaw_infra::gateway_session::signal_deletion_at_generation(
+        &state.cancel_tokens,
+        session_key,
+        expected_generation,
+    )
 }
 
 /// PUT /api/sessions/{id} — rename a gateway session
@@ -2384,17 +2596,53 @@ pub async fn handle_api_session_rename(
     }
 }
 
-/// GET /api/sessions/running — list sessions currently in "running" state
+// Config owns the current aliases; deletion cannot retire an alias with active
+// work. Lifecycle leases own activity, independent of transport or persistence.
+fn runtime_work_is_busy(state: &AppState) -> bool {
+    use zeroclaw_runtime::live_config_authority::AgentDeleteBlocker;
+    state.config.read().agents.keys().any(|alias| {
+        state.agent_lifecycle.active_turn_count(alias) > 0
+            || matches!(
+                state.agent_lifecycle.delete_blocker(alias),
+                Some(
+                    AgentDeleteBlocker::Reservations { .. }
+                        | AgentDeleteBlocker::Deleting { .. }
+                        | AgentDeleteBlocker::GenerationClosing
+                )
+            )
+    })
+}
+
+/// GET /api/config/activity — scoped configuration clients can observe live
+/// runtime work without borrowing the pairing-only sessions endpoint.
+pub async fn handle_config_activity(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({"busy": runtime_work_is_busy(&state)}))
+}
+
+/// Request projection; activity comes from the live admission coordinator,
+/// never from persisted session metadata.
+#[derive(Default, Deserialize)]
+pub struct RunningSessionsQuery {
+    #[serde(default)]
+    pub activity_only: bool,
+}
+
+/// GET /api/sessions/running — optionally probe activity without reading history.
 pub async fn handle_api_sessions_running(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<RunningSessionsQuery>,
 ) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers) {
         return e.into_response();
     }
 
+    if query.activity_only {
+        return Json(serde_json::json!({"busy": runtime_work_is_busy(&state)})).into_response();
+    }
     let Some(ref backend) = state.session_backend else {
         return Json(serde_json::json!({
+            "busy": runtime_work_is_busy(&state),
             "sessions": [],
             "message": "Session persistence is disabled"
         }))
@@ -2415,7 +2663,8 @@ pub async fn handle_api_sessions_running(
         })
         .collect();
 
-    Json(serde_json::json!({ "sessions": sessions })).into_response()
+    Json(serde_json::json!({ "busy": runtime_work_is_busy(&state), "sessions": sessions }))
+        .into_response()
 }
 
 /// GET /api/sessions/{id}/state — get session state
@@ -2483,9 +2732,11 @@ pub async fn handle_api_session_abort(
             .lock()
             .expect("cancel_tokens lock poisoned");
         let cancel_key = resolve_gateway_cancel_key(&id, |key| tokens.contains_key(key));
-        let token = cancel_key
-            .as_deref()
-            .and_then(|key| tokens.get(key).cloned());
+        let token = cancel_key.as_deref().and_then(|key| {
+            tokens
+                .get(key)
+                .map(|entry| std::sync::Arc::clone(&entry.token))
+        });
         (cancel_key, token)
     };
 
@@ -2508,12 +2759,10 @@ pub async fn handle_api_session_abort(
 /// Clear a stored `running` row that no registered turn owns, so a Stop request
 /// can end a session whose terminal state write was lost.
 ///
-/// Returns true when the row was settled to `idle`. The whole decision runs
-/// under the cancel-token lock: the row's turn identity is read, checked
-/// against the registry, and settled before the lock is released. Turn
-/// admission takes the same lock before it publishes `running`, so no turn can
-/// be admitted between the stale check and the settlement, and the conditional
-/// write keeps a row that already switched to a newer turn id.
+/// DELETE holds storage while signalling the registry, so never hold the
+/// registry lock across a backend call. Admission registers before publishing
+/// `running`: check the registry after reading the row, then settle only the
+/// observed turn id so a later admission cannot lose its state.
 ///
 /// Only a `gw_` transcript row is a gateway row. The provider treats `gw_x`,
 /// `rpc_x` and `x` as one durable session, so the absence of a gateway cancel
@@ -2526,15 +2775,16 @@ fn settle_stale_running_state(state: &AppState, id: &str) -> bool {
     if !session_key.starts_with(GW_SESSION_PREFIX) {
         return false;
     }
-    let tokens = state
-        .cancel_tokens
-        .lock()
-        .expect("cancel_tokens lock poisoned");
     let observed_turn_id = match backend.get_session_state(&session_key) {
         Ok(Some(ref stored)) if stored.state == "running" => stored.turn_id.clone(),
         _ => return false,
     };
-    if tokens.contains_key(&session_key) {
+    if state
+        .cancel_tokens
+        .lock()
+        .expect("cancel_tokens lock poisoned")
+        .contains_key(&session_key)
+    {
         return false;
     }
     match backend.settle_stale_session_state(&session_key, observed_turn_id.as_deref()) {
@@ -3297,7 +3547,9 @@ pub(crate) mod tests {
             path_prefix: String::new(),
             web_dist_dir: None,
             canvas_store: zeroclaw_runtime::tools::CanvasStore::new(),
-            cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            cancel_tokens: Arc::new(std::sync::Mutex::new(
+                crate::GatewayCancellationRegistry::default(),
+            )),
             pending_reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tui_registry: None,
             reload_tx: None,
@@ -3553,7 +3805,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn api_status_reports_markdown_for_an_unknown_install_wide_memory_backend() {
+    async fn api_status_reports_invalid_only_for_agents_using_an_unknown_shared_backend() {
         use zeroclaw_config::multi_agent::MemoryBackendKind;
 
         let mut config = zeroclaw_config::schema::Config::default();
@@ -3564,7 +3816,7 @@ pub(crate) mod tests {
         );
 
         for (selector, expected) in [
-            (MemoryBackendKind::Sqlite, "markdown"),
+            (MemoryBackendKind::Sqlite, "invalid"),
             (MemoryBackendKind::Markdown, "markdown"),
             (MemoryBackendKind::None, "none"),
         ] {
@@ -4080,7 +4332,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn api_channel_relink_wechat_clears_persisted_login_then_noops() {
         let temp = tempfile::tempdir().unwrap();
-        let mut config = zeroclaw_config::schema::Config::default();
+        let mut config = zeroclaw_config::schema::Config {
+            config_path: temp.path().join("config.toml"),
+            ..Default::default()
+        };
         config.gateway.require_pairing = false;
         config.channels.wechat.insert(
             "admin".to_string(),
@@ -4211,6 +4466,192 @@ pub(crate) mod tests {
         .await
         .into_response();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    struct RunningSessionsProbeBackend {
+        on_list:
+            Box<dyn Fn() -> Vec<zeroclaw_infra::session_backend::SessionMetadata> + Send + Sync>,
+    }
+
+    impl SessionBackend for RunningSessionsProbeBackend {
+        fn load(&self, _key: &str) -> Vec<zeroclaw_api::model_provider::ChatMessage> {
+            unreachable!("activity probes must not read transcripts")
+        }
+        fn append(
+            &self,
+            _key: &str,
+            _message: &zeroclaw_api::model_provider::ChatMessage,
+        ) -> std::io::Result<()> {
+            unreachable!("activity probes must not write transcripts")
+        }
+        fn remove_last(&self, _key: &str) -> std::io::Result<bool> {
+            unreachable!("activity probes must not change transcripts")
+        }
+        fn list_sessions(&self) -> Vec<String> {
+            unreachable!("activity probes must not enumerate sessions")
+        }
+        fn list_running_sessions(&self) -> Vec<zeroclaw_infra::session_backend::SessionMetadata> {
+            (self.on_list)()
+        }
+    }
+
+    #[tokio::test]
+    async fn api_sessions_running_activity_only_skips_backend_enumeration() {
+        use tower::ServiceExt;
+        let mut config = config_with_telegram("default");
+        config
+            .agents
+            .insert("test-agent".into(), Default::default());
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = reads.clone();
+        let mut state = test_state(config);
+        state.session_backend = Some(Arc::new(RunningSessionsProbeBackend {
+            on_list: Box::new(move || {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Vec::new()
+            }),
+        }));
+        let router = axum::Router::new()
+            .route(
+                "/api/sessions/running",
+                axum::routing::get(handle_api_sessions_running),
+            )
+            .with_state(state.clone());
+        let mut lease = Some(state.agent_lifecycle.reserve_turn("test-agent").unwrap());
+        for expected_busy in [true, false] {
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/sessions/running?activity_only=true")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response_json(response).await,
+                serde_json::json!({"busy":expected_busy})
+            );
+            if expected_busy {
+                drop(lease.take());
+            }
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/sessions/running?activity_only=false")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response_json(response).await["sessions"],
+            serde_json::json!([])
+        );
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn api_sessions_running_activity_only_preserves_bearer_authentication() {
+        use tower::ServiceExt;
+        let mut state = test_state(Config::default());
+        state.pairing = Arc::new(PairingGuard::new(true, &[], Default::default()));
+        let router = axum::Router::new()
+            .route(
+                "/api/sessions/running",
+                axum::routing::get(handle_api_sessions_running),
+            )
+            .with_state(state);
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/sessions/running?activity_only=true")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn api_sessions_running_samples_busy_after_metadata_enumeration() {
+        let mut config = config_with_telegram("default");
+        config
+            .agents
+            .insert("test-agent".into(), Default::default());
+        let mut state = test_state(config);
+        let lifecycle = state.agent_lifecycle.clone();
+        let turn = Arc::new(std::sync::Mutex::new(None));
+        let held = turn.clone();
+        state.session_backend = Some(Arc::new(RunningSessionsProbeBackend {
+            on_list: Box::new(move || {
+                *held.lock().unwrap() = Some(lifecycle.reserve_turn("test-agent").unwrap());
+                Vec::new()
+            }),
+        }));
+        assert!(!runtime_work_is_busy(&state));
+        let response = handle_api_sessions_running(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(RunningSessionsQuery::default()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response_json(response).await["busy"], true);
+        turn.lock().unwrap().take();
+        assert!(!runtime_work_is_busy(&state));
+    }
+
+    #[tokio::test]
+    async fn api_sessions_running_reports_runtime_work_without_persisted_sessions() {
+        let mut config = config_with_telegram("default");
+        config.agents.insert(
+            "test-agent".into(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+        );
+        let state = test_state(config);
+        assert!(state.session_backend.is_none());
+        // These leases are the same source used by web, RPC and channel turns.
+        let lease = state.agent_lifecycle.reserve_turn("test-agent").unwrap();
+        let response = handle_api_sessions_running(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(RunningSessionsQuery::default()),
+        )
+        .await
+        .into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["busy"], true);
+        assert_eq!(body["sessions"], serde_json::json!([]));
+        drop(lease);
+        let response = handle_api_sessions_running(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(RunningSessionsQuery::default()),
+        )
+        .await
+        .into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["busy"], false);
+        let reservation = state
+            .agent_lifecycle
+            .reserve_admission("test-agent")
+            .unwrap();
+        assert!(runtime_work_is_busy(&state));
+        drop(reservation);
+        state.agent_lifecycle.close_generation();
+        assert!(runtime_work_is_busy(&state));
     }
 
     fn link_job_to_test_agent(state: &AppState, job_id: &str) {
@@ -4488,7 +4929,7 @@ pub(crate) mod tests {
         assert!(channel["readiness"].get("health").is_none());
     }
 
-    fn test_state_with_session_backend(
+    pub(crate) fn test_state_with_session_backend(
         config: zeroclaw_config::schema::Config,
         backend: Arc<dyn SessionBackend>,
     ) -> AppState {
@@ -4740,6 +5181,445 @@ pub(crate) mod tests {
         assert_eq!(messages[1].content, "queued notification");
     }
 
+    #[tokio::test]
+    async fn session_message_post_does_not_recreate_a_session_deleted_while_queued() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("existing"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let session_guard = state.session_queue.acquire("gw_operator-1").await.unwrap();
+
+        let response_fut = handle_api_session_message_post(
+            State(state),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+            Json(
+                serde_json::from_value::<SessionMessagePostBody>(serde_json::json!({
+                    "content": "stale queued notification"
+                }))
+                .expect("body should deserialize"),
+            ),
+        );
+        tokio::pin!(response_fut);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut response_fut)
+                .await
+                .is_err(),
+            "POST should be queued before deletion"
+        );
+        assert!(backend.delete_session("gw_operator-1").unwrap());
+        drop(session_guard);
+
+        let response = tokio::time::timeout(Duration::from_secs(1), response_fut)
+            .await
+            .expect("queued POST should complete")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!backend.session_exists("gw_operator-1"));
+        assert!(backend.load("gw_operator-1").is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_message_post_does_not_append_to_a_same_id_successor_after_delete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(SessionStore::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("predecessor"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let session_guard = state.session_queue.acquire("gw_operator-1").await.unwrap();
+
+        let response_fut = handle_api_session_message_post(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+            Json(
+                serde_json::from_value::<SessionMessagePostBody>(serde_json::json!({
+                    "content": "stale queued notification"
+                }))
+                .expect("body should deserialize"),
+            ),
+        );
+        tokio::pin!(response_fut);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut response_fut)
+                .await
+                .is_err(),
+            "POST should be queued before the lifecycle changes"
+        );
+        assert!(backend.delete_session("gw_operator-1").unwrap());
+        state.session_queue.invalidate("gw_operator-1").await;
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("successor"),
+            )
+            .unwrap();
+        drop(session_guard);
+
+        let response = tokio::time::timeout(Duration::from_secs(1), response_fut)
+            .await
+            .expect("queued POST should complete")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let messages = backend.load("gw_operator-1");
+        assert_eq!(messages.len(), 1, "the successor must remain untouched");
+        assert_eq!(messages[0].content, "successor");
+    }
+
+    #[tokio::test]
+    async fn session_message_post_rejects_same_key_successor_without_queue_invalidation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let key = "rpc_test-session";
+        backend
+            .append(
+                key,
+                &zeroclaw_providers::ChatMessage::assistant("predecessor"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let session_guard = state.session_queue.acquire(key).await.unwrap();
+        let response_fut = handle_api_session_message_post(
+            State(state),
+            HeaderMap::new(),
+            Path(key.to_string()),
+            Json(
+                serde_json::from_value(serde_json::json!({
+                    "content": "stale queued notification"
+                }))
+                .unwrap(),
+            ),
+        );
+        tokio::pin!(response_fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut response_fut)
+                .await
+                .is_err()
+        );
+        assert!(backend.delete_session(key).unwrap());
+        backend
+            .append(
+                key,
+                &zeroclaw_providers::ChatMessage::assistant("successor"),
+            )
+            .unwrap();
+        drop(session_guard);
+
+        let response = tokio::time::timeout(Duration::from_secs(1), response_fut)
+            .await
+            .expect("queued POST should complete")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let messages = backend.load(key);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "successor");
+    }
+
+    #[tokio::test]
+    async fn session_delete_refuses_sqlite_reset_successor_while_queued() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let other = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap();
+        let key = "gw_reset-successor";
+        backend
+            .append(key, &zeroclaw_providers::ChatMessage::user("old"))
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let before = state.session_queue.lifecycle_generation(key).await;
+        let guard = state.session_queue.acquire(key).await.unwrap();
+        let delete = handle_api_session_delete(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("reset-successor".to_string()),
+        );
+        tokio::pin!(delete);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut delete)
+                .await
+                .is_err()
+        );
+        other.reset_session(key).unwrap();
+        other
+            .append(key, &zeroclaw_providers::ChatMessage::user("successor"))
+            .unwrap();
+        other
+            .set_session_prompt(key, "task", "successor prompt")
+            .unwrap();
+        drop(guard);
+        let response = tokio::time::timeout(Duration::from_secs(5), delete)
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(backend.load(key)[0].content, "successor");
+        assert_eq!(backend.list_session_prompts(key).unwrap().len(), 1);
+        assert_eq!(state.session_queue.lifecycle_generation(key).await, before);
+    }
+
+    #[tokio::test]
+    async fn session_delete_finishes_fencing_after_http_request_is_dropped() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        let key = "gw_http-delete-disconnect";
+        backend
+            .append(
+                key,
+                &zeroclaw_providers::ChatMessage::assistant("predecessor"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let lifecycle_before = state.session_queue.lifecycle_generation(key).await;
+        let transcript_before = state.session_queue.transcript_generation(key);
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *DELETE_COMMIT_TEST_PAUSE.lock().unwrap() =
+            Some((key.into(), arrived.clone(), release.clone()));
+        let request_state = state.clone();
+        let request = zeroclaw_spawn::spawn!(async move {
+            handle_api_session_delete(
+                State(request_state),
+                HeaderMap::new(),
+                Path("http-delete-disconnect".to_string()),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        assert!(
+            !backend.session_exists(key),
+            "storage must be committed before cancellation"
+        );
+        request.abort();
+        assert!(matches!(request.await, Err(error) if error.is_cancelled()));
+        release.notify_one();
+        let _successor_permit =
+            tokio::time::timeout(Duration::from_secs(5), state.session_queue.acquire(key))
+                .await
+                .expect("settlement must release its permit")
+                .unwrap();
+        assert_ne!(
+            state.session_queue.lifecycle_generation(key).await,
+            lifecycle_before
+        );
+        assert_ne!(
+            state.session_queue.transcript_generation(key),
+            transcript_before
+        );
+    }
+
+    #[tokio::test]
+    async fn session_delete_does_not_remove_a_same_id_successor_after_queue_wait() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("predecessor"),
+            )
+            .unwrap();
+        let state = test_state_with_session_backend(config, backend.clone());
+        let session_guard = state.session_queue.acquire("gw_operator-1").await.unwrap();
+
+        let delete_fut = handle_api_session_delete(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("operator-1".to_string()),
+        );
+        tokio::pin!(delete_fut);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut delete_fut)
+                .await
+                .is_err(),
+            "DELETE should be queued behind the lifecycle guard"
+        );
+        assert!(backend.delete_session("gw_operator-1").unwrap());
+        state.session_queue.invalidate("gw_operator-1").await;
+        backend
+            .append(
+                "gw_operator-1",
+                &zeroclaw_providers::ChatMessage::assistant("successor"),
+            )
+            .unwrap();
+        drop(session_guard);
+
+        let response = tokio::time::timeout(Duration::from_secs(1), delete_fut)
+            .await
+            .expect("queued DELETE should finish")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let messages = backend.load("gw_operator-1");
+        assert_eq!(messages.len(), 1, "the successor must remain intact");
+        assert_eq!(messages[0].content, "successor");
+    }
+
+    #[tokio::test]
+    async fn stale_session_delete_cannot_cancel_a_same_id_successor_turn() {
+        let state = test_state(zeroclaw_config::schema::Config::default());
+        let session_key = "gw_operator-1";
+        let predecessor_generation = 4;
+        let successor_generation = predecessor_generation + 1;
+        let successor_token = tokio_util::sync::CancellationToken::new();
+        state
+            .cancel_tokens
+            .lock()
+            .expect("cancel_tokens lock")
+            .insert(
+                session_key.to_string(),
+                crate::GatewayCancellationEntry {
+                    session_key: session_key.to_string(),
+                    generation: successor_generation,
+                    token: Arc::new(successor_token.clone()),
+                },
+            );
+
+        let stale =
+            signal_gateway_deletion_at_generation(&state, session_key, predecessor_generation);
+        assert!(
+            !stale.cancelled_active_turn,
+            "a stale DELETE must not find the successor token"
+        );
+        drop(stale);
+        assert!(
+            !successor_token.is_cancelled(),
+            "a stale DELETE must not cancel the same-ID successor"
+        );
+
+        let active =
+            signal_gateway_deletion_at_generation(&state, session_key, successor_generation);
+        assert!(active.cancelled_active_turn);
+        assert!(successor_token.is_cancelled());
+    }
+
+    #[test]
+    fn session_delete_retains_generation_latches_out_of_order() {
+        let state = test_state(zeroclaw_config::schema::Config::default());
+        let session_key = "gw_operator-1";
+        let predecessor_generation = 4;
+        let successor_generation = predecessor_generation + 1;
+
+        let predecessor =
+            signal_gateway_deletion_at_generation(&state, session_key, predecessor_generation);
+        assert!(
+            state
+                .cancel_tokens
+                .lock()
+                .expect("cancel_tokens lock")
+                .pending_deletions()
+                .get(session_key)
+                .is_some_and(|generations| generations.contains_key(&predecessor_generation))
+        );
+
+        let successor =
+            signal_gateway_deletion_at_generation(&state, session_key, successor_generation);
+        assert!(
+            state
+                .cancel_tokens
+                .lock()
+                .expect("cancel_tokens lock")
+                .pending_deletions()
+                .get(session_key)
+                .is_some_and(|generations| {
+                    generations.contains_key(&predecessor_generation)
+                        && generations.contains_key(&successor_generation)
+                }),
+            "a successor DELETE must retain a stale predecessor latch"
+        );
+
+        drop(predecessor);
+        assert!(
+            state
+                .cancel_tokens
+                .lock()
+                .expect("cancel_tokens lock")
+                .pending_deletions()
+                .get(session_key)
+                .is_some_and(|generations| generations.contains_key(&successor_generation)),
+            "the predecessor guard must not clear the successor latch"
+        );
+
+        let late_predecessor =
+            signal_gateway_deletion_at_generation(&state, session_key, predecessor_generation);
+        assert!(
+            state
+                .cancel_tokens
+                .lock()
+                .expect("cancel_tokens lock")
+                .pending_deletions()
+                .get(session_key)
+                .is_some_and(|generations| {
+                    generations.contains_key(&predecessor_generation)
+                        && generations.contains_key(&successor_generation)
+                }),
+            "an out-of-order stale DELETE must not overwrite the successor latch"
+        );
+        drop(late_predecessor);
+
+        drop(successor);
+        assert!(
+            !state
+                .cancel_tokens
+                .lock()
+                .expect("cancel_tokens lock")
+                .pending_deletions()
+                .contains_key(session_key)
+        );
+    }
+
     #[test]
     fn resolve_gateway_session_key_accepts_full_key_and_display_id() {
         let none = |_key: &str| false;
@@ -4838,7 +5718,14 @@ pub(crate) mod tests {
             .cancel_tokens
             .lock()
             .expect("cancel_tokens lock")
-            .insert(session_key.clone(), std::sync::Arc::new(token.clone()));
+            .insert(
+                session_key.clone(),
+                crate::GatewayCancellationEntry {
+                    session_key: session_key.clone(),
+                    generation: 0,
+                    token: Arc::new(token.clone()),
+                },
+            );
 
         // Same id GET /api/sessions advertises as session_key for abort.
         let response = handle_api_session_abort(State(state), HeaderMap::new(), Path(session_key))
@@ -4864,7 +5751,11 @@ pub(crate) mod tests {
             .expect("cancel_tokens lock")
             .insert(
                 "gw_operator-1".to_string(),
-                std::sync::Arc::new(token.clone()),
+                crate::GatewayCancellationEntry {
+                    session_key: "gw_operator-1".to_string(),
+                    generation: 0,
+                    token: Arc::new(token.clone()),
+                },
             );
 
         let response = handle_api_session_abort(
@@ -4891,7 +5782,11 @@ pub(crate) mod tests {
             .expect("cancel_tokens lock")
             .insert(
                 "gw_team_alpha".to_string(),
-                std::sync::Arc::new(token.clone()),
+                crate::GatewayCancellationEntry {
+                    session_key: "gw_team_alpha".to_string(),
+                    generation: 0,
+                    token: Arc::new(token.clone()),
+                },
             );
 
         // List contract: session_id=team_alpha, session_key=gw_team_alpha.
@@ -5093,14 +5988,13 @@ pub(crate) mod tests {
             ..test_state(zeroclaw_config::schema::Config::default())
         };
         let token = tokio_util::sync::CancellationToken::new();
-        state
-            .cancel_tokens
-            .lock()
-            .expect("cancel_tokens lock")
-            .insert(
-                "gw_operator-1".to_string(),
-                std::sync::Arc::new(token.clone()),
-            );
+        crate::register_cancel_token(
+            &state.cancel_tokens,
+            "gw_operator-1",
+            "gw_operator-1",
+            0,
+            Arc::new(token.clone()),
+        );
 
         let response = handle_api_session_abort(
             State(state),
@@ -5125,6 +6019,7 @@ pub(crate) mod tests {
     struct AdmissionRaceBackend {
         inner: StateOnlyBackend,
         key: &'static str,
+        registry: Arc<std::sync::Mutex<crate::GatewayCancellationRegistry>>,
     }
 
     impl zeroclaw_infra::session_backend::SessionBackend for AdmissionRaceBackend {
@@ -5151,6 +6046,10 @@ pub(crate) mod tests {
             &self,
             key: &str,
         ) -> std::io::Result<Option<zeroclaw_infra::session_backend::SessionState>> {
+            assert!(
+                self.registry.try_lock().is_ok(),
+                "DELETE takes storage first"
+            );
             self.inner.get_session_state(key)
         }
         fn settle_stale_session_state(
@@ -5160,6 +6059,10 @@ pub(crate) mod tests {
         ) -> std::io::Result<zeroclaw_infra::session_backend::StaleSettlement> {
             // The caller already observed `turn-1`; a new gateway turn is
             // admitted and publishes its own id right here, before the write.
+            assert!(
+                self.registry.try_lock().is_ok(),
+                "DELETE takes storage first"
+            );
             self.inner
                 .set_session_state(self.key, "running", Some("turn-2"))?;
             self.inner
@@ -5172,14 +6075,13 @@ pub(crate) mod tests {
         // A turn can be admitted between the read of the row and the settlement.
         // Settlement matches on the observed turn id, so the row the new turn
         // published keeps its state instead of being closed by the abort.
+        let mut state = test_state(zeroclaw_config::schema::Config::default());
         let backend = std::sync::Arc::new(AdmissionRaceBackend {
             inner: StateOnlyBackend::with_state("running"),
             key: "gw_operator-1",
+            registry: Arc::clone(&state.cancel_tokens),
         });
-        let state = AppState {
-            session_backend: Some(backend.clone()),
-            ..test_state(zeroclaw_config::schema::Config::default())
-        };
+        state.session_backend = Some(backend.clone());
 
         let settled = settle_stale_running_state(&state, "operator-1");
 
@@ -5279,7 +6181,11 @@ pub(crate) mod tests {
             .expect("cancel_tokens lock")
             .insert(
                 "gw_team.alpha".to_string(),
-                std::sync::Arc::new(token.clone()),
+                crate::GatewayCancellationEntry {
+                    session_key: "gw_team.alpha".to_string(),
+                    generation: 0,
+                    token: Arc::new(token.clone()),
+                },
             );
 
         let response = handle_api_session_abort(
@@ -5306,7 +6212,11 @@ pub(crate) mod tests {
             .expect("cancel_tokens lock")
             .insert(
                 "gw_team.alpha".to_string(),
-                std::sync::Arc::new(token.clone()),
+                crate::GatewayCancellationEntry {
+                    session_key: "gw_team.alpha".to_string(),
+                    generation: 0,
+                    token: Arc::new(token.clone()),
+                },
             );
 
         let response = handle_api_session_abort(
@@ -5334,7 +6244,11 @@ pub(crate) mod tests {
             .expect("cancel_tokens lock")
             .insert(
                 "gw_team.alpha".to_string(),
-                std::sync::Arc::new(dotted_token.clone()),
+                crate::GatewayCancellationEntry {
+                    session_key: "gw_team.alpha".to_string(),
+                    generation: 0,
+                    token: Arc::new(dotted_token.clone()),
+                },
             );
         state
             .cancel_tokens
@@ -5342,7 +6256,11 @@ pub(crate) mod tests {
             .expect("cancel_tokens lock")
             .insert(
                 "gw_team_alpha".to_string(),
-                std::sync::Arc::new(underscored_token.clone()),
+                crate::GatewayCancellationEntry {
+                    session_key: "gw_team_alpha".to_string(),
+                    generation: 0,
+                    token: Arc::new(underscored_token.clone()),
+                },
             );
 
         let dotted_response = handle_api_session_abort(
@@ -5376,6 +6294,97 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn session_delete_full_key_preserves_other_prefixed_rows() {
+        for (raw, doubled) in [(true, false), (false, true), (true, true)] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = zeroclaw_config::schema::Config {
+                data_dir: tmp.path().join("workspace"),
+                config_path: tmp.path().join("config.toml"),
+                ..zeroclaw_config::schema::Config::default()
+            };
+            std::fs::create_dir_all(&config.data_dir).unwrap();
+            let backend: Arc<dyn SessionBackend> =
+                Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+            for (exists, key) in [(raw, "gw_alpha"), (doubled, "gw_gw_alpha")] {
+                if exists {
+                    backend
+                        .append(key, &zeroclaw_providers::ChatMessage::assistant("saved"))
+                        .unwrap();
+                }
+            }
+            let state = test_state_with_session_backend(config, backend.clone());
+            let response = handle_api_session_delete(
+                State(state),
+                HeaderMap::new(),
+                Path("gw_alpha".to_string()),
+            )
+            .await
+            .into_response();
+            assert_eq!(
+                response.status(),
+                if raw {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            );
+            assert!(!backend.session_exists("gw_alpha"));
+            assert_eq!(backend.session_exists("gw_gw_alpha"), doubled);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_delete_refuses_lossy_jsonl_gateway_identity() {
+        for requested in ["team.alpha", "gw_team_alpha"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = zeroclaw_config::schema::Config {
+                data_dir: tmp.path().join("workspace"),
+                config_path: tmp.path().join("config.toml"),
+                ..zeroclaw_config::schema::Config::default()
+            };
+            std::fs::create_dir_all(&config.data_dir).unwrap();
+            let backend: Arc<dyn SessionBackend> =
+                Arc::new(zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap());
+            backend
+                .append(
+                    "gw_team_alpha",
+                    &zeroclaw_providers::ChatMessage::assistant("existing"),
+                )
+                .unwrap();
+            let state = test_state_with_session_backend(config, backend.clone());
+            let dotted = tokio_util::sync::CancellationToken::new();
+            let normalized = tokio_util::sync::CancellationToken::new();
+            {
+                let mut tokens = state.cancel_tokens.lock().unwrap();
+                for (lookup, queue, token) in [
+                    ("gw_team.alpha", "gw_team.alpha", &dotted),
+                    ("gw_team_alpha", "gw_team_alpha", &normalized),
+                ] {
+                    tokens.insert(
+                        lookup.to_string(),
+                        crate::GatewayCancellationEntry {
+                            session_key: queue.to_string(),
+                            generation: 0,
+                            token: Arc::new(token.clone()),
+                        },
+                    );
+                }
+            }
+            let response = handle_api_session_delete(
+                State(state),
+                HeaderMap::new(),
+                Path(requested.to_string()),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert!(!dotted.is_cancelled());
+            assert!(!normalized.is_cancelled());
+            assert!(backend.session_exists("gw_team_alpha"));
+        }
+    }
+
+    #[tokio::test]
     async fn session_delete_cancels_full_dotted_session_key() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = zeroclaw_config::schema::Config {
@@ -5398,7 +6407,14 @@ pub(crate) mod tests {
             .cancel_tokens
             .lock()
             .expect("cancel_tokens lock")
-            .insert("gw_team.alpha".to_string(), Arc::new(token.clone()));
+            .insert(
+                "gw_team.alpha".to_string(),
+                crate::GatewayCancellationEntry {
+                    session_key: "gw_team.alpha".to_string(),
+                    generation: 0,
+                    token: Arc::new(token.clone()),
+                },
+            );
 
         let response = handle_api_session_delete(
             State(state),
@@ -5442,7 +6458,14 @@ pub(crate) mod tests {
             .cancel_tokens
             .lock()
             .expect("cancel_tokens lock")
-            .insert("gw_team.alpha".to_string(), Arc::new(token.clone()));
+            .insert(
+                "gw_team.alpha".to_string(),
+                crate::GatewayCancellationEntry {
+                    session_key: "gw_team_alpha".to_string(),
+                    generation: 0,
+                    token: Arc::new(token.clone()),
+                },
+            );
 
         let response = handle_api_session_delete(
             State(state),
@@ -5458,6 +6481,44 @@ pub(crate) mod tests {
             "deletion must cancel the raw dotted turn even when persistence is sanitized"
         );
         assert!(!backend.session_exists("gw_team_alpha"));
+    }
+
+    #[tokio::test]
+    async fn session_delete_preserves_a_distinct_dotted_session_and_turn() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        for key in ["gw_team.alpha", "gw_team_alpha"] {
+            backend
+                .append(key, &zeroclaw_providers::ChatMessage::assistant("existing"))
+                .unwrap();
+        }
+        let state = test_state_with_session_backend(
+            zeroclaw_config::schema::Config::default(),
+            Arc::clone(&backend),
+        );
+        let dotted = Arc::new(tokio_util::sync::CancellationToken::new());
+        let underscored = Arc::new(tokio_util::sync::CancellationToken::new());
+        for (key, token) in [
+            ("gw_team.alpha", Arc::clone(&dotted)),
+            ("gw_team_alpha", Arc::clone(&underscored)),
+        ] {
+            crate::register_cancel_token(&state.cancel_tokens, key, key, 0, token);
+        }
+
+        let response = handle_api_session_delete(
+            State(state),
+            HeaderMap::new(),
+            Path("team_alpha".to_string()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(underscored.is_cancelled());
+        assert!(!dotted.is_cancelled());
+        assert!(!backend.session_exists("gw_team_alpha"));
+        assert!(backend.session_exists("gw_team.alpha"));
+        assert_eq!(backend.load("gw_team.alpha").len(), 1);
     }
 
     #[tokio::test]
@@ -7013,7 +8074,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn cron_api_run_records_best_effort_delivery_failure_as_degraded() {
         zeroclaw_runtime::cron::scheduler::register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread_id, _output| {
+            |_config, channel, _target, _thread_id, _unfurl, _output| {
                 Box::pin(async move {
                     if channel == "fail-delivery" {
                         anyhow::bail!("synthetic delivery failure");
@@ -7047,6 +8108,8 @@ pub(crate) mod tests {
                 to: Some("123456".into()),
                 thread_id: None,
                 best_effort: true,
+                unfurl_links: None,
+                unfurl_media: None,
             }),
             true,
         )
@@ -7826,6 +8889,69 @@ pub(crate) mod tests {
             !output.contains("stdout:"),
             "raw output must not contain the stdout header: {output}"
         );
+    }
+
+    mod failed_memory_endpoint {
+        //! A failed-to-build backend must surface as an error on the write
+        //! endpoints, never as a no-op success that acknowledges unpersisted
+        //! data.
+
+        use super::*;
+        use zeroclaw_memory::FailedMemory;
+
+        fn state_with_failed_memory() -> AppState {
+            let mut state = test_state(zeroclaw_config::schema::Config::default());
+            state.mem = Arc::new(FailedMemory::new(
+                "sqilte",
+                &anyhow::Error::msg("unknown memory backend \"sqilte\""),
+            ));
+            state
+        }
+
+        async fn store_status_and_body(
+            state: AppState,
+        ) -> (axum::http::StatusCode, serde_json::Value) {
+            let response = handle_api_memory_store(
+                State(state),
+                HeaderMap::new(),
+                Json(MemoryStoreBody {
+                    key: "upgrade-check".into(),
+                    content: "must survive restart".into(),
+                    category: None,
+                    agent: None,
+                }),
+            )
+            .await
+            .into_response();
+            let status = response.status();
+            let body = response_json(response).await;
+            (status, body)
+        }
+
+        #[tokio::test]
+        async fn store_returns_error_not_ok_when_backend_failed() {
+            let (status, body) = store_status_and_body(state_with_failed_memory()).await;
+            assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(
+                body["error"]
+                    .as_str()
+                    .map(|m| m.contains("sqilte") && m.contains("failed to construct"))
+                    .unwrap_or(false),
+                "error must name the failed backend: {body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn store_returns_ok_when_backend_is_healthy() {
+            // Control: healthy backends keep the 200-ok contract.
+            let (status, body) = store_status_and_body(test_state_with_memory(
+                zeroclaw_config::schema::Config::default(),
+                Vec::new(),
+            ))
+            .await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            assert_eq!(body["status"], "ok");
+        }
     }
 
     #[cfg(feature = "a2a")]

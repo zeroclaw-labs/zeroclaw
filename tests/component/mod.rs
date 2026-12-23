@@ -9,8 +9,14 @@ mod agent_memory_auto_recall;
 mod agents_export_cli;
 #[cfg(feature = "agent-runtime")]
 mod auth_usage_cli;
+#[cfg(feature = "agent-runtime")]
+mod channel_identity_history;
 #[cfg(all(feature = "agent-runtime", not(feature = "gateway")))]
 mod cli_only_build;
+#[cfg(all(feature = "agent-runtime", unix))]
+mod config_auth_publication_cli;
+#[cfg(all(feature = "agent-runtime", windows))]
+mod config_auth_publication_cli_windows;
 #[cfg(feature = "agent-runtime")]
 mod config_dir_locale_regression;
 mod config_migrate_env_notice;
@@ -40,6 +46,8 @@ mod hardware_probe_feature_graph;
 mod interactive_memory_recall_limit;
 #[cfg(feature = "agent-runtime")]
 mod memory_reindex_cli;
+#[cfg(feature = "agent-runtime")]
+mod migrate_session_ownership_cli;
 mod oidc_enrollment_cli;
 mod otel_dependency_feature_regression;
 mod plugin_feature_graph;
@@ -62,3 +70,6 @@ mod whatsapp_webhook_security;
 mod plugin_info_cli;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_update_cli;
+
+#[cfg(all(windows, feature = "plugins-wasm"))]
+mod plugin_registry_windows_cli;
