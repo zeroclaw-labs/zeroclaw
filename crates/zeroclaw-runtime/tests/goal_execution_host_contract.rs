@@ -1658,6 +1658,7 @@ enum ScriptedStep {
 
 #[derive(Clone, Copy)]
 enum ScriptedFault {
+    ConversationAttribution,
     FailAppend,
     ParentSpendRefusal,
     VerifierSpendRefusal,
@@ -1889,6 +1890,36 @@ struct ScriptedLease {
 }
 
 impl ScriptedLease {
+    async fn settle_conversation_fixture(&self, providers: &[&str]) -> anyhow::Result<()> {
+        let accountant = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .try_with(Clone::clone)?
+            .expect("fixture requires Goal accounting");
+        accountant
+            .admit(GoalOperationRequest::new("primary", "model"))
+            .await?;
+        let events = providers
+            .iter()
+            .map(|provider| zeroclaw_goal::accounting::GoalUsageEvent {
+                provider_ref: (*provider).to_owned(),
+                model: "model".to_owned(),
+                usage: zeroclaw_api::model_provider::TokenUsage {
+                    input_tokens: Some(1),
+                    output_tokens: Some(1),
+                    cached_input_tokens: Some(0),
+                    cache_creation_input_tokens: Some(0),
+                    ..Default::default()
+                },
+                pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
+            })
+            .collect();
+        accountant
+            .settle(GoalOperationSettlement {
+                accounting_state: GoalAccountingState::Complete,
+                events,
+            })
+            .await
+    }
+
     async fn run_real_budget_tool_loop(
         &mut self,
         mut history: Vec<ChatMessage>,
@@ -2423,6 +2454,10 @@ impl GoalSessionExecutionLease for ScriptedLease {
             script.fault
         };
         match fault {
+            Some(ScriptedFault::ConversationAttribution) => {
+                self.settle_conversation_fixture(&["primary", "fallback"])
+                    .await?;
+            }
             Some(
                 ScriptedFault::RealOwnBudgetToolTurn
                 | ScriptedFault::RealOwnBudgetNestedTool
@@ -2882,6 +2917,9 @@ impl GoalSessionExecutionLease for ScriptedLease {
             script.fault
         };
         match fault {
+            Some(ScriptedFault::ConversationAttribution) => {
+                self.settle_conversation_fixture(&["verifier"]).await?;
+            }
             Some(ScriptedFault::VerifierOwnBudget) => {
                 let accountant = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
                     .try_with(Clone::clone)?
@@ -3169,11 +3207,19 @@ struct EngineFixture {
 
 impl EngineFixture {
     async fn new(parents: &[&str], verifiers: &[&str], fault: Option<ScriptedFault>) -> Self {
+        Self::with_ingress(parents, verifiers, fault, matrix_ingress()).await
+    }
+
+    async fn with_ingress(
+        parents: &[&str],
+        verifiers: &[&str],
+        fault: Option<ScriptedFault>,
+        ingress: GoalIngressContext,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(SqliteTaskStore::new(&directory.path().join("control")).unwrap());
         let session_data = directory.path().join("history");
         let config = valid_goal_config(true);
-        let ingress = matrix_ingress();
         let driver = Arc::new(ScriptedDriver {
             binding: GoalSessionBinding::new(ingress.session_key().clone()),
             store: Arc::clone(&store),
@@ -3321,6 +3367,84 @@ fn real_goal_accounting(
         .unwrap(),
     );
     (tracker, factory)
+}
+
+#[tokio::test]
+async fn engine_records_conversation_for_parent_fallback_and_verifier() {
+    for conflicting in [false, true] {
+        let mut fixture = EngineFixture::with_ingress(
+            &["candidate"],
+            &[SCRIPTED_COMPLETE],
+            Some(ScriptedFault::ConversationAttribution),
+            zerocode_ingress("main"),
+        )
+        .await;
+        let (_tracker, factory) = real_goal_accounting(&fixture);
+        let outcome = zeroclaw_api::TOOL_LOOP_SESSION_ID
+            .scope(
+                conflicting.then(|| "other-session".to_owned()),
+                zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
+                    conflicting.then(|| "other-key".to_owned()),
+                    fixture.runtime.execution_engine(factory).run(
+                        &host_settings(&fixture.config),
+                        fixture.request.take().unwrap(),
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, zeroclaw_goal::GoalExecutionOutcome::Completed);
+        let records: Vec<zeroclaw_config::cost::types::CostRecord> =
+            std::fs::read_to_string(&fixture.driver.ledger_file)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            records
+                .iter()
+                .map(|row| row.provider_ref.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("primary"), Some("fallback"), Some("verifier")]
+        );
+        for record in records {
+            assert_eq!(record.conversation_id.as_deref(), Some("same-live-session"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn engine_dropped_settlement_retains_conversation() {
+    let mut fixture = EngineFixture::with_ingress(
+        &["candidate"],
+        &[SCRIPTED_COMPLETE],
+        Some(ScriptedFault::DropSettlement),
+        zerocode_ingress("main"),
+    )
+    .await;
+    let (_tracker, factory) = real_goal_accounting(&fixture);
+    let outcome = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, zeroclaw_goal::GoalExecutionOutcome::Completed);
+    let records: Vec<zeroclaw_config::cost::types::CostRecord> =
+        std::fs::read_to_string(&fixture.driver.ledger_file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].conversation_id.as_deref(),
+        Some("same-live-session")
+    );
 }
 
 #[tokio::test]

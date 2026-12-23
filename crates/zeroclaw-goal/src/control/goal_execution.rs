@@ -136,7 +136,11 @@ impl GoalExecutionEngine {
         let scope = request.scope().clone();
         let resume_response = request.resume_response().map(ToOwned::to_owned);
         let objective = self.current_objective(&scope).await?;
-        let accountant = self.accounting_factory.for_scope(scope.clone());
+        let accountant = self.accounting_factory.for_scope(
+            scope
+                .clone()
+                .for_session(request.submission().ingress().session_key())?,
+        );
         let mut lease = self.runtime.acquire_execution(settings, request).await?;
 
         if let Some(response) = resume_response {

@@ -157,6 +157,11 @@ When actual provider-route attribution is available, a `CostRecord` can also
 carry `provider_ref`. Older rows may omit it and deserialize without it; the
 field does not change the ledger's existing ownership or pricing rules.
 
+Goal rows also carry the admitted session's public `conversation_id`, distinct
+from the daemon tracker `session_id` and the Goal task ID. Older rows may omit
+it. Goal accounting writes these rows even when ordinary cost tracking is
+disabled, so the conversation ID can appear in the local ledger in that case.
+
 Goal accounting requires every non-empty ledger line to be readable. It
 accepts blank lines and complete JSON records concatenated on one line, but an
 unreadable fragment anywhere in the shared ledger makes Goal usage uncertain,

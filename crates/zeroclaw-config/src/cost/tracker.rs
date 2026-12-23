@@ -637,17 +637,20 @@ impl CostTracker {
     /// already-admitted logical operation whose provider path surfaced more
     /// than one billed event; it does not coalesce or reattribute events.
     /// Each event updates every derived total and inherited ancestor exactly
-    /// as the single scoped writer would.
+    /// as the single scoped writer would. The optional conversation ID is the
+    /// public ID bound to the admitted session, not the daemon tracker ID.
     pub fn record_scoped_usage_batch_with_owned_task_and_provider_attribution(
         &self,
         events: Vec<(TokenUsage, String)>,
         agent_alias: Option<&str>,
         task_id: Option<String>,
+        conversation_id: Option<String>,
     ) -> Result<()> {
         self.record_scoped_usage_batch_with_owned_task_and_provider_attribution_with_sync(
             events,
             agent_alias,
             task_id,
+            conversation_id,
             File::sync_all,
         )
     }
@@ -657,6 +660,7 @@ impl CostTracker {
         events: Vec<(TokenUsage, String)>,
         agent_alias: Option<&str>,
         task_id: Option<String>,
+        conversation_id: Option<String>,
         sync_file: fn(&File) -> std::io::Result<()>,
     ) -> Result<()> {
         if events.is_empty() {
@@ -683,13 +687,16 @@ impl CostTracker {
             );
             totals.push((usage.cost_usd, usage.total_tokens));
             record_days_and_costs.push((usage.timestamp.naive_utc().date(), usage.cost_usd));
-            records.push(CostRecord::with_attribution_and_provider(
-                &self.session_id,
-                effective_alias.clone(),
-                task_id.clone(),
-                Some(provider_ref),
-                usage,
-            ));
+            records.push(
+                CostRecord::with_attribution_and_provider(
+                    &self.session_id,
+                    effective_alias.clone(),
+                    task_id.clone(),
+                    Some(provider_ref),
+                    usage,
+                )
+                .with_conversation_id(conversation_id.clone()),
+            );
         }
 
         let mut storage = self.lock_storage();
@@ -2610,6 +2617,7 @@ mod tests {
                 ],
                 Some("agent-a"),
                 Some("goal-a".to_owned()),
+                None,
             )
             .unwrap();
 
@@ -2625,6 +2633,46 @@ mod tests {
         assert_eq!(records[1].usage.model, "second-model");
         assert_eq!(records[1].provider_ref.as_deref(), Some("openai.fallback"));
         assert_eq!(tracker.get_summary().unwrap().request_count, 2);
+    }
+
+    #[test]
+    fn scoped_task_usage_batch_preserves_conversation_and_omits_absent_id() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let event = |provider: &str| {
+            (
+                TokenUsage::new("model", 2, 1, 0, 0.0, 0.0, 0.0),
+                provider.to_owned(),
+            )
+        };
+        tracker
+            .record_scoped_usage_batch_with_owned_task_and_provider_attribution(
+                vec![event("primary"), event("fallback")],
+                Some("agent"),
+                Some("goal".to_owned()),
+                Some("conversation".to_owned()),
+            )
+            .unwrap();
+        tracker
+            .record_scoped_usage_batch_with_owned_task_and_provider_attribution(
+                vec![event("unbound")],
+                Some("agent"),
+                Some("goal".to_owned()),
+                None,
+            )
+            .unwrap();
+        let path = resolve_storage_path(tmp.path()).unwrap();
+        let rows: Vec<serde_json::Value> = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["provider_ref"], "primary");
+        assert_eq!(rows[1]["provider_ref"], "fallback");
+        assert_eq!(rows[0]["conversation_id"], "conversation");
+        assert_eq!(rows[1]["conversation_id"], "conversation");
+        assert!(rows[2].get("conversation_id").is_none());
     }
 
     #[test]
@@ -2653,6 +2701,7 @@ mod tests {
                 ],
                 Some("agent-a"),
                 Some("goal-a".to_owned()),
+                None,
                 count_sync,
             )
             .unwrap();
@@ -2683,6 +2732,7 @@ mod tests {
             ],
             Some("main"),
             Some("goal-a".to_owned()),
+            None,
         )
         .unwrap();
 
@@ -2728,6 +2778,7 @@ mod tests {
             vec![(usage_costing_at(1.0, now), "provider.batch".to_owned())],
             Some("main"),
             Some("goal-a".to_owned()),
+            None,
         )
         .unwrap();
         base.record_usage_with_agent(usage_costing_at(2.0, now), Some("other"))
@@ -2736,6 +2787,7 @@ mod tests {
             vec![(usage_costing_at(3.0, now), "provider.unassigned".to_owned())],
             None,
             Some("goal-a".to_owned()),
+            None,
         )
         .unwrap();
 
@@ -2779,6 +2831,7 @@ mod tests {
             ],
             Some("main"),
             Some("goal-a".to_owned()),
+            None,
         )
         .unwrap();
 
@@ -2818,6 +2871,7 @@ mod tests {
             ],
             Some("main"),
             Some("goal-a".to_owned()),
+            None,
         )
         .unwrap();
 
@@ -2859,6 +2913,7 @@ mod tests {
                 ],
                 Some("main"),
                 Some("goal-a".to_owned()),
+                None,
                 fail_sync,
             )
             .unwrap_err();
@@ -2928,6 +2983,7 @@ mod tests {
                 ],
                 Some("child"),
                 Some("goal-a".to_owned()),
+                None,
             )
             .unwrap();
 

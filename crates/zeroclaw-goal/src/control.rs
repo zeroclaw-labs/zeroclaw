@@ -14,7 +14,7 @@ use crate::task::{
     GoalAccountingState, GoalPauseReason, GoalPauseState, GoalTaskRecord, GoalTaskRegistry,
     GoalTransitionResult,
 };
-use anyhow::{Context, Error, Result, bail};
+use anyhow::{Context, Error, Result, bail, ensure};
 use async_trait::async_trait;
 use chrono::Utc;
 use uuid::Uuid;
@@ -138,6 +138,14 @@ impl GoalSessionKey {
         match self {
             Self::Matrix { .. } => GoalSurface::Matrix,
             Self::ZeroCode { .. } => GoalSurface::ZeroCode,
+        }
+    }
+
+    /// Return the public conversation ID used by the ordinary cost ledger.
+    pub fn conversation_id(&self) -> &str {
+        match self {
+            Self::Matrix { history_key } => history_key,
+            Self::ZeroCode { raw_session_id } => raw_session_id,
         }
     }
 
@@ -337,6 +345,7 @@ pub struct GoalExecutionScope {
     task_id: String,
     session_id: String,
     execution_epoch: i64,
+    conversation_id: Option<String>,
 }
 
 impl fmt::Debug for GoalExecutionScope {
@@ -366,6 +375,7 @@ impl GoalExecutionScope {
             task_id: canonical_nonblank("Goal execution task id", task_id.into())?,
             session_id: canonical_nonblank("Goal execution session id", session_id.into())?,
             execution_epoch,
+            conversation_id: None,
         })
     }
 
@@ -379,6 +389,21 @@ impl GoalExecutionScope {
 
     pub const fn execution_epoch(&self) -> i64 {
         self.execution_epoch
+    }
+
+    /// Bind the public conversation only when it is the trusted session for
+    /// this already-fenced execution scope.
+    pub fn for_session(mut self, key: &GoalSessionKey) -> Result<Self> {
+        ensure!(
+            key.durable_id() == self.session_id,
+            "Goal execution scope session does not match trusted ingress"
+        );
+        self.conversation_id = Some(key.conversation_id().to_owned());
+        Ok(self)
+    }
+
+    pub fn conversation_id(&self) -> Option<&str> {
+        self.conversation_id.as_deref()
     }
 }
 
@@ -1643,6 +1668,40 @@ fn validate_command_limits(limits: GoalBudgetLimits) -> Result<GoalBudgetLimits>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execution_scope_binds_public_conversation_without_disclosing_it() {
+        for (key, durable, public) in [
+            (
+                GoalSessionKey::matrix("matrix_fixture").unwrap(),
+                "matrix_fixture",
+                "matrix_fixture",
+            ),
+            (
+                GoalSessionKey::zero_code("rpc_alpha").unwrap(),
+                "rpc_rpc_alpha",
+                "rpc_alpha",
+            ),
+        ] {
+            let scope = GoalExecutionScope::new("task", durable, 1)
+                .unwrap()
+                .for_session(&key)
+                .unwrap();
+            assert_eq!(scope.conversation_id(), Some(public));
+            assert!(!format!("{scope:?}").contains(public));
+            let error = GoalExecutionScope::new("task", "wrong-session", 1)
+                .unwrap()
+                .for_session(&key)
+                .unwrap_err();
+            assert!(!format!("{error:#}").contains(public));
+        }
+        assert!(
+            GoalExecutionScope::new("task", "session", 1)
+                .unwrap()
+                .conversation_id()
+                .is_none()
+        );
+    }
 
     #[test]
     fn typed_budget_update_cannot_smuggle_configured_defaults() {

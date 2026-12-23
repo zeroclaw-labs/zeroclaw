@@ -567,6 +567,7 @@ impl GoalOperationAccountant {
         let tracker = Arc::clone(&self.tracker);
         let agent_alias = self.agent_alias.clone();
         let task_id = self.scope.task_id().to_owned();
+        let conversation_id = self.scope.conversation_id().map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let events = events
                 .into_iter()
@@ -576,6 +577,7 @@ impl GoalOperationAccountant {
                 events,
                 Some(&agent_alias),
                 Some(task_id),
+                conversation_id,
             )
         })
         .await
@@ -1999,6 +2001,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn abandoned_returned_report_settles_once_and_allows_successor() {
         let (store, factory, tracker, scope, directory) = fixture().await;
+        let scope = scope
+            .for_session(&zeroclaw_goal::GoalSessionKey::matrix("matrix_goal-accounting").unwrap())
+            .unwrap();
         let accountant = factory.for_scope(scope.clone());
         let guard = tracked_admission(&accountant).await;
         accountant.mark_dispatch_entered();
@@ -2024,6 +2029,10 @@ pub(crate) mod tests {
         );
         let ledger = std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
         assert_eq!(ledger.lines().count(), 1);
+        assert_eq!(
+            cost_records(&directory)[0].conversation_id.as_deref(),
+            Some("matrix_goal-accounting")
+        );
         let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
         assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
         assert!(goal.pending_call_id.is_none());
@@ -2074,6 +2083,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn dropped_settlement_finishes_before_quiescence_and_successor() {
         let (store, factory, tracker, scope, directory) = fixture().await;
+        let scope = scope
+            .for_session(&zeroclaw_goal::GoalSessionKey::matrix("matrix_goal-accounting").unwrap())
+            .unwrap();
         let gate = Arc::new(RegistryGate::default());
         let factory = gated_factory(
             &factory,
@@ -2121,6 +2133,10 @@ pub(crate) mod tests {
                 .lines()
                 .count(),
             1
+        );
+        assert_eq!(
+            cost_records(&directory)[0].conversation_id.as_deref(),
+            Some("matrix_goal-accounting")
         );
         let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
         assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
@@ -2775,7 +2791,10 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropped_goal_scope_keeps_accountant_alive_for_recovery() {
-        let (store, factory, tracker, scope, _directory) = fixture().await;
+        let (store, factory, tracker, scope, directory) = fixture().await;
+        let scope = scope
+            .for_session(&zeroclaw_goal::GoalSessionKey::matrix("matrix_goal-accounting").unwrap())
+            .unwrap();
         let accountant = factory.for_scope(scope.clone());
         let weak = Arc::downgrade(&accountant);
         let (started, observed) = tokio::sync::oneshot::channel();
@@ -2821,6 +2840,10 @@ pub(crate) mod tests {
             12,
         );
         let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert_eq!(
+            cost_records(&directory)[0].conversation_id.as_deref(),
+            Some("matrix_goal-accounting")
+        );
         assert_eq!(goal.accounting_state, GoalAccountingState::OutcomeUnknown);
         assert!(goal.pending_call_id.is_none());
     }
@@ -4400,6 +4423,93 @@ pub(crate) mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn unbound_goal_scope_does_not_use_ambient_conversation() {
+        let (_store, factory, _tracker, scope, directory) = fixture().await;
+        let accountant = factory.for_scope(scope);
+        zeroclaw_api::TOOL_LOOP_SESSION_ID
+            .scope(
+                Some("unrelated-session".to_owned()),
+                zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
+                    Some("unrelated-key".to_owned()),
+                    async {
+                        accountant
+                            .admit(GoalOperationRequest::new("fallback", "model"))
+                            .await
+                            .unwrap();
+                        accountant
+                            .settle(GoalOperationSettlement {
+                                accounting_state: GoalAccountingState::Complete,
+                                events: vec![usage_event("fallback", 10, 2)],
+                            })
+                            .await
+                            .unwrap();
+                    },
+                ),
+            )
+            .await;
+        let records = cost_records(&directory);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].conversation_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn interleaved_goal_sessions_keep_their_own_conversation_ids() {
+        let (store, factory, _tracker, first, directory) = fixture().await;
+        let mut task = store
+            .current_goal_for_session(first.session_id())
+            .await
+            .unwrap()
+            .unwrap();
+        task.id = "goal-other".to_owned();
+        task.session_id = Some("matrix_other".to_owned());
+        let other = GoalTaskRecord {
+            task_id: task.id.clone(),
+            objective: "other work".to_owned(),
+            ..GoalTaskRecord::default()
+        };
+        assert_eq!(
+            store
+                .create_or_replace_session_goal(task, other)
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let first = first
+            .for_session(&zeroclaw_goal::GoalSessionKey::matrix("matrix_goal-accounting").unwrap())
+            .unwrap();
+        let other = GoalExecutionScope::new("goal-other", "matrix_other", 1)
+            .unwrap()
+            .for_session(&zeroclaw_goal::GoalSessionKey::matrix("matrix_other").unwrap())
+            .unwrap();
+        let a = factory.for_scope(first);
+        let b = factory.for_scope(other);
+        a.admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        b.admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        for (accountant, input) in [(b, 2), (a, 1)] {
+            accountant
+                .settle(GoalOperationSettlement {
+                    accounting_state: GoalAccountingState::Complete,
+                    events: vec![usage_event("fallback", input, 1)],
+                })
+                .await
+                .unwrap();
+        }
+        let records = cost_records(&directory);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].task_id.as_deref(), Some("goal-other"));
+        assert_eq!(records[0].conversation_id.as_deref(), Some("matrix_other"));
+        assert_eq!(records[1].task_id.as_deref(), Some("goal-accounting"));
+        assert_eq!(
+            records[1].conversation_id.as_deref(),
+            Some("matrix_goal-accounting")
+        );
     }
 
     #[tokio::test]

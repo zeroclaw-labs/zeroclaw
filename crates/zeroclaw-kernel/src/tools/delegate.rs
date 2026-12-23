@@ -26602,6 +26602,96 @@ command = "rm independent-delegate-marker"
         }
     }
 
+    struct GoalConversationModelProvider;
+
+    #[async_trait]
+    impl ModelProvider for GoalConversationModelProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("done".to_owned())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            Ok(ChatResponse {
+                text: Some("done".to_owned()),
+                tool_calls: Vec::new(),
+                usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for GoalConversationModelProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "GoalConversationModelProvider"
+        }
+    }
+
+    #[tokio::test]
+    async fn agentic_goal_delegate_records_originating_conversation() {
+        use zeroclaw_goal::accounting::GoalOperationAccountingFactory;
+
+        let (_store, factory, _tracker, scope, directory) =
+            crate::goal_accounting::tests::fixture().await;
+        let scope = scope
+            .for_session(&zeroclaw_goal::GoalSessionKey::matrix("matrix_goal-accounting").unwrap())
+            .unwrap();
+        let accountant = factory.for_scope(scope);
+        let (server, _requests) = start_usage_chat_server(1).await;
+        let fixture =
+            delegate_cost_fixture_opts(server.uri.clone(), 1000.0, false, 500, true).await;
+        let target = fixture.config.agents.get("target").cloned().unwrap();
+        let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(accountant),
+                fixture.tool.execute_agentic(
+                    "target",
+                    &target,
+                    "fallback",
+                    "model",
+                    &GoalConversationModelProvider,
+                    "respond",
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "{result:?}");
+        let rows: Vec<zeroclaw_config::cost::types::CostRecord> =
+            std::fs::read_to_string(directory.path().join("state/costs.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].conversation_id.as_deref(),
+            Some("matrix_goal-accounting")
+        );
+    }
+
     #[tokio::test]
     async fn running_delegate_refuses_next_call_after_limit_lowered() {
         use crate::agent::cost::ToolLoopCostTrackingContext;

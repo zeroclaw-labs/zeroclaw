@@ -217,8 +217,8 @@ pub struct CostRecord {
     pub session_id: String,
     /// Chat-session identifier (the runtime session key scoped around the
     /// turn), so per-conversation spend can be separated across the sessions
-    /// one daemon serves. `None` for records persisted before the field
-    /// existed or turns without a chat-session scope.
+    /// one daemon serves. Goal rows use the public ID bound to their admitted
+    /// session. `None` for older records or turns without a chat-session scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     /// Alias of the agent that incurred this cost (HashMap key in
