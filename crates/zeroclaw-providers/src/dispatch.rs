@@ -939,7 +939,8 @@ impl ProviderDispatch {
             },
         )
         .instrument(span)
-        .await
+        .await;
+        result
     }
 
     /// Like [`Self::chat`], while retaining rejected Reliable-attempt usage in
