@@ -2417,7 +2417,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn interactive_flow_stores_and_returns_bearer() {
-        let stub = stub(
+        let mut stub = stub(
             Some(serde_json::json!({"client_id": "dyn-cid"})),
             vec![(
                 200,
@@ -2425,6 +2425,9 @@ mod tests {
             )],
         )
         .await;
+        stub.store
+            .headers
+            .insert("X-Tenant".into(), "synthetic-owner-route".into());
         let manager = manager_with(
             &stub,
             Arc::new(AutoCallbackLauncher {
@@ -2455,6 +2458,15 @@ mod tests {
         assert_eq!(loaded.tokens.access_token, "at-1");
 
         let requests = stub.as_.received_requests().await.expect("received");
+        assert!(requests.iter().any(|r| r.url.path() == "/register"));
+        assert!(requests.iter().any(|r| r.url.path() == "/token"));
+        assert!(requests.iter().all(|r| !r.headers.contains_key("x-tenant")));
+        let resource_requests = stub.mcp.received_requests().await.expect("received");
+        assert!(
+            resource_requests
+                .iter()
+                .all(|r| !r.headers.contains_key("x-tenant"))
+        );
         let token_body = requests
             .iter()
             .find(|r| r.url.path() == "/token")

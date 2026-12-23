@@ -4,11 +4,13 @@
 //! challenge captured from a 401, locate and validate the protected-resource
 //! metadata (RFC 9728) and then the authorization-server metadata
 //! (RFC 8414). Every URL here passes the shared policy and every document is
-//! size/content-type bound before use. No credentials are involved at this
-//! stage, so nothing here can leak token material.
+//! size/content-type bound before use. OAuth tokens and client credentials
+//! are never sent during discovery. Configured transport headers belong only
+//! to the configured resource probe, not to metadata requests.
 
 use anyhow::{Context, Result, bail};
 use reqwest::Url;
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 
 use super::challenge::{parse_bearer_challenge, pick_bearer_challenge};
 use super::metadata::{
@@ -152,9 +154,9 @@ fn as_metadata_candidates(issuer: &Url) -> Result<Vec<Url>> {
 /// its `resource_metadata` parameter is the FIRST protected-resource
 /// document candidate (policy-checked; a hostile hint is named and never
 /// fetched), then the RFC 9728 path form, then the root well-known form.
-/// If every document candidate MISSED, one anonymous probe GET of the
-/// configured endpoint runs (the MCP-spec challenge source), followed by one
-/// anonymous `initialize` POST when that endpoint answers 405: a 401/403
+/// If every document candidate MISSED, one probe GET of the configured
+/// endpoint runs without an OAuth bearer (the MCP-spec challenge source),
+/// followed by one `initialize` POST when that endpoint answers 405: a 401/403
 /// hint re-enters the document chain, and an origin that challenged but
 /// publishes no PRM at all gets one last, tightly pinned fallback: AS
 /// metadata on the resource's own origin, accepted only when the document
@@ -441,8 +443,9 @@ enum Probe {
 /// before protocol validation), `Accept` mirrors the transport so
 /// streamable-HTTP servers MAY classify it as a transport request rather
 /// than 400-ing a browser-style GET, body never read, and NO Authorization
-/// ever: the probe reports what the server says about anonymous access,
-/// and cannot leak a bearer. A 405 GET answer is followed by one anonymous
+/// ever: the probe reports what the server says about access without an OAuth
+/// bearer. Configured routing headers are sent only to the exact configured
+/// resource endpoint. A 405 GET answer is followed by one bearer-free
 /// `initialize` POST, because a streamable-HTTP endpoint that declines GET
 /// answers the same question over POST and may only emit the challenge
 /// there; any session that answer opens is discarded with the response.
@@ -450,10 +453,48 @@ async fn probe_resource(
     factory: &OAuthClientFactory,
     canonical: &CanonicalResource,
 ) -> Result<Probe> {
-    let url = canonical.configured();
-    let client = factory.client_for(url).await?;
+    // The cached resource identity can survive a reload that changes the
+    // spelling of the configured URL (for example, its trailing slash).
+    // Bind the probe destination and secret headers to the SAME live policy
+    // snapshot, and refuse a different resource identity before any request.
+    let configured = factory
+        .config()
+        .url
+        .as_deref()
+        .context("MCP OAuth resource probe requires a configured URL")?;
+    let url = Url::parse(configured).context("MCP OAuth resource probe URL is invalid")?;
+    let configured_resource = CanonicalResource::from_configured(&url)?;
+    if configured_resource.resource() != canonical.resource() {
+        bail!("MCP OAuth resource probe no longer matches the configured resource identity");
+    }
+
+    let mut headers = HeaderMap::new();
+    for (key, value) in &factory.config().headers {
+        // Config validation rejects this combination. Apply the same refusal
+        // here so a direct caller cannot attach an Authorization credential.
+        if key.trim().eq_ignore_ascii_case("authorization") {
+            bail!("MCP OAuth resource probe forbids a configured Authorization header");
+        }
+        let name = HeaderName::from_bytes(key.as_bytes()).map_err(|_| {
+            anyhow::anyhow!("MCP OAuth resource probe has an invalid configured header name")
+        })?;
+        let mut value = HeaderValue::from_str(value).map_err(|_| {
+            anyhow::anyhow!("MCP OAuth resource probe has an invalid configured header value")
+        })?;
+        // Keep the discovery envelope fixed: a transport Accept set, JSON
+        // on initialize, and no inherited session. All other valid configured
+        // headers stay on the resource request and are never client defaults.
+        if name == ACCEPT || name == CONTENT_TYPE || name.as_str() == "mcp-session-id" {
+            continue;
+        }
+        value.set_sensitive(true);
+        headers.append(name, value);
+    }
+
+    let client = factory.client_for(&url).await?;
     let response = client
         .get(url.as_str())
+        .headers(headers.clone())
         .header("accept", "application/json, text/event-stream")
         .send()
         .await
@@ -462,6 +503,7 @@ async fn probe_resource(
     if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
         let response = client
             .post(url.as_str())
+            .headers(headers)
             .header("accept", "application/json, text/event-stream")
             .json(&serde_json::json!({
                 "jsonrpc": "2.0",
@@ -531,17 +573,61 @@ async fn fetch_auth_server(
 mod tests {
     use super::*;
     use crate::mcp_oauth::policy::OAuthClientFactory;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn server_config() -> zeroclaw_config::schema::McpServerConfig {
+    fn server_config(canonical: &CanonicalResource) -> zeroclaw_config::schema::McpServerConfig {
         zeroclaw_config::schema::McpServerConfig {
             name: "discovery-test".to_string(),
-            // Mirrors production: a remote transport always carries the
-            // configured URL, and it is the trust anchor for loopback/private
-            // AS targets (every fetch here is against loopback mocks).
-            url: Some("http://127.0.0.1:1/mcp".to_string()),
+            // Match production's configured resource and trust anchor.
+            url: Some(canonical.configured().to_string()),
             ..Default::default()
+        }
+    }
+
+    const TENANT_HEADER: &str = "synthetic-tenant-route";
+    const API_KEY_HEADER: &str = "synthetic-resource-key";
+
+    fn routed_server_config(
+        canonical: &CanonicalResource,
+    ) -> zeroclaw_config::schema::McpServerConfig {
+        let mut config = server_config(canonical);
+        config.headers.extend([
+            ("X-Tenant".into(), TENANT_HEADER.into()),
+            ("X-Api-Key".into(), API_KEY_HEADER.into()),
+            ("aCcEpT".into(), "text/plain".into()),
+            ("Content-Type".into(), "text/plain".into()),
+            ("mCp-SeSsIoN-Id".into(), "synthetic-stale-session".into()),
+        ]);
+        config
+    }
+
+    fn assert_routed_probe(request: &wiremock::Request) {
+        assert_eq!(request.headers.get("x-tenant").unwrap(), TENANT_HEADER);
+        assert_eq!(request.headers.get("x-api-key").unwrap(), API_KEY_HEADER);
+        assert!(!request.headers.contains_key("authorization"));
+        assert!(!request.headers.contains_key("mcp-session-id"));
+        assert_eq!(
+            request.headers.get("accept").unwrap(),
+            "application/json, text/event-stream"
+        );
+        if request.method.as_str() == "POST" {
+            assert_eq!(
+                request.headers.get("content-type").unwrap(),
+                "application/json"
+            );
+        } else {
+            assert!(!request.headers.contains_key("content-type"));
+        }
+    }
+
+    async fn assert_no_routing_headers(server: &MockServer, resource_path: Option<&str>) {
+        for request in server.received_requests().await.expect("recorded") {
+            if resource_path == Some(request.url.path()) {
+                continue;
+            }
+            assert!(!request.headers.contains_key("x-tenant"));
+            assert!(!request.headers.contains_key("x-api-key"));
         }
     }
 
@@ -595,7 +681,7 @@ mod tests {
             &Url::parse(&format!("{}/mcp", prm.uri())).expect("fixture"),
         )
         .expect("canonical");
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical));
         let discovery = discover_oauth(&factory, &canonical, None)
             .await
             .expect("discovery");
@@ -648,7 +734,7 @@ mod tests {
             &Url::parse(&format!("{}/mcp", prm.uri())).expect("fixture"),
         )
         .expect("canonical");
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical));
         let challenge = format!(
             r#"Bearer error="invalid_token", resource_metadata="{}/custom/prm-location""#,
             prm.uri()
@@ -688,7 +774,7 @@ mod tests {
             &Url::parse(&format!("{}/mcp", prm.uri())).expect("fixture"),
         )
         .expect("canonical");
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical));
         let discovery = discover_oauth(&factory, &canonical, None)
             .await
             .expect("path issuer discovery");
@@ -710,7 +796,7 @@ mod tests {
             &Url::parse(&format!("{}/mcp", prm.uri())).expect("fixture"),
         )
         .expect("canonical");
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical));
         let err = discover_oauth(&factory, &canonical, None)
             .await
             .expect_err("404 must fail discovery");
@@ -757,7 +843,7 @@ mod tests {
             &Url::parse(&format!("{}/mcp", prm.uri())).expect("fixture"),
         )
         .expect("canonical");
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical));
         let err = discover_oauth(&factory, &canonical, None)
             .await
             .expect_err("all issuers bad");
@@ -802,7 +888,7 @@ mod tests {
             &Url::parse(&format!("{}/mcp", prm.uri())).expect("fixture"),
         )
         .expect("canonical");
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical));
 
         for challenge in [
             r#"Bearer resource_metadata="http://169.254.169.254/.well-known/oauth-protected-resource/mcp""#,
@@ -840,6 +926,8 @@ mod tests {
         let asm = mock_server().await;
         Mock::given(method("GET"))
             .and(path("/mcp"))
+            .and(header("X-Tenant", TENANT_HEADER))
+            .and(header("X-Api-Key", API_KEY_HEADER))
             .respond_with(ResponseTemplate::new(401).insert_header(
                 "www-authenticate",
                 format!(
@@ -869,7 +957,7 @@ mod tests {
             &Url::parse(&format!("{}/mcp?sid=9", prm.uri())).expect("fixture"),
         )
         .expect("canonical");
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&routed_server_config(&canonical));
         let discovery = discover_oauth(&factory, &canonical, None)
             .await
             .expect("probe hint must recover discovery");
@@ -886,6 +974,7 @@ mod tests {
         };
         // The probe is anonymous: it must never carry a bearer.
         for probe in get("/mcp") {
+            assert_routed_probe(probe);
             assert!(
                 !probe.headers.contains_key("authorization"),
                 "probe carried a bearer"
@@ -909,6 +998,8 @@ mod tests {
         assert_eq!(get("/custom/prm").len(), 1);
         assert_eq!(get("/.well-known/oauth-protected-resource/mcp").len(), 1);
         assert_eq!(get("/.well-known/oauth-protected-resource").len(), 1);
+        assert_no_routing_headers(&prm, Some("/mcp")).await;
+        assert_no_routing_headers(&asm, None).await;
     }
 
     #[tokio::test]
@@ -949,7 +1040,7 @@ mod tests {
             .mount(&asm)
             .await;
 
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let discovery = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect("a challenge in a later field must still drive discovery");
@@ -979,11 +1070,15 @@ mod tests {
         let asm = mock_server().await;
         Mock::given(method("GET"))
             .and(path("/mcp"))
+            .and(header("X-Tenant", TENANT_HEADER))
+            .and(header("X-Api-Key", API_KEY_HEADER))
             .respond_with(ResponseTemplate::new(405))
             .mount(&prm)
             .await;
         Mock::given(method("POST"))
             .and(path("/mcp"))
+            .and(header("X-Tenant", TENANT_HEADER))
+            .and(header("X-Api-Key", API_KEY_HEADER))
             .respond_with(ResponseTemplate::new(401).insert_header(
                 "www-authenticate",
                 format!(
@@ -1011,7 +1106,7 @@ mod tests {
             &Url::parse(&format!("{}/mcp", prm.uri())).expect("fixture"),
         )
         .expect("canonical");
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&routed_server_config(&canonical));
         let discovery = discover_oauth(&factory, &canonical, None)
             .await
             .expect("the POST challenge must recover discovery");
@@ -1039,6 +1134,9 @@ mod tests {
             1,
             "the GET probe fires once, the POST only as its 405 follow-up"
         );
+        for probe in requests.iter().filter(|r| r.url.path() == "/mcp") {
+            assert_routed_probe(probe);
+        }
         for probe in &posts {
             assert!(
                 !probe.headers.contains_key("authorization"),
@@ -1061,6 +1159,94 @@ mod tests {
             1,
             "the hinted document is fetched once"
         );
+        assert_no_routing_headers(&prm, Some("/mcp")).await;
+        assert_no_routing_headers(&asm, None).await;
+    }
+
+    #[tokio::test]
+    async fn probe_uses_the_current_configured_url_for_the_same_resource_identity() {
+        let server = mock_server().await;
+        let other = mock_server().await;
+        let current = canonical_for(&server);
+        let stale = CanonicalResource::from_configured(
+            &Url::parse(&format!("{}/mcp/", server.uri())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stale.resource(), current.resource());
+        assert_ne!(stale.configured(), current.configured());
+        Mock::given(method("GET"))
+            .and(path("/mcp"))
+            .and(header("X-Tenant", TENANT_HEADER))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let factory = OAuthClientFactory::new(&routed_server_config(&current));
+        assert!(matches!(
+            probe_resource(&factory, &stale).await.unwrap(),
+            Probe::Challenged(..)
+        ));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), "/mcp");
+        assert_routed_probe(&requests[0]);
+
+        let unrelated = canonical_for(&other);
+        let error = probe_resource(&factory, &unrelated)
+            .await
+            .err()
+            .expect("different resource rejected");
+        assert!(error.to_string().contains("resource identity"));
+        assert!(other.received_requests().await.unwrap().is_empty());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn probe_refuses_authorization_and_invalid_configured_headers_without_network() {
+        let server = mock_server().await;
+        let canonical = canonical_for(&server);
+        for (name, value, expected_error) in [
+            (" Authorization ", "synthetic-secret", "Authorization"),
+            ("aUtHoRiZaTiOn", "synthetic-secret", "Authorization"),
+            ("invalid header name", "synthetic-secret", "header name"),
+            (
+                "X-Tenant",
+                "synthetic-secret\r\nAnother: injected",
+                "header value",
+            ),
+        ] {
+            let mut config = server_config(&canonical);
+            config.headers.insert(name.into(), value.into());
+            let factory = OAuthClientFactory::new(&config);
+            let error = probe_resource(&factory, &canonical)
+                .await
+                .err()
+                .expect("invalid configured header rejected");
+            assert!(error.to_string().contains(expected_error));
+            assert!(!format!("{error:#}").contains("synthetic-secret"));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_follow_a_redirect_with_configured_headers() {
+        let resource = mock_server().await;
+        let redirect = mock_server().await;
+        let canonical = canonical_for(&resource);
+        Mock::given(method("GET"))
+            .and(path("/mcp"))
+            .and(header("X-Tenant", TENANT_HEADER))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/different", redirect.uri())),
+            )
+            .expect(1)
+            .mount(&resource)
+            .await;
+        let factory = OAuthClientFactory::new(&routed_server_config(&canonical));
+        let probe = probe_resource(&factory, &canonical).await.unwrap();
+        assert!(matches!(probe, Probe::Answered(status) if status.is_redirection()));
+        assert!(redirect.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1087,7 +1273,7 @@ mod tests {
             &Url::parse(&format!("{}/mcp", prm.uri())).expect("fixture"),
         )
         .expect("canonical");
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical));
         let err = discover_oauth(&factory, &canonical, None)
             .await
             .expect_err("an answer without a challenge is not an authorization layer");
@@ -1124,7 +1310,7 @@ mod tests {
             .mount(&asm)
             .await;
 
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let discovery = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect("root PRM must serve");
@@ -1155,7 +1341,7 @@ mod tests {
             )
             .mount(&prm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let err = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect_err("origin-only resource must fail");
@@ -1184,7 +1370,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(asm_body(&asm.uri())))
             .mount(&asm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect("happy path");
@@ -1210,7 +1396,7 @@ mod tests {
             )))
             .mount(&prm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let err = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect_err("lying PRM must fail hard");
@@ -1253,7 +1439,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(asm_body(&issuer)))
             .mount(&asm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let discovery = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect("oidc-inserted form must be tried");
@@ -1292,7 +1478,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(asm_body(&issuer)))
             .mount(&asm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let discovery = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect("oidc-appended form must be tried last");
@@ -1324,7 +1510,7 @@ mod tests {
             )
             .mount(&asm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let err = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect_err("lying issuer must be rejected");
@@ -1348,7 +1534,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(asm_body(&prm.uri())))
             .mount(&prm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let discovery = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect("origin fallback must rescue the legacy shape");
@@ -1382,7 +1568,7 @@ mod tests {
             )
             .mount(&prm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let err = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect_err("off-site origin issuer must be refused");
@@ -1404,7 +1590,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("hello"))
             .mount(&prm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let err = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect_err("no metadata anywhere must fail");
@@ -1439,7 +1625,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(asm_body(&prm.uri())))
             .mount(&prm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let err = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect_err("an error status without a challenge must not invent an AS");
@@ -1475,7 +1661,7 @@ mod tests {
             ))
             .mount(&prm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let err = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect_err("nothing valid here");
@@ -1510,7 +1696,7 @@ mod tests {
             )
             .mount(&prm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let err = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect_err("connection-refused issuers must fail");
@@ -1547,7 +1733,7 @@ mod tests {
             ))
             .mount(&prm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let err = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect_err("nothing valid here");
@@ -1579,7 +1765,7 @@ mod tests {
             ))
             .mount(&prm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let err = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect_err("nothing valid here");
@@ -1608,7 +1794,7 @@ mod tests {
             ))
             .mount(&prm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let challenge = format!(
             r#"Bearer error="invalid_token", resource_metadata="{}/gone/prm""#,
             prm.uri()
@@ -1657,7 +1843,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(asm_body(&prm.uri())))
             .mount(&prm)
             .await;
-        let factory = OAuthClientFactory::new(&server_config());
+        let factory = OAuthClientFactory::new(&server_config(&canonical_for(&prm)));
         let err = discover_oauth(&factory, &canonical_for(&prm), None)
             .await
             .expect_err("lying advertised document must fail hard");

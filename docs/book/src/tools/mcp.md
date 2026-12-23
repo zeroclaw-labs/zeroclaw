@@ -409,11 +409,13 @@ endpoints from RFC 8414 metadata, and scopes are requested verbatim from
 rejected by config validation. Discovery follows the MCP contract in order:
 the `resource_metadata` from a 401 challenge when present, then the RFC 9728
 well-known path form, then the root well-known form, and, if no document was
-found at all, one anonymous probe GET of the configured endpoint to ask the
-server for its challenge, followed by one anonymous `initialize` POST when
-that endpoint answers 405 (a streamable-HTTP endpoint may emit the challenge
-only over POST). An advertised hint that fails the URL policy is
-reported, never fetched. Authorization-server documents are read from the
+found at all, one probe GET of the configured endpoint without an OAuth bearer to ask the
+server for its challenge, followed by one `initialize` POST when that endpoint answers
+405 (a streamable-HTTP endpoint may emit the challenge only over POST).
+
+Configured non-`Authorization` routing headers are sent only to that exact resource endpoint during both probes, with the MCP Accept set, JSON content type on initialize, and no inherited session ID or bearer. Those configured headers stay off protected-resource and authorization-server metadata, registration, and token requests.
+
+An advertised hint that fails the URL policy is reported, never fetched. Authorization-server documents are read from the
 RFC 8414 well-known form or the OpenID Connect `openid-configuration` forms,
 with issuer identity verified against the advertised identifier in every
 case. An endpoint such as a login service hosted on a different origin than
