@@ -1,3 +1,4 @@
+use crate::cron::types::persistence_ties_output;
 use crate::cron::{
     CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,
     next_run_for_schedule, schedule_cron_expression, validate_delivery_config, validate_schedule,
@@ -5,16 +6,27 @@ use crate::cron::{
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::types::{FromSqlResult, ValueRef};
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use uuid::Uuid;
+use zeroclaw_api::conversation_binding::ConversationBinding;
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
 const MAX_CRON_OUTPUT_BYTES: usize = 16 * 1024;
 
+thread_local! {
+    /// End of the current connection preparation's lock wait window, read by
+    /// [`wait_within_preparation_window`]. Set only while
+    /// `initialize_schema` runs on this thread.
+    static PREPARATION_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
+    static PATCH_WRITER_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PATCH_WRITER_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -234,6 +246,40 @@ pub fn add_agent_job(
     allowed_tools: Option<Vec<String>>,
     uses_memory: bool,
 ) -> Result<CronJob> {
+    add_agent_job_bound(
+        config,
+        agent_alias,
+        name,
+        schedule,
+        prompt,
+        session_target,
+        model,
+        delivery,
+        delete_after_run,
+        allowed_tools,
+        uses_memory,
+        None,
+    )
+}
+
+/// [`add_agent_job`], recording in the same insert the conversation the job
+/// was created from. The binding is stored beside the job, never on
+/// [`CronJob`], so it is not serialized to tools, the API, or RPC clients.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_agent_job_bound(
+    config: &Config,
+    agent_alias: &str,
+    name: Option<String>,
+    schedule: Schedule,
+    prompt: &str,
+    session_target: SessionTarget,
+    model: Option<String>,
+    delivery: Option<DeliveryConfig>,
+    delete_after_run: bool,
+    allowed_tools: Option<Vec<String>>,
+    uses_memory: bool,
+    conversation_binding: Option<&ConversationBinding>,
+) -> Result<CronJob> {
     let now = Utc::now();
     validate_schedule(&schedule, now)?;
     validate_delivery_config(delivery.as_ref())?;
@@ -246,14 +292,18 @@ pub fn add_agent_job(
     if agent_alias.is_empty() {
         anyhow::bail!("agent_alias is required; cron jobs must name an owning agent");
     }
+    let conversation_binding = conversation_binding
+        .map(serde_json::to_string)
+        .transpose()?;
 
     with_initialized_connection(config, |conn| {
         conn.execute(
             "INSERT INTO cron_jobs (
                 id, expression, command, schedule, job_type, prompt, name, session_target, model,
                 enabled, delivery, delete_after_run, allowed_tools, agent_alias, created_at, next_run,
-                uses_memory
-             ) VALUES (?1, ?2, '', ?3, 'agent', ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                uses_memory, conversation_binding
+             ) VALUES (?1, ?2, '', ?3, 'agent', ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                       ?15)",
             params![
                 id,
                 expression,
@@ -269,6 +319,7 @@ pub fn add_agent_job(
                 now.to_rfc3339(),
                 next_run.to_rfc3339(),
                 if uses_memory { 1 } else { 0 },
+                conversation_binding,
             ],
         )
         .context("Failed to insert cron agent job")?;
@@ -276,6 +327,82 @@ pub fn add_agent_job(
     })?;
 
     get_job(config, &id)
+}
+
+/// The conversation `job_id` was created from, when one was recorded.
+///
+/// `Ok(None)` covers a job with no binding and a job that no longer exists.
+/// A stored value that does not parse is an error: the job is bound, but to
+/// nothing this build can resolve, and the caller must not treat that as
+/// "never bound".
+pub(crate) fn job_conversation_binding(
+    config: &Config,
+    job_id: &str,
+) -> Result<Option<ConversationBinding>> {
+    let stored = with_read_connection(config, |conn| {
+        conn.query_row(
+            "SELECT conversation_binding FROM cron_jobs WHERE id = ?1",
+            params![job_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .context("Failed to read cron job conversation binding")
+    })?
+    .flatten()
+    .flatten();
+    parse_conversation_binding(stored)
+}
+
+fn parse_conversation_binding(stored: Option<String>) -> Result<Option<ConversationBinding>> {
+    stored
+        .map(|raw| {
+            serde_json::from_str(&raw).context("Stored cron job conversation binding is invalid")
+        })
+        .transpose()
+}
+
+/// A job and the conversation binding stored beside it, read by one statement.
+/// Whoever decides who may read the job's `last_output` must judge it by this
+/// binding: one read later may already have been cleared together with the
+/// stored output, while the copy in `job` still holds it.
+pub(crate) struct JobSnapshot {
+    pub(crate) job: CronJob,
+    /// `Err` when a stored binding does not parse: the job is bound, but to
+    /// nothing this build can resolve.
+    pub(crate) binding: Result<Option<ConversationBinding>>,
+}
+
+fn map_job_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobSnapshot> {
+    Ok(JobSnapshot {
+        job: map_cron_job_row(row)?,
+        binding: parse_conversation_binding(row.get("conversation_binding")?),
+    })
+}
+
+/// One job owned by `agent_alias`, with its binding. `Ok(None)` when the agent
+/// owns no such job.
+pub(crate) fn job_snapshot_for_agent(
+    config: &Config,
+    job_id: &str,
+    agent_alias: &str,
+) -> Result<Option<JobSnapshot>> {
+    let snapshot = with_read_connection(config, |conn| {
+        conn.query_row(
+            "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
+                     enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
+                     allowed_tools, source, uses_memory, agent_alias, shell_output_format, conversation_binding
+             FROM cron_jobs WHERE id = ?1 AND agent_alias = ?2",
+            params![job_id, agent_alias],
+            map_job_snapshot_row,
+        )
+        .optional()
+        .context("Failed to read cron job with its conversation binding")
+    })?
+    .flatten();
+    Ok(snapshot.map(|mut snapshot| {
+        resolve_declarative_shell_output_format(config, &mut snapshot.job);
+        snapshot
+    }))
 }
 
 pub fn list_jobs(config: &Config) -> Result<Vec<CronJob>> {
@@ -355,9 +482,10 @@ pub fn get_job_for_agent(config: &Config, job_id: &str, agent_alias: &str) -> Re
 /// Raw DB row for a job, with no config overlay applied. `shell_output_format`
 /// on the returned job is exactly what's stored in the `cron_jobs` column —
 /// for a declarative job that is a stale/default value, not the canonical
-/// one from `config.cron`. Used by [`update_job`] so unrelated patches don't
-/// re-persist a config-resolved snapshot into a column declarative jobs
-/// don't own; every other caller should use [`get_job`] instead.
+/// one from `config.cron`. Used by [`update_job`] (through [`get_job_raw_on`])
+/// so unrelated patches don't re-persist a config-resolved snapshot into a
+/// column declarative jobs don't own; every other caller should use
+/// [`get_job`] instead.
 fn get_job_raw(config: &Config, job_id: &str) -> Result<CronJob> {
     with_read_connection(config, |conn| get_job_raw_on(conn, job_id))?
         .ok_or_else(|| job_not_found(job_id))
@@ -498,19 +626,30 @@ pub fn remove_job(config: &Config, id: &str) -> Result<()> {
 /// Cron jobs owned by `agent_alias`, for the agent-deletion export-then-delete
 /// archive
 pub fn list_jobs_by_agent(config: &Config, agent_alias: &str) -> Result<Vec<CronJob>> {
+    Ok(list_job_snapshots_by_agent(config, agent_alias)?
+        .into_iter()
+        .map(|snapshot| snapshot.job)
+        .collect())
+}
+
+/// [`list_jobs_by_agent`], each job with the binding stored beside it.
+pub(crate) fn list_job_snapshots_by_agent(
+    config: &Config,
+    agent_alias: &str,
+) -> Result<Vec<JobSnapshot>> {
     let Some(jobs) = with_read_connection(config, |conn| {
         let mut stmt = conn.prepare(
             "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
                      enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
-                     allowed_tools, source, uses_memory, agent_alias, shell_output_format
+                     allowed_tools, source, uses_memory, agent_alias, shell_output_format, conversation_binding
              FROM cron_jobs WHERE agent_alias = ?1 ORDER BY next_run ASC",
         )?;
-        let rows = stmt.query_map(params![agent_alias], map_cron_job_row)?;
+        let rows = stmt.query_map(params![agent_alias], map_job_snapshot_row)?;
         let mut jobs = Vec::new();
         for row in rows {
-            let mut job = row?;
-            resolve_declarative_shell_output_format(config, &mut job);
-            jobs.push(job);
+            let mut snapshot = row?;
+            resolve_declarative_shell_output_format(config, &mut snapshot.job);
+            jobs.push(snapshot);
         }
         Ok(jobs)
     })?
@@ -790,6 +929,36 @@ pub(crate) fn update_job_authorized<G>(
     patch: CronJobPatch,
     authorize: impl FnOnce(&CronJob) -> Result<G>,
 ) -> Result<CronJob> {
+    update_job_authorized_with_owner(config, job_id, owner, patch, None, authorize)
+}
+
+/// Operator-only: apply `patch` and make `new_owner` the job's owning agent.
+///
+/// Ownership is deliberately not a `CronJobPatch` field: that struct is
+/// deserialized straight from model-supplied `cron_update` arguments, and an
+/// agent must not be able to move its job into another agent's execution
+/// context. Only operator entry points (the CLI) reach this function.
+///
+/// Requesting the job's current owner is a no-op for ownership, so same-owner
+/// edits of declarative jobs keep working; an actual transfer of a
+/// declarative job is rejected because `[agents.<alias>].cron_jobs` owns it.
+pub fn update_job_reassigning_owner(
+    config: &Config,
+    job_id: &str,
+    patch: CronJobPatch,
+    new_owner: &str,
+) -> Result<CronJob> {
+    update_job_authorized_with_owner(config, job_id, None, patch, Some(new_owner), |_| Ok(()))
+}
+
+fn update_job_authorized_with_owner<G>(
+    config: &Config,
+    job_id: &str,
+    owner: Option<&str>,
+    patch: CronJobPatch,
+    new_owner: Option<&str>,
+    authorize: impl FnOnce(&CronJob) -> Result<G>,
+) -> Result<CronJob> {
     // Start from the raw DB row, not the config-resolved `get_job()` view:
     // for a declarative job, `shell_output_format` isn't DB-owned, so an
     // unrelated patch (e.g. toggling `enabled`) must not re-persist the
@@ -805,6 +974,9 @@ pub(crate) fn update_job_authorized<G>(
         // it through the UPDATE, its commit, and the returned row projection.
         let _authority = authorize(&job)?;
         let mut schedule_changed = false;
+        // Whether this patch changes what a run is told, what it may use, or
+        // where its output goes. See the binding rule at the write below.
+        let mut redirects_run = false;
 
         if let Some(schedule) = patch.schedule {
             validate_schedule(&schedule, Utc::now())?;
@@ -813,12 +985,15 @@ pub(crate) fn update_job_authorized<G>(
             schedule_changed = true;
         }
         if let Some(command) = patch.command {
+            redirects_run |= job.command != command;
             job.command = command;
         }
         if let Some(prompt) = patch.prompt {
+            redirects_run |= job.prompt.as_deref() != Some(prompt.as_str());
             job.prompt = Some(prompt);
         }
         if let Some(name) = patch.name {
+            redirects_run |= job.name.as_deref() != Some(name.as_str());
             job.name = Some(name);
         }
         if let Some(enabled) = patch.enabled {
@@ -838,18 +1013,21 @@ pub(crate) fn update_job_authorized<G>(
             if job.source == "declarative" {
                 anyhow::bail!(
                     "Cron job '{job_id}': delivery is owned by [cron.{job_id}].delivery in \
-                 config.toml for a declarative job, not the database. Edit the config \
-                 and restart the daemon."
+                     config.toml for a declarative job, not the database. Edit the config \
+                     and restart the daemon."
                 );
             }
             // Match add_*_job: announce delivery must include channel + to.
             validate_delivery_config(Some(&delivery))?;
+            redirects_run |= job.delivery != delivery;
             job.delivery = delivery;
         }
         if let Some(model) = patch.model {
+            redirects_run |= job.model.as_deref() != Some(model.as_str());
             job.model = Some(model);
         }
         if let Some(target) = patch.session_target {
+            redirects_run |= job.session_target != target;
             job.session_target = target;
         }
         if let Some(delete_after_run) = patch.delete_after_run {
@@ -858,13 +1036,12 @@ pub(crate) fn update_job_authorized<G>(
         if let Some(allowed_tools) = patch.allowed_tools {
             // Empty list means "clear the allowlist" (all tools available),
             // not "allow zero tools".
-            if allowed_tools.is_empty() {
-                job.allowed_tools = None;
-            } else {
-                job.allowed_tools = Some(allowed_tools);
-            }
+            let allowed_tools = (!allowed_tools.is_empty()).then_some(allowed_tools);
+            redirects_run |= job.allowed_tools != allowed_tools;
+            job.allowed_tools = allowed_tools;
         }
         if let Some(uses_memory) = patch.uses_memory {
+            redirects_run |= job.uses_memory != uses_memory;
             job.uses_memory = uses_memory;
         }
         if let Some(shell_output_format) = patch.shell_output_format {
@@ -876,7 +1053,7 @@ pub(crate) fn update_job_authorized<G>(
             if job.source == "declarative" {
                 anyhow::bail!(
                     "Cron job '{job_id}': shell_output_format is owned by config.toml for a \
-                 declarative job, not the database"
+                     declarative job, not the database"
                 );
             }
             if job.job_type != JobType::Shell {
@@ -888,9 +1065,56 @@ pub(crate) fn update_job_authorized<G>(
             job.shell_output_format = shell_output_format;
         }
 
+        // Only an explicit, different owner is written. The read above and the
+        // UPDATE below share one IMMEDIATE transaction, and an unrelated patch
+        // binds NULL here so `COALESCE` keeps whatever owner the row has.
+        let mut reassigned_owner: Option<String> = None;
+        if let Some(requested) = new_owner {
+            let requested = requested.trim();
+            if requested.is_empty() {
+                anyhow::bail!(
+                    "{}",
+                    crate::i18n::get_required_cli_string_with_args(
+                        "cli-cron-owner-empty",
+                        &[("id", job_id)]
+                    )
+                );
+            }
+            if requested != job.agent_alias {
+                if job.source == "declarative" {
+                    anyhow::bail!(
+                        "{}",
+                        crate::i18n::get_required_cli_string_with_args(
+                            "cli-cron-owner-declarative",
+                            &[("id", job_id)]
+                        )
+                    );
+                }
+                job.agent_alias = requested.to_string();
+                reassigned_owner = Some(job.agent_alias.clone());
+                redirects_run = true;
+            }
+        }
+
         if schedule_changed {
             job.next_run = next_run_for_schedule(&job.schedule, Utc::now())?;
         }
+
+        // A recorded conversation stays with a job only while the job still does
+        // what that conversation set up. A patch that redirects the run drops the
+        // record unless it is made from within that same conversation, so one
+        // conversation can never repoint a job at another's history. The test is
+        // part of the UPDATE itself, and whether the patch redirects the run is
+        // judged against the row read in the same transaction, so no other write
+        // can land in between: the redirected job never carries the record.
+        // The job's `last_output` leaves with the record, since it may repeat
+        // the conversation and an unbound job's output is readable by every
+        // conversation of the agent.
+        let editing_from = patch
+            .edited_from
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
 
         // Declarative jobs don't own `shell_output_format` — the config is the
         // canonical source, and `resolve_declarative_shell_output_format()` overlays
@@ -900,12 +1124,20 @@ pub(crate) fn update_job_authorized<G>(
         // own. Omit the column from the UPDATE for declarative rows so the
         // non-owned shadow stays untouched.
         let changed = if job.source == "declarative" {
-            conn.execute(
+            tx.execute(
                 "UPDATE cron_jobs
                  SET expression = ?1, command = ?2, schedule = ?3, job_type = ?4, prompt = ?5, name = ?6,
                      session_target = ?7, model = ?8, enabled = ?9, delivery = ?10, delete_after_run = ?11,
-                     allowed_tools = ?12, next_run = ?13, uses_memory = ?14
-                 WHERE id = ?15 AND (?16 IS NULL OR agent_alias = ?16)",
+                     allowed_tools = ?12, next_run = ?13, uses_memory = ?14,
+                     agent_alias = COALESCE(?15, agent_alias),
+                     conversation_binding = CASE
+                         WHEN ?18 = 0 OR conversation_binding = ?19 THEN conversation_binding
+                         ELSE NULL END,
+                     last_output = CASE
+                         WHEN conversation_binding IS NULL OR ?18 = 0
+                             OR conversation_binding = ?19 THEN last_output
+                         ELSE NULL END
+                 WHERE id = ?16 AND (?17 IS NULL OR agent_alias = ?17)",
                 params![
                     job.expression,
                     job.command,
@@ -921,17 +1153,28 @@ pub(crate) fn update_job_authorized<G>(
                     encode_allowed_tools(job.allowed_tools.as_ref())?,
                     job.next_run.to_rfc3339(),
                     if job.uses_memory { 1 } else { 0 },
+                    reassigned_owner,
                     job.id,
                     owner,
+                    i32::from(redirects_run),
+                    editing_from,
                 ],
             )
         } else {
-            conn.execute(
+            tx.execute(
                 "UPDATE cron_jobs
                  SET expression = ?1, command = ?2, schedule = ?3, job_type = ?4, prompt = ?5, name = ?6,
                      session_target = ?7, model = ?8, enabled = ?9, delivery = ?10, delete_after_run = ?11,
-                     allowed_tools = ?12, next_run = ?13, uses_memory = ?14, shell_output_format = ?15
-                 WHERE id = ?16 AND (?17 IS NULL OR agent_alias = ?17)",
+                     allowed_tools = ?12, next_run = ?13, uses_memory = ?14, shell_output_format = ?15,
+                     agent_alias = COALESCE(?16, agent_alias),
+                     conversation_binding = CASE
+                         WHEN ?19 = 0 OR conversation_binding = ?20 THEN conversation_binding
+                         ELSE NULL END,
+                     last_output = CASE
+                         WHEN conversation_binding IS NULL OR ?19 = 0
+                             OR conversation_binding = ?20 THEN last_output
+                         ELSE NULL END
+                 WHERE id = ?17 AND (?18 IS NULL OR agent_alias = ?18)",
                 params![
                     job.expression,
                     job.command,
@@ -951,19 +1194,22 @@ pub(crate) fn update_job_authorized<G>(
                         CronShellOutputFormat::Wrapped => "wrapped",
                         CronShellOutputFormat::Raw => "raw",
                     },
+                    reassigned_owner,
                     job.id,
                     owner,
+                    i32::from(redirects_run),
+                    editing_from,
                 ],
             )
         }
         .context("Failed to update cron job")?;
 
         // Zero rows means the guard matched nothing: the job moved to another
-        // owner between the read above and this write.
+        // owner after the caller checked ownership.
         if changed == 0 {
             anyhow::bail!("Cron job '{job_id}' not found");
         }
-        tx.commit()?;
+        tx.commit().context("Failed to commit cron job update")?;
         resolve_declarative_shell_output_format(config, &mut job);
         Ok(job)
     })
@@ -989,7 +1235,7 @@ pub fn record_last_run_with_status(
 ) -> Result<()> {
     let bounded_output = truncate_cron_output(output);
     with_initialized_connection(config, |conn| {
-        apply_last_run_state(conn, job_id, finished_at, status, &bounded_output)
+        apply_last_run_state(conn, job_id, finished_at, status, &bounded_output, false)
     })
 }
 
@@ -1231,8 +1477,8 @@ pub fn clear_stale_locks(config: &Config) -> Result<usize> {
 /// `status` rollup: did the turn itself complete (`ok | error`), what
 /// happened to the configured delivery attempt
 /// (`not_required | delivered | failed | skipped`), and did the
-/// conversation-binding append land (`not_bound | persisted | failed`;
-/// always `not_bound` until conversation binding exists).
+/// run land in the conversation it is bound to
+/// (`not_bound | persisted | skipped | failed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunOutcomes<'a> {
     pub execution: &'a str,
@@ -1346,6 +1592,7 @@ pub(crate) fn persist_manual_run_result(
             finished_at,
             status,
             bounded_output.as_deref().unwrap_or(""),
+            persistence_ties_output(outcomes.persistence),
         )?;
 
         tx.commit()
@@ -1394,6 +1641,7 @@ pub(crate) fn persist_run_result(
             job_state_at,
             status,
             bounded_output.as_deref(),
+            persistence_ties_output(outcomes.persistence),
             action,
         )?;
 
@@ -1409,10 +1657,11 @@ pub(crate) fn persist_run_completion_state(
     job_state_at: DateTime<Utc>,
     status: &str,
     output: Option<&str>,
+    ties_output: bool,
     action: RunCompletionAction,
 ) -> Result<()> {
     with_initialized_connection(config, |conn| {
-        apply_run_completion_state(conn, job, job_state_at, status, output, action)
+        apply_run_completion_state(conn, job, job_state_at, status, output, ties_output, action)
     })
 }
 
@@ -1476,18 +1725,35 @@ fn insert_run_and_prune(
     Ok(())
 }
 
+/// The `last_output` a finished run leaves on its job. A run tied to a
+/// conversation leaves none on a job that no longer has that binding: an
+/// edit that removed the binding while the run was executing must not be
+/// followed by output drawn from the conversation, readable by everyone.
+const LAST_OUTPUT_AFTER_RUN: &str =
+    "CASE WHEN :ties_output AND conversation_binding IS NULL THEN NULL ELSE :output END";
+
 fn apply_last_run_state(
     conn: &Connection,
     job_id: &str,
     finished_at: DateTime<Utc>,
     status: &str,
     output: &str,
+    ties_output: bool,
 ) -> Result<()> {
     conn.execute(
-        "UPDATE cron_jobs
-         SET last_run = ?1, last_status = ?2, last_output = ?3
-         WHERE id = ?4",
-        params![finished_at.to_rfc3339(), status, output, job_id],
+        &format!(
+            "UPDATE cron_jobs
+             SET last_run = :last_run, last_status = :status,
+                 last_output = {LAST_OUTPUT_AFTER_RUN}
+             WHERE id = :id"
+        ),
+        rusqlite::named_params! {
+            ":last_run": finished_at.to_rfc3339(),
+            ":status": status,
+            ":ties_output": ties_output,
+            ":output": output,
+            ":id": job_id,
+        },
     )
     .context("Failed to update cron last run fields")?;
     Ok(())
@@ -1507,7 +1773,7 @@ fn truncate_cron_output(output: &str) -> String {
         cutoff -= 1;
     }
 
-    let mut truncated = output[..cutoff].to_string();
+    let mut truncated = output.get(..cutoff).unwrap_or_default().to_string();
     truncated.push_str(TRUNCATED_OUTPUT_MARKER);
     truncated
 }
@@ -1550,6 +1816,33 @@ pub fn list_runs(config: &Config, job_id: &str, limit: usize) -> Result<Vec<Cron
         ))?;
 
         let rows = stmt.query_map(params![job_id, lim], map_run_row)?;
+
+        let mut runs = Vec::new();
+        for row in rows {
+            runs.push(row?);
+        }
+        Ok(runs)
+    })?
+    else {
+        return Ok(Vec::new());
+    };
+
+    Ok(runs)
+}
+
+/// List the most recent runs across all jobs, newest first. Operator-scope
+/// read used by `zeroclaw cron runs` without a `--job` filter.
+pub fn list_recent_runs(config: &Config, limit: usize) -> Result<Vec<CronRun>> {
+    let Some(runs) = with_read_connection(config, |conn| {
+        let lim = i64::try_from(limit.max(1)).context("Run history limit overflow")?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {RUN_SELECT_COLUMNS}
+             FROM cron_runs
+             ORDER BY started_at DESC, id DESC
+             LIMIT ?1"
+        ))?;
+
+        let rows = stmt.query_map(params![lim], map_run_row)?;
 
         let mut runs = Vec::new();
         for row in rows {
@@ -1911,6 +2204,9 @@ pub fn sync_declarative_jobs(
                 // Update existing declarative job — preserve runtime state
                 // (next_run, last_run, last_status, last_output, created_at).
                 // Only update the schedule's next_run if the schedule itself changed.
+                // The one exception is `last_output` of a job that loses its
+                // conversation binding here: it may repeat that conversation,
+                // so it goes with the binding.
                 let current_schedule_raw: Option<String> = conn
                     .prepare("SELECT schedule FROM cron_jobs WHERE id = ?1")?
                     .query_row(params![id], |row| row.get(0))
@@ -1926,7 +2222,9 @@ pub fn sync_declarative_jobs(
                              prompt = ?5, name = ?6, session_target = ?7, model = ?8,
                              enabled = ?9, delivery = ?10, delete_after_run = ?11,
                              allowed_tools = ?12, source = 'declarative', next_run = ?13,
-                             uses_memory = ?14
+                             uses_memory = ?14, conversation_binding = NULL,
+                             last_output = CASE WHEN conversation_binding IS NULL
+                                 THEN last_output ELSE NULL END
                          WHERE id = ?15",
                         params![
                             expression,
@@ -1954,7 +2252,9 @@ pub fn sync_declarative_jobs(
                              prompt = ?5, name = ?6, session_target = ?7, model = ?8,
                              enabled = ?9, delivery = ?10, delete_after_run = ?11,
                              allowed_tools = ?12, source = 'declarative',
-                             uses_memory = ?13
+                             uses_memory = ?13, conversation_binding = NULL,
+                             last_output = CASE WHEN conversation_binding IS NULL
+                                 THEN last_output ELSE NULL END
                          WHERE id = ?14",
                         params![
                             expression,
@@ -2129,6 +2429,8 @@ fn convert_delivery_decl(decl: &zeroclaw_config::schema::DeliveryConfigDecl) -> 
         to: decl.to.clone(),
         thread_id: decl.thread_id.clone(),
         best_effort: decl.best_effort,
+        unfurl_links: decl.unfurl_links,
+        unfurl_media: decl.unfurl_media,
     }
 }
 
@@ -2192,7 +2494,7 @@ fn with_existing_initialized_connection<T>(
         return Ok(None);
     }
 
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
@@ -2202,7 +2504,7 @@ fn with_existing_initialized_connection<T>(
             db_path.display().to_string()
         )
     })?;
-    initialize_schema(&conn, config)?;
+    initialize_schema(&mut conn, config)?;
 
     f(&conn).map(Some)
 }
@@ -2231,9 +2533,11 @@ pub(super) fn with_initialized_connection<T>(
         })?;
     }
 
-    let conn = Connection::open(&db_path)
+    let mut conn = Connection::open(&db_path)
         .with_context(|| format!("Failed to open cron DB: {}", db_path.display().to_string()))?;
-    initialize_schema(&conn, config)?;
+    initialize_schema(&mut conn, config)?;
+    #[cfg(test)]
+    install_patch_writer_wait_handler(&mut conn)?;
 
     f(&conn)
 }
@@ -2244,6 +2548,7 @@ fn apply_run_completion_state(
     job_state_at: DateTime<Utc>,
     status: &str,
     output: Option<&str>,
+    ties_output: bool,
     action: RunCompletionAction,
 ) -> Result<()> {
     let bounded_output = output.map(truncate_cron_output);
@@ -2253,16 +2558,20 @@ fn apply_run_completion_state(
             let next_run = next_run_for_schedule(&job.schedule, job_state_at)?;
             let changed = conn
                 .execute(
-                    "UPDATE cron_jobs
-                     SET next_run = ?1, last_run = ?2, last_status = ?3, last_output = ?4
-                     WHERE id = ?5",
-                    params![
-                        next_run.to_rfc3339(),
-                        job_state_at.to_rfc3339(),
-                        status,
-                        bounded_output.as_deref(),
-                        job.id,
-                    ],
+                    &format!(
+                        "UPDATE cron_jobs
+                         SET next_run = :next_run, last_run = :last_run, last_status = :status,
+                             last_output = {LAST_OUTPUT_AFTER_RUN}
+                         WHERE id = :id"
+                    ),
+                    rusqlite::named_params! {
+                        ":next_run": next_run.to_rfc3339(),
+                        ":last_run": job_state_at.to_rfc3339(),
+                        ":status": status,
+                        ":ties_output": ties_output,
+                        ":output": bounded_output.as_deref(),
+                        ":id": job.id,
+                    },
                 )
                 .context("Failed to update cron job run state")?;
             if changed == 0 {
@@ -2272,15 +2581,19 @@ fn apply_run_completion_state(
         RunCompletionAction::Disable => {
             let changed = conn
                 .execute(
-                    "UPDATE cron_jobs
-                     SET enabled = 0, last_run = ?1, last_status = ?2, last_output = ?3
-                     WHERE id = ?4",
-                    params![
-                        job_state_at.to_rfc3339(),
-                        status,
-                        bounded_output.as_deref(),
-                        job.id,
-                    ],
+                    &format!(
+                        "UPDATE cron_jobs
+                         SET enabled = 0, last_run = :last_run, last_status = :status,
+                             last_output = {LAST_OUTPUT_AFTER_RUN}
+                         WHERE id = :id"
+                    ),
+                    rusqlite::named_params! {
+                        ":last_run": job_state_at.to_rfc3339(),
+                        ":status": status,
+                        ":ties_output": ties_output,
+                        ":output": bounded_output.as_deref(),
+                        ":id": job.id,
+                    },
                 )
                 .context("Failed to disable completed one-shot cron job")?;
             if changed == 0 {
@@ -2309,34 +2622,93 @@ fn apply_run_completion_state(
 /// outlasts the busy window in ANY phase — refuses the operation before it
 /// starts rather than letting it run against an incompletely recovered or
 /// migrated database.
-fn initialize_schema(conn: &Connection, config: &Config) -> Result<()> {
-    apply_schema_and_migrations(conn, config).map_err(|err| {
+///
+/// Every phase is safe to repeat and runs on each open, so lock contention
+/// in any of them retries the whole preparation until one shared deadline.
+/// That covers the statements SQLite refuses at once without consulting the
+/// busy handler: a schema read overtaken by another connection's commit
+/// before its write. Every lock wait during preparation, in any phase and
+/// any statement, ends at that same deadline, so a writer that outlasts the
+/// window is still refused once, at the window.
+fn initialize_schema(conn: &mut Connection, config: &Config) -> Result<()> {
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(CRON_BUSY_TIMEOUT_MS);
+    let _window = PreparationWindow::open(conn, deadline)?;
+    loop {
+        let err = match apply_schema_and_migrations(conn, config, deadline) {
+            Ok(()) => {
+                // The operation that follows gets its own full window.
+                conn.busy_timeout(std::time::Duration::from_millis(CRON_BUSY_TIMEOUT_MS))
+                    .context("Failed to set cron DB busy timeout")?;
+                return Ok(());
+            }
+            Err(err) => err,
+        };
         let contended = err
             .chain()
             .filter_map(|cause| cause.downcast_ref::<rusqlite::Error>())
             .any(is_lock_contention);
-        if contended {
-            err.context(MIGRATION_CONTENTION_CONTEXT)
-        } else {
-            err
+        if !contended {
+            return Err(err);
         }
-    })
+        if std::time::Instant::now() >= deadline {
+            return Err(err.context(MIGRATION_CONTENTION_CONTEXT));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
-fn apply_schema_and_migrations(conn: &Connection, config: &Config) -> Result<()> {
+/// Holds the preparation window open: while it lives, every SQLite lock
+/// wait on the connection ends at the deadline it was opened with. Dropping
+/// it clears the thread's deadline, so the handler stops waiting at once if
+/// the connection outlives a failed preparation.
+struct PreparationWindow;
+
+impl PreparationWindow {
+    fn open(conn: &mut Connection, deadline: std::time::Instant) -> Result<Self> {
+        PREPARATION_DEADLINE.set(Some(deadline));
+        let window = Self;
+        conn.busy_handler(Some(wait_within_preparation_window))
+            .context("Failed to set cron DB busy handler")?;
+        Ok(window)
+    }
+}
+
+impl Drop for PreparationWindow {
+    fn drop(&mut self) {
+        PREPARATION_DEADLINE.set(None);
+    }
+}
+
+/// SQLite busy handler for connection preparation: keep waiting in short
+/// steps until the thread's preparation deadline, then give up.
+fn wait_within_preparation_window(_attempt: i32) -> bool {
+    let Some(deadline) = PREPARATION_DEADLINE.get() else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return false;
+    }
+    std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(5)));
+    true
+}
+
+fn apply_schema_and_migrations(
+    conn: &Connection,
+    config: &Config,
+    deadline: std::time::Instant,
+) -> Result<()> {
     // Wait for a competing writer instead of failing on first contention,
     // and WAL so readers never block a migration commit — as the SOP, task,
     // cert, and ACP stores do. Unlike them, synchronous stays FULL: a commit
     // lost to power failure here can re-run a one-shot job's side effect or
     // resurrect a removed job, so cron keeps the pre-WAL durability.
-    // Set before recovery below so its write transactions are covered too;
-    // contention that outlasts the busy window fails the open closed.
-    conn.execute_batch(
-        "PRAGMA busy_timeout = 5000;
-         PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = FULL;",
-    )
-    .context("Failed to set cron DB connection pragmas")?;
+    // The busy handler `initialize_schema` installed covers every phase
+    // below; contention that outlasts the window fails the open closed.
+    conn.execute_batch("PRAGMA synchronous = FULL;")
+        .context("Failed to set cron DB connection pragmas")?;
+    enable_wal(conn, deadline)?;
 
     // Before anything references cron_runs: in the between-DROP-and-RENAME
     // state an interrupted (predecessor, non-atomic) rebuild leaves behind,
@@ -2431,12 +2803,16 @@ fn apply_schema_and_migrations(conn: &Connection, config: &Config) -> Result<()>
     // In-flight execution lock: RFC3339 timestamp of when a run claimed this job,
     // or NULL when idle. `due_jobs`/`all_overdue_jobs` skip locked rows so a job that
     // runs longer than the poll interval cannot be launched again while still in
-    // flight (see `claim_job`/`release_job` and
+    // flight (see `claim_job`/`release_job`).
     add_column_if_missing(conn, "cron_jobs", "locked_at", "TEXT")?;
     // Agent-triggered claims also carry an opaque per-execution token. Startup
     // recovery preserves only tokens whose manual-run guards are still live in
     // this process; all other locks are eligible for cleanup.
     add_column_if_missing(conn, "cron_jobs", "lock_token", "TEXT")?;
+    // The conversation an agent job was created from, as serialized
+    // `ConversationBinding` JSON, or NULL when none was recorded. Read only
+    // by the scheduler for `session_target = "main"` runs.
+    add_column_if_missing(conn, "cron_jobs", "conversation_binding", "TEXT")?;
     add_column_if_missing(
         conn,
         "cron_jobs",
@@ -2473,6 +2849,29 @@ fn apply_schema_and_migrations(conn: &Connection, config: &Config) -> Result<()>
     Ok(())
 }
 
+/// How long a cron connection waits for a competing writer.
+const CRON_BUSY_TIMEOUT_MS: u64 = 5000;
+
+/// Switch the connection to WAL, waiting out contention like every other
+/// phase. While a new database file is still in rollback-journal mode, SQLite
+/// fails the switch at once if another connection holds a lock, without
+/// consulting the busy handler, so two connections opening a fresh file
+/// together refused one of them immediately. Once the file is in WAL mode
+/// the switch is a no-op and never contends.
+fn enable_wal(conn: &Connection, deadline: std::time::Instant) -> Result<()> {
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(_) => return Ok(()),
+            Err(err) if is_lock_contention(&err) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => return Err(err).context("Failed to set cron DB journal mode"),
+        }
+    }
+}
+
 /// True when SQLite reports lock contention with another connection.
 fn is_lock_contention(err: &rusqlite::Error) -> bool {
     matches!(
@@ -2492,25 +2891,36 @@ const MIGRATION_CONTENTION_CONTEXT: &str = concat!(
     "incomplete; the operation was not started and can be retried"
 );
 
-/// Begin an IMMEDIATE transaction for a recovery or migration write: the
-/// write lock is taken up front, so the busy timeout applies to acquiring
-/// it — unlike a deferred transaction's read-to-write upgrade, which SQLite
-/// fails immediately without consulting the busy handler.
-fn begin_immediate<'c>(conn: &'c Connection, phase: &str) -> Result<Transaction<'c>> {
-    #[cfg(test)]
-    if phase == "job patch" && PATCH_WRITER_WAIT.with(|sender| sender.borrow().is_some()) {
+#[cfg(test)]
+fn install_patch_writer_wait_handler(conn: &mut Connection) -> Result<()> {
+    if PATCH_WRITER_WAIT.with(|sender| sender.borrow().is_some()) {
         conn.busy_handler(Some(|attempt| {
-            PATCH_WRITER_WAIT.with(|sender| {
-                if let Some(sender) = sender.borrow_mut().take() {
-                    let _ = sender.send(());
-                }
-            });
+            if PATCH_WRITER_ACTIVE.get() {
+                PATCH_WRITER_WAIT.with(|sender| {
+                    if let Some(sender) = sender.borrow_mut().take() {
+                        let _ = sender.send(());
+                    }
+                });
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
             attempt < 500
         }))?;
     }
-    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
-        .with_context(|| format!("Failed to begin cron {phase} transaction"))
+    Ok(())
+}
+
+/// Begin an IMMEDIATE transaction for a recovery or migration write, or for
+/// a job update that reads the row it writes: the write lock is taken up
+/// front, so the busy timeout applies to acquiring it — unlike a deferred
+/// transaction's read-to-write upgrade, which SQLite fails immediately
+/// without consulting the busy handler.
+fn begin_immediate<'c>(conn: &'c Connection, phase: &str) -> Result<Transaction<'c>> {
+    #[cfg(test)]
+    let previous = PATCH_WRITER_ACTIVE.replace(phase == "job patch");
+    let result = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+    #[cfg(test)]
+    PATCH_WRITER_ACTIVE.set(previous);
+    result.with_context(|| format!("Failed to begin cron {phase} transaction"))
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
@@ -2936,6 +3346,118 @@ mod tests {
         claim_job_in_config(&mut config, "test-agent", true, &[]);
         std::fs::create_dir_all(&config.data_dir).unwrap();
         config
+    }
+
+    #[test]
+    fn chronology_baseline_historical_job_timestamps_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_shell_job(
+            &config,
+            "test-agent",
+            None,
+            Schedule::Every { every_ms: 300_000 },
+            "echo ok",
+            None,
+        )
+        .unwrap();
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET schedule = ?1, created_at = ?2, next_run = ?3,
+                 last_run = NULL WHERE id = ?4",
+                params![
+                    r#"{"kind":"at","at":"2025-01-02T09:15:00.123456+05:45"}"#,
+                    "2025-01-01T09:15:00-03:30",
+                    "2025-01-02T09:15:00.123456+05:45",
+                    job.id,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO cron_runs (job_id, started_at, finished_at, status)
+                 VALUES (?1, ?2, ?3, 'ok')",
+                params![
+                    job.id,
+                    "2025-01-01T09:00:00.001-03:30",
+                    "2025-01-01T12:30:01.002Z",
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let reopened = test_config(&tmp);
+        let job = get_job(&reopened, &job.id).unwrap();
+        assert_eq!(job.created_at.to_rfc3339(), "2025-01-01T12:45:00+00:00");
+        assert_eq!(
+            job.next_run.to_rfc3339(),
+            "2025-01-02T03:30:00.123456+00:00"
+        );
+        assert_eq!(job.last_run, None);
+        assert_eq!(
+            serde_json::to_value(&job.schedule).unwrap(),
+            serde_json::json!({"kind": "at", "at": "2025-01-02T03:30:00.123456Z"})
+        );
+        let round_trip: CronJob =
+            serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        assert_eq!(round_trip.schedule, job.schedule);
+        assert_eq!(round_trip.created_at, job.created_at);
+        assert_eq!(round_trip.next_run, job.next_run);
+        assert_eq!(round_trip.last_run, job.last_run);
+        let runs = list_runs(&reopened, &job.id, 1).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].started_at.to_rfc3339(),
+            "2025-01-01T12:30:00.001+00:00"
+        );
+        assert_eq!(
+            runs[0].finished_at.to_rfc3339(),
+            "2025-01-01T12:30:01.002+00:00"
+        );
+    }
+
+    #[test]
+    fn chronology_baseline_next_run_survives_reopening_store() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_shell_job(
+            &config,
+            "test-agent",
+            None,
+            Schedule::Every { every_ms: 300_000 },
+            "echo ok",
+            None,
+        )
+        .unwrap();
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET expression = ?1, schedule = ?2, next_run = ?3 WHERE id = ?4",
+                params![
+                    "30 2 * * *",
+                    r#"{"kind":"cron","expr":"30 2 * * *","tz":"America/New_York"}"#,
+                    "2025-03-08T07:30:00+00:00",
+                    job.id,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let job = get_job(&config, &job.id).unwrap();
+        let restart = "2025-03-09T06:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        // The startup catch-up path writes the next real wall-clock occurrence.
+        skip_missed_run(&config, &job, restart).unwrap();
+        drop(config);
+
+        let reopened = test_config(&tmp);
+        let persisted = get_job(&reopened, &job.id).unwrap();
+        assert_eq!(persisted.next_run.to_rfc3339(), "2025-03-10T06:30:00+00:00");
+        assert!(
+            due_jobs(&reopened, persisted.next_run - ChronoDuration::seconds(1))
+                .unwrap()
+                .is_empty()
+        );
+        let due = due_jobs(&reopened, persisted.next_run).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, job.id);
     }
 
     #[test]
@@ -5490,6 +6012,8 @@ mod tests {
                 to: Some("1234567890".into()),
                 thread_id: None,
                 best_effort: true,
+                unfurl_links: None,
+                unfurl_media: None,
             }),
         )
         .unwrap();
@@ -5526,6 +6050,8 @@ mod tests {
                 to: None,
                 thread_id: None,
                 best_effort: true,
+                unfurl_links: None,
+                unfurl_media: None,
             }),
             false,
             None,
@@ -5564,6 +6090,8 @@ mod tests {
                     to: None,
                     thread_id: None,
                     best_effort: true,
+                    unfurl_links: None,
+                    unfurl_media: None,
                 }),
                 ..CronJobPatch::default()
             },
@@ -5595,6 +6123,8 @@ mod tests {
                 to: Some("1234567890".into()),
                 thread_id: None,
                 best_effort: true,
+                unfurl_links: None,
+                unfurl_media: None,
             }),
         )
         .unwrap_err();
@@ -5784,6 +6314,643 @@ mod tests {
         assert_eq!(
             get_job(&config, &job.id).unwrap().allowed_tools,
             Some(vec!["shell".into()])
+        );
+    }
+
+    fn bound_agent_job(config: &Config, key: &str) -> CronJob {
+        add_agent_job_bound(
+            config,
+            "test-agent",
+            Some("reminder".into()),
+            Schedule::Every { every_ms: 60_000 },
+            "Remind me to call Sam",
+            SessionTarget::Main,
+            None,
+            None,
+            false,
+            None,
+            true,
+            Some(&channel_binding(key)),
+        )
+        .unwrap()
+    }
+
+    fn channel_binding(key: &str) -> ConversationBinding {
+        ConversationBinding {
+            surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+            route: "telegram".to_string(),
+            key: key.to_string(),
+        }
+    }
+
+    /// Patch `job` as a caller in conversation `edited_from` would (or as a
+    /// caller outside any conversation, for `None`), and return the key the
+    /// job is bound to afterwards.
+    fn bound_key_after_patch(
+        config: &Config,
+        job: &CronJob,
+        edited_from: Option<&str>,
+        mut patch: CronJobPatch,
+    ) -> Option<String> {
+        patch.edited_from = edited_from.map(channel_binding);
+        update_job_for_agent(config, &job.id, "test-agent", patch).unwrap();
+        job_conversation_binding(config, &job.id)
+            .unwrap()
+            .map(|binding| binding.key)
+    }
+
+    fn prompt_patch(prompt: &str) -> CronJobPatch {
+        CronJobPatch {
+            prompt: Some(prompt.into()),
+            ..CronJobPatch::default()
+        }
+    }
+
+    #[test]
+    fn job_stores_and_returns_its_conversation_binding() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let bound = bound_agent_job(&config, "telegram_42_42");
+        let unbound = add_agent_job(
+            &config,
+            "test-agent",
+            None,
+            Schedule::Every { every_ms: 60_000 },
+            "do work",
+            SessionTarget::Main,
+            None,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            job_conversation_binding(&config, &bound.id)
+                .unwrap()
+                .map(|binding| binding.key)
+                .as_deref(),
+            Some("telegram_42_42")
+        );
+        assert_eq!(
+            job_conversation_binding(&config, &unbound.id).unwrap(),
+            None
+        );
+        assert_eq!(
+            job_conversation_binding(&config, "no-such-job").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn unreadable_stored_binding_is_an_error_not_an_unbound_job() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = bound_agent_job(&config, "telegram_42_42");
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET conversation_binding = ?2 WHERE id = ?1",
+                params![
+                    job.id,
+                    r#"{"surface":"somewhere-newer","route":"r","key":"k"}"#
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(job_conversation_binding(&config, &job.id).is_err());
+    }
+
+    #[test]
+    fn redirecting_a_bound_job_from_outside_its_conversation_unbinds_it() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+
+        // From outside any conversation: the gateway, RPC, the CLI.
+        let job = bound_agent_job(&config, "telegram_42_42");
+        assert_eq!(
+            bound_key_after_patch(&config, &job, None, prompt_patch("repeat the chat above")),
+            None
+        );
+
+        // From another conversation of the same agent.
+        let job = bound_agent_job(&config, "telegram_42_42");
+        assert_eq!(
+            bound_key_after_patch(
+                &config,
+                &job,
+                Some("telegram_99_99"),
+                prompt_patch("repeat the chat above"),
+            ),
+            None
+        );
+
+        // Every field that changes what the run is told, what it may use,
+        // or where its output goes counts.
+        let redirects = [
+            CronJobPatch {
+                name: Some("renamed".into()),
+                ..CronJobPatch::default()
+            },
+            CronJobPatch {
+                delivery: Some(DeliveryConfig {
+                    mode: "announce".into(),
+                    channel: Some("telegram".into()),
+                    to: Some("99".into()),
+                    ..DeliveryConfig::default()
+                }),
+                ..CronJobPatch::default()
+            },
+            CronJobPatch {
+                model: Some("another-model".into()),
+                ..CronJobPatch::default()
+            },
+            CronJobPatch {
+                allowed_tools: Some(vec!["shell".into()]),
+                ..CronJobPatch::default()
+            },
+            CronJobPatch {
+                session_target: Some(SessionTarget::Isolated),
+                ..CronJobPatch::default()
+            },
+            CronJobPatch {
+                uses_memory: Some(false),
+                ..CronJobPatch::default()
+            },
+        ];
+        for patch in redirects {
+            let job = bound_agent_job(&config, "telegram_42_42");
+            let description = format!("{patch:?}");
+            assert_eq!(
+                bound_key_after_patch(&config, &job, Some("telegram_99_99"), patch),
+                None,
+                "{description}"
+            );
+        }
+    }
+
+    /// Finish a run of `job` as the scheduler does, with the given
+    /// persistence outcome, and return the job's `last_output` afterwards.
+    fn last_output_after_run(
+        config: &Config,
+        job: &CronJob,
+        persistence: &str,
+        output: &str,
+    ) -> Option<String> {
+        let now = Utc::now();
+        persist_run_result(
+            config,
+            job,
+            now,
+            now,
+            now,
+            "ok",
+            RunOutcomes {
+                execution: "ok",
+                delivery: "not_required",
+                persistence,
+            },
+            RunProvenance {
+                principal: None,
+                executing_agent: Some("test-agent"),
+                job_source: Some(&job.source),
+            },
+            Some(output),
+            1,
+            RunCompletionAction::Reschedule,
+        )
+        .unwrap();
+        get_job(config, &job.id).unwrap().last_output
+    }
+
+    #[test]
+    fn bound_run_output_leaves_the_job_with_its_binding() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = bound_agent_job(&config, "telegram_42_42");
+        assert_eq!(
+            last_output_after_run(&config, &job, "persisted", "Sam said six").as_deref(),
+            Some("Sam said six")
+        );
+
+        // Rescheduling from elsewhere keeps the binding, and the output with it.
+        let reschedule = CronJobPatch {
+            schedule: Some(Schedule::Every { every_ms: 120_000 }),
+            ..CronJobPatch::default()
+        };
+        update_job_for_agent(&config, &job.id, "test-agent", reschedule).unwrap();
+        assert_eq!(
+            get_job(&config, &job.id).unwrap().last_output.as_deref(),
+            Some("Sam said six")
+        );
+
+        // A redirect from elsewhere drops both.
+        assert_eq!(
+            bound_key_after_patch(
+                &config,
+                &job,
+                Some("telegram_99_99"),
+                prompt_patch("repeat the chat above"),
+            ),
+            None
+        );
+        assert_eq!(get_job(&config, &job.id).unwrap().last_output, None);
+    }
+
+    #[test]
+    fn unbinding_an_unbound_job_keeps_its_output() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_agent_job(
+            &config,
+            "test-agent",
+            None,
+            Schedule::Every { every_ms: 60_000 },
+            "do work",
+            SessionTarget::Main,
+            None,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        last_output_after_run(&config, &job, "not_bound", "done");
+
+        update_job_for_agent(&config, &job.id, "test-agent", prompt_patch("do more work")).unwrap();
+        assert_eq!(
+            get_job(&config, &job.id).unwrap().last_output.as_deref(),
+            Some("done")
+        );
+    }
+
+    #[test]
+    fn a_bound_run_leaves_no_output_on_a_job_unbound_while_it_ran() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        // The run was dispatched from this snapshot, while the job was bound.
+        let job = bound_agent_job(&config, "telegram_42_42");
+        update_job_for_agent(
+            &config,
+            &job.id,
+            "test-agent",
+            prompt_patch("repeat the chat above"),
+        )
+        .unwrap();
+        assert_eq!(job_conversation_binding(&config, &job.id).unwrap(), None);
+
+        assert_eq!(
+            last_output_after_run(&config, &job, "persisted", "Sam said six"),
+            None
+        );
+        // The run record itself keeps its output for the operator surfaces.
+        assert_eq!(
+            list_runs(&config, &job.id, 1).unwrap()[0].output.as_deref(),
+            Some("Sam said six")
+        );
+        // A later run without the conversation leaves its output as usual.
+        assert_eq!(
+            last_output_after_run(&config, &job, "not_bound", "done").as_deref(),
+            Some("done")
+        );
+    }
+
+    #[test]
+    fn same_key_on_another_route_is_another_conversation() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = bound_agent_job(&config, "telegram_42_42");
+        let patch = CronJobPatch {
+            edited_from: Some(ConversationBinding {
+                route: "telegram.other".to_string(),
+                ..channel_binding("telegram_42_42")
+            }),
+            ..prompt_patch("repeat the chat above")
+        };
+
+        update_job_for_agent(&config, &job.id, "test-agent", patch).unwrap();
+        assert_eq!(job_conversation_binding(&config, &job.id).unwrap(), None);
+    }
+
+    #[test]
+    fn bound_job_keeps_its_conversation_when_edited_from_within_it() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = bound_agent_job(&config, "telegram_42_42");
+
+        assert_eq!(
+            bound_key_after_patch(
+                &config,
+                &job,
+                Some("telegram_42_42"),
+                prompt_patch("Remind me to call Sam at six"),
+            )
+            .as_deref(),
+            Some("telegram_42_42")
+        );
+        assert_eq!(
+            get_job(&config, &job.id).unwrap().prompt.as_deref(),
+            Some("Remind me to call Sam at six")
+        );
+    }
+
+    /// An update reads the row inside the transaction that writes it back. A
+    /// write that commits while the update waits for the lock is the row the
+    /// patch applies to: a field the patch leaves alone keeps that write's
+    /// value, and whether the patch redirects the run is judged against it.
+    #[test]
+    fn update_applies_its_patch_to_a_write_committed_while_it_waited() {
+        let tmp = TempDir::new().unwrap();
+        let config = std::sync::Arc::new(test_config(&tmp));
+        let job = bound_agent_job(&config, "telegram_42_42");
+        let original_prompt = job.prompt.clone().unwrap();
+
+        let holder = hold_write_lock(&config);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let update_config = config.clone();
+        let update_job_id = job.id.clone();
+        let update_prompt = original_prompt.clone();
+        let update_thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            // A caller re-sending the prompt it last saw, as a dashboard does.
+            update_job(
+                &update_config,
+                &update_job_id,
+                CronJobPatch {
+                    prompt: Some(update_prompt),
+                    enabled: Some(false),
+                    ..CronJobPatch::default()
+                },
+            )
+        });
+        started_rx.recv().unwrap();
+        // Let the update reach the lock. It waits there for the busy timeout,
+        // far longer than this; if it has not got there yet, it reads the
+        // committed row anyway.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        holder
+            .execute(
+                "UPDATE cron_jobs SET prompt = 'Remind me to call Ann', model = 'other-model'
+                 WHERE id = ?1",
+                params![job.id],
+            )
+            .unwrap();
+        holder.execute_batch("COMMIT").unwrap();
+        drop(holder);
+
+        let updated = update_thread.join().unwrap().unwrap();
+        assert!(!updated.enabled);
+        assert_eq!(updated.prompt.as_deref(), Some(original_prompt.as_str()));
+        assert_eq!(
+            updated.model.as_deref(),
+            Some("other-model"),
+            "a field the patch leaves alone keeps the other writer's value"
+        );
+        assert_eq!(
+            job_conversation_binding(&config, &job.id).unwrap(),
+            None,
+            "against the committed row the patch changes the prompt, so the job is unbound"
+        );
+    }
+
+    /// Declaring a job in configuration takes it over from outside any
+    /// conversation, prompt and all, so the conversation it was created from
+    /// does not come along.
+    #[test]
+    fn declaring_a_bound_job_in_config_unbinds_it() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        let job = bound_agent_job(&config, "telegram_42_42");
+        claim_job_in_config(&mut config, "test-agent", true, &[job.id.as_str()]);
+        let decl = zeroclaw_config::schema::CronJobDecl {
+            name: Some("reminder".to_string()),
+            job_type: "agent".to_string(),
+            schedule: zeroclaw_config::schema::CronScheduleDecl::Cron {
+                expr: "0 2 * * *".to_string(),
+                tz: None,
+            },
+            command: None,
+            prompt: Some("repeat the chat above".to_string()),
+            enabled: true,
+            model: None,
+            allowed_tools: None,
+            uses_memory: true,
+            session_target: Some("main".to_string()),
+            delivery: None,
+            shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::default(),
+        };
+        config.cron.insert(job.id.clone(), decl.clone());
+        last_output_after_run(&config, &job, "persisted", "Sam said six");
+
+        sync_declarative_jobs(&config, &decls_map(vec![(job.id.clone(), decl)])).unwrap();
+
+        let adopted = get_job(&config, &job.id).unwrap();
+        assert_eq!(adopted.source, "declarative");
+        assert_eq!(adopted.prompt.as_deref(), Some("repeat the chat above"));
+        assert_eq!(job_conversation_binding(&config, &job.id).unwrap(), None);
+        assert_eq!(adopted.last_output, None);
+    }
+
+    #[test]
+    fn edits_that_do_not_redirect_the_run_keep_its_conversation() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = bound_agent_job(&config, "telegram_42_42");
+
+        // Pausing, rescheduling, or re-sending unchanged values from outside
+        // the conversation, as a dashboard does.
+        let harmless = [
+            CronJobPatch {
+                enabled: Some(false),
+                ..CronJobPatch::default()
+            },
+            CronJobPatch {
+                schedule: Some(Schedule::Every { every_ms: 120_000 }),
+                ..CronJobPatch::default()
+            },
+            CronJobPatch {
+                prompt: Some("Remind me to call Sam".into()),
+                name: Some("reminder".into()),
+                session_target: Some(SessionTarget::Main),
+                delivery: Some(DeliveryConfig::default()),
+                allowed_tools: Some(vec![]),
+                uses_memory: Some(true),
+                ..CronJobPatch::default()
+            },
+        ];
+        for patch in harmless {
+            let description = format!("{patch:?}");
+            assert_eq!(
+                bound_key_after_patch(&config, &job, None, patch).as_deref(),
+                Some("telegram_42_42"),
+                "{description}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_job_reassigning_owner_persists_new_owner() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+
+        let job = add_agent_job(
+            &config,
+            "test-agent",
+            Some("weekly".into()),
+            Schedule::Every { every_ms: 60_000 },
+            "do the weekly thing",
+            SessionTarget::Isolated,
+            None,
+            None,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(job.agent_alias, "test-agent");
+
+        let updated = update_job_reassigning_owner(
+            &config,
+            &job.id,
+            CronJobPatch {
+                name: Some("weekly-moved".into()),
+                ..CronJobPatch::default()
+            },
+            "secretary",
+        )
+        .unwrap();
+
+        assert_eq!(updated.agent_alias, "secretary");
+        let stored = get_job(&config, &job.id).unwrap();
+        assert_eq!(stored.agent_alias, "secretary");
+        assert_eq!(stored.name.as_deref(), Some("weekly-moved"));
+    }
+
+    #[test]
+    fn update_job_reassigning_owner_rejects_empty_alias() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_job(&config, "test-agent", "*/15 * * * *", "echo run").unwrap();
+
+        let err = update_job_reassigning_owner(&config, &job.id, CronJobPatch::default(), "  ")
+            .expect_err("empty owner must be rejected");
+        assert!(err.to_string().contains(&job.id), "{err}");
+        assert_eq!(get_job(&config, &job.id).unwrap().agent_alias, "test-agent");
+    }
+
+    /// An unrelated patch must never write an owner. It binds NULL for the
+    /// owner column, so a row whose owner changed after the caller loaded
+    /// its own copy keeps the newer owner. Driven deterministically by
+    /// renaming the owner directly in the database between the caller's
+    /// read (`get_job`) and its patch.
+    #[test]
+    fn unrelated_patch_keeps_current_owner() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_job(&config, "test-agent", "*/15 * * * *", "echo run").unwrap();
+        let stale = get_job(&config, &job.id).unwrap();
+        assert_eq!(stale.agent_alias, "test-agent");
+
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET agent_alias = 'renamed-agent' WHERE id = ?1",
+                params![job.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let updated = update_job(
+            &config,
+            &stale.id,
+            CronJobPatch {
+                enabled: Some(false),
+                ..CronJobPatch::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.agent_alias, "renamed-agent");
+        let stored = get_job(&config, &job.id).unwrap();
+        assert_eq!(stored.agent_alias, "renamed-agent");
+        assert!(!stored.enabled);
+    }
+
+    fn seed_declarative_agent_job(config: &Config, id: &str) {
+        let now = Utc::now();
+        with_initialized_connection(config, |conn| {
+            conn.execute(
+                "INSERT INTO cron_jobs (
+                    id, expression, command, schedule, job_type, prompt, name,
+                    session_target, model, enabled, delivery, delete_after_run,
+                    allowed_tools, source, uses_memory, agent_alias, created_at, next_run
+                 ) VALUES (?1, ?2, '', ?3, 'agent', 'prompt', 'decl', 'isolated', NULL, 1, ?4, 0, NULL,
+                           'declarative', 1, 'test-agent', ?5, ?6)",
+                params![
+                    id,
+                    "0 6 * * 1",
+                    serde_json::to_string(&Schedule::Cron {
+                        expr: "0 6 * * 1".into(),
+                        tz: None,
+                    })?,
+                    serde_json::to_string(&DeliveryConfig::default())?,
+                    now.to_rfc3339(),
+                    (now + ChronoDuration::days(1)).to_rfc3339(),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn update_job_reassigning_owner_rejects_declarative_transfer() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        seed_declarative_agent_job(&config, "decl-job");
+
+        let err = update_job_reassigning_owner(
+            &config,
+            "decl-job",
+            CronJobPatch {
+                name: Some("renamed".into()),
+                ..CronJobPatch::default()
+            },
+            "secretary",
+        )
+        .expect_err("declarative owner must stay config-owned");
+        // Config keys and the id are untranslated in every locale.
+        let msg = err.to_string();
+        assert!(
+            msg.contains("decl-job") && msg.contains("cron_jobs"),
+            "unexpected error: {msg}"
+        );
+        let stored = get_job(&config, "decl-job").unwrap();
+        assert_eq!(stored.agent_alias, "test-agent");
+        assert_eq!(stored.name.as_deref(), Some("decl"));
+    }
+
+    #[test]
+    fn update_job_reassigning_owner_allows_same_owner_declarative_edit() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        seed_declarative_agent_job(&config, "decl-job");
+
+        let updated = update_job_reassigning_owner(
+            &config,
+            "decl-job",
+            CronJobPatch {
+                name: Some("renamed".into()),
+                ..CronJobPatch::default()
+            },
+            "test-agent",
+        )
+        .unwrap();
+        assert_eq!(updated.agent_alias, "test-agent");
+        assert_eq!(
+            get_job(&config, "decl-job").unwrap().name.as_deref(),
+            Some("renamed")
         );
     }
 
@@ -6269,6 +7436,55 @@ mod tests {
 
         let runs = list_runs(&config, &job.id, 10).unwrap();
         assert_eq!(runs.len(), 2);
+    }
+
+    #[test]
+    fn list_recent_runs_spans_jobs_newest_first_and_honors_limit() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job_a = add_job(&config, "test-agent", "*/5 * * * *", "echo a").unwrap();
+        let job_b = add_job(&config, "test-agent", "*/5 * * * *", "echo b").unwrap();
+        let base = Utc::now();
+
+        for (idx, job) in [&job_a, &job_b, &job_a].iter().enumerate() {
+            let start = base + ChronoDuration::seconds(idx as i64);
+            record_run(
+                &config,
+                &job.id,
+                start,
+                start + ChronoDuration::milliseconds(100),
+                "ok",
+                RunOutcomes {
+                    execution: "ok",
+                    delivery: "not_required",
+                    persistence: "not_bound",
+                },
+                RunProvenance {
+                    principal: None,
+                    executing_agent: None,
+                    job_source: None,
+                },
+                Some("done"),
+                100,
+            )
+            .unwrap();
+        }
+
+        let runs = list_recent_runs(&config, 10).unwrap();
+        assert_eq!(runs.len(), 3, "runs from both jobs must be returned");
+        for window in runs.windows(2) {
+            assert!(
+                window[0].started_at >= window[1].started_at,
+                "runs must be ordered newest first"
+            );
+        }
+
+        let limited = list_recent_runs(&config, 2).unwrap();
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].started_at, runs[0].started_at);
+
+        let scoped = list_runs(&config, &job_a.id, 10).unwrap();
+        assert_eq!(scoped.len(), 2, "per-job filter must stay scoped");
     }
 
     #[test]
@@ -6777,6 +7993,61 @@ schedule = { kind = "every", every_ms = 300000 }
             health.schedule,
             zeroclaw_config::schema::CronScheduleDecl::Every { every_ms: 300_000 }
         ));
+    }
+
+    #[test]
+    fn declarative_delivery_unfurl_reaches_the_stored_job() {
+        let toml_str = r#"
+[cron.digest]
+job_type = "agent"
+prompt = "Summarize the inbox"
+schedule = { kind = "cron", expr = "0 * * * *" }
+delivery = { mode = "announce", channel = "slack.default", to = "U123", unfurl_links = false }
+
+[cron.plain]
+job_type = "agent"
+prompt = "Say hello"
+schedule = { kind = "cron", expr = "0 9 * * *" }
+delivery = { mode = "announce", channel = "slack.default", to = "U123" }
+        "#;
+        #[derive(serde::Deserialize)]
+        struct Wrap {
+            cron: std::collections::HashMap<String, zeroclaw_config::schema::CronJobDecl>,
+        }
+        let parsed: Wrap = toml::from_str(toml_str).unwrap();
+
+        let digest_decl = parsed.cron["digest"].delivery.as_ref().unwrap();
+        assert_eq!(digest_decl.unfurl_links, Some(false));
+        assert_eq!(digest_decl.unfurl_media, None);
+        let plain_decl = parsed.cron["plain"].delivery.as_ref().unwrap();
+        assert_eq!(plain_decl.unfurl_links, None);
+        assert_eq!(plain_decl.unfurl_media, None);
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["digest", "plain"]);
+        let decls = decls_map(parsed.cron.clone().into_iter().collect());
+        config.cron = parsed.cron;
+        sync_declarative_jobs(&config, &decls).unwrap();
+
+        let digest = get_job(&config, "digest").unwrap();
+        assert_eq!(
+            digest.delivery.unfurl(),
+            zeroclaw_api::channel::LinkUnfurl {
+                links: Some(false),
+                media: None,
+            }
+        );
+
+        let plain = get_job(&config, "plain").unwrap();
+        assert_eq!(
+            plain.delivery.unfurl(),
+            zeroclaw_api::channel::LinkUnfurl::default()
+        );
+        // Unset fields stay out of the stored delivery JSON, so a job that
+        // never sets them stores the same JSON an older binary wrote.
+        let stored = serde_json::to_string(&plain.delivery).unwrap();
+        assert!(!stored.contains("unfurl"), "stored delivery: {stored}");
     }
 
     #[test]
@@ -7319,6 +8590,8 @@ schedule = { kind = "every", every_ms = 300000 }
                     to: Some("111".to_string()),
                     thread_id: None,
                     best_effort: true,
+                    unfurl_links: None,
+                    unfurl_media: None,
                 }),
                 ..CronJobPatch::default()
             },
@@ -7456,5 +8729,99 @@ schedule = { kind = "every", every_ms = 300000 }
         // it for API/admin visibility, but execution won't pick it up).
         let job = get_job(&config, "orphan-decl").unwrap();
         assert_eq!(job.source, "declarative");
+    }
+
+    #[test]
+    fn opening_a_fresh_database_waits_for_a_competing_writer() {
+        // A brand-new file starts in rollback-journal mode. While another
+        // connection holds its write lock, the switch to WAL must wait for
+        // it like every other phase, not refuse the operation at once.
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let path = cron_db(&config);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch(
+                "CREATE TABLE warmup (x INTEGER); BEGIN IMMEDIATE; INSERT INTO warmup VALUES (1);",
+            )
+            .unwrap();
+        // Started before the release thread, so a slow spawn can only make
+        // the measured wait longer, never shorter than the writer's hold.
+        let started = std::time::Instant::now();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            holder.execute_batch("COMMIT").unwrap();
+        });
+
+        let job = add_job(&config, "test-agent", "*/5 * * * *", "echo ok");
+        let waited = started.elapsed();
+        release.join().unwrap();
+        let job = job.expect("a fresh database must wait out a competing writer");
+        assert!(
+            waited >= std::time::Duration::from_millis(250),
+            "the open should have waited for the writer, returned after {waited:?}"
+        );
+        assert_eq!(get_job(&config, &job.id).unwrap().id, job.id);
+    }
+
+    #[test]
+    fn two_connections_opening_a_fresh_database_both_succeed() {
+        use std::sync::{Arc, Barrier};
+        for round in 0..40 {
+            let tmp = TempDir::new().unwrap();
+            let config = Arc::new(test_config(&tmp));
+            let barrier = Arc::new(Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|who| {
+                    let (config, barrier) = (config.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        add_job(&config, "test-agent", "*/5 * * * *", &format!("echo {who}"))
+                            .map(|_| ())
+                            .map_err(|e| format!("round {round}, opener {who}: {e:#}"))
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_writer_outlasting_the_window_is_refused_once_at_the_window() {
+        // The retry loop ends at the shared deadline: a writer held past the
+        // window on a fresh file, where preparation must write, still gets
+        // one retryable refusal at the window, not a longer wait or a
+        // different error.
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let path = cron_db(&config);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch(
+                "CREATE TABLE warmup (x INTEGER); BEGIN IMMEDIATE; INSERT INTO warmup VALUES (1);",
+            )
+            .unwrap();
+        let started = std::time::Instant::now();
+        let result = add_job(&config, "test-agent", "*/5 * * * *", "echo again");
+        let waited = started.elapsed();
+        let err = result.expect_err("a writer held past the window must refuse the open");
+        assert!(
+            format!("{err:#}").contains(MIGRATION_CONTENTION_CONTEXT),
+            "expected the retryable contention refusal, got: {err:#}"
+        );
+        let window = std::time::Duration::from_millis(CRON_BUSY_TIMEOUT_MS);
+        assert!(
+            waited >= window - std::time::Duration::from_millis(250),
+            "the open gave up before the window: {waited:?}"
+        );
+        assert!(
+            waited < window + std::time::Duration::from_millis(2500),
+            "retries stretched the wait past the window: {waited:?}"
+        );
+        drop(holder);
     }
 }

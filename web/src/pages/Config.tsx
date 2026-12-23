@@ -1,11 +1,14 @@
-// Schema-driven config editor (#6175). Curated section explorer
-// but lands on a per-section overview: pick a section in the sidebar, see
-// what's currently configured under it, click an item to edit, click +Add
-// to instantiate a new entry. Sections with root-level controls can also
-// compose a filtered FieldForm beside the picker.
+import HttpCredentials from "@/components/sections/HttpCredentials";
+import PluginTlsCredentials from "../components/sections/PluginTlsCredentials";
+// Schema-driven config editor. Bare /config opens the section navigator, with
+// an empty-state detail pane on wider screens; selecting a section or entry
+// opens its settings. Pick a section in the sidebar, see what's currently
+// configured under it, click an item to edit, click +Add to instantiate a new
+// entry. Sections with root-level controls can also compose a filtered
+// FieldForm beside the picker.
 //
 // URL structure:
-//   /config/:section             — section overview plus root settings when any
+//   /config/:section             — the selected section's view
 //   /config/:section/:type       — alias list for a provider/channel type
 //   /config/:section/:type/:alias — field form for a specific alias
 //
@@ -16,6 +19,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Check, ChevronRight, MessageSquare, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
+import { nextXmppPolicyKey } from "../lib/xmppPolicy";
 import {
   ApiError,
   deleteMapKey,
@@ -59,8 +63,7 @@ import { useLocaleContext } from "@/App";
 
 // Display order for the curated sidebar groups. Each `SectionInfo.group`
 // from the gateway lands in one of these buckets (anything else falls
-// into "Other"). Schema-attribute-driven grouping replaces this in v3 /
-// #5947.
+// into "Other").
 //
 // Foundation leads — Workspace / Providers / Channels / Memory /
 // Hardware / Tunnel are the most-edited sections, surfaced first inside
@@ -251,6 +254,39 @@ export default function Config() {
     if (!activeSection) return null;
     if (activeSection.key === VOICE_SECTION) return <BrowserVoiceSettings />;
 
+    if (activeSection.key === "secrets") {
+      return (
+        <SectionTabs
+          tabs={[
+            { key: "settings", label: t("plugin_tls.settings"), render: () => (
+                <FieldForm
+                  key={reloadKey}
+                  prefix="secrets"
+                  title={activeSection.label}
+                  onSaved={fetchDrift}
+                  drift={drifted}
+                />
+              ) },
+            {
+              key: "plugin-tls-credentials",
+              label: t("plugin_tls.title"),
+              render: () => <PluginTlsCredentials />,
+            },
+            {
+              key: "user-password-credentials",
+              label: t("http_credentials.user_password"),
+              render: () => <HttpCredentials key="user_password" kind="user_password" />,
+            },
+            {
+              key: "api-key-credentials",
+              label: t("http_credentials.api_key"),
+              render: () => <HttpCredentials key="api_key" kind="api_key" />,
+            },
+          ]}
+        />
+      );
+    }
+
     if (!activeSection.has_picker) {
       return (
         <WireTabForm
@@ -275,6 +311,13 @@ export default function Config() {
       // Pre-scoped operator-bind tab on a pairing channel's own page, so you
       // can authorize a user (no /bind message) right where you configured it.
       const channelExtraTabs: SectionTabSpec[] = [];
+      if (activeSection.key === "channels" && typeParam === "xmpp") {
+        channelExtraTabs.push({
+          key: "allowed_users",
+          label: t("xmpp.allowed_users"),
+          render: () => <XmppAllowedUsers channelAlias={aliasParam} onSaved={fetchDrift} />,
+        });
+      }
       if (
         activeSection.key === "channels" &&
         ["telegram", "wechat", "line"].includes(typeParam)
@@ -649,9 +692,6 @@ export default function Config() {
           <div className="flex h-full items-center justify-center">
             <div className="text-center max-w-sm">
               <Sparkles className="h-8 w-8 mx-auto mb-3 text-pc-text-faint" />
-              {/* i18n: reuse existing keys if present; otherwise these are
-                  the proposed new keys cfg.empty.title / cfg.empty.body
-                  (reported back to the owner of i18n.ts). */}
               <p className="text-sm font-medium text-pc-text-secondary">
                 {t("config.empty_title")}
               </p>
@@ -920,7 +960,6 @@ function AliasListView({
             />
           ))}
 
-          {/* Inline new alias row */}
           <div className="flex flex-col gap-1 px-4 py-3">
             <div className="flex items-center gap-2">
               <input
@@ -1078,6 +1117,57 @@ function WireTabForm({
       drift={drift}
     />
   );
+}
+
+/** Edit the canonical peer policy associated with this XMPP alias. */
+function XmppAllowedUsers({ channelAlias, onSaved }: { channelAlias: string; onSaved: () => void }) {
+  const [groups, setGroups] = useState<{ key: string; channel: string }[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const { keys } = await getMapKeys("peer_groups");
+      const matching: { key: string; channel: string }[] = [];
+      for (const key of keys) {
+        const { entries } = await listProps(`peer_groups.${key}`);
+        const channel = entries.find(e => e.path === `peer_groups.${key}.channel`)?.value;
+        if (channel === "xmpp" || channel === `xmpp.${channelAlias}`) matching.push({ key, channel });
+      }
+      if (!cancelled) setGroups(matching);
+    })().catch(e => { if (!cancelled) setError(e instanceof Error ? e.message : String(e)); })
+      .finally(() => { if (!cancelled) setLoaded(true); });
+    return () => { cancelled = true; };
+  }, [channelAlias]);
+  const createPolicy = async () => {
+    setCreating(true);
+    setError(null);
+    try {
+      const { keys } = await getMapKeys("peer_groups");
+      const key = nextXmppPolicyKey(channelAlias, keys);
+      await patchConfig([{
+        op: "add",
+        path: `peer_groups.${key}.channel`,
+        value: `xmpp.${channelAlias}`,
+      }]);
+      setGroups(previous => [...previous, { key, channel: `xmpp.${channelAlias}` }]);
+      onSaved();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCreating(false);
+    }
+  };
+  return <div className="flex flex-col gap-4">
+    <p>{t("xmpp.allowed_users_help")}</p>
+    {error && <p role="alert">{error}</p>}
+    {groups.map(group => <FieldForm key={group.key} prefix={`peer_groups.${group.key}`} title={`${group.key} (${group.channel})`}
+      includePath={p => p.endsWith(".external_peers") || p.endsWith(".ignore")}
+      scopeActionsToIncludedPaths onSaved={onSaved} />)}
+    <Button disabled={creating || !loaded} onClick={() => void createPolicy()}>{t("xmpp.create_policy")}</Button>
+    <Link to="/config/peer_groups">{t("xmpp.manage_peer_groups")}</Link>
+  </div>;
 }
 
 /**

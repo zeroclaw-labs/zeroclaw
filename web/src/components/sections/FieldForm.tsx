@@ -21,19 +21,20 @@
 
 import {
   forwardRef,
+  useCallback,
   useEffect,
   useImperativeHandle,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
   ExternalLink,
-  Eye,
-  EyeOff,
   FolderOpen,
   List as ListIcon,
+  LoaderCircle,
   MessageSquarePlus,
   Plus,
   Save,
@@ -42,6 +43,7 @@ import {
   X,
 } from "lucide-react";
 import DirectoryPicker from "./DirectoryPicker";
+import { SecretField } from "./SecretField";
 import ToolPicker from "@/components/ToolPicker";
 import ToolPermissionGrid, {
   type ToolPermissionGridValue,
@@ -69,7 +71,11 @@ import {
   type ObjectArrayPropMeta,
   type PatchOp,
 } from "../../lib/api";
-import { useConfigDraft } from "../../lib/draftStore";
+import {
+  invalidNumberDraftMessage,
+  invalidNumberDraftPath,
+  useConfigDraft,
+} from "../../lib/draftStore";
 import { fuzzyFilter } from "../../lib/fuzzy";
 import {
   SECRET_MAP_KIND,
@@ -77,6 +83,7 @@ import {
   secretMapEntryKey,
   secretMapKeyError,
 } from "./secretMap.logic";
+import { isOptionTypeHint, parseNumberDraft } from "./numberInput.logic";
 import { isLocalModelProviderName, primeModelProviderCatalog } from "../../lib/modelProviders";
 import EntityEnabledToggle from "../EntityEnabledToggle";
 
@@ -199,14 +206,15 @@ function rendererFor(
       return entry.enum_variants && entry.enum_variants.length > 0
         ? "select"
         : "text";
-    // Schema-driven alias reference (zeroclaw-labs/zeroclaw#7594). Dormant
-    // until the backend declares `PropKind::AliasRef`; until then no entry has
-    // this kind, so the per-section alias maps in FieldRow resolve refs.
     case "alias-ref":
       return "alias-ref";
     default:
       return "text";
   }
+}
+
+function isOptionalNumber(entry: ListResponseEntry): boolean {
+  return rendererFor(entry) === "number" && isOptionTypeHint(entry.type_hint);
 }
 
 // The dotted path's LAST segment, de-kebab/de-snake'd into space-separated
@@ -231,7 +239,7 @@ const LABEL_ACRONYMS = new Set([
 // Humanize the schema-provided dotted path's LAST segment into a Title-ish
 // label (de-kebab/de-snake, capitalize words, upper-case known acronyms).
 // Purely a presentation transform of the schema's own path — no hardcoded field
-// names — so the config renderer stays schema-driven (#6175). The dotted path
+// names — so the config renderer stays schema-driven. The dotted path
 // itself remains visible as a secondary line for unambiguous identification.
 function humanizeFieldLabel(path: string): string {
   return leafLabel(path)
@@ -390,6 +398,13 @@ function defaultInputValue(entry: ListResponseEntry): string {
   return "";
 }
 
+function savedDraftInputs(entries: ListResponseEntry[]): Record<string, string> {
+  return Object.fromEntries(
+    entries.filter((entry) => !entry.is_secret)
+      .map((entry) => [entry.path, defaultInputValue(entry)]),
+  );
+}
+
 function parseInput(entry: ListResponseEntry, raw: string): unknown {
   switch (rendererFor(entry)) {
     case "bool":
@@ -407,8 +422,8 @@ function parseInput(entry: ListResponseEntry, raw: string): unknown {
       }
     }
     case "number": {
-      const n = Number(raw);
-      return Number.isNaN(n) ? raw : n;
+      // Section Save and Save all parse here; optional clears must stay `null`.
+      return parseNumberDraft(entry.type_hint, raw, entry.kind === "integer");
     }
     default:
       return raw;
@@ -486,7 +501,7 @@ function isReferenceField(typeHint: string): boolean {
 // are excused by `treatAsOptional` at the call site, not here, so a genuinely
 // required ref like `model_provider` keeps its hint.)
 function isRequiredField(typeHint: string): boolean {
-  return !typeHint.replace(/\s+/g, "").startsWith("Option<");
+  return !isOptionTypeHint(typeHint);
 }
 
 // MCP server entries (`mcp.servers.<name>.<leaf>`) carry a transport-conditional
@@ -642,11 +657,12 @@ function loadAgentOptions(): Promise<AgentOptionsResponse> {
   return agentOptionsPromise;
 }
 
-// Generic alias-source resolution with in-flight de-dupe, keyed by the wire
-// `alias_source` value. Backs the schema-driven `kind === 'alias-ref'` picker
-// from zeroclaw-labs/zeroclaw#7594. Dormant on backends that predate that PR
-// (they never emit `alias_source`, so loadAliasSource is never called); when
-// the backend does declare it, this resolves the live values generically with
+// Generic alias-source resolution with in-flight de-dupe, keyed by the
+// namespace `aliasRefSource` returns (the wire `alias_source`, else one derived
+// from a recognized type_hint). Backs the schema-driven `kind === 'alias-ref'`
+// picker.
+// Backends that predate `PropKind::AliasRef` never send that kind, so this is
+// never called there; otherwise it resolves the live values generically with
 // no per-path special-casing, superseding the per-section maps below.
 const aliasSourcePromises: Record<string, Promise<string[]> | undefined> = {};
 function loadAliasSource(source: string): Promise<string[]> {
@@ -841,116 +857,6 @@ function agentAliasJumpPath(
   return `${base}/${encodeURIComponent(alias)}`;
 }
 
-// Secret field renderer. A populated secret shows a static "set" indicator and
-// a Change button so the stored value (and its length) is never represented in
-// the DOM until the operator opts in. Entering change mode reveals a masked
-// input with a reveal/hide eye toggle and a cancel control that reverts to the
-// set state. An unset secret renders the input directly with no cancel.
-//
-// The draft contract is unchanged: an empty value means "keep the stored
-// secret" (handled by handleSave's `e.is_secret && raw.length === 0` guard), so
-// cancelling clears the draft back to empty.
-function SecretField({
-  inputId,
-  populated,
-  value,
-  onChange,
-  multiline = false,
-}: {
-  inputId: string;
-  populated: boolean;
-  value: string;
-  onChange: (next: string) => void;
-  multiline?: boolean;
-}) {
-  // Start in change mode when a populated field already carries a staged draft
-  // value (operator typed a replacement, navigated away, came back). Otherwise
-  // the pending edit would hide behind the "set" indicator and the operator
-  // could not see or read back their own unsaved change.
-  const [changing, setChanging] = useState(populated && value.length > 0);
-  const [revealed, setRevealed] = useState(false);
-
-  const editing = !populated || changing;
-
-  if (!editing) {
-    return (
-      <button
-        type="button"
-        onClick={() => {
-          setChanging(true);
-          setRevealed(false);
-        }}
-        className="btn-secondary text-sm px-3 py-1.5 inline-flex items-center gap-1"
-      >
-        {t("fieldform.secret_change")}
-      </button>
-    );
-  }
-
-  return (
-    <div className="flex items-center gap-2">
-      <div className="relative flex-1">
-        {multiline ? (
-          <textarea
-            id={inputId}
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-            className={`input-electric w-full px-3 py-2 pr-10 text-sm font-mono min-h-[10rem] resize-y${
-              revealed ? "" : " secret-mask"
-            }`}
-            placeholder={t("fieldform.secret_enter_placeholder")}
-            autoComplete="off"
-            spellCheck={false}
-          />
-        ) : (
-          <input
-            id={inputId}
-            type={revealed ? "text" : "password"}
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-            className="input-electric w-full px-3 py-2 pr-10 text-sm"
-            placeholder={t("fieldform.secret_enter_placeholder")}
-            autoComplete="off"
-          />
-        )}
-        <button
-          type="button"
-          onClick={() => setRevealed((r) => !r)}
-          title={revealed ? t("fieldform.secret_hide") : t("fieldform.secret_reveal")}
-          aria-label={revealed ? t("fieldform.secret_hide") : t("fieldform.secret_reveal")}
-          aria-pressed={revealed}
-          className={
-            multiline
-              ? "btn-icon absolute right-1.5 top-2"
-              : "btn-icon absolute right-1.5 top-1/2 -translate-y-1/2"
-          }
-        >
-          {revealed ? (
-            <EyeOff className="h-4 w-4" />
-          ) : (
-            <Eye className="h-4 w-4" />
-          )}
-        </button>
-      </div>
-      {populated && (
-        <button
-          type="button"
-          onClick={() => {
-            onChange("");
-            setChanging(false);
-            setRevealed(false);
-          }}
-          title={t("fieldform.secret_cancel_change")}
-          aria-label={t("fieldform.secret_cancel_change")}
-          className="btn-icon flex-shrink-0"
-        >
-          <X className="h-4 w-4" />
-        </button>
-      )}
-    </div>
-  );
-}
-
 const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
   function FieldForm(
     {
@@ -966,13 +872,18 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     ref,
   ) {
     const configDraft = useConfigDraft();
+    const { discardGeneration, reconcileSavedInputs, subscribeToSave } = configDraft;
     const [entries, setEntries] = useState<ListResponseEntry[]>([]);
-    const [draft, setDraft] = useState<Record<string, string>>({});
-    const [comments, setComments] = useState<Record<string, string>>({});
-    const [fieldErrors, setFieldErrors] = useState<
-      Record<string, ConfigApiError>
-    >({});
-    const [topError, setTopError] = useState<string | null>(null);
+    const loadVersion = useRef(0);
+    const [saveFailure, setSaveFailure] = useState<{
+      message: string;
+      field?: ConfigApiError;
+      paths: string[];
+      submittedAt: number;
+    } | null>(null);
+    const [refreshError, setRefreshError] = useState<string | null>(null);
+    const topError = saveFailure?.message ?? refreshError;
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [savedAt, setSavedAt] = useState<string | null>(null);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -1033,39 +944,101 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       [schema],
     );
 
-    const reload = async () => {
-      setLoading(true);
-      setTopError(null);
+    // Monotonic clock so a list request that started before a successful
+    // enable-toggle can still apply, while the just-saved pill is preserved.
+    const loadClock = useRef(0);
+    const enabledOverride = useRef<{
+      path: string;
+      value: string;
+      savedAt: number;
+    } | null>(null);
+    // A failed discard refresh may keep fields usable only with a known baseline.
+    const baselineCurrent = useRef(false);
+
+    const reload = useCallback(async (
+      showLoading = true,
+      save?: { paths: ReadonlySet<string>; submittedAt: number },
+      keepBaselineOnError = false,
+    ) => {
+      const startedAt = ++loadClock.current;
+      const version = ++loadVersion.current;
+      if (!keepBaselineOnError) baselineCurrent.current = false;
+      if (showLoading) setLoading(true);
       try {
         const resp = await listProps(prefix);
-        setEntries(resp.entries);
-        const seed: Record<string, string> = {};
-        const commentSeed: Record<string, string> = {};
-        for (const e of resp.entries) {
-          const staged = configDraft.drafts[e.path];
-          seed[e.path] = staged?.input ?? defaultInputValue(e);
-          const stagedComment = configDraft.comments[e.path];
-          if (stagedComment) commentSeed[e.path] = stagedComment;
+        if (version === loadVersion.current) {
+          const override = enabledOverride.current;
+          let nextEntries = resp.entries;
+          if (override && startedAt < override.savedAt) {
+            nextEntries = nextEntries.map((e) =>
+              e.path === override.path ? { ...e, populated: true, value: override.value } : e,
+            );
+          } else if (override && startedAt >= override.savedAt) {
+            enabledOverride.current = null;
+          }
+          setEntries(nextEntries);
+          setLoadError(null);
+          baselineCurrent.current = true;
+          if (save) {
+            // Both outcomes are ordered by their PATCH submissions, not their responses.
+            setSaveFailure((failure) =>
+              failure && failure.submittedAt < save.submittedAt &&
+                failure.paths.every((path) => save.paths.has(path))
+                ? null
+                : failure,
+            );
+          }
+          // Only an applied server read can prove a staged input is already saved.
+          reconcileSavedInputs(savedDraftInputs(nextEntries), save?.paths);
         }
-        setDraft(seed);
-        setComments(commentSeed);
       } catch (e) {
-        if (e instanceof ApiError) {
-          setTopError(`[${e.envelope.code}] ${e.envelope.message}`);
-        } else {
-          setTopError(
-            `${t("fieldform.load_failed_prefix")}${prefix}: ${e instanceof Error ? e.message : String(e)}`,
-          );
-        }
+        if (version !== loadVersion.current) return;
+        const message = e instanceof ApiError
+          ? `[${e.envelope.code}] ${e.envelope.message}`
+          : `${t("fieldform.load_failed_prefix")}${prefix}: ${e instanceof Error ? e.message : String(e)}`;
+        if (keepBaselineOnError && baselineCurrent.current) setRefreshError(message);
+        else setLoadError(message);
       } finally {
-        setLoading(false);
+        if (version === loadVersion.current) setLoading(false);
       }
-    };
+    }, [prefix, reconcileSavedInputs]);
 
     useEffect(() => {
       void reload();
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [prefix]);
+      const unsubscribe = subscribeToSave(async (paths, submittedAt) => {
+        if ([...paths].some((path) => !prefix || path === prefix ||
+            path.startsWith(prefix.endsWith(".") ? prefix : `${prefix}.`))) {
+          await reload(false, { paths, submittedAt });
+        }
+      });
+      return () => {
+        unsubscribe();
+        loadVersion.current += 1;
+      };
+    }, [prefix, reload, subscribeToSave]);
+
+    // The form is a view of the saved list plus current cross-section edits.
+    // Never copy a render's draft snapshot into local state after a GET.
+    const draft = useMemo(() => {
+      const inputs: Record<string, string> = {};
+      for (const entry of entries) {
+        const staged = configDraft.drafts[entry.path];
+        inputs[entry.path] = !staged || staged.invalidNumber ? defaultInputValue(entry) : staged.input;
+      }
+      return inputs;
+    }, [entries, configDraft.drafts]);
+
+    // Discard all empties the shared store, so the fields already show the
+    // last applied values. Refresh in the background without unmounting them.
+    const seenDiscardGeneration = useRef(discardGeneration);
+    useEffect(() => {
+      if (discardGeneration === seenDiscardGeneration.current) return;
+      seenDiscardGeneration.current = discardGeneration;
+      setRefreshError(null);
+      setSaveFailure(null);
+      setSavedAt(null);
+      void reload(false, undefined, true);
+    }, [discardGeneration, reload]);
 
     const actionableEntries = useMemo(() => {
       if (!scopeActionsToIncludedPaths || !includePath) return entries;
@@ -1076,15 +1049,19 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       () => actionableEntries.map((e) => e.path),
       [actionableEntries],
     );
+    const invalidPath = invalidNumberDraftPath(configDraft.drafts, (path) =>
+      actionablePaths.includes(path),
+    );
 
     // Returns true when nothing was dirty or the save succeeded; false on
     // any error so callers (e.g. the wizard's Next button) can refuse to
     // advance past a broken state.
     const handleSave = async (): Promise<boolean> => {
+      if (loading || loadError || invalidPath !== undefined) return false;
       setSaving(true);
       setSavedAt(null);
-      setTopError(null);
-      setFieldErrors({});
+      setRefreshError(null);
+      setSaveFailure(null);
 
       const ops: PatchOp[] = [];
       const parseStringArrayValue = (
@@ -1111,10 +1088,8 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           continue;
         }
         const raw = draft[e.path] ?? "";
-        const original = defaultInputValue(e);
-        const valueChanged =
-          !(e.is_secret && raw.length === 0) && raw !== original;
-        const comment = comments[e.path] ?? "";
+        const valueChanged = configDraft.drafts[e.path] !== undefined;
+        const comment = configDraft.comments[e.path]?.text ?? "";
         const commentChanged = comment.length > 0;
         if (!valueChanged && !commentChanged) continue;
         if (!valueChanged && commentChanged) {
@@ -1147,32 +1122,29 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         return true;
       }
 
+      const submittedAt = configDraft.nextSaveSequence();
       try {
-        const resp = await patchConfig(ops);
+        const resp = await configDraft.saveOps(ops, submittedAt);
+        if (!resp.saved) return false;
         setSavedAt(`${t("fieldform.saved_prefix")}${resp.results.length}${t("fieldform.saved_suffix")}`);
-        if (scopeActionsToIncludedPaths && includePath) {
-          configDraft.discardPaths(actionablePaths);
-        } else {
-          configDraft.discardSection(prefix);
-        }
-        await reload();
         onSaved?.();
         return true;
       } catch (e) {
         if (e instanceof ApiError) {
-          const env = e.envelope as ConfigApiError;
-          if (env.path) {
-            setFieldErrors({ [env.path]: env });
-            setTopError(
-              `${t("fieldform.save_failed_prefix")}[${env.code}] ${env.message} (${t("fieldform.field_label")}: ${env.path})`,
-            );
-          } else {
-            setTopError(`${t("fieldform.save_failed_prefix")}[${env.code}] ${env.message}`);
-          }
+          const env = e.envelope;
+          const detail = env.path ? ` (${t("fieldform.field_label")}: ${env.path})` : "";
+          setSaveFailure({
+            message: `${t("fieldform.save_failed_prefix")}[${env.code}] ${env.message}${detail}`,
+            field: env.path ? env : undefined,
+            paths: env.path ? [env.path] : ops.map(({ path }) => path),
+            submittedAt,
+          });
         } else {
-          setTopError(
-            `${t("fieldform.save_failed_prefix")}${e instanceof Error ? e.message : String(e)}`,
-          );
+          setSaveFailure({
+            message: `${t("fieldform.save_failed_prefix")}${e instanceof Error ? e.message : String(e)}`,
+            paths: ops.map(({ path }) => path),
+            submittedAt,
+          });
         }
         return false;
       } finally {
@@ -1197,10 +1169,17 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     // grouped ToolPermissionGrid below — same draft representation, so the
     // save path (parseInput → parseStringArrayValue) never sees a difference
     // between a field edited via its own row and one edited via the grid.
-    const applyFieldValue = (f: ListResponseEntry, v: string) => {
-      setDraft((d) => ({ ...d, [f.path]: v }));
+    const applyFieldValue = (f: ListResponseEntry, v: string, badNumberInput = false) => {
       const baseline = defaultInputValue(f);
-      if (v === baseline || (f.is_secret && v.length === 0)) {
+      if (isOptionalNumber(f)) {
+        setSavedAt(null);
+        if (badNumberInput) {
+          configDraft.setInvalidNumberDraft(f.path);
+          return;
+        }
+      }
+      if ((v === baseline && !configDraft.isSavingPath(f.path)) ||
+          (f.is_secret && v.length === 0)) {
         configDraft.clearDraft(f.path);
       } else {
         let parsed: unknown;
@@ -1370,26 +1349,20 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       );
     }, [sortedEntries, filter, includePath, enabledEntry, groupedPaths]);
 
-    // Count of fields whose draft value differs from the saved display value.
+    // Count of fields with a staged edit in this form's scope.
     // Drives the unsaved-changes counter in the sticky save bar. Must be
     // declared above the conditional render so hook count stays stable
-    // across the loading / loaded transition (React error #310).
+    // across the loading / loaded transition (React minified error 310).
     const unsavedCount = useMemo(() => {
       let n = 0;
       for (const e of actionableEntries) {
-        if (configDraft.tombstones.has(e.path)) {
+        if (configDraft.tombstones.has(e.path) || configDraft.drafts[e.path] ||
+            configDraft.comments[e.path]) {
           n += 1;
-          continue;
         }
-        const raw = draft[e.path] ?? "";
-        const original = defaultInputValue(e);
-        const valueChanged =
-          !(e.is_secret && raw.length === 0) && raw !== original;
-        const commentChanged = (comments[e.path] ?? "").length > 0;
-        if (valueChanged || commentChanged) n += 1;
       }
       return n;
-    }, [actionableEntries, draft, comments, configDraft.tombstones]);
+    }, [actionableEntries, configDraft.comments, configDraft.drafts, configDraft.tombstones]);
 
     // Warn user before navigating away with unsaved changes.
     useEffect(() => {
@@ -1412,6 +1385,17 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
               borderTopColor: "var(--pc-accent)",
             }}
           />
+        </div>
+      );
+    }
+
+    // The write may already have succeeded. If its readback failed, don't
+    // present an older value as saved or allow another edit against it.
+    if (loadError) {
+      return (
+        <div className="surface-panel p-4 flex items-center gap-3">
+          <p role="alert" className="text-sm text-status-error">{loadError}</p>
+          <Button size="sm" onClick={() => void reload()}>{t("common.retry")}</Button>
         </div>
       );
     }
@@ -1439,11 +1423,11 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         toolAgent={toolAgent}
         mcpTransport={resolveMcpTransport(f.path, entries, draft)}
         requiredByTransport={requiredByTransport}
-        value={draft[f.path] ?? ""}
-        onChange={(v) => applyFieldValue(f, v)}
-        comment={comments[f.path] ?? ""}
+        value={configDraft.drafts[f.path]?.invalidNumber ? "" : draft[f.path] ?? ""}
+        invalidNumber={configDraft.drafts[f.path]?.invalidNumber}
+        onChange={(v, badNumberInput) => applyFieldValue(f, v, badNumberInput)}
+        comment={configDraft.comments[f.path]?.text ?? ""}
         onCommentChange={(v) => {
-          setComments((c) => ({ ...c, [f.path]: v }));
           if (v.length > 0) {
             configDraft.setComment(f.path, v);
           } else {
@@ -1452,7 +1436,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         }}
         tombstoned={configDraft.tombstones.has(f.path)}
         onUndoTombstone={() => configDraft.unstageTombstone(f.path)}
-        error={fieldErrors[f.path]}
+        error={saveFailure?.field?.path === f.path ? saveFailure.field : undefined}
         onDelete={
           showDelete || alwaysDeletable ? () => handleDelete(f.path) : undefined
         }
@@ -1498,6 +1482,17 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
                 enabled={entryValue(enabledEntry) === "true"}
                 onChange={(next) => {
                   const nextStr = next ? "true" : "false";
+                  // Do not bump loadVersion or start a new list request:
+                  // an in-flight Discard all (or section Save) GET must still
+                  // finish so other fields update and loading can clear. A
+                  // GET that started before this save would otherwise restore
+                  // the old pill; remember the saved value and re-apply it
+                  // when that response arrives.
+                  enabledOverride.current = {
+                    path: enabledEntry.path,
+                    value: nextStr,
+                    savedAt: ++loadClock.current,
+                  };
                   setEntries((prev) =>
                     prev.map((e) =>
                       e.path === enabledEntry.path
@@ -1505,7 +1500,6 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
                         : e,
                     ),
                   );
-                  setDraft((d) => ({ ...d, [enabledEntry.path]: nextStr }));
                   configDraft.clearDraft(enabledEntry.path);
                 }}
               />
@@ -1654,11 +1648,15 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           >
             <div className="flex items-center justify-between gap-3">
               <div className="flex-1 min-w-0 text-sm">
-                {topError ? (
+                {invalidPath !== undefined ? (
+                  <span className="text-status-error">
+                    {invalidNumberDraftMessage(invalidPath)}
+                  </span>
+                ) : topError ? (
                   <span style={{ color: "var(--color-status-error)" }}>
                     ⚠ {topError}
                   </span>
-                ) : savedAt ? (
+                ) : savedAt && unsavedCount === 0 ? (
                   <span style={{ color: "var(--color-status-success)" }}>
                     ✓ {savedAt}
                   </span>
@@ -1679,10 +1677,14 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
                 variant="primary"
                 size="md"
                 onClick={() => void handleSave()}
-                disabled={saving || unsavedCount === 0}
+                disabled={saving || unsavedCount === 0 || invalidPath !== undefined}
                 className="flex-shrink-0"
               >
-                <Save className="h-4 w-4" />
+                {saving ? (
+                  <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden />
+                ) : (
+                  <Save className="h-4 w-4" />
+                )}
                 {saving ? t("fieldform.saving") : t("common.save")}
               </Button>
             </div>
@@ -1837,7 +1839,8 @@ function SecretMapBlock({
 interface FieldRowProps {
   entry: ListResponseEntry;
   value: string;
-  onChange: (v: string) => void;
+  invalidNumber?: boolean;
+  onChange: (v: string, badNumberInput?: boolean) => void;
   comment: string;
   onCommentChange: (v: string) => void;
   error: ConfigApiError | undefined;
@@ -1870,6 +1873,7 @@ interface FieldRowProps {
 function FieldRow({
   entry,
   value,
+  invalidNumber,
   onChange,
   comment,
   onCommentChange,
@@ -1885,6 +1889,16 @@ function FieldRow({
   requiredByTransport,
 }: FieldRowProps) {
   const renderer = rendererFor(entry);
+  const optionalNumber = isOptionalNumber(entry);
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    // A discard on an originally blank field may leave the sanitised DOM
+    // value unchanged; restore the value explicitly if malformed text remains.
+    const input = inputRef.current;
+    if (optionalNumber && !invalidNumber && input?.validity.badInput) {
+      input.value = value;
+    }
+  }, [optionalNumber, invalidNumber, value]);
   const requirement = setupRequirement(entry, mcpTransport, requiredByTransport);
   // Display-only inline validation derived from this entry's schema metadata.
   // Pure read of `value` — it does not feed the save/PATCH path in any way.
@@ -1895,17 +1909,17 @@ function FieldRow({
     value,
     // Suppress the "required when empty" hint when: the badge marks the field
     // optional/choice (keeps badge + hint from contradicting), OR it's an
-    // empty-able reference type that the badge does NOT mark required (the #8
-    // residual: a *Ref with no badge). A ref that IS badged "required" (e.g.
+    // empty-able reference type that the badge does NOT mark required (a *Ref
+    // with no badge). A ref that IS badged "required" (e.g.
     // model_provider) still gets its hint.
     (requirement != null && requirement.tone !== "required") ||
       (requirement?.tone !== "required" && isReferenceField(entry.type_hint)),
     mcpTransport,
     requiredByTransport,
   );
-  // Suppress the local hint while a server-side error is already bound to this
-  // field so the two don't stack; the authoritative server message wins.
-  const showValidation = validationMessage !== null && !error;
+  // An incomplete number blocks the next save; other hints yield to errors
+  // already returned by the server.
+  const showValidation = invalidNumber || (validationMessage !== null && !error);
   // The per-row "why?" comment is gated behind a reveal so it doesn't add a
   // permanent second input to every row. Open it automatically when a
   // comment value is already staged so the operator sees their own note.
@@ -2045,13 +2059,14 @@ function FieldRow({
     };
   }, [agentNeedsOptions]);
 
-  // Generic alias-reference picker (zeroclaw-labs/zeroclaw#7594). Any field the
-  // schema types as `PropKind::AliasRef` carries `alias_source`; resolve its
-  // values from the live config with no per-path special-casing. Dormant on
-  // backends that predate #7594 — they never set `kind === 'alias-ref'`, so
-  // `aliasSource` is undefined and the effect is a no-op, leaving the maps
-  // above to resolve refs. When the backend does declare it, the
-  // `renderer === 'alias-ref'` branch takes precedence over those maps.
+  // Generic alias-reference picker. A field the schema types as
+  // `PropKind::AliasRef` arrives as `kind === 'alias-ref'` and renders through
+  // the `renderer === 'alias-ref'` branch, which takes precedence over the maps
+  // above. `aliasRefSource` names its namespace from `alias_source` or a
+  // recognized `<Type>Ref` type_hint, and the effect below loads its values
+  // from the live config with no per-path special-casing. With no namespace
+  // (an older backend that never sends the kind, or an unrecognized type_hint)
+  // `aliasSource` is null and the effect is a no-op.
   const aliasSource = aliasRefSource(entry);
   const [aliasValues, setAliasValues] = useState<string[] | null>(null);
   useEffect(() => {
@@ -2200,15 +2215,15 @@ function FieldRow({
             ]}
           />
         ) : renderer === "alias-ref" ? (
-          // Schema-driven alias-ref picker (zeroclaw-labs/zeroclaw#7594): a
-          // themed, click-to-open ComboBox of the live values (resolved from
-          // `entry.alias_source`, with an agent-options fallback — see
-          // `aliasRefOptions`). Uses the same primitive as the model-field picker
-          // so it matches the rest of the page instead of a browser-styled native
-          // <select>. `openOnFocus` makes clicking the field open the list, since
-          // the configured aliases ARE the expected input. Free text is still
-          // accepted verbatim (and validated on save) so an existing or
-          // not-yet-created alias is never dropped. Precedes the per-section maps.
+          // Schema-driven alias-ref picker: a themed, click-to-open ComboBox of
+          // the live values (resolved through `aliasRefSource`, with an
+          // agent-options fallback — see `aliasRefOptions`). Uses the same
+          // primitive as the model-field picker so it matches the rest of the
+          // page instead of a browser-styled native <select>. `openOnFocus`
+          // makes clicking the field open the list, since the configured
+          // aliases ARE the expected input. Free text is still accepted
+          // verbatim (and validated on save) so an existing or not-yet-created
+          // alias is never dropped. Precedes the per-section maps.
           aliasRefResolving ? (
             <input
               id={entry.path}
@@ -2366,9 +2381,18 @@ function FieldRow({
         ) : renderer === "number" ? (
           <input
             id={entry.path}
+            ref={inputRef}
             type="number"
             value={value}
-            onChange={(e) => onChange(e.target.value)}
+            aria-invalid={invalidNumber || undefined}
+            // React's onChange can miss edits whose sanitised value stays "".
+            onInput={optionalNumber
+              ? (e) => {
+                  const input = e.currentTarget;
+                  onChange(input.value, input.validity.badInput);
+                }
+              : undefined}
+            onChange={optionalNumber ? undefined : (e) => onChange(e.target.value)}
             className="input-electric w-full px-3 py-2 text-sm"
           />
         ) : showPicker ? (
@@ -2431,7 +2455,7 @@ function FieldRow({
 
         {showValidation && (
           <p className="text-xs text-status-error" role="alert">
-            {validationMessage}
+            {invalidNumber ? t("cfg.field.validation.mustBeNumber") : validationMessage}
           </p>
         )}
 
@@ -2663,9 +2687,6 @@ interface ObjectArrayEditorProps {
 // Per-row form editor for `Vec<T>` of structs (e.g. `mcp.servers`).
 // Parses the JSON-array value, renders one row per element with per-property
 // inputs derived from the JSON Schema, and serializes back to JSON on save.
-// Schema v3 / #5947 will migrate the load-bearing Vecs to `HashMap<String, T>`
-// keyed tables; this editor is the bridge so the dashboard doesn't have to
-// wait on that to surface MCP servers / peripheral boards / etc.
 function ObjectArrayEditor({
   inputId,
   value,

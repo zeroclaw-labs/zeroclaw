@@ -5,6 +5,52 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::sync::Arc;
 
+mod attempt_budget;
+pub use attempt_budget::{
+    BoundedChatUnsupported, GenerationAttemptBudget, GenerationAttemptBudgetExhausted,
+};
+
+/// How deeply the model should reason for a given message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    #[default]
+    Medium,
+    High,
+    Max,
+}
+
+impl ThinkingLevel {
+    /// Parse a level or its existing command alias without case sensitivity.
+    pub fn from_str_insensitive(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "minimal" | "min" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" | "med" | "default" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "max" | "maximum" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    /// The canonical serialized name of this level.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
 pub const MAX_BUDGET_TOKENS: u32 = 128_000;
 /// Anthropic's documented minimum for extended-thinking `budget_tokens`.
 /// Requests below this are rejected with 400 by the provider; clamping at
@@ -173,6 +219,19 @@ pub struct TokenUsage {
     /// `prompt_tokens_details.cache_creation_input_tokens`). Providers
     /// bill these at a premium over the plain input rate.
     pub cache_creation_input_tokens: Option<u64>,
+    /// Provider-reported reasoning / thinking tokens when the wire exposes
+    /// them separately (for example OpenAI-compatible
+    /// `completion_tokens_details.reasoning_tokens`). Not folded into
+    /// `output_tokens` and not priced by the ledger's rate sheet.
+    pub reasoning_tokens: Option<u64>,
+    /// Provider-reported `total_tokens` when present. May exceed
+    /// `input_tokens + output_tokens` when the provider hides reasoning
+    /// tokens outside the prompt/completion fields. Distinct from the
+    /// ledger's recomputed `total_tokens`.
+    pub provider_total_tokens: Option<u64>,
+    /// Provider-reported spend in USD when the wire exposes it (for example
+    /// OpenRouter `usage.cost`). Distinct from rate-sheet `cost_usd`.
+    pub provider_cost_usd: Option<f64>,
 }
 
 /// An LLM response that may contain text, tool calls, or both.
@@ -238,10 +297,12 @@ pub fn strip_think_tags(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut remaining = text;
     loop {
-        if let Some(start) = remaining.find("<think>") {
-            result.push_str(&remaining[..start]);
-            if let Some(end) = remaining[start..].find("</think>") {
-                remaining = &remaining[start + end + "</think>".len()..];
+        if let Some((before, after_open)) = remaining.split_once("<think>") {
+            result.push_str(before);
+            // `</think>` cannot begin inside `<think>`, so searching after the
+            // opening tag finds the same close tag as searching from it.
+            if let Some((_, after_close)) = after_open.split_once("</think>") {
+                remaining = after_close;
             } else {
                 break;
             }
@@ -270,7 +331,90 @@ pub struct ChatRequest<'a> {
     /// support extended thinking should send a dedicated thinking budget
     /// in the API request and force `temperature = 1.0`.
     pub thinking: Option<NativeThinkingParams>,
+    /// An opted-in neutral reasoning level for this request, independent of
+    /// token-budget thinking. `None` preserves provider defaults and global
+    /// settings; providers without level support ignore it. Reconstructed
+    /// requests must carry the source request's value.
+    pub thinking_level: Option<ThinkingLevel>,
 }
+
+impl<'a> ChatRequest<'a> {
+    pub fn new(messages: &'a [ChatMessage]) -> Self {
+        Self {
+            messages,
+            tools: None,
+            thinking: None,
+            thinking_level: None,
+        }
+    }
+
+    pub fn with_tools(mut self, tools: &'a [ToolSpec]) -> Self {
+        self.tools = Some(tools);
+        self
+    }
+
+    pub fn with_thinking(mut self, thinking: NativeThinkingParams) -> Self {
+        self.thinking = Some(thinking);
+        self
+    }
+}
+
+/// Resolve a temperature from a configuration-independent selection reference.
+pub type SelectionTemperatureResolver = Arc<dyn Fn(&str) -> Option<f64> + Send + Sync>;
+
+/// Explicit sampling input for one logical call and all of its candidates.
+/// `Explicit(None)` omits temperature; configured defaults are opt-in through
+/// a resolver supplied by the caller, without a dependency on configuration.
+#[derive(Clone)]
+pub enum CallSampling {
+    Explicit(Option<f64>),
+    PerSelection {
+        default: Option<f64>,
+        resolve: SelectionTemperatureResolver,
+    },
+}
+
+impl CallSampling {
+    pub fn for_selection(
+        default: Option<f64>,
+        resolve: impl Fn(&str) -> Option<f64> + Send + Sync + 'static,
+    ) -> Self {
+        Self::PerSelection {
+            default,
+            resolve: Arc::new(resolve),
+        }
+    }
+
+    pub fn resolve_for(&self, selection_ref: Option<&str>) -> Option<f64> {
+        match self {
+            Self::Explicit(value) => *value,
+            Self::PerSelection { default, resolve } => {
+                selection_ref.map_or(*default, |reference| resolve(reference))
+            }
+        }
+    }
+
+    /// Select the default for a routed child while retaining candidate-specific
+    /// resolution for reliability wrappers further down the call chain.
+    pub fn for_target(self, selection_ref: &str) -> Self {
+        match self {
+            Self::Explicit(_) => self,
+            Self::PerSelection { resolve, .. } => Self::PerSelection {
+                default: resolve(selection_ref),
+                resolve,
+            },
+        }
+    }
+}
+
+impl From<Option<f64>> for CallSampling {
+    fn from(value: Option<f64>) -> Self {
+        Self::Explicit(value)
+    }
+}
+
+/// Reserved host-envelope key carrying private session-prompt result provenance.
+pub const SESSION_PROMPT_HISTORY_RESULT_KEY: &str = "session_prompt_tool_result";
 
 /// A tool result to feed back to the LLM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +423,16 @@ pub struct ToolResultMessage {
     pub content: String,
     #[serde(default)]
     pub tool_name: String,
+    /// Host-derived privacy provenance of the executed tool result. Preserve
+    /// this through history replay even when a hook changed the original tool
+    /// name. It grants no capability and leaves the opaque result text unchanged.
+    /// Older serialized results default to ordinary, unmarked content.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub session_prompt_tool_result: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A message in a multi-turn conversation, including tool interactions.
@@ -518,6 +672,71 @@ pub struct ModelRefusalError {
     pub attempted_candidate_index: Option<usize>,
 }
 
+/// Why a native Anthropic attempt could not complete a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AnthropicIncompleteReason {
+    #[error("Anthropic output limit reached before response completion")]
+    OutputLimit,
+    #[error("Anthropic stream ended with invalid terminal metadata")]
+    InvalidTerminal,
+}
+
+/// A rejected native Anthropic attempt. Usage is independent of replay permission.
+#[derive(Clone, thiserror::Error)]
+#[error("{reason}")]
+pub struct AnthropicIncompleteError {
+    pub reason: AnthropicIncompleteReason,
+    /// Measurements from this attempt, not an accepted response or a price.
+    pub usage: Option<TokenUsage>,
+    /// Whether the adapter proved that a bounded recovery may be considered.
+    /// The caller must still enforce its own delivery and candidate constraints.
+    pub recovery_eligible: bool,
+    buffered_text: Option<String>,
+}
+
+impl AnthropicIncompleteError {
+    pub fn new(
+        reason: AnthropicIncompleteReason,
+        usage: Option<TokenUsage>,
+        recovery_eligible: bool,
+        buffered_text: Option<String>,
+    ) -> Self {
+        Self {
+            reason,
+            usage,
+            recovery_eligible,
+            buffered_text,
+        }
+    }
+
+    /// Buffered native text that has not been delivered. Treat it as untrusted
+    /// content; only a delivery boundary may sanitize and present it.
+    pub fn buffered_text(&self) -> Option<&str> {
+        self.buffered_text.as_deref()
+    }
+
+    /// A confirmed cap is billable even when another request is allowed.
+    /// Counters on an untrustworthy terminal are diagnostic: they cannot
+    /// prove the provider did not reject this request without billing it.
+    pub fn output_limit_usage(&self) -> Option<&TokenUsage> {
+        if self.reason == AnthropicIncompleteReason::OutputLimit {
+            self.usage.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Debug for AnthropicIncompleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicIncompleteError")
+            .field("reason", &self.reason)
+            .field("usage", &self.usage)
+            .field("recovery_eligible", &self.recovery_eligible)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Errors that can occur during streaming.
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
@@ -551,6 +770,10 @@ pub enum StreamError {
 
     #[error(transparent)]
     ModelRefusal(#[from] Box<ModelRefusalError>),
+
+    /// The native response was truncated or its terminal control was invalid.
+    #[error("{0}")]
+    AnthropicIncomplete(#[from] Box<AnthropicIncompleteError>),
 
     /// The provider already exhausted its own retry/fallback budget producing
     /// this error; consumers must not retry or fall back. Produced only when a
@@ -588,7 +811,6 @@ pub struct ModelListingUnsupportedError;
 /// ModelProvider capabilities declaration.
 /// Describes what features a model_provider supports, enabling intelligent
 /// adaptation of tool calling modes and request formatting.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderCapabilities {
     /// Whether the model_provider supports native tool calling via API primitives.
@@ -671,6 +893,114 @@ pub struct ModelInfo {
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
+    /// Preserve candidate-specific sampling while applying a per-call native
+    /// tool-round policy. Composite providers forward both controls together.
+    async fn chat_with_sampling_and_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+        policy: ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tool_round_policy(request, model, sampling.resolve_for(None), policy)
+            .await
+    }
+
+    fn stream_chat_with_sampling_and_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+        policy: ToolRoundPolicy,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat_with_tool_round_policy(
+            request,
+            model,
+            sampling.resolve_for(None),
+            options,
+            policy,
+        )
+    }
+
+    async fn chat_with_system_with_sampling(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<String> {
+        self.chat_with_system(system_prompt, message, model, sampling.resolve_for(None))
+            .await
+    }
+
+    async fn chat_with_history_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<String> {
+        self.chat_with_history(messages, model, sampling.resolve_for(None))
+            .await
+    }
+
+    async fn chat_with_sampling(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<ChatResponse> {
+        self.chat(request, model, sampling.resolve_for(None)).await
+    }
+
+    async fn chat_with_tools_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tools(messages, tools, model, sampling.resolve_for(None))
+            .await
+    }
+
+    fn stream_chat_with_system_with_sampling(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+        self.stream_chat_with_system(
+            system_prompt,
+            message,
+            model,
+            sampling.resolve_for(None),
+            options,
+        )
+    }
+
+    fn stream_chat_with_history_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+        self.stream_chat_with_history(messages, model, sampling.resolve_for(None), options)
+    }
+
+    fn stream_chat_with_sampling(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat(request, model, sampling.resolve_for(None), options)
+    }
+
     /// Whether repeated requests for `model` are dispatched to one stable
     /// provider/model identity.
     ///
@@ -717,6 +1047,13 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         false
     }
 
+    /// Whether this model's reachable routes honor `TOOL_CHOICE_OVERRIDE = "any"`
+    /// with one native tool and no native thinking. Schema compatibility still
+    /// needs to be established by the caller for its tool contract.
+    fn supports_forced_tool_choice(&self, _model: &str) -> bool {
+        false
+    }
+
     /// Explicit per-request policy. Unsupported adapters retain their batch path.
     async fn chat_with_tool_round_policy(
         &self,
@@ -726,6 +1063,23 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         _policy: ToolRoundPolicy,
     ) -> anyhow::Result<ChatResponse> {
         self.chat(request, model, temperature).await
+    }
+
+    /// Non-streaming chat sharing one cumulative generation allowance.
+    ///
+    /// Implementations must forward the same budget through recovery and spend
+    /// before every generation submission, including internal transport retries.
+    /// Adapter recovery preserves the request's native or prompt tool protocol.
+    /// Unsupported providers decline before I/O rather than calling unbounded chat.
+    async fn chat_with_attempt_budget(
+        &self,
+        _request: ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+        _policy: ToolRoundPolicy,
+        _budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        Err(BoundedChatUnsupported.into())
     }
 
     fn stream_chat_with_tool_round_policy(
@@ -1020,6 +1374,45 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
 /// boilerplate in test and production code.
 #[async_trait]
 impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: ToolRoundPolicy,
+        budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        self.as_ref()
+            .chat_with_attempt_budget(request, model, temperature, policy, budget)
+            .await
+    }
+
+    async fn chat_with_sampling_and_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+        policy: ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
+        self.as_ref()
+            .chat_with_sampling_and_tool_round_policy(request, model, sampling, policy)
+            .await
+    }
+
+    fn stream_chat_with_sampling_and_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+        policy: ToolRoundPolicy,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.as_ref()
+            .stream_chat_with_sampling_and_tool_round_policy(
+                request, model, sampling, options, policy,
+            )
+    }
+
     fn supports_single_tool_rounds(&self, model: &str) -> bool {
         self.as_ref().supports_single_tool_rounds(model)
     }
@@ -1051,6 +1444,91 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
             options,
             policy,
         )
+    }
+
+    async fn chat_with_system_with_sampling(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<String> {
+        self.as_ref()
+            .chat_with_system_with_sampling(system_prompt, message, model, sampling)
+            .await
+    }
+
+    async fn chat_with_history_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<String> {
+        self.as_ref()
+            .chat_with_history_with_sampling(messages, model, sampling)
+            .await
+    }
+
+    async fn chat_with_sampling(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<ChatResponse> {
+        self.as_ref()
+            .chat_with_sampling(request, model, sampling)
+            .await
+    }
+
+    async fn chat_with_tools_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        model: &str,
+        sampling: CallSampling,
+    ) -> anyhow::Result<ChatResponse> {
+        self.as_ref()
+            .chat_with_tools_with_sampling(messages, tools, model, sampling)
+            .await
+    }
+
+    fn stream_chat_with_system_with_sampling(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+        self.as_ref().stream_chat_with_system_with_sampling(
+            system_prompt,
+            message,
+            model,
+            sampling,
+            options,
+        )
+    }
+
+    fn stream_chat_with_history_with_sampling(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+        self.as_ref()
+            .stream_chat_with_history_with_sampling(messages, model, sampling, options)
+    }
+
+    fn stream_chat_with_sampling(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        sampling: CallSampling,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.as_ref()
+            .stream_chat_with_sampling(request, model, sampling, options)
     }
 
     fn has_stable_request_identity(&self, model: &str) -> bool {
@@ -1103,6 +1581,10 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
 
     fn supports_native_tools(&self) -> bool {
         self.as_ref().supports_native_tools()
+    }
+
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        self.as_ref().supports_forced_tool_choice(model)
     }
 
     fn supports_vision(&self) -> bool {
@@ -1296,6 +1778,101 @@ mod capability_tests {
 }
 
 #[cfg(test)]
+mod sampling_input_tests {
+    use super::{CallSampling, ChatMessage, ChatRequest, ChatResponse, ModelProvider};
+    use crate::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
+    use async_trait::async_trait;
+    use std::sync::Arc;
+
+    struct SamplingOverrideProvider;
+
+    impl Attributable for SamplingOverrideProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+
+        fn alias(&self) -> &str {
+            "sampling_override"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for SamplingOverrideProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("the sampling override should be selected before the legacy method")
+        }
+
+        async fn chat_with_sampling(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            sampling: CallSampling,
+        ) -> anyhow::Result<ChatResponse> {
+            Ok(ChatResponse {
+                text: Some(format!("{:?}", sampling.resolve_for(Some("backup")))),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    #[test]
+    fn explicit_none_omits_temperature_even_for_a_target() {
+        let sampling = CallSampling::Explicit(None).for_target("backup");
+        assert_eq!(sampling.resolve_for(None), None);
+        assert_eq!(sampling.resolve_for(Some("primary")), None);
+    }
+
+    #[test]
+    fn routed_sampling_preserves_candidate_resolution() {
+        let sampling = CallSampling::for_selection(Some(0.7), |name| match name {
+            "primary" => Some(0.2),
+            "backup" => None,
+            _ => Some(0.9),
+        })
+        .for_target("primary");
+        assert_eq!(sampling.resolve_for(None), Some(0.2));
+        assert_eq!(sampling.resolve_for(Some("backup")), None);
+        assert_eq!(sampling.resolve_for(Some("other")), Some(0.9));
+    }
+
+    #[test]
+    fn request_builder_keeps_messages_and_optional_tools() {
+        let messages = [ChatMessage::user("hello")];
+        let tools = [];
+        let request = ChatRequest::new(&messages).with_tools(&tools);
+        assert_eq!(request.messages.len(), 1);
+        assert!(request.tools.unwrap().is_empty());
+        assert!(request.thinking.is_none());
+    }
+
+    #[tokio::test]
+    async fn arc_forwards_sampling_override_to_the_inner_provider() {
+        let provider: Arc<dyn ModelProvider> = Arc::new(SamplingOverrideProvider);
+        let messages = [ChatMessage::user("hello")];
+        let result = provider
+            .chat_with_sampling(
+                ChatRequest::new(&messages),
+                "primary",
+                CallSampling::for_selection(Some(0.7), |selection| {
+                    (selection == "backup").then_some(0.3)
+                }),
+            )
+            .await
+            .expect("Arc must preserve the inner sampling override");
+
+        assert_eq!(result.text.as_deref(), Some("Some(0.3)"));
+    }
+}
+
+#[cfg(test)]
 mod turn_order_tests {
     use super::{ChatMessage, ChatResponse, ToolCall};
 
@@ -1442,6 +2019,7 @@ mod projected_entry_count_tests {
 
     fn result(id: &str) -> ToolResultMessage {
         ToolResultMessage {
+            session_prompt_tool_result: false,
             tool_call_id: id.into(),
             content: "out".into(),
             tool_name: "shell".into(),
@@ -1517,5 +2095,30 @@ mod thinking_display_tests {
             !json.contains("display"),
             "expected display field to be omitted, got: {json}"
         );
+    }
+}
+
+#[cfg(test)]
+mod private_result_provenance_tests {
+    use super::*;
+
+    #[test]
+    fn old_tool_results_keep_their_wire_shape_and_private_results_round_trip() {
+        let old_wire = serde_json::json!({
+            "tool_call_id": "ordinary",
+            "tool_name": "ordinary_tool",
+            "content": "ordinary output",
+        });
+        let mut result: ToolResultMessage = serde_json::from_value(old_wire.clone()).unwrap();
+        assert!(!result.session_prompt_tool_result);
+        assert_eq!(serde_json::to_value(&result).unwrap(), old_wire);
+
+        result.session_prompt_tool_result = true;
+        let marked = serde_json::to_value(&result).unwrap();
+        assert_eq!(marked[SESSION_PROMPT_HISTORY_RESULT_KEY], true);
+        let restored: ToolResultMessage = serde_json::from_value(marked).unwrap();
+        assert!(restored.session_prompt_tool_result);
+        assert_eq!(restored.content, result.content);
+        assert_eq!(restored.tool_name, result.tool_name);
     }
 }

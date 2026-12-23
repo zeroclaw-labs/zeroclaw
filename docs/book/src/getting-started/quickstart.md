@@ -248,7 +248,9 @@ being reached. A plugin is reported admitted only when its config entry passes
 the settings check the runtime applies on every call. Admitted is not yet
 registered: the tool registry registers the plugin when it is next built, and
 it still refuses a package whose name clashes with a tool already registered,
-such as a built-in tool, or whose tool description it cannot read. The runtime
+such as a built-in tool, or an
+[always-reserved name](../developing/how-plugins-work.md#tool-name-conflicts),
+or whose tool description it cannot read. The runtime
 log records those refusals. When the settings check fails instead, for example
 when you installed the plugin without its required settings, its status shows
 the reason the check gives,
@@ -327,7 +329,7 @@ deliverables.
 
 ## zerocode
 
-In the [zerocode](./zerocode.md) terminal interface, the Quickstart pane is one of
+In the [zerocode](../zerocode/overview.md) terminal interface, the Quickstart pane is one of
 the tabs. Drive it with the keyboard:
 
 Switch to the **Quickstart** pane:
@@ -379,7 +381,7 @@ for clients that want to validate first.
 
 ## After Quickstart
 
-- **Drive it from [zerocode](./zerocode.md):** the terminal interface is the best
+- **Drive it from [zerocode](../zerocode/overview.md):** the terminal interface is the best
   way to chat, watch live logs, manage config, and monitor the daemon, all in
   one place. Just run `zerocode`.
 - **Quick one-off from the shell:** `zeroclaw agent -a <alias> -m "your message"`.

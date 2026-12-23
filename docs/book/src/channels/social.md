@@ -6,28 +6,10 @@ Broadcast / social-feed integrations. These differ from chat channels in two way
 
 ## Twitch
 
-Twitch chat is a thin adapter over IRC. Build it with `--features channel-twitch` or include it through `--features channels-full`; the lean default build does not include it.
-
-Configure `enabled`, `bot_username`, `oauth_token`, and the channels to join under a Twitch alias. `mention_only` is optional and defaults to `false`. A minimal instance looks like this:
-
-```toml
-[channels.twitch.default]
-enabled = true
-bot_username = "zeroclaw_bot"
-oauth_token = "replace-with-twitch-token"
-channels = ["zeroclaw_channel"]
-mention_only = true
-
-[peer_groups.twitch_default]
-channel = "twitch.default"
-external_peers = ["zeroclaw_user"]
-```
-
-- **Auth:** use a Twitch user access token for the bot account with [`chat:read` and `chat:edit`](https://dev.twitch.tv/docs/chat/irc/#authenticating-with-the-twitch-irc-server). After configuring the [Twitch CLI](https://dev.twitch.tv/docs/cli/token-command/), generate it while signed in as that account with `twitch token -u -s 'chat:read chat:edit'`, then store it through a protected config surface. ZeroClaw trims the value and adds the required `oauth:` prefix when it is omitted.
-- **Channels:** entries in `channels` may include the leading `#`; ZeroClaw adds it when missing and normalizes channel names to lowercase.
-- **Inbound and outbound:** channel messages are answered in the same channel. `mention_only = true` ignores channel messages that do not mention `bot_username`. If Twitch delivers a non-channel IRC `PRIVMSG` to the bot login, ZeroClaw replies to that sender; the adapter does not configure a separate whisper transport.
-- **Formatting:** Twitch replies use plain text and are split to fit IRC frames. Markdown formatting is not preserved.
-- **Rate limits:** the adapter writes IRC `PRIVMSG` frames directly and has no Twitch-specific rate limiter or HTTP `429` backoff. Keep the agent's posting cadence within Twitch Chat limits and throttle bursty workflows at their source.
+Twitch chat is a [plugin channel](./overview.md#plugin-channels): install the
+`twitch` package from the plugin registry instead of building it in. See the
+[`twitch` plugin guide](https://github.com/zeroclaw-labs/zeroclaw-plugins/tree/main/plugins/twitch) for the token, configuration, rate
+limits, and moving a former `[channels.twitch.<alias>]` instance.
 
 ## Bluesky (AT Protocol)
 
@@ -52,9 +34,13 @@ worse than one it answers five seconds late.
 {{#peer-group nostr}}
 
 - **Auth:** raw private key (`nsec` bech32 or hex).
-- **Inbound:** kind-1 (text), kind-4 (DM, NIP-04), and kind-1059 (gift-wrap, NIP-17).
+- **Inbound:** kind-1 (text), kind-4 (DM, NIP-04), and kind-1059 (gift-wrap, NIP-17). A gift-wrapped NIP-25 reaction (kind-7 rumor), e.g. a user reacting to one of the agent's replies, is ignored rather than treated as a message.
 - **Outbound:** same kinds. Zap handling is experimental.
 - **Relays:** the agent connects to all listed relays; use 3–5 for reliability. If `relays` is omitted, ZeroClaw connects to a built-in set of popular public relays.
+- **Acknowledgement reactions:** opt-in via `channels.nostr.<alias>.ack_reactions = true` (default off; unlike other channels it does not inherit `[channels].ack_reactions`). When on, each accepted NIP-17 DM gets one NIP-25 reaction on receipt, picked at random from the same set Telegram uses (⚡️ 👌 👀 🔥 👍). The reaction is gift-wrapped to the sender (`e` = inner rumor id, `p` = sender, `k` = rumor kind), so nothing public is published. As on Telegram, there is no completion reaction. Legacy NIP-04 DMs are not reacted to. Amethyst and Nostur show these reactions; clients that only keep kind-14 rumors (e.g. YakiHonne) ignore them.
+- **Restarts:** DMs sent while the channel was stopped are answered when it starts again. The channel keeps its inbox position in `<data_dir>/state/nostr/<alias>.json`; the first start without that file skips older history.
+- **DM inbox list and auth:** opt-in via `channels.nostr.<alias>.inbox_relays = ["wss://relay.example"]` (default empty: nothing is published). NIP-17 clients send DMs only to the relays a recipient advertises, so without this list they cannot reach the bot. When set, each start publishes a kind 10050 DM relay list, signed by the bot key and naming only the `inbox_relays` entries, to every relay in `relays`. The list is public: leave private relay addresses out of it. The bot reads DMs only from `relays`, so each advertised relay must also be reachable through that list. A relay that refuses the list is retried every 30 seconds, up to 10 times, while the channel runs. Emptying `inbox_relays` stops publishing but does not withdraw a list relays already hold. The channel answers NIP-42 auth challenges, so relays that serve DMs only to an authenticated recipient deliver them.
+- **Long replies:** a reply too large for one encrypted DM is sent as up to 60 DMs, each dated one second after the one before so clients show them in order; a longer reply is refused before any part is sent.
 
 ## Twitter / X
 
@@ -88,4 +74,4 @@ Bots on public social networks attract adversarial input. Two precautions:
 
 ## Rate limits
 
-Rate-limit handling differs by channel. Twitch writes IRC `PRIVMSG` frames directly and has no adapter-specific limiter. If you hit persistent rate-limiting, throttle the agent's posting cadence at the source rather than relying on per-channel streaming knobs (none of these channels expose draft-update intervals; their schema is intentionally minimal).
+Rate-limit handling differs by channel. If you hit persistent rate-limiting, throttle the agent's posting cadence at the source rather than relying on per-channel streaming knobs (none of these channels expose draft-update intervals; their schema is intentionally minimal).

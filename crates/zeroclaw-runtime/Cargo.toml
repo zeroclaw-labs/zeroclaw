@@ -12,6 +12,11 @@ publish = true
 zeroclaw-api.workspace = true
 zeroclaw-spawn.workspace = true
 zeroclaw-infra.workspace = true
+zeroclaw-i18n.workspace = true
+zeroclaw-observability.workspace = true
+zeroclaw-security.workspace = true
+zeroclaw-service.workspace = true
+zeroclaw-tunnel.workspace = true
 zeroclaw-config.workspace = true
 zeroclaw-tls.workspace = true
 zeroclaw-relay-proto.workspace = true
@@ -22,23 +27,19 @@ zeroclaw-providers.workspace = true
 zeroclaw-memory.workspace = true
 zeroclaw-tools.workspace = true
 zeroclaw-sop-graph.workspace = true
+zeroclaw-kernel.workspace = true
 zeroclaw-plugins = { workspace = true, optional = true }
 zeroclaw-tool-call-parser.workspace = true
-fluent = "0.16"
 anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.22"
 cap-std = "4"
 cap-fs-ext = "4"
-chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 chrono-tz = "0.10"
 chardetng = "0.1"
 console = "0.16"
 cron = "0.15"
-# Raw-mode terminal secret input (cli_input::SecretInput). Blocking
-# `event::read()` only — no EventStream, so default features suffice.
-crossterm = "0.29"
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
 directories = "6.0"
 encoding_rs = "0.8"
@@ -56,7 +57,7 @@ rand = "0.10"
 regex = "1.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "__rustls-ring", "blocking", "multipart", "stream", "socks"] }
 ring = "0.17"
-rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 schemars = { version = "1.2", optional = true }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
@@ -64,7 +65,6 @@ strum = "0.28"
 strum_macros = "0.28"
 sha2 = "0.10"
 shellexpand = "3.1"
-sys-locale.workspace = true
 # Pinned to 0.36 because 0.37+ requires rustc 1.88; workspace MSRV is 1.87.
 # Used only by `process_stats.rs` to sample this process's RSS/CPU% across
 # Linux, macOS, Windows, and FreeBSD. `default-features = false` drops the
@@ -88,74 +88,87 @@ zeroize = { version = "1.8", features = ["alloc"] }
 zeroclaw-macros.workspace = true
 
 # Optional deps
-prometheus = { version = "0.14", default-features = false, optional = true }
-opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs"], optional = true }
-opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs"], optional = true }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"], optional = true }
+# Note: prometheus and opentelemetry deps now live in zeroclaw-observability,
+# forwarded via the observability-prometheus / observability-otel features.
 # Optional deps for specific features
-
-[target.'cfg(target_os = "linux")'.dependencies]
-landlock = { version = "0.4", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Console", "Win32_Globalization"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Console", "Win32_Globalization"] }
 process-wrap = { version = "=9.0.0", default-features = false, features = ["job-object", "kill-on-drop", "tokio1"] }
 
 [features]
 default = ["observability-prometheus", "schema-export"]
-observability-prometheus = ["dep:prometheus"]
-observability-otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
-sandbox-landlock = ["dep:landlock"]
+observability-prometheus = [
+    "zeroclaw-kernel/observability-prometheus",
+    "zeroclaw-observability/observability-prometheus",
+]
+observability-otel = [
+    "zeroclaw-kernel/observability-otel",
+    "zeroclaw-observability/observability-otel",
+]
+sandbox-landlock = [
+    "zeroclaw-kernel/sandbox-landlock",
+    "zeroclaw-security/sandbox-landlock",
+]
 schema-export = [
     "dep:schemars",
     "zeroclaw-config/schema-export",
+    "zeroclaw-i18n/schema-export",
+    "zeroclaw-infra/schema-export",
+    "zeroclaw-kernel/schema-export",
+    "zeroclaw-observability/schema-export",
     "zeroclaw-rpc-proto/schema-export",
     "zeroclaw-sop-graph/schema-export",
 ]
 
 
-browser-native = []
-plugins-wasm = ["dep:zeroclaw-plugins", "zeroclaw-plugins/plugins-wasmtime"]
+browser-native = ["zeroclaw-kernel/browser-native"]
+plugins-wasm = [
+    "dep:zeroclaw-plugins",
+    "zeroclaw-kernel/plugins-wasm",
+    "zeroclaw-plugins/plugins-wasmtime",
+]
 # Adds the Cranelift JIT to the plugin host so a `.wasm` component can be
 # compiled on the host instead of requiring a precompiled `.cwasm`. Production
 # builds get this through the root crate's feature of the same name; the runtime
 # crate declares it so the live-Agent plugin regression can be compiled and run
 # against a real component (`WasmTool::from_wasm` refuses to register a tool it
 # cannot load, so a runtime-only backend has no plugin tool to execute).
-plugins-wasm-cranelift = ["plugins-wasm", "zeroclaw-plugins/plugins-wasm-cranelift"]
-webauthn = []
+plugins-wasm-cranelift = [
+    "plugins-wasm",
+    "zeroclaw-kernel/plugins-wasm-cranelift",
+    "zeroclaw-plugins/plugins-wasm-cranelift",
+]
+webauthn = ["zeroclaw-kernel/webauthn", "zeroclaw-security/webauthn"]
 # SaaS and coding-CLI tool integrations: each compiles its tool into
 # `zeroclaw-tools` and registers it here. Opt-in; see the root crate's
 # `tools-saas` and `tools-coding-cli` bundles.
-tools-external = ["zeroclaw-tools/tools-external"]
-tool-jira = ["zeroclaw-tools/tool-jira"]
-tool-notion = ["zeroclaw-tools/tool-notion"]
-tool-linkedin = ["zeroclaw-tools/tool-linkedin"]
-tool-composio = ["zeroclaw-tools/tool-composio"]
-tool-google-workspace = ["zeroclaw-tools/tool-google-workspace"]
-tool-microsoft365 = ["zeroclaw-tools/tool-microsoft365"]
-tool-project-intel = ["zeroclaw-tools/tool-project-intel"]
-tool-claude-code = ["zeroclaw-tools/tool-claude-code"]
-tool-claude-code-runner = ["zeroclaw-tools/tool-claude-code-runner"]
-tool-codex-cli = ["zeroclaw-tools/tool-codex-cli"]
-tool-gemini-cli = ["zeroclaw-tools/tool-gemini-cli"]
-tool-opencode-cli = ["zeroclaw-tools/tool-opencode-cli"]
-sandbox-bubblewrap = []
+tools-external = ["zeroclaw-kernel/tools-external", "zeroclaw-tools/tools-external"]
+tool-jira = ["zeroclaw-kernel/tool-jira", "zeroclaw-tools/tool-jira"]
+tool-notion = ["zeroclaw-kernel/tool-notion", "zeroclaw-tools/tool-notion"]
+tool-linkedin = ["zeroclaw-kernel/tool-linkedin", "zeroclaw-tools/tool-linkedin"]
+tool-composio = ["zeroclaw-kernel/tool-composio", "zeroclaw-tools/tool-composio"]
+tool-google-workspace = ["zeroclaw-kernel/tool-google-workspace", "zeroclaw-tools/tool-google-workspace"]
+tool-microsoft365 = ["zeroclaw-kernel/tool-microsoft365", "zeroclaw-tools/tool-microsoft365"]
+tool-project-intel = ["zeroclaw-kernel/tool-project-intel", "zeroclaw-tools/tool-project-intel"]
+tool-claude-code = ["zeroclaw-kernel/tool-claude-code", "zeroclaw-tools/tool-claude-code"]
+tool-claude-code-runner = ["zeroclaw-kernel/tool-claude-code-runner", "zeroclaw-tools/tool-claude-code-runner"]
+tool-codex-cli = ["zeroclaw-kernel/tool-codex-cli", "zeroclaw-tools/tool-codex-cli"]
+tool-opencode-cli = ["zeroclaw-kernel/tool-opencode-cli", "zeroclaw-tools/tool-opencode-cli"]
+sandbox-bubblewrap = ["zeroclaw-kernel/sandbox-bubblewrap", "zeroclaw-security/sandbox-bubblewrap"]
 # Exposes test-only helpers (including `ScopedToolRegistry::from_raw_for_test`
 # and the deterministic Agent clock seam) to OTHER crates' test builds (e.g.
 # zeroclaw-channels and zeroclaw-gateway). Off by default and never enabled by
 # any production dependency edge, so these helpers are absent from shipped
 # builds.
-test-util = []
+test-util = ["zeroclaw-kernel/test-util"]
 
 [dev-dependencies]
-opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs"] }
-prost = { version = "0.14", default-features = false, features = ["derive"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-rcgen = "0.13"
+rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # Enable the shared cert/CSR test fixtures for the enrollment + relay tests.
 zeroclaw-tls = { workspace = true, features = ["testing"] }
@@ -171,7 +184,6 @@ tempfile = "3.26"
 # minute-scale budget without waiting a minute.
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "test-util"] }
 scopeguard = "1.2"
-filetime = "0.2"
 wiremock = "0.6"
 # Test-only registry constructor used by the daemon heartbeat MCP
 # retry-regression tests. Not in default deps so
@@ -180,6 +192,11 @@ zeroclaw-tools = { workspace = true, features = ["test-helpers"] }
 # Test-only config fault injection for the config/set post-rename sync
 # regression. Same pattern as zeroclaw-tools above.
 zeroclaw-config = { workspace = true, features = ["test-helpers"] }
+# Test-only fault-injection hooks and probes for AuditLogger, CertLedger,
+# ingress policy, and DockerSandbox.
+zeroclaw-security = { workspace = true, features = ["test-util"] }
+# Test-only kernel helpers (e.g. late_tool_search_observer) for cross-subsystem tests.
+zeroclaw-kernel = { workspace = true, features = ["test-util"] }
 
 # Channel features (forwarded to zeroclaw-channels)
 

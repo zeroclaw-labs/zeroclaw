@@ -3,8 +3,12 @@ name: Discord Release
 on:
   workflow_call:
     inputs:
+      reviewed_changelog:
+        description: "Use the reviewed file from the verified Stable checkout"
+        required: true
+        type: boolean
       release_tag:
-        description: "Stable release tag (e.g. v0.9.0)"
+        description: "Stable release tag (e.g. v0.9.1)"
         required: true
         type: string
       release_url:
@@ -22,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag (e.g. v0.9.0)"
+        description: "Release tag (e.g. v0.9.1)"
         required: true
         type: string
       release_url:
@@ -47,11 +51,22 @@ jobs:
         id: msg
         shell: bash
         env:
+          REVIEWED_CHANGELOG: ${{ inputs.reviewed_changelog }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           RELEASE_URL: ${{ inputs.release_url || '' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+
+          # Stable just verified the public body. Compose from the same immutable
+          # checkout, even when only this downstream job is retried.
+          read_notes() {
+            if [[ "$REVIEWED_CHANGELOG" == true ]]; then
+              cat CHANGELOG-next.md
+            else
+              gh release view "$RELEASE_TAG" --json body --jq .body
+            fi
+          }
 
           if [ -z "$RELEASE_URL" ]; then
             RELEASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
@@ -69,18 +84,23 @@ jobs:
           # description has room for them), the counts, and a link to the
           # website's release post when one exists for this tag.
           NOTES_FILE="$(mktemp)"
-          if gh release view "$RELEASE_TAG" --json body --jq .body > "$NOTES_FILE" 2>/dev/null \
+          if read_notes > "$NOTES_FILE" 2>/dev/null \
             && [ -s "$NOTES_FILE" ] \
             && BODY="$(scripts/ci/release_post_text.sh \
                 --notes "$NOTES_FILE" --tag "$RELEASE_TAG" --prev "$PREV_STABLE" \
                 --highlights 6 --limit 3500 \
-                --site-feed https://www.zeroclaw.com/blog/rss.xml --fallback-link "$RELEASE_URL")"; then
+                --site-feed https://www.zeroclaw.com/blog/rss.xml --fallback-link "$RELEASE_URL")" \
+            && [[ -n "$BODY" ]]; then
             {
               echo "body<<MSG_EOF"
               echo "$BODY"
               echo "MSG_EOF"
             } >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          if [[ "$REVIEWED_CHANGELOG" == true ]]; then
+            echo "::error::Cannot compose from the verified release notes."
+            exit 1
           fi
           echo "::warning::Release notes for ${RELEASE_TAG} unavailable or without In brief/Highlights; using the commit list"
 
@@ -189,7 +209,13 @@ jobs:
           print(json.dumps(payload))
           ")
 
-          HTTP_CODE=$(curl -s -o /tmp/discord_response.txt -w "%{http_code}" \
+          # Retry what Discord reports as transient (408, 429, 500, 502, 503, 504),
+          # honouring Retry-After. A 5xx can arrive after the message was posted,
+          # so a retry may post it twice; that is the cheaper failure than a
+          # release with no announcement. Other errors, a bad webhook URL
+          # among them, fail at once.
+          HTTP_CODE=$(curl --no-progress-meter -o /tmp/discord_response.txt -w "%{http_code}" \
+            --retry 4 --retry-max-time 120 \
             -H "Content-Type: application/json" \
             -d "$PAYLOAD" \
             "$DISCORD_WEBHOOK_URL")

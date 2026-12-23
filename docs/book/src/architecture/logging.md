@@ -7,7 +7,7 @@ ZeroClaw has exactly one logging surface: the `zeroclaw_log::record!` macro. Eve
 3. The process-wide broadcast channel for live subscribers such as the dashboard's SSE stream.
 4. The asynchronous JSONL writer for `<workspace>/state/runtime-trace.jsonl` (when `[observability] log_persistence` is `"rolling"`, `"full"`, or `"rotating"`).
 
-When configured, the Observer projection, OTLP queue, and broadcast send happen before the persistence enqueue attempt. Those four destinations have different completeness and durability guarantees; sharing one `LogEvent` does not make them interchangeable.
+Ordinary and metadata-only events are offered to the Observer, OTLP and broadcast before persistence. For shared tool-executor events carrying captured I/O, the writer admits the event and pins its destinations under the reload guard before invoking any sink callbacks. If the writer changed between capture and admission, only metadata is delivered, even for a replacement with the same policy. Verbose terminal formatting never exposes this gated payload. Those four destinations have different completeness and durability guarantees; sharing one `LogEvent` does not make them interchangeable.
 
 ## Read this first: attribution is not attrs
 
@@ -175,15 +175,25 @@ All four are closed enums defined in `crates/zeroclaw-log/src/event.rs`. Adding 
 
 ## Tool input/output propagation
 
-The central tool executor (`crates/zeroclaw-runtime/src/agent/tool_execution.rs::execute_one_tool`) wraps every `Tool::execute(args)` call with invoke/complete/fail events. Each event's name is `module_path!()` (the executor's own module), not a hardcoded string; the `Action` and severity distinguish them:
+The central tool executor (`crates/zeroclaw-kernel/src/agent/tool_execution.rs::execute_one_tool`) wraps ordinary `Tool::execute(args)` calls with invoke/complete/fail events. Each event's name is `module_path!()` (the executor's own module), not a hardcoded string; the `Action` and severity distinguish them:
 
-1. Before running: `record!(DEBUG, Event::new(module_path!(), Action::Invoke).with_category(EventCategory::Tool).with_attrs(...))` with `tool`, `tool_call_id`, and the full `input` in attrs.
+1. Before running: `record!(DEBUG, Event::new(module_path!(), Action::Invoke).with_category(EventCategory::Tool).with_attrs(...))` with `tool`, `tool_call_id`, and policy-gated `input`.
 2. Runs `execute(args).await`.
 3. On success (`r.success`): `record!(DEBUG, ... Action::Complete)` with `Outcome::Success`, the duration, and `tool` / `tool_call_id` / `input` / `output` in attrs.
 4. On tool-reported failure (`!r.success`): `record!(WARN, ... Action::Fail)` with `Outcome::Failure`, the duration, and `tool` / `tool_call_id` / `input` / `error` / `output` in attrs.
 5. On `Err` from `execute`: `record!(ERROR, ... Action::Fail)` with `Outcome::Failure`, the duration, and the debug-formatted error in attrs.
 
+In all four event shapes, `input`, `output` and `error` are optional payload fields governed by [the tool I/O capture policy](../ops/observability.md#tool-executor-events); the identifiers are metadata.
+
 These events are emitted inside a `scope!`-style span (`target = "zeroclaw_log_internal_scope"`, field `tool = <name>`) opened around the call, so the `tool` field rides on every descendant emission too. Per-tool `Tool::execute` impls add zero logging code.
+
+Session-prompt tools are a sensitive-I/O exception: their executor events retain
+tool identity, call ID, outcome and duration, but omit arguments, output and
+error text. The post-execution `tool_call_result` event, payload-bearing stream
+cards and receipts are suppressed. This keeps attachment content out of
+ordinary logs and captures; see
+[Tool execution lifecycle](./tool-execution-lifecycle.md) for the provider,
+explicit list-result and exact ephemeral approval-preview boundaries.
 
 ## `LogCaptureLayer` and the on-disk schema
 
@@ -191,7 +201,7 @@ The layer in `crates/zeroclaw-log/src/layer.rs` is a `tracing-subscriber` Layer 
 
 1. On span creation/record with target `"zeroclaw_log_internal_attribution"` (the target the `attribution_span!` macro opens with): parses the role + alias fields into a `ZeroclawAttribution` snapshot stored on the span's extensions.
 2. On span creation/record with target `"zeroclaw_log_internal_scope"` (`scope!`-opened): parses ad-hoc kvps and stashes them similarly.
-3. On event emission with target `"zeroclaw_log_event"` (the target the `record!` macro fires through): builds a `LogEvent` from the `zc_*` field set, walks the span scope leaf→root merging every attribution snapshot it finds, parses the `zc_attrs` JSON blob into the event `attributes`, attaches `_file`/`_line` from auto-captured source location, and hands the final event to `writer::record_event`, which fans out in this order:
+3. On event emission with target `"zeroclaw_log_event"` (the target the `record!` macro fires through): builds a `LogEvent` from the `zc_*` field set, walks the span scope leaf→root merging every attribution snapshot it finds, parses the `zc_attrs` JSON blob into the event `attributes`, attaches `_file`/`_line` from auto-captured source location, and hands the event to the writer. Ordinary events use `writer::record_event` and fan out in this order:
    - Observer bridge (`observer_bridge.rs`) for mapped Prometheus / OTel typed events when an Observer is bound.
    - Native structured-log bridge (`export_bridge.rs`) for every canonical event when an exporter is installed; the `observability-otel` runtime maps it to an SDK LogRecord and queues OTLP/HTTP protobuf export.
    - Broadcast hook (`broadcast.rs`) for current SSE/dashboard subscribers when a sender is installed.
@@ -206,7 +216,7 @@ The on-disk JSON shape (`LogEvent` in `event.rs`):
   "severity_number": 9,
   "severity_text": "INFO",
   "event": { "category": "channel", "action": "inbound", "outcome": "success" },
-  "service": { "name": "zeroclaw", "version": "0.9.0" },
+  "service": { "name": "zeroclaw", "version": "0.9.1" },
   "trace_id": "<turn id>",
   "span_id": "<sub-span id>",
   "zeroclaw": {
@@ -229,16 +239,16 @@ The on-disk JSON shape (`LogEvent` in `event.rs`):
 
 ## Delivery surfaces have different guarantees
 
-`writer::record_event` builds the persisted value once, then derives the other deliveries from the same `LogEvent`. Each destination has a separate contract:
+The writer delivers the same selected event to the configured sinks. For captured tool I/O, `writer::record_tool_event` rechecks the writer on each queue retry, offers persistence and pins the destinations before invoking callbacks outside the handoff lock. A reload while waiting discards the captured fields for every sink. Each destination has a separate contract:
 
 | Destination | Owner | Contract and loss boundary |
 |---|---|---|
 | Optional typed Observer bridge | `observer_bridge.rs` | `forward` is a no-op until an Observer is explicitly bound, and the current production bootstrap does not bind one. When bound, it forwards synchronously but projects only actions recognized by `project`; the current mapping may omit actions or default fields. Treat it as a selective metrics/tracing projection, not a complete event ledger, and inspect `project` for the current field mapping. |
 | Native OTLP logs | `export_bridge.rs` + `observability/otel_logs.rs` | Present only in an `observability-otel` build with `backend = "otel"`. Every canonical event is synchronously handed to the OpenTelemetry SDK's nonblocking batch queue, then exported as OTLP/HTTP protobuf. Queue/export failures do not block or disable JSONL/broadcast. Reconfiguration and Observer flush request a batch flush, but an abrupt process death can still lose queued records. Ephemeral broadcast attributes never reach this bridge. |
 | Live broadcast | `broadcast.rs` and its consumer | Sends the structured event to current in-process subscribers. A subscriber only sees events emitted after it subscribes, bounded receivers can lag, and the gateway SSE adapter skips lagged frames. Broadcast-only ephemeral attributes may appear in an authenticated live frame but are excluded from persisted JSONL. This is a live notification path, not replayable evidence. |
-| Persisted JSONL | `writer.rs` | Enqueues the serialized event without blocking the runtime. The bounded queue can drop an event when full, worker write failures are warnings, and periodic `sync_all` covers only the current active file. Daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. Persistence mode then decides whether the active file is trimmed, retained indefinitely, or rotated. This is best-effort operational history, not a transactional audit log. |
+| Persisted JSONL | `writer.rs` | Enqueues the serialized event without file I/O on the calling thread. When the bounded queue is full the caller waits for the writer to make room instead of dropping the event, for as long as the writer keeps moving, with no upper limit. If the writer does not move for 10 seconds, callers stop waiting until it does. An event that does not reach the file (a stalled writer, a stalled reload, a failed write, a writer thread that is gone) is counted, and the writer records the count in the log as a `system` warning row with `attributes.events_lost` once it can write again. The count is held in memory until then, so a process that ends first, or a file that stays unwritable, leaves no such row (see [Events that were not written](../ops/observability.md#events-that-were-not-written)). Periodic `sync_all` covers only the current active file. Daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. Persistence mode then decides whether the active file is trimmed, retained indefinitely, or rotated. Load alone does not lose a row, but this is still operational history, not a transactional audit log: a process that dies can lose what was queued or not yet synced. |
 
-Do not use Observer, OTLP, or SSE delivery to prove that every canonical event was retained. Conversely, do not assume a row absent from JSONL was never emitted: it may have reached OTLP or live broadcast, and the Observer bridge when bound, before the persistence queue dropped or failed it.
+Do not use Observer, OTLP, or SSE delivery to prove that every canonical event was retained. Conversely, do not assume a row absent from JSONL was never emitted: it may have reached OTLP or live broadcast, and the Observer bridge when bound, before persistence failed it. Such a row is counted in the next `events_lost` row when its loss is one the writer counts and the writer gets to write that row.
 
 ## Observer events share the same bus
 
@@ -342,23 +352,68 @@ Archive discovery rejects symlinks. Matching the writer's filename shape is not 
 | Policy | Active-file behavior | Retention owner |
 |---|---|---|
 | `none` | No new JSONL writes. | None. |
-| `rolling` | After each append past `max_entries`, rewrite the retained tail entries to a temporary file and rename it over the active file. | The writer keeps the configured active-window size. It creates no archives and leaves archives from an earlier `rotating` configuration unmanaged. |
+| `rolling` | After an append takes the file more than a quarter past `max_entries`, rewrite the newest `max_entries` entries to a temporary file and rename it over the active file. A trim that fails before the rename removes its temporary file and leaves the active file unchanged. | The writer keeps the newest `max_entries` entries, plus up to a quarter as many older ones between trims. It creates no archives and leaves archives from an earlier `rotating` configuration unmanaged. |
 | `full` | Append without writer-managed trim or rotation. | The operator owns file growth and any external rotation. |
 | `rotating` | Before a new UTC day's first append, or after an append reaches the byte or entry-count threshold, rename the active file to a timestamped archive. | After each successful rotation, the writer prunes matching archives by age and then count. Removal is best-effort and never fails the enclosing append. |
 
-Age and count retention run only after rotation. They do not sweep continuously, do not apply to `full` or `rolling`, and do not delete arbitrary neighboring files: archive discovery accepts only names generated from the active path's archive shape. Under `rotating`, the live `/api/logs` reader merges the active file with all retained archives; under the other policies it reads the active file alone. See [Reader cursors](#reader-cursors-span-the-active-file-and-retained-archives).
+Age and count retention run only after rotation. They do not sweep continuously, do not apply to `full` or `rolling`, and do not delete arbitrary neighboring files: archive discovery accepts only names generated from the active path's archive shape. The only other deletions are inside the staging directory `.zeroclaw-log-staging` of the log directory: a failed trim or migration removing its own temp file, and the sweep of orphaned temp files that runs when the writer starts, described [below](#orphaned-temp-files-are-swept-when-the-writer-starts). Under `rotating`, the live `/api/logs` reader merges the active file with all retained archives; under the other policies it reads the active file alone. See [Reader cursors](#reader-cursors-span-the-active-file-and-retained-archives).
+
+Only `rotating` lists the log directory to seed the archive sequence when the writer starts: it needs the highest archive number already on disk to keep that sequence increasing. The other policies create no archives, so the writer skips that listing for them. The writer's background sweep of orphaned temp files, described next, does not list the log directory: it opens only the staging directory, and it runs under every policy except `none`.
+
+Both entry caps count undecodable rows as nonblank. Rolling trim copies the raw bytes of retained rows, so an undecodable row ages out with its neighbors while the configured window is enforced.
+
+A rolling trim rewrites the whole retained window, so the writer does not run one per append. It lets the active file grow to `max_entries` plus a quarter, then cuts it back to exactly `max_entries`. A cap of 200 holds between 200 and 250 entries once it has filled; a cap under four has no slack and trims on every append past it. While one process writes the log, the newest `max_entries` entries are always on disk.
+
+The active file is the source of truth for the entry count. The worker reads it on its first append, on the first append after each trim, and after a failed write, and counts its own appends in between. An entry that another process appends in that stretch is not in the worker's count, so the file can pass the threshold by that many entries until a worker next reads it. A writer with no trim of its own, such as a second process using `full` on the same path, can grow the file until this worker's own appends pass the threshold.
+
+## Orphaned temp files are swept when the writer starts
+
+The rolling trim and the schema migration each copy the log into a temp file and rename it over the active file. The temp file lives in a staging directory of its own, `.zeroclaw-log-staging`, inside the directory of the active log, and is named `<file name>.tmp.<pid>.<nanos>` (trim) or `<file name>.migrate.<pid>.<nanos>` (migration), where `<file name>` is the whole name of the active file, extension included. For long names, the writer instead uses `<sha256>.tmp-sha256.<pid>.<nanos>` or `<sha256>.migrate-sha256.<pid>.<nanos>`, where `<sha256>` is the hexadecimal SHA-256 digest of the whole basename. This bounds the filename and keeps it distinct from ordinary names. The directory is created the first time a trim or migration needs it and created with mode `0o700` on Unix; the writer never removes it.
+
+A failure before the rename removes the temp file, but nothing runs when the process is killed, loses power, or panics in a build that aborts on panic, so the file stays on disk.
+
+Each temp file is owned by lock, not by its name. The trim or migration takes an exclusive advisory lock on the file (`File::try_lock`) when it creates it and keeps it until the rename or the removal. The lock is mandatory on Windows, where it is released just before the rename so that the renamed log can be read by other handles; for that instant only the age of the file protects it.
+
+Each time the writer starts under any policy except `none`, which includes a config reload that restarts it, a background thread named `zeroclaw-log-sweep` opens the staging directory, without following a link, and removes the leftovers. It never lists the log directory. It removes an entry only when all of these hold:
+
+- The name exactly matches one of the trim or migration shapes above for the active file, including its digest form for long names. `<pid>` is ASCII digits that fit in a `u32` and `<nanos>` is ASCII digits that fit in an `i64`.
+- It is a regular file. A symlink or a directory with such a name is left alone.
+- The creation time in `<nanos>` is at least 30 minutes old, which spares a trim or migration that started more recently. A name stamped in the future, or with a time of `0`, is kept, because its age cannot be trusted.
+- The file was last modified at least 30 minutes ago. This is read only for entries whose name already looks old. A file whose modification time was set back by hand, for instance with `touch -d` or `cp -p`, is judged by that time. A modification time in the future, or one that cannot be read, keeps the file.
+- The sweep can take the same lock itself. A lock that is held means a live owner, however old the file looks: a trim that stays in its copy for hours, or a process stopped by a suspended machine, keeps its file. An error other than "held" while locking keeps the file and is counted as an error.
+- The file it locked is still the one the name points at (same device and inode on Unix; same length and creation time on Windows, a weaker check) when it removes it, and the removal goes through the staging directory handle.
+
+The ages are compared with the sweeping process's clock, so with the lock they only cover the instant between a producer creating its file and locking it, and on Windows the instant between releasing the lock and the rename. A sweep whose clock is 30 minutes or more ahead of the clock that stamped the file can, in those instants, remove a live temp file. That trim or migration then fails and the active log stays as it was.
+
+The thread does not delay startup, pauses between batches of removals, and at most one sweep runs at a time, so a config reload during a sweep does not start another. A reload that points the log at a different directory while a sweep is running does not sweep the new directory until the next start. The sweep is one pass: a leftover that is still younger than 30 minutes when the sweep reaches it stays until a later start or reload, and nothing revisits it when it ages. Switching to `none` stops new sweeps from starting; it does not stop one that is already running. A log directory or staging directory that does not exist yet has nothing to sweep and is not an error. When the sweep finds anything it logs one `info` summary with the counts and the ages, taken from the names, of the oldest and newest leftover whose name stamp is usable; a very recent one means a trim or migration was cut short recently. Entries it could not process are counted and logged once as a `warn`. A directory that exists but cannot be opened or listed, or a staging path that is a link or a file, is logged as a `warn` too, and the sweep stops there.
+
+If a temp file cannot be locked when it is created (a file system without lock support), the trim or migration goes on and the process logs one `warn` for the whole process, not one per trim: the file then has no owner the sweep can see, and only its age protects it.
+
+### What the sweep does not cover
+
+- **Leftovers of earlier versions.** Before the staging directory, the temp files sat next to the log as `<stem>.tmp.<pid>.<nanos>` and `<stem>.migrate.<pid>.<nanos>` (`<stem>` is the active file name without its last extension, so `runtime-trace.tmp.<pid>.<nanos>` for `runtime-trace.jsonl`). The sweep never lists the log directory, so it does not remove them. To clean them up, stop the zeroclaw process that writes that log first (a process of an older version may still own one), then delete the files of exactly that shape by hand.
+- **Other names and other directories.** Temp files of other writers, names that differ in any way, and files outside the staging directory are not touched.
+- **Anyone who can write in the log directory.** Such a process can already replace the log itself. The sweep does not defend against one that, between the sweep looking at an entry and opening it, puts a FIFO in its place (the open would then wait for a writer, which stalls that sweep and, since one runs at a time, every later one in this process; not reproduced, read from the code), or against a staging directory that already exists with another mode or owner (it is accepted if it is a real directory, not a link). Both are declared limits.
+- **File systems whose locks differ.** Network file systems (NFS, SMB) have not been tested. The sweep opens the file read-only to lock it; the standard library documents the result of that as unspecified for some systems. Whether a lock there can look free to a sweep of the same process is not verified.
+- **Windows.** The directory handle of the sweep is opened without delete access, which is what the sweep relies on to keep the staging directory from being renamed or replaced while it holds it, but the removal itself is by path rebuilt from that handle, not relative to it. The check that the file is still the same is weaker than on Unix.
+
+The sweep does not run under `none`.
 
 ## Schema migration is an active-file rewrite
 
-When persistence is enabled and the active path exists, `writer::init_from_config` runs `migrate::migrate_legacy_jsonl_in_place` before starting the disk worker. The migrator streams non-empty rows through a temporary file, converts legacy rows with `timestamp` but no `@timestamp`, preserves already-current rows, skips malformed JSON with a warning, syncs the temporary file, and atomically renames it over the active path.
+When persistence is enabled and the active path exists, `writer::init_from_config` runs `migrate::migrate_legacy_jsonl_in_place` before starting the disk worker. The migrator scans until it finds a row with string `timestamp` and `event_type` fields and no `@timestamp` field. A legacy row can appear after current, blank, or malformed rows. If the scan finds no legacy row, the file stays untouched.
 
-Migration is best-effort. Its cheap schema check stops at the first non-empty row. Migration runs when that row is malformed or has `timestamp` without `@timestamp`; any other parseable JSON is treated as current, even when it is an unknown or invalid schema, so later legacy rows can remain unmigrated. If migration returns an error, initialization warns and continues, so later v2 appends can coexist with old rows that the v2 reader cannot deserialize. Rotated archives are not migrated.
+The scan runs each time the writer is initialized, at process start and on a config reload, and reads to the end of a file that holds no legacy row, so it parses as few rows as it can. A row is parsed only if it contains the bytes `event_type` or `\u`: the legacy shape needs a top-level `event_type` key, and JSON can spell that key only with those literal bytes or with `\u` escapes. Every other row is skipped unparsed.
+
+When it finds a legacy row, the migrator streams the active file through a temporary file and converts every recognized legacy row. It copies blank, current, and malformed rows as written and warns about malformed JSON during the rewrite. It adds a newline at the end if needed for the next append, syncs the temporary file, and atomically renames it over the active path.
+
+Migration is best-effort. If it returns an error, initialization warns and continues, so later v2 appends can coexist with old rows that the v2 reader cannot deserialize. Migration applies only to the active file.
 
 `LogEvent` is the schema source of truth. For each schema change, assess migration compatibility, active-file deserialization, HTTP and RPC serialization/consumers, and the architecture and operator documentation; update only the boundaries whose behavior or compatibility changes. The RPC log surfaces live in `crates/zeroclaw-runtime/src/rpc/types.rs` and `dispatch.rs`. A migration that replaces the active file invalidates byte-offset cursors, while an additive compatible change that does not rewrite existing bytes does not.
 
 ## `LogConfig` vs `ObservabilityConfig`
 
-`zeroclaw-log` defines its own minimal `LogConfig` (in `crates/zeroclaw-log/src/config.rs`): `log_persistence`, `log_persistence_path`, `log_persistence_max_entries`, `log_persistence_max_bytes`, `log_persistence_rotate_daily`, `log_persistence_retention_max_files`, `log_persistence_retention_max_age_days`, `log_persistence_max_entries_per_segment`, `log_tool_io`, `log_tool_io_truncate_bytes`, `log_tool_io_denylist`. This breaks what would otherwise be a dep cycle: `zeroclaw-config::ObservabilityConfig` carries the full schema (with TOML deserialization and validation), and the runtime converts to `LogConfig` at startup and after daemon config reload via `crates/zeroclaw-runtime/src/observability/runtime_trace.rs::to_log_config`. The result: `zeroclaw-config` can `record!` without inverting the dep tree, while log persistence and rotation policy changes still take effect on the next daemon reload.
+`zeroclaw-log` defines its own minimal `LogConfig` (in `crates/zeroclaw-log/src/config.rs`): `log_persistence`, `log_persistence_path`, `log_persistence_max_entries`, `log_persistence_max_bytes`, `log_persistence_rotate_daily`, `log_persistence_retention_max_files`, `log_persistence_retention_max_age_days`, `log_persistence_max_entries_per_segment`, `log_tool_io`, `log_tool_io_truncate_bytes`, `log_tool_io_denylist`. This breaks what would otherwise be a dep cycle: `zeroclaw-config::ObservabilityConfig` carries the full schema (with TOML deserialization and validation), and the runtime converts to `LogConfig` at startup and after daemon config reload via `crates/zeroclaw-observability/src/observability/runtime_trace.rs::to_log_config`. The result: `zeroclaw-config` can `record!` without inverting the dep tree, while log persistence and rotation policy changes still take effect on the next daemon reload.
 
 ## Subscriber installation
 

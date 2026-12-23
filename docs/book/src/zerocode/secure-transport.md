@@ -890,12 +890,35 @@ relay/relay_pin                    relay outer-leaf pin (--relay-tofu)
 ### Upgrading an existing issued-cert ledger
 
 `tls/ledger.db` carries a schema version. A ledger written by an earlier
-revision is rebuilt in place the first time the new daemon opens it, preserving
-every issued and revoked certificate along with its device id, validity and
-audit actor. The rebuild runs in a single transaction: if it cannot complete,
-the daemon refuses to start and leaves the original ledger untouched rather than
-half-migrated, and the error names the file. No operator action is required, and
-enrolled devices do not need to re-enroll.
+revision is upgraded in place the first time the new daemon opens it, preserving
+every issued and revoked certificate along with its device id, validity, audit
+actor and delivery state. The upgrade runs in a single transaction: if it cannot
+complete, the daemon refuses to start and leaves the original ledger untouched
+rather than half-migrated, and the error names the file. No operator action is
+required, and enrolled devices do not need to re-enroll.
+
+Schema version 3 adds the `refresh_grants` table, which holds device sign-in
+refresh tokens encrypted with the secrets key. Schema version 4 adds the
+attempt state on that table: a grant identity, a version, an in-flight marker,
+and an uncertain flag. The marker and token rotation commits survive a daemon
+process crash. With the ledger's SQLite WAL `synchronous=NORMAL` setting they
+are not guaranteed to survive power loss. Refresh ownership is enforced by an
+OS lock on `tls/ledger.db.refresh.lock`; do not remove or replace this file
+while a daemon is running. Certificate reads and revocations do not take that
+lock.
+
+A daemon older than the ledger it opens refuses to start rather than misread it.
+To go back from v4 to a release that expects schema version 2 or 3, stop the
+daemon and run:
+
+```bash
+sqlite3 <data_dir>/tls/ledger.db \
+  "DROP TABLE refresh_grants; PRAGMA user_version = 2;"
+```
+
+A v3 build recreates an empty refresh-grant table on open. Dropping the table
+only ends device sign-in refresh: those devices sign in again once their access
+token expires. Every certificate and revocation is kept.
 
 ### Undelivered certificates
 

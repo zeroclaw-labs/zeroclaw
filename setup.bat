@@ -7,7 +7,7 @@ setlocal enabledelayedexpansion
 :: Usage: setup.bat [--prebuilt | --minimal | --dist | --default | --all | --dry-run | --help]
 :: ============================================================================
 
-set "VERSION=0.9.0"
+set "VERSION=0.9.1"
 set "RUST_MIN_VERSION=1.96.0"
 set "TARGET=x86_64-pc-windows-msvc"
 set "REPO=https://github.com/zeroclaw-labs/zeroclaw"
@@ -173,13 +173,8 @@ echo   Downloading and verifying the release checksum...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\install_windows_prebuilt.ps1"
 if errorlevel 1 goto :error_exit
 
-:: Add to PATH if not already there
-echo %PATH% | findstr /I /C:".zeroclaw\bin" >nul 2>&1
-if %ERRORLEVEL% NEQ 0 (
-    setx PATH "%PATH%;%USERPROFILE%\.zeroclaw\bin" >nul 2>&1
-    set "PATH=%PATH%;%USERPROFILE%\.zeroclaw\bin"
-    echo   %GREEN%OK%RESET% Added to PATH
-)
+:: Persist only the user PATH (never setx the merged process PATH).
+call :add_zeroclaw_bin_to_user_path
 
 echo   %GREEN%OK%RESET% Binary installed to %USERPROFILE%\.zeroclaw\bin\zeroclaw.exe
 if exist "%USERPROFILE%\.zeroclaw\bin\zerocode.exe" (
@@ -195,7 +190,7 @@ set "BUILD_DESC=minimal (core only, no default features)"
 goto :do_build
 
 :build_dist
-set "FEATURES=--no-default-features --features acp-bridge,agent-runtime,channel-acp-server,channel-discord,channel-email,channel-filesystem,channel-git,channel-lark,channel-matrix,channel-telegram,channel-webhook,gateway,observability-prometheus,plugins-wasm-cranelift,schema-export,tool-claude-code,tool-claude-code-runner,tool-codex-cli,tool-composio,tool-gemini-cli,tool-google-workspace,tool-jira,tool-linkedin,tool-microsoft365,tool-notion,tool-opencode-cli,tool-project-intel,tools-external,whatsapp-web"
+set "FEATURES=--no-default-features --features acp-bridge,agent-runtime,channel-acp-server,channel-discord,channel-email,channel-filesystem,channel-git,channel-lark,channel-matrix,channel-telegram,channel-webhook,gateway,observability-prometheus,plugins-wasm-cranelift,schema-export,tool-claude-code,tool-claude-code-runner,tool-codex-cli,tool-composio,tool-google-workspace,tool-jira,tool-linkedin,tool-microsoft365,tool-notion,tool-opencode-cli,tool-project-intel,tools-external,whatsapp-web"
 set "BUILD_DESC=dist (standard distribution, minimal/full tools (recommended))"
 goto :do_build
 
@@ -205,7 +200,7 @@ set "BUILD_DESC=default (default feature set)"
 goto :do_build
 
 :build_all
-set "FEATURES=--no-default-features --features acp-bridge,agent-runtime,browser-native,channel-acp-server,channel-amqp,channel-bluesky,channel-clawdtalk,channel-dingtalk,channel-discord,channel-email,channel-feishu,channel-filesystem,channel-git,channel-imessage,channel-irc,channel-lark,channel-line,channel-linq,channel-matrix,channel-mattermost,channel-mochat,channel-mqtt,channel-nextcloud,channel-nostr,channel-notion,channel-qq,channel-reddit,channel-signal,channel-slack,channel-telegram,channel-twitch,channel-twitter,channel-voice-call,channel-webhook,channel-wechat,channel-wecom,channel-wecom-ws,channel-whatsapp-cloud,dev-sim,gateway,hardware,memory-postgres,observability-otel,observability-prometheus,peripheral-rpi,plugins-wasm,plugins-wasm-cranelift,plugins-wasm-pulley,plugins-wasm-runtime-only,probe,provider-gitea,provider-github,sandbox-bubblewrap,sandbox-landlock,schema-export,tool-claude-code,tool-claude-code-runner,tool-codex-cli,tool-composio,tool-gemini-cli,tool-google-workspace,tool-jira,tool-linkedin,tool-microsoft365,tool-notion,tool-opencode-cli,tool-project-intel,tools-external,webauthn,whatsapp-web"
+set "FEATURES=--no-default-features --features acp-bridge,agent-runtime,browser-native,channel-acp-server,channel-amqp,channel-bluesky,channel-clawdtalk,channel-dingtalk,channel-discord,channel-email,channel-feishu,channel-filesystem,channel-git,channel-imessage,channel-lark,channel-line,channel-linq,channel-matrix,channel-mattermost,channel-mochat,channel-mqtt,channel-msteams,channel-nextcloud,channel-nostr,channel-notion,channel-qq,channel-reddit,channel-signal,channel-slack,channel-telegram,channel-twitter,channel-voice-call,channel-webhook,channel-wechat,channel-wecom,channel-wecom-ws,channel-whatsapp-cloud,channel-xmpp,channel-zulip,dev-sim,gateway,hardware,memory-postgres,observability-otel,observability-prometheus,peripheral-rpi,plugins-wasm,plugins-wasm-cranelift,plugins-wasm-pulley,plugins-wasm-runtime-only,probe,provider-gitea,provider-github,sandbox-bubblewrap,sandbox-landlock,schema-export,tool-claude-code,tool-claude-code-runner,tool-codex-cli,tool-composio,tool-google-workspace,tool-jira,tool-linkedin,tool-microsoft365,tool-notion,tool-opencode-cli,tool-project-intel,tools-external,webauthn,whatsapp-web"
 set "BUILD_DESC=all (every feature including hardware and browser)"
 goto :do_build
 :: >>> end generated:presets <<<
@@ -285,13 +280,8 @@ if defined BINARY_MB (
     echo   %GREEN%OK%RESET% Installed to %USERPROFILE%\.zeroclaw\bin\zeroclaw.exe ^(size unavailable^)
 )
 
-:: Add to PATH if not already there
-echo %PATH% | findstr /I /C:".zeroclaw\bin" >nul 2>&1
-if %ERRORLEVEL% NEQ 0 (
-    setx PATH "%PATH%;%USERPROFILE%\.zeroclaw\bin" >nul 2>&1
-    set "PATH=%PATH%;%USERPROFILE%\.zeroclaw\bin"
-    echo   %GREEN%OK%RESET% Added to PATH
-)
+:: Persist only the user PATH (never setx the merged process PATH).
+call :add_zeroclaw_bin_to_user_path
 
 :: Build and install the web dashboard so the gateway serves it. Mirrors
 :: install.sh: assets must land where the gateway auto-detects them
@@ -414,6 +404,23 @@ exit /b 1
 echo.
 echo   %GREEN%Dry run complete.%RESET% No changes were made.
 goto :end
+
+
+:: ---- Persist %USERPROFILE%\.zeroclaw\bin on the user PATH only ----
+:: Reads/writes HKCU via [Environment]::Get/SetEnvironmentVariable so we never
+:: copy the machine PATH into the user value or hit setx's 1024-character crop.
+:add_zeroclaw_bin_to_user_path
+set "ZC_BIN=%USERPROFILE%\.zeroclaw\bin"
+set "ZC_PATH_RESULT="
+for /f "usebackq delims=" %%R in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$norm = { param($s) if ($null -eq $s) { return '' }; $t = ([string]$s).Trim().Trim([char]34); while ($t.EndsWith('\') -or $t.EndsWith('/')) { $t = $t.Substring(0, $t.Length - 1) }; $t }; $dst = & $norm $env:ZC_BIN; if ([string]::IsNullOrWhiteSpace($dst)) { $dst = & $norm (Join-Path $env:USERPROFILE '.zeroclaw\bin') }; $e = [Environment]; $userPath = $e::GetEnvironmentVariable('Path', 'User'); if ($null -eq $userPath) { $userPath = '' }; $parts = @($userPath -split ';' | Where-Object { $_ -ne '' }); $has = $false; foreach ($p in $parts) { if ((& $norm $p) -eq $dst) { $has = $true; break } }; if (-not $has) { $e::SetEnvironmentVariable('Path', (($dst + ';' + $userPath).TrimEnd(';')), 'User'); 'ADDED' } else { 'PRESENT' }"`) do set "ZC_PATH_RESULT=%%R"
+if /I "%ZC_PATH_RESULT%"=="ADDED" (
+    echo   %GREEN%OK%RESET% Added to user PATH
+)
+echo %PATH% | findstr /I /C:".zeroclaw\bin" >nul 2>&1
+if %ERRORLEVEL% NEQ 0 (
+    set "PATH=%ZC_BIN%;%PATH%"
+)
+goto :eof
 
 :: ---- Clean exit ----
 :end
