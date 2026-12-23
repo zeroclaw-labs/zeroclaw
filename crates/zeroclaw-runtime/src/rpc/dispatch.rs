@@ -39048,7 +39048,7 @@ mod tests {
 
     async fn install_principal_history_probe(
         agent: &Arc<tokio::sync::Mutex<crate::agent::agent::Agent>>,
-    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+    ) -> Arc<std::sync::Mutex<Vec<(String, String)>>> {
         let results = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut guard = agent.lock().await;
         guard.set_tool_dispatcher(Box::new(crate::agent::dispatcher::NativeToolDispatcher));
