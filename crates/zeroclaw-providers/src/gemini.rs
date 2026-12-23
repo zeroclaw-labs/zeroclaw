@@ -2636,63 +2636,7 @@ impl GeminiModelProvider {
             Err(GenerateContentHttpError::Other(err)) => return Err(err),
         };
 
-        let wire: Value = response.json().await?;
-        let output_blocks = generate_content_output_blocks(&wire);
-        let result: GenerateContentResponse = serde_json::from_value(wire)?;
-        if let Some(err) = &result.error {
-            anyhow::bail!("Gemini API error: {}", err.message);
-        }
-        let result = result.into_effective_response();
-        if let Some(err) = result.error {
-            anyhow::bail!("Gemini API error: {}", err.message);
-        }
-
-        let usage = result
-            .usage_metadata
-            .and_then(Self::token_usage_from_metadata);
-
-        let parsed = result
-            .candidates
-            .and_then(|c| c.into_iter().next())
-            .and_then(|c| c.content)
-            .map(CandidateContent::into_parsed_output);
-
-        match parsed {
-            Some(out) => {
-                let mut response = ProviderChatResponse {
-                    text: out.text,
-                    tool_calls: out.tool_calls,
-                    usage,
-                    reasoning_content: out.reasoning_content,
-                    output_blocks,
-                };
-                // Thinking-only replies can display thinking, but the received
-                // content is recorded as reasoning before that projection.
-                let display_text = (!response
-                    .output_blocks
-                    .iter()
-                    .any(|block| matches!(block, ProviderOutputBlock::Text { .. })))
-                .then(|| response.text.take());
-                crate::dispatch::capture::observe_adapter_response(&response, false).await?;
-                if let Some(text) = display_text {
-                    response.text = text;
-                }
-                if response.is_semantically_empty_terminal() && response.reasoning_content.is_none()
-                {
-                    anyhow::bail!("No response from Gemini");
-                }
-                Ok(response)
-            }
-            _ => {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "gemini: empty response text"
-                );
-                Err(anyhow::Error::msg("No response from Gemini"))
-            }
-        }
+        decode_generate_content_response(response).await
     }
 
     /// Snapshot an immutable copy of provider configuration for background SSE
@@ -3077,6 +3021,69 @@ fn classify_reqwest_stream_error(err: anyhow::Error) -> StreamError {
         return StreamError::ConnectFailed(req_err.to_string());
     }
     StreamError::Http(err.to_string())
+}
+
+pub(crate) async fn decode_generate_content_response(
+    response: reqwest::Response,
+) -> anyhow::Result<ProviderChatResponse> {
+    let wire: Value = response.json().await?;
+    let output_blocks = generate_content_output_blocks(&wire);
+    let failure = if wire.get("error").is_some_and(|e| !e.is_null()) {
+        Some(&wire)
+    } else {
+        wire.get("response")
+            .filter(|body| body.get("error").is_some_and(|e| !e.is_null()))
+    };
+    if let Some(body) = failure {
+        return Err(crate::dispatch::ProviderProtocolFailure::new(body.clone()).into());
+    }
+    let result = serde_json::from_value::<GenerateContentResponse>(wire)?.into_effective_response();
+
+    let usage = result
+        .usage_metadata
+        .and_then(GeminiModelProvider::token_usage_from_metadata);
+
+    let parsed = result
+        .candidates
+        .and_then(|c| c.into_iter().next())
+        .and_then(|c| c.content)
+        .map(CandidateContent::into_parsed_output);
+
+    match parsed {
+        Some(out) => {
+            let mut response = ProviderChatResponse {
+                text: out.text,
+                tool_calls: out.tool_calls,
+                usage,
+                reasoning_content: out.reasoning_content,
+                output_blocks,
+            };
+            // Thinking-only replies can display thinking, but the received
+            // content is recorded as reasoning before that projection.
+            let display_text = (!response
+                .output_blocks
+                .iter()
+                .any(|block| matches!(block, ProviderOutputBlock::Text { .. })))
+            .then(|| response.text.take());
+            crate::dispatch::capture::observe_adapter_response(&response, false).await?;
+            if let Some(text) = display_text {
+                response.text = text;
+            }
+            if response.is_semantically_empty_terminal() && response.reasoning_content.is_none() {
+                anyhow::bail!("No response from Gemini");
+            }
+            Ok(response)
+        }
+        _ => {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                "gemini: empty response text"
+            );
+            Err(anyhow::Error::msg("No response from Gemini"))
+        }
+    }
 }
 
 fn generate_content_output_blocks(wire: &Value) -> Vec<ProviderOutputBlock> {

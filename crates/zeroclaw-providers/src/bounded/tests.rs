@@ -118,6 +118,8 @@ pub(crate) const CHAT_OK: &str = r#"{"choices":[{"message":{"role":"assistant","
 pub(crate) const RESPONSES_OK: &str =
     r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#;
 pub(crate) const ANTHROPIC_OK: &str = r#"{"id":"msg_fixture","type":"message","role":"assistant","model":"fixture","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+pub(crate) const GEMINI_OK: &str =
+    r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}]}"#;
 pub(crate) const HAILO_OK: &str = r#"{"model":"qwen3:1.7b","message":{"role":"assistant","content":"ok"},"done":true,"prompt_eval_count":1,"eval_count":1}"#;
 
 pub(crate) async fn assert_two_requests(provider: &dyn ModelProvider, server: &Server) {

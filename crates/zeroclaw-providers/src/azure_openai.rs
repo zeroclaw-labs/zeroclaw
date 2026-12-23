@@ -1056,10 +1056,9 @@ auth_method = "managed_identity"
                 json!({"tool_calls": [{"id": "call_fixture", "name": "fixture", "arguments": "{}"}]})
                     .to_string(),
             ),
-            ChatMessage {
-                role: "tool".to_string(),
-                content: json!({"tool_call_id": "call_fixture", "content": tool_text}).to_string(),
-            },
+            ChatMessage::tool(
+                json!({"tool_call_id": "call_fixture", "content": tool_text}).to_string(),
+            ),
             ChatMessage::user(&prompt_tool),
         ];
         let tools = [ToolSpec::new(
@@ -2233,11 +2232,9 @@ auth_method = "managed_identity"
         // covered in `compatible::tests::sanitize_tool_arguments_*`.
         use zeroclaw_api::model_provider::ChatMessage;
 
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: r#"{"content":"trying","tool_calls":[{"id":"call_bad","name":"shell","arguments":"{\"command\":\"rm -rf"}]}"#
-                .into(),
-        }];
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":"trying","tool_calls":[{"id":"call_bad","name":"shell","arguments":"{\"command\":\"rm -rf"}]}"#,
+        )];
 
         let native = AzureOpenAiModelProvider::convert_messages(&messages);
         let tool_calls = native[0].tool_calls.as_ref().unwrap();
@@ -2252,11 +2249,9 @@ auth_method = "managed_identity"
         // Companion regression: valid JSON must round-trip byte-for-byte.
         use zeroclaw_api::model_provider::ChatMessage;
 
-        let messages = vec![ChatMessage {
-            role: "assistant".into(),
-            content: r#"{"content":"using","tool_calls":[{"id":"call_ok","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#
-                .into(),
-        }];
+        let messages = vec![ChatMessage::assistant(
+            r#"{"content":"using","tool_calls":[{"id":"call_ok","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#,
+        )];
 
         let native = AzureOpenAiModelProvider::convert_messages(&messages);
         let tool_calls = native[0].tool_calls.as_ref().unwrap();
