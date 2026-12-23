@@ -311,6 +311,27 @@ tokio::task_local! {
     static LIVE_SOP_ACTION_QUEUE: Option<LiveActionQueue>;
 }
 
+/// Weak liveness witness for the turn iteration that owns a live SOP queue.
+/// The agent keeps the queue across both tool collection and the subsequent
+/// inline drive. Its last owner goes away on return, cancellation or drop.
+/// Observers cannot enqueue work or keep that iteration alive.
+pub struct LiveActionTurn(std::sync::Weak<Mutex<VecDeque<BoxedLiveSopAction>>>);
+
+impl LiveActionTurn {
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        LIVE_SOP_ACTION_QUEUE
+            .try_with(|queue| queue.as_ref().map(|queue| Self(Arc::downgrade(queue))))
+            .ok()
+            .flatten()
+    }
+
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
 /// Create a fresh live SOP action queue for one turn-loop iteration.
 #[must_use]
 pub fn new_live_action_queue() -> LiveActionQueue {
@@ -596,13 +617,18 @@ mod tests {
     #[tokio::test]
     async fn live_action_queue_captures_and_drains() {
         let queue = new_live_action_queue();
-        scope_live_action_queue(Arc::clone(&queue), async {
+        assert!(LiveActionTurn::current().is_none());
+        let turn = scope_live_action_queue(Arc::clone(&queue), async {
             enqueue_live_action_boxed(Box::new(7usize));
+            LiveActionTurn::current().unwrap()
         })
         .await;
         let drained = drain_live_actions(&queue);
         assert_eq!(drained.len(), 1);
         assert_eq!(*drained[0].downcast_ref::<usize>().unwrap(), 7);
+        assert!(turn.is_live(), "draining starts the inline drive");
+        drop(queue);
+        assert!(!turn.is_live(), "the witness must not retain the turn");
     }
 
     #[tokio::test]

@@ -23,6 +23,7 @@ use super::types::{
 };
 use crate::calendar::{CALENDAR_NO_SHOW_TOPIC, CalendarNoShowEvent};
 use crate::live_config_authority::AgentExecutionCapability;
+use crate::ports::sop::LiveActionTurn;
 use crate::security::{ContentSafety, new_marker_id};
 use crate::sop::external_content::SopContentSafetyExt;
 use serde_json::Value;
@@ -31,8 +32,18 @@ use zeroclaw_config::schema::SopConfig;
 /// Only handing out an executable action or taking the task lease establishes
 /// local ownership. Restoring a Running row does neither.
 enum LocalDriver {
-    Inline,
+    // Standalone synchronous callers have no enclosing agent turn.
+    Inline(Option<LiveActionTurn>),
     Headless,
+}
+
+impl LocalDriver {
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Inline(Some(turn)) => turn.is_live(),
+            Self::Inline(None) | Self::Headless => true,
+        }
+    }
 }
 
 /// Central SOP orchestrator: loads SOPs, matches triggers, manages run lifecycle.
@@ -1089,11 +1100,12 @@ impl SopEngine {
                             })
                     }))
         });
-        let finished_step = if control_only
+        let same_control = control_only
             && matches!(
                 stored.run.status,
                 SopRunStatus::CancelRequested | SopRunStatus::PauseRequested
-            ) {
+            );
+        let finished_step = if same_control {
             self.active_runs.get_mut(run_id).and_then(|local| {
                 let index = stored.run.step_results.len();
                 let candidate = local.step_results.get(index)?;
@@ -1119,7 +1131,11 @@ impl SopEngine {
             self.claims_retained_after_terminal_rollback.remove(run_id);
             self.cancellation_finalization_ready.remove(run_id);
             self.step_budget_finalization_ready.remove(run_id);
-            self.clear_inline_driver(run_id);
+            // A control write for this attempt does not replace its driver.
+            // A different attempt (including a loop revisit) must not inherit it.
+            if !same_control || local_step != Some(stored.run.current_step) {
+                self.clear_inline_driver(run_id);
+            }
             self.note_run_revision(run_id, stored.revision);
             self.active_runs.insert(run_id.to_string(), stored.run);
         }
@@ -1725,6 +1741,13 @@ impl SopEngine {
     }
 
     fn check_restored_pauses(&mut self) {
+        // A turn may disappear after accepting a pause, or before seeing
+        // another engine's request. Check the durable revision before renewal.
+        for (id, driver) in &self.local_drivers {
+            if !driver.is_live() {
+                self.observed_pauses.insert(id.clone());
+            }
+        }
         for id in std::mem::take(&mut self.observed_pauses) {
             if let Err(error) = self.check_restored_pause(&id) {
                 if !self.has_pending_orphan_settlement(&id) {
@@ -1751,6 +1774,12 @@ impl SopEngine {
         ) {
             return Ok(());
         }
+        // From now on the observer or the fenced settlement retry owns
+        // recovery. Do not register the dead turn again on a failed write.
+        if self.local_drivers.get(id).is_some_and(LocalDriver::is_live) {
+            return Ok(());
+        }
+        self.local_drivers.remove(id);
         let revision = self
             .run_revisions
             .lock()
@@ -3789,7 +3818,10 @@ impl SopEngine {
         }
         // Mark the observer before the request write, which otherwise
         // renews the very lease maintenance must be able to see expire.
-        let observing = !self.local_drivers.contains_key(run_id)
+        let observing = !self
+            .local_drivers
+            .get(run_id)
+            .is_some_and(LocalDriver::is_live)
             && self.observed_pauses.insert(run_id.to_owned());
         let saved = self.persist_operator_transition(
             run_id,
@@ -7152,14 +7184,21 @@ impl SopEngine {
 
     fn note_step_dispatch(&mut self, run_id: &str) {
         self.observed_pauses.remove(run_id);
+        // Follow-up actions driven after the queue drains still belong to
+        // its turn. A fresh tool turn replaces only the prior inline owner.
+        let turn = LiveActionTurn::current();
+        match self.local_drivers.get(run_id) {
+            Some(LocalDriver::Headless) => return,
+            Some(driver) if turn.is_none() && driver.is_live() => return,
+            _ => {}
+        }
         self.local_drivers
-            .entry(run_id.to_owned())
-            .or_insert(LocalDriver::Inline);
+            .insert(run_id.to_owned(), LocalDriver::Inline(turn));
     }
 
     fn clear_inline_driver(&mut self, run_id: &str) {
         // Only the task's lease guard may release a headless driver.
-        if matches!(self.local_drivers.get(run_id), Some(LocalDriver::Inline)) {
+        if matches!(self.local_drivers.get(run_id), Some(LocalDriver::Inline(_))) {
             self.local_drivers.remove(run_id);
         }
     }
@@ -11376,6 +11415,147 @@ mod tests {
             1
         );
         requester.start_run("remote", manual_event()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn operator_pause_after_turn_drops_queued_action() {
+        assert_lost_inline_turn(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn operator_pause_after_turn_drops_live_step() {
+        assert_lost_inline_turn(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn operator_pause_adopted_while_inline_turn_is_live() {
+        assert_lost_inline_turn(true, true).await;
+    }
+
+    async fn assert_lost_inline_turn(in_flight: bool, remote_pause: bool) {
+        use crate::ports::sop::{
+            LiveSopDirective, drain_live_actions, new_live_action_queue, scope_live_action_queue,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("turn.db");
+        let sop = test_sop("turn", SopExecutionMode::Auto, SopPriority::Normal);
+        let store = Arc::new(crate::sop::SqliteRunStore::open(&db).unwrap());
+        let engine = Arc::new(std::sync::Mutex::new(
+            engine_with_sops(vec![sop.clone()]).with_store(store.clone()),
+        ));
+        let queue = new_live_action_queue();
+        let id = scope_live_action_queue(queue.clone(), async {
+            let action = engine
+                .lock()
+                .unwrap()
+                .start_run("turn", manual_event())
+                .unwrap();
+            crate::sop::executor::enqueue_live_action(engine.clone(), None, &action);
+            extract_run_id(&action).to_owned()
+        })
+        .await;
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let expire = || {
+            let sql = "UPDATE sop_claims SET lease_expires='2000-01-01T00:00:00Z' WHERE run_id=?1";
+            assert_eq!(conn.execute(sql, [&id]).unwrap(), 1);
+        };
+        assert_eq!(queue.lock().unwrap().len(), 1);
+        if in_flight {
+            let action = drain_live_actions(&queue).pop().unwrap();
+            let port = crate::sop::default_sop_runtime_port();
+            let LiveSopDirective::ExecuteStep(live) =
+                port.poll_live_action(action, None, &mut 0).unwrap()
+            else {
+                panic!("expected an inline step");
+            };
+            if remote_pause {
+                let mut requester = engine_with_sops(vec![sop]).with_store(store.clone());
+                requester.restore_runs();
+                requester.request_pause(&id, None).unwrap();
+                let mut driver = engine.lock().unwrap();
+                let stale = driver.request_pause(&id, None).unwrap_err();
+                assert!(err_is_stale_run_copy(&stale));
+                expire();
+                driver.run_maintenance_tick();
+                requester.run_maintenance_tick();
+                assert_eq!(store.claim_counts("turn").unwrap(), (1, 1));
+            }
+            drop(live);
+        }
+        // End the turn before drain or while it owns the live continuation.
+        drop(queue);
+        let mut driver = engine.lock().unwrap();
+        driver.request_pause(&id, None).unwrap();
+        expire();
+        driver.run_maintenance_tick();
+        driver.run_maintenance_tick();
+        let run = store.load_run(&id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::Failed);
+        assert!(run.step_results.is_empty());
+        assert_eq!(store.claim_counts("turn").unwrap(), (0, 0));
+        assert_eq!(
+            driver
+                .run_events(&id)
+                .unwrap()
+                .iter()
+                .filter(|event| event.kind == "run_pause_request_lost")
+                .count(),
+            1
+        );
+        driver.start_run("turn", manual_event()).unwrap();
+    }
+
+    #[test]
+    fn operator_pause_stale_result_does_not_own_the_new_step() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("stale", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut old = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        let first = old.start_run("stale", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        let mut new = engine_with_sops(vec![sop]).with_store(store.clone());
+        new.restore_runs();
+        new.advance_step(id, completed(1, "new")).unwrap();
+        let stale = old.advance_step(id, completed(1, "old")).unwrap_err();
+        assert!(err_is_stale_run_copy(&stale));
+        old.request_pause(id, None).unwrap();
+        store.expire_claim_now(id);
+        old.run_maintenance_tick();
+        let run = store.load_run(id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::Failed);
+        assert_eq!(run.step_results.len(), 1);
+        assert_eq!(run.step_results[0].output, "new");
+    }
+
+    #[tokio::test]
+    async fn operator_pause_old_turn_cannot_retire_a_successor() {
+        use crate::ports::sop::{new_live_action_queue, scope_live_action_queue};
+        for headless in [false, true] {
+            let store = Arc::new(FailingSaveLeasedStore::healthy());
+            let sop = test_sop("handoff", SopExecutionMode::Auto, SopPriority::Normal);
+            let mut engine = engine_with_sops(vec![sop]).with_store(store.clone());
+            let old = new_live_action_queue();
+            let first = scope_live_action_queue(old.clone(), async {
+                engine.start_run("handoff", manual_event()).unwrap()
+            })
+            .await;
+            let id = extract_run_id(&first);
+            let next = new_live_action_queue();
+            if headless {
+                assert!(engine.try_lease_headless_driver(id));
+            } else {
+                scope_live_action_queue(next.clone(), async {
+                    engine.advance_step(id, completed(1, "ok")).unwrap()
+                })
+                .await;
+            }
+            drop(old);
+            engine.request_pause(id, None).unwrap();
+            store.expire_claim_now(id);
+            engine.run_maintenance_tick();
+            assert_eq!(store.claim_counts("handoff").unwrap(), (1, 1));
+            assert!(store.expired_claims(&now_iso8601()).unwrap().is_empty());
+            drop(next);
+        }
     }
 
     #[test]
