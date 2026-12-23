@@ -937,6 +937,36 @@ impl SessionBackend for SessionStore {
         self.append(session_key, message)
     }
 
+    /// One buffer under one guard, cut back to the previous length if the
+    /// write fails: taking rows back one by one could remove a row another
+    /// writer appended in between.
+    fn append_exchange(&self, session_key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
+        let mut lines = Vec::new();
+        for message in messages {
+            serde_json::to_writer(&mut lines, message)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            lines.push(b'\n');
+        }
+        let _guard = self.mutation_guard()?;
+        let path = self.session_path(session_key);
+        validate_jsonl_session_file_path(&path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        let previous = file.metadata()?.len();
+        if let Err(error) = file.write_all(&lines) {
+            drop(file);
+            // An append-mode handle may not truncate on every platform.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(previous)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn append_authorized(
         &self,
         session_key: &str,
