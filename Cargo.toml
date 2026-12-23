@@ -245,6 +245,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 # Interactive CLI prompts (memory CLI uses dialoguer unconditionally)
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
+similar = { version = "3.2", optional = true, default-features = false, features = ["text", "std"] }
+zeroize = { version = "1.8", optional = true }
 console = "0.16"
 crossterm = { version = "0.29", optional = true }
 
@@ -373,7 +375,7 @@ default = [
 # Channels are opt-in via the lean `default-channels` bundle, `channels-full`,
 # or individual `channel-*` features.
 agent-runtime = [
-    "dep:zeroclaw-i18n",
+    "dep:zeroclaw-i18n", "dep:similar", "dep:zeroize",
     "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
     "dep:rusqlite",
     "dep:which",

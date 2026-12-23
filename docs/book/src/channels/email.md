@@ -195,3 +195,7 @@ Email isn't optimised for conversational latency. Expect:
 ## Safety
 
 Email has no auth at the protocol level beyond SMTP's envelope; anyone can claim to be anyone. Gate inbound senders with a peer group (above) before exposing the agent to an inbox that receives public mail.
+
+The IMAP channel drops mail marked as automatic by an `Auto-Submitted` header other than `no`, `Precedence: bulk`, `list` or `junk`, or a `List-Id` or `List-Unsubscribe` header. These messages are dropped before the peer-group check, including mail from an allowed sender. This reduces automatic reply loops. Automatic mail without these headers and mail received through Gmail Push can still start agent turns.
+
+Each automatic-mail drop is logged as a `skip` event with `reason` set to `auto_submitted`, `precedence` or `mailing_list`. Other mail from a sender outside the peer group is logged as a `reject` event with `reason = "not_allowlisted"`. Both records carry `channel`, `alias` and `sender`. The subject of a dropped message is omitted to keep its content out of these logs.
