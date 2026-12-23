@@ -1,10 +1,27 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::sync::Arc;
-use zeroclaw_api::model_provider::ChatMessage;
-use zeroclaw_api::tool_carrier::{render_native_attachments, render_prompt_tool_carrier};
+use zeroclaw_api::model_provider::{ChatMessage, ToolResultMessage};
+use zeroclaw_api::tool_carrier::render_prompt_tool_carrier;
+use zeroclaw_providers::ToolCall;
 
 const MP4: &[u8] = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
+
+fn tool_result(
+    tool_call_id: &str,
+    tool_name: &str,
+    content: &str,
+    attachments: Vec<AttachmentReference>,
+) -> ChatMessage {
+    ChatMessage::tool_result(ToolResultMessage {
+        tool_call_id: tool_call_id.to_string(),
+        tool_name: tool_name.to_string(),
+        content: content.to_string(),
+        success: Some(true),
+        session_prompt_tool_result: false,
+        attachments,
+    })
+}
 
 #[tokio::test]
 async fn declared_tool_video_relocates_with_images_and_expires_at_the_next_user_turn() {
@@ -20,54 +37,116 @@ async fn declared_tool_video_relocates_with_images_and_expires_at_the_next_user_
     };
     crate::with_video_read_policy(Some(Arc::new(policy)), async {
         let provider = OpenAiCompatibleModelProvider::builder("video-test")
-            .display_name("Qwen").auth_style(AuthStyle::Bearer).base_url("https://example.com").build();
+            .display_name("Qwen")
+            .auth_style(AuthStyle::Bearer)
+            .base_url("https://example.com")
+            .build();
         let attachments = vec![
-            AttachmentReference {kind:AttachmentKind::Video, target:video.display().to_string()},
-            AttachmentReference {kind:AttachmentKind::Video, target:dir.path().join("missing.mp4").display().to_string()},
-            AttachmentReference {kind:AttachmentKind::Image, target:image.display().to_string()},
+            AttachmentReference {
+                kind: AttachmentKind::Video,
+                target: video.display().to_string(),
+            },
+            AttachmentReference {
+                kind: AttachmentKind::Video,
+                target: dir.path().join("missing.mp4").display().to_string(),
+            },
+            AttachmentReference {
+                kind: AttachmentKind::Image,
+                target: image.display().to_string(),
+            },
         ];
         let body = "scene metadata. Example [VIDEO:/never-read.mp4]";
         for prompt in [false, true] {
             let carrier = if prompt {
                 ChatMessage::user(render_prompt_tool_carrier(body, &attachments))
             } else {
-                ChatMessage::tool(serde_json::json!({
-                    "tool_call_id":"call-video", "tool_name":"capture", "content":body,
-                    "attachments":render_native_attachments(&attachments), "_meta":{"trace":"retained"}
-                }).to_string())
+                tool_result("call-video", "capture", body, attachments.clone())
             };
-            let mut history = vec![ChatMessage::user("Observe"),
-                ChatMessage::assistant(r#"{"tool_calls":[{"id":"call-video","name":"capture","arguments":"{}"}]}"#),
-                carrier, ChatMessage::assistant("Check another sensor"),
-                ChatMessage::tool(r#"{"tool_call_id":"call-sensor","content":"unrelated sensor result","attachments":[]}"#)];
+            let mut history = vec![
+                ChatMessage::user("Observe"),
+                ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![ToolCall {
+                        id: "call-video".into(),
+                        name: "capture".into(),
+                        arguments: "{}".into(),
+                        extra_content: None,
+                    }],
+                    None,
+                ),
+                carrier,
+                ChatMessage::assistant("Check another sensor"),
+                tool_result(
+                    "call-sensor",
+                    "sensor",
+                    "unrelated sensor result",
+                    Vec::new(),
+                ),
+            ];
             for next_turn in [false, true] {
-                if next_turn { history.push(ChatMessage::user("Continue without prior tool video")); }
-                let normalized = provider.normalize_messages_for_upstream(&history).await.unwrap();
-                let contents = provider.prepare_message_contents(&normalized, "qwen3.8-flash", true).await;
-                let converted = provider.convert_messages_with_contents(&normalized, true, Some(contents));
+                if next_turn {
+                    history.push(ChatMessage::user("Continue without prior tool video"));
+                }
+                let normalized = provider
+                    .normalize_messages_for_upstream(&history)
+                    .await
+                    .unwrap();
+                let contents = provider
+                    .prepare_message_contents(&normalized, "qwen3.8-flash", true)
+                    .await;
+                let converted =
+                    provider.convert_messages_with_contents(&normalized, true, Some(contents));
                 let wire = serde_json::to_value(converted).unwrap();
-                let videos: Vec<_> = wire.as_array().unwrap().iter()
-                    .filter_map(|m|m["content"].as_array()).flatten().filter(|p|p["type"]=="video_url").collect();
+                let videos: Vec<_> = wire
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|m| m["content"].as_array())
+                    .flatten()
+                    .filter(|p| p["type"] == "video_url")
+                    .collect();
                 assert_eq!(videos.len(), usize::from(!next_turn), "{wire}");
                 if !next_turn {
-                    let data = videos[0]["video_url"]["url"].as_str().unwrap().strip_prefix("data:video/mp4;base64,").unwrap();
+                    let data = videos[0]["video_url"]["url"]
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("data:video/mp4;base64,")
+                        .unwrap();
                     assert_eq!(STANDARD.decode(data).unwrap(), MP4);
                     assert!(wire.to_string().contains("image_url"));
                     assert!(wire.to_string().contains("video unavailable"));
                 }
-                for message in wire.as_array().unwrap().iter().filter(|m|m["role"]=="tool") {
+                for message in wire
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["role"] == "tool")
+                {
                     assert!(message["content"].is_string(), "{message}");
                 }
                 assert!(wire.to_string().contains("[VIDEO:/never-read.mp4]"));
-                assert!(!wire.to_string().contains(&format!("[VIDEO:{}]", video.display())));
+                assert!(
+                    !wire
+                        .to_string()
+                        .contains(&format!("[VIDEO:{}]", video.display()))
+                );
             }
         }
-        let unsupported = [ChatMessage::user("Observe"), ChatMessage::tool(serde_json::json!({"content":body, "attachments":render_native_attachments(&attachments)}).to_string())];
+        let unsupported = [
+            ChatMessage::user("Observe"),
+            tool_result("call-video", "capture", body, attachments),
+        ];
         let normalized = crate::qwen_video::prepare_messages(&unsupported, "qwen-turbo").await;
         let carrier = classify("tool", &normalized[1].text).unwrap();
-        assert!(carrier.attachments.iter().all(|a|a.kind!=AttachmentKind::Video));
+        assert!(
+            carrier
+                .attachments
+                .iter()
+                .all(|a| a.kind != AttachmentKind::Video)
+        );
         assert!(carrier.text.contains("does not support video"));
-    }).await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -169,13 +248,7 @@ async fn check_image_omission(prompt: bool) {
         let carrier = if prompt {
             ChatMessage::user(render_prompt_tool_carrier(body, &attachments))
         } else {
-            ChatMessage::tool(
-                serde_json::json!({
-                    "tool_call_id":"call-video", "content":body,
-                    "attachments":render_native_attachments(&attachments)
-                })
-                .to_string(),
-            )
+            tool_result("call-video", "capture", body, attachments.clone())
         };
         let history = [ChatMessage::user("Observe"), carrier];
         let messages = provider
@@ -227,12 +300,18 @@ fn inline_image_does_not_split_a_parallel_video_batch() {
         STANDARD.encode([MP4, b"clip-b"].concat())
     );
     let result = |id: &str, kind: &str, target: &str| {
-        ChatMessage::tool(
-            serde_json::json!({
-                "tool_call_id":id, "content":"",
-                "attachments":[{"kind":kind,"target":target}]
-            })
-            .to_string(),
+        tool_result(
+            id,
+            "capture",
+            "",
+            vec![AttachmentReference {
+                kind: match kind {
+                    "video" => AttachmentKind::Video,
+                    "image" => AttachmentKind::Image,
+                    _ => unreachable!("test attachment kind"),
+                },
+                target: target.to_string(),
+            }],
         )
     };
     let messages = [

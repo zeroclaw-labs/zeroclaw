@@ -8,13 +8,12 @@
 //! none) and a `[Tool attachments: N]` count line plus N marker lines in the
 //! prompt-mode carrier (N aggregated across the round's tools).
 
-use zeroclaw_api::tool_carrier::{
-    marker_line, parse_marker_line, render_native_attachments, render_prompt_tool_carrier,
-};
+use zeroclaw_api::model_provider::ToolResultMessage;
+use zeroclaw_api::tool_carrier::{marker_line, parse_marker_line, render_prompt_tool_carrier};
 use zeroclaw_providers::{ChatMessage, ToolCall};
 
 use super::results_collect::ToolRoundResult;
-use crate::agent::prompt::{SESSION_PROMPT_HISTORY_RESULT_KEY, SESSION_PROMPT_TEXT_RESULT_MARKER};
+use crate::agent::prompt::SESSION_PROMPT_TEXT_RESULT_MARKER;
 
 pub(crate) fn append_tool_round_to_history(
     history: &mut Vec<ChatMessage>,
@@ -78,18 +77,14 @@ pub(crate) fn append_tool_round_to_history(
 }
 
 fn native_result_message(result: &ToolRoundResult, tool_call_id: Option<&str>) -> ChatMessage {
-    let envelope = serde_json::json!({
-        "tool_call_id": tool_call_id,
-        "tool_name": result.tool_name,
-        "content": result.output,
-        "success": result.success,
-        "attachments": render_native_attachments(&result.attachments),
-    });
-    let mut envelope = envelope;
-    if result.sensitive_session_prompt {
-        envelope[SESSION_PROMPT_HISTORY_RESULT_KEY] = serde_json::json!(true);
-    }
-    ChatMessage::tool(envelope.to_string())
+    ChatMessage::tool_result(ToolResultMessage {
+        tool_call_id: tool_call_id.unwrap_or_default().to_string(),
+        tool_name: result.tool_name.clone(),
+        success: Some(result.success),
+        session_prompt_tool_result: result.sensitive_session_prompt,
+        content: result.output.clone(),
+        attachments: result.attachments.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -139,13 +134,11 @@ mod tests {
 
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].role, "tool");
-        let value: serde_json::Value = serde_json::from_str(&history[1].content).unwrap();
-        assert_eq!(value["tool_call_id"], "call-1");
-        assert_eq!(value["content"], "File: /tmp/shot.png");
-        assert_eq!(
-            value["attachments"],
-            serde_json::json!([{"kind": "image", "target": "/tmp/shot.png"}])
-        );
+        let metadata = history[1].tool_result.as_ref().unwrap();
+        assert_eq!(metadata.tool_call_id, "call-1");
+        assert_eq!(metadata.tool_name, "ordinary_tool");
+        assert_eq!(history[1].content, "File: /tmp/shot.png");
+        assert_eq!(history[1].attachments, vec![image("/tmp/shot.png")]);
     }
 
     #[test]
@@ -188,13 +181,8 @@ mod tests {
             true,
         );
 
-        let value: serde_json::Value = serde_json::from_str(&history[1].content).unwrap();
-        assert_eq!(value["content"], "plain output");
-        assert_eq!(
-            value["attachments"],
-            serde_json::json!([]),
-            "the array key is always written so zero is distinguishable from legacy"
-        );
+        assert_eq!(history[1].content, "plain output");
+        assert!(history[1].attachments.is_empty());
     }
 
     #[test]
@@ -269,7 +257,9 @@ mod tests {
             true,
         );
 
-        let value: serde_json::Value = serde_json::from_str(&history[1].content).unwrap();
-        assert_eq!(value["tool_call_id"], "native-id-1");
+        assert_eq!(
+            history[1].tool_result.as_ref().unwrap().tool_call_id,
+            "native-id-1"
+        );
     }
 }

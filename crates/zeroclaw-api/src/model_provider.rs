@@ -121,6 +121,9 @@ pub struct ToolResultMetadata {
     pub tool_call_id: String,
     pub tool_name: String,
     pub success: Option<bool>,
+    /// Host-derived provenance for session-prompt privacy projection.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub session_prompt_tool_result: bool,
 }
 
 #[cfg(test)]
@@ -325,6 +328,7 @@ impl ChatMessage {
                 tool_call_id: result.tool_call_id,
                 tool_name: result.tool_name,
                 success: result.success,
+                session_prompt_tool_result: result.session_prompt_tool_result,
             }),
             attachments: result.attachments,
             tool_calls: Vec::new(),
@@ -342,10 +346,10 @@ impl ChatMessage {
             && let Some(result) = self.tool_result
         {
             ConversationMessage::ToolResults(vec![ToolResultMessage {
-                session_prompt_tool_result: false,
                 tool_call_id: result.tool_call_id,
                 tool_name: result.tool_name,
                 success: result.success,
+                session_prompt_tool_result: result.session_prompt_tool_result,
                 content: self.content,
                 attachments: self.attachments,
             }])
