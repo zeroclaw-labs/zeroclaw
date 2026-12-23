@@ -577,6 +577,10 @@ impl Memory for RetrievalPipeline {
         result
     }
 
+    fn upserts_by_owner_and_key(&self) -> bool {
+        self.memory.upserts_by_owner_and_key()
+    }
+
     async fn count_in_scope(
         &self,
         namespace: Option<&str>,
