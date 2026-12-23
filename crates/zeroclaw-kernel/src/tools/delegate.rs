@@ -3233,8 +3233,8 @@ impl Tool for DelegateTool {
         }
 
         // Spawned tasks do not inherit the Goal's task-local accounting scope.
-        // Restore these forms only when each child is admitted and its usage is
-        // settled exactly once against the parent Goal.
+        // Restore only if Goal policy permits them and each child is admitted
+        // and settled exactly once against the parent Goal.
         let spawned = args
             .get("parallel")
             .is_some_and(serde_json::Value::is_array)
@@ -3247,7 +3247,7 @@ impl Tool for DelegateTool {
                 success: false,
                 output: ToolOutput::default(),
                 error: Some(crate::i18n::get_required_cli_string(
-                    "delegate-goal-usage-unavailable",
+                    "delegate-goal-spawn-unavailable",
                 )),
             });
         }
@@ -3617,7 +3617,12 @@ impl DelegateTool {
         agentic: bool,
         admission: DelegateAdmission,
     ) -> anyhow::Result<ToolResult> {
-        if !agentic && zeroclaw_providers::dispatch::require_goal_tool_collector().is_err() {
+        // The single-call path opens its own collector, which would shadow an
+        // admitted outer collector rather than settle usage to the Goal.
+        if !agentic
+            && (zeroclaw_providers::dispatch::goal_tool_usage_required()
+                || crate::agent::cost::goal_operation_accounting_is_scoped())
+        {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -23491,6 +23496,22 @@ command = "rm independent-delegate-marker"
         .await
         .unwrap();
         assert!(!result.success, "{result:?}");
+        assert!(result.error.unwrap().contains("No request was sent"));
+        assert_eq!(
+            primary_requests.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        let collector = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let result = zeroclaw_providers::dispatch::scope_goal_tool_usage(
+            collector.scope(tool.execute(json!({"agent": "target", "prompt": "respond"}))),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !result.success,
+            "an outer collector cannot account a private child scope"
+        );
         assert!(result.error.unwrap().contains("No request was sent"));
         assert_eq!(
             primary_requests.load(std::sync::atomic::Ordering::SeqCst),

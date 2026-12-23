@@ -283,6 +283,20 @@ impl Tool for SendMessageToPeerTool {
             .any(|alias| alias.to_ascii_lowercase() == target_norm);
 
         if target_is_agent {
+            // Agent peers run as detached tasks, which do not inherit Goal
+            // accounting. Keep them unavailable until Goal policy permits
+            // them and exact child admission and settlement are supported.
+            if zeroclaw_providers::dispatch::goal_tool_usage_required()
+                || crate::agent::cost::goal_operation_accounting_is_scoped()
+            {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(crate::i18n::get_required_cli_string(
+                        "peer-agent-goal-unavailable",
+                    )),
+                });
+            }
             // The target's resolved alias may differ in case from the
             // raw input ("@Beta" -> "beta"). Look up the canonical
             // alias once so the agent loop's `agent_alias` field
@@ -1298,6 +1312,18 @@ mod tests {
         assert!(error.contains("user ID"), "{error}");
         assert!(error.contains("channel or thread"), "{error}");
         assert!(!error.contains("delivery failed"), "{error}");
+
+        // Goal mode must not reclassify an external peer as an agent. This
+        // Discord target is rejected before any channel delivery in both modes.
+        let goal_result =
+            zeroclaw_providers::dispatch::scope_goal_tool_usage(tool.execute(json!({
+                "channel": "discord.prod",
+                "target": "123456789012345678",
+                "message": "hello",
+            })))
+            .await
+            .unwrap();
+        assert_eq!(goal_result.error.as_deref(), Some(error.as_str()));
     }
 
     /// The Discord guard is scoped to Discord: an external peer on another
@@ -2304,6 +2330,28 @@ mod tests {
             },
         );
         config
+    }
+
+    #[tokio::test]
+    async fn goal_agent_peer_refuses_before_task_registration() {
+        let install = tempfile::TempDir::new().expect("isolated install");
+        let config = peer_policy_config(install.path());
+        let data_dir = config.data_dir.clone();
+        let tool = SendMessageToPeerTool::new(Arc::new(config), "sender").unwrap();
+        let result = zeroclaw_providers::dispatch::scope_goal_tool_usage(tool.execute(json!({
+            "channel": "telegram.prod", "target": "recipient", "message": "hello"
+        })))
+        .await
+        .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(crate::i18n::get_required_cli_string("peer-agent-goal-unavailable").as_str())
+        );
+        assert!(
+            !data_dir.exists(),
+            "refusal must precede durable task creation"
+        );
     }
 
     #[test]

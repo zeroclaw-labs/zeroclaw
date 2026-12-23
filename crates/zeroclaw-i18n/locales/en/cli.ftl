@@ -2157,3 +2157,5 @@ cli-history-purge = Permanently remove all saved versions for both files and dis
 cli-history-purged = History purged. Capture is off.
 cli-history-prune-error = Could not prune identity history. Check private storage permissions and integrity.
 delegate-goal-usage-unavailable = Single-call delegation is temporarily unavailable during a Goal because its usage cannot yet be accounted. No request was sent; the Goal can continue.
+delegate-goal-spawn-unavailable = Parallel and background delegation are unavailable during a Goal. No request was sent; the Goal can continue.
+peer-agent-goal-unavailable = Sending to an agent peer is unavailable during a Goal. No request was sent; the Goal can continue.
