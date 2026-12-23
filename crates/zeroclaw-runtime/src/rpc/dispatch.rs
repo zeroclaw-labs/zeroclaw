@@ -39200,7 +39200,7 @@ mod tests {
                             .lock()
                             .unwrap()
                             .iter()
-                            .any(|text| text.contains("foreign-history-marker"))
+                            .any(|(_, text)| text.contains("foreign-history-marker"))
                     );
                     assert_session_data_tools_withheld(&agent, "rpc_victim").await;
                     sessions.remove("actor").await;
@@ -39219,7 +39219,7 @@ mod tests {
                             .lock()
                             .unwrap()
                             .iter()
-                            .filter(|text| text.contains("foreign-history-marker"))
+                            .filter(|(_, text)| text.contains("foreign-history-marker"))
                             .count(),
                         2
                     );
