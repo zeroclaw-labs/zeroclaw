@@ -19,7 +19,9 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use zeroclaw_api::media::{MarkerKind, RenderedMarker};
-use zeroclaw_api::tool_carrier::{classify, is_tool_result_carrier, rebuild_carrier};
+use zeroclaw_api::tool_carrier::{
+    CarrierParts, classify, is_tool_result_carrier, rebuild_carrier, render_prompt_tool_carrier,
+};
 use zeroclaw_config::schema::{CacheTtl, ToolResultImagePolicy};
 
 const TOOL_RESULT_IMAGE_OMITTED_NOTICE: &str = "[tool-result image omitted by provider policy]";
@@ -389,6 +391,14 @@ fn streaming_api_error(status: reqwest::StatusCode, body: &str) -> StreamError {
         status: status.as_u16(),
         message: sanitized,
     }
+}
+
+fn provider_http_error(name: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let error = super::api_error_from_parts(name, status, body);
+    anyhow::Error::new(crate::reliable::ProviderHttpError::new(
+        status,
+        error.to_string(),
+    ))
 }
 
 /// Upper bound on a `/models` catalog response buffered before parsing. Real
@@ -1370,6 +1380,11 @@ impl OpenAiCompatibleModelProvider {
     /// Whether system messages should be flattened into the first user message,
     /// either because the model_provider was configured that way or the model requires it.
     fn effective_merge_system(&self, model: &str) -> bool {
+        if matches!(self.name.as_str(), "Qwen" | "Qwen Code")
+            && crate::qwen_video::supports_model(model)
+        {
+            return false;
+        }
         self.merge_system_into_user || Self::model_requires_system_merge(model)
     }
 
@@ -1591,11 +1606,15 @@ impl OpenAiCompatibleModelProvider {
             Self::flatten_system_messages(&normalized, merge);
         // Strip native tool constructs for non-native-tool model_providers.
         let effective_messages = self.strip_native_tool_messages(&effective_messages);
+        let prepared_contents = self
+            .prepare_message_contents(&effective_messages, model, !merge)
+            .await;
         let api_messages: Vec<Message> = effective_messages
             .iter()
-            .map(|m| Message {
+            .zip(prepared_contents)
+            .map(|(m, content)| Message {
                 role: m.role.clone(),
-                content: self.message_content_for_role(&m.role, &m.content, !merge),
+                content,
                 thinking_blocks: self.fallback_thinking_replay(m),
             })
             .collect();
@@ -1644,7 +1663,7 @@ impl OpenAiCompatibleModelProvider {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await?;
-            return Err(super::api_error_from_parts(&self.name, status, &body).into());
+            return Err(provider_http_error(&self.name, status, &body));
         }
 
         let body = response.text().await?;
@@ -2004,6 +2023,9 @@ enum MessagePart {
     },
     ImageUrl {
         image_url: ImageUrlPart,
+    },
+    VideoUrl {
+        video_url: ImageUrlPart,
     },
 }
 
@@ -3621,11 +3643,15 @@ impl OpenAiCompatibleModelProvider {
         allow_user_image_parts: bool,
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
+        contents: Option<Vec<MessageContent>>,
     ) -> NativeChatRequest {
         let has_tool_entries = tools.as_ref().is_some_and(|tools| !tools.is_empty());
         let tool_choice = has_tool_entries.then(|| "auto".to_string());
-        let mut messages =
-            self.convert_messages_for_native(effective_messages, allow_user_image_parts);
+        let mut messages = self.convert_messages_with_contents(
+            effective_messages,
+            allow_user_image_parts,
+            contents,
+        );
         let carrier = Self::merged_system_carrier_index(&messages, system_merged);
         self.apply_cache_breakpoints(&mut messages, carrier);
 
@@ -3660,10 +3686,14 @@ impl OpenAiCompatibleModelProvider {
         allow_user_image_parts: bool,
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
+        contents: Option<Vec<MessageContent>>,
     ) -> NativeChatRequest<&'a [serde_json::Value]> {
         let has_tool_entries = tools.is_some_and(|tools| !tools.is_empty());
-        let mut messages =
-            self.convert_messages_for_native(effective_messages, allow_user_image_parts);
+        let mut messages = self.convert_messages_with_contents(
+            effective_messages,
+            allow_user_image_parts,
+            contents,
+        );
         let carrier = Self::merged_system_carrier_index(&messages, system_merged);
         self.apply_cache_breakpoints(&mut messages, carrier);
         let shape = self.resolve_request_shape(model, thinking, temperature, self.max_tokens);
@@ -3721,7 +3751,7 @@ impl OpenAiCompatibleModelProvider {
         merge: bool,
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
-        _contents: Option<Vec<MessageContent>>,
+        contents: Option<Vec<MessageContent>>,
         turn_effort: Option<&'static str>,
     ) -> NativeChatRequest {
         // Guard on the converted tools being non-empty (not just the raw
@@ -3732,7 +3762,8 @@ impl OpenAiCompatibleModelProvider {
         let tool_choice = tools
             .as_ref()
             .and_then(|t| (!t.is_empty()).then(|| "auto".to_string()));
-        let mut messages = self.convert_messages_for_native(effective_messages, !merge);
+        let mut messages =
+            self.convert_messages_with_contents(effective_messages, !merge, contents);
         let carrier = Self::merged_system_carrier_index(&messages, system_merged);
         self.apply_cache_breakpoints(&mut messages, carrier);
         // Streamed requests are thinking-off under passthrough (see
@@ -3778,6 +3809,49 @@ impl OpenAiCompatibleModelProvider {
             max_tokens: shape.max_tokens,
             extra_body: shape.extra_body,
         }
+    }
+
+    async fn prepare_message_contents(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        allow: bool,
+    ) -> Vec<MessageContent> {
+        if !allow || !matches!(self.name.as_str(), "Qwen" | "Qwen Code") {
+            return messages
+                .iter()
+                .map(|message| {
+                    self.message_content_for_role(&message.role, &message.content, allow)
+                })
+                .collect();
+        }
+        let prepared = crate::qwen_video::prepare_messages(messages, model).await;
+        messages
+            .iter()
+            .zip(prepared)
+            .map(|(message, prepared)| {
+                let content = self.message_content_for_role(&message.role, &prepared.text, allow);
+                if prepared.videos.is_empty() {
+                    return content;
+                }
+                let mut parts = match content {
+                    MessageContent::Text(text) => vec![MessagePart::Text {
+                        text,
+                        cache_control: None,
+                    }],
+                    MessageContent::Parts(parts) => parts,
+                };
+                parts.extend(
+                    prepared
+                        .videos
+                        .into_iter()
+                        .map(|url| MessagePart::VideoUrl {
+                            video_url: ImageUrlPart { url },
+                        }),
+                );
+                MessageContent::Parts(parts)
+            })
+            .collect()
     }
 
     /// Normalize image markers into inline data URIs for the upstream request.
@@ -3878,39 +3952,35 @@ impl OpenAiCompatibleModelProvider {
         MessageContent::Parts(parts)
     }
 
-    /// Resolve one tool-result carrier's model-facing content from its
-    /// declared attachments: `image_url` parts from the image entries when
-    /// the provider takes them, or the fixed omission notice under the
-    /// `omit` policy. The body is never scanned for markers.
+    /// Lift declared visual attachments only. Never scan the body for markers.
     fn tool_carrier_content(
         &self,
         body: &str,
         attachments: &[RenderedMarker],
         allow_image_parts: bool,
     ) -> MessageContent {
-        if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
-            if attachments.is_empty() {
-                return MessageContent::Text(body.to_string());
-            }
-            let mut text = body.to_string();
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
-            return MessageContent::Text(text);
-        }
         if !allow_image_parts {
             return MessageContent::Text(body.to_string());
         }
-        let image_refs: Vec<&str> = attachments
+        let media_parts: Vec<MessagePart> = attachments
             .iter()
-            .filter(|marker| marker.kind == MarkerKind::Image)
-            .map(|marker| marker.target.as_str())
+            .filter_map(|marker| {
+                let url = ImageUrlPart {
+                    url: marker.target.clone(),
+                };
+                match marker.kind {
+                    MarkerKind::Image => Some(MessagePart::ImageUrl { image_url: url }),
+                    MarkerKind::Video if matches!(self.name.as_str(), "Qwen" | "Qwen Code") => {
+                        Some(MessagePart::VideoUrl { video_url: url })
+                    }
+                    _ => None,
+                }
+            })
             .collect();
-        if image_refs.is_empty() {
+        if media_parts.is_empty() {
             return MessageContent::Text(body.to_string());
         }
-        let mut parts = Vec::with_capacity(image_refs.len() + 1);
+        let mut parts = Vec::with_capacity(media_parts.len() + 1);
         let trimmed_body = body.trim();
         if !trimmed_body.is_empty() {
             parts.push(MessagePart::Text {
@@ -3918,32 +3988,35 @@ impl OpenAiCompatibleModelProvider {
                 cache_control: None,
             });
         }
-        for image_ref in image_refs {
-            parts.push(MessagePart::ImageUrl {
-                image_url: ImageUrlPart {
-                    url: image_ref.to_string(),
-                },
-            });
-        }
+        parts.extend(media_parts);
         MessageContent::Parts(parts)
     }
 
-    /// Drop a declared carrier's attachments under the `omit` policy, keeping
-    /// the body verbatim and appending the fixed notice. Legacy carriers
-    /// (no attachments key) pass through untouched: their bodies are text,
-    /// nothing promotes from them, and there is nothing to omit.
-    fn sanitize_tool_result_message(content: &str) -> String {
-        let Some(mut parts) = classify("tool", content).filter(|parts| parts.declared) else {
-            return content.to_string();
-        };
-        if parts.attachments.is_empty() {
-            return content.to_string();
+    /// Apply image omission before native normalization and at serialization
+    /// for prompt carriers and callers that serialize native messages directly.
+    fn omit_tool_images(parts: &mut CarrierParts) -> bool {
+        let before = parts.attachments.len();
+        parts
+            .attachments
+            .retain(|marker| marker.kind != MarkerKind::Image);
+        if parts.attachments.len() == before {
+            return false;
         }
         if !parts.text.is_empty() {
             parts.text.push_str("\n\n");
         }
         parts.text.push_str(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
-        rebuild_carrier("tool", content, &parts, &[])
+        true
+    }
+
+    fn sanitize_tool_result_message(content: &str) -> String {
+        let Some(mut parts) = classify("tool", content).filter(|parts| parts.declared) else {
+            return content.to_string();
+        };
+        if !Self::omit_tool_images(&mut parts) {
+            return content.to_string();
+        }
+        rebuild_carrier("tool", content, &parts, &parts.attachments)
     }
 
     fn message_content_for_role(
@@ -3953,7 +4026,7 @@ impl OpenAiCompatibleModelProvider {
         allow_user_image_parts: bool,
     ) -> MessageContent {
         if role == "tool"
-            && let Some(parts) = classify(role, content)
+            && let Some(mut parts) = classify(role, content)
         {
             // `classify` never returns `None` for a tool message: raw text
             // and a non-string payload are legacy carriers whose text is
@@ -3963,6 +4036,9 @@ impl OpenAiCompatibleModelProvider {
             // its declared attachments (this is the path `chat_with_history`
             // takes, where the whole envelope string arrives here) and its
             // body is never scanned.
+            if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
+                Self::omit_tool_images(&mut parts);
+            }
             let attachments = if parts.declared {
                 parts.attachments
             } else {
@@ -3970,14 +4046,44 @@ impl OpenAiCompatibleModelProvider {
             };
             return self.tool_carrier_content(&parts.text, &attachments, allow_user_image_parts);
         }
+        if matches!(self.name.as_str(), "Qwen" | "Qwen Code")
+            && role == "user"
+            && let Some(mut carrier) = classify(role, content).filter(|carrier| carrier.declared)
+        {
+            if self.tool_result_image_policy == ToolResultImagePolicy::Omit {
+                Self::omit_tool_images(&mut carrier);
+            }
+            // Keep the external-tool envelope after lifting visual parts.
+            // Non-visual references still belong to the rendered carrier text.
+            let retained: Vec<_> = carrier
+                .attachments
+                .iter()
+                .filter(|marker| !matches!(marker.kind, MarkerKind::Image | MarkerKind::Video))
+                .cloned()
+                .collect();
+            let text = render_prompt_tool_carrier(&carrier.text, &retained);
+            return self.tool_carrier_content(&text, &carrier.attachments, allow_user_image_parts);
+        }
+
         Self::to_message_content(role, content, allow_user_image_parts)
     }
 
+    #[cfg(test)]
     fn convert_messages_for_native(
         &self,
         messages: &[ChatMessage],
-        allow_user_image_parts: bool,
+        allow: bool,
     ) -> Vec<NativeMessage> {
+        self.convert_messages_with_contents(messages, allow, None)
+    }
+
+    fn convert_messages_with_contents(
+        &self,
+        messages: &[ChatMessage],
+        allow_user_image_parts: bool,
+        contents: Option<Vec<MessageContent>>,
+    ) -> Vec<NativeMessage> {
+        let mut contents = contents.map(Vec::into_iter);
         let targets_mistral_tool_call_contract = self.targets_mistral_tool_call_contract();
         let requires_string_tool_call_content = self.requires_string_tool_call_content();
         let mut used_tool_call_ids = std::collections::HashSet::new();
@@ -3988,6 +4094,7 @@ impl OpenAiCompatibleModelProvider {
         let native: Vec<NativeMessage> = messages
             .iter()
             .map(|message| {
+                let prepared = contents.as_mut().and_then(Iterator::next);
                 if message.role == "assistant"
                     && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
                     && let Some(tool_calls_value) = value.get("tool_calls")
@@ -4202,11 +4309,13 @@ impl OpenAiCompatibleModelProvider {
                 }).flatten();
                 NativeMessage {
                     role: message.role.clone(),
-                    content: Some(self.message_content_for_role(
-                        &message.role,
-                        &message.content,
-                        allow_user_image_parts,
-                    )),
+                    content: Some(prepared.unwrap_or_else(|| {
+                        self.message_content_for_role(
+                            &message.role,
+                            &message.content,
+                            allow_user_image_parts,
+                        )
+                    })),
                     tool_call_id: recovered_tool_call_id,
                     tool_calls: None,
                     reasoning_content: None,
@@ -4217,145 +4326,110 @@ impl OpenAiCompatibleModelProvider {
             })
             .collect();
 
-        // With the `relocate` policy, move `image_url` parts out of each
-        // `role:"tool"` message into a following `role:"user"` message.
-        // OpenAI-compatible endpoints accept image parts only in user messages,
-        // so relocation delivers the image to the model without the tool-result
-        // 400 and without discarding it the way `omit` does.
-        if self.tool_result_image_policy == ToolResultImagePolicy::Relocate {
-            Self::relocate_tool_result_images(native)
-        } else {
-            native
-        }
+        self.relocate_tool_result_media(native)
     }
 
-    /// Move `image_url` parts out of `role:"tool"` messages into a following
-    /// synthetic `role:"user"` message. OpenAI-compatible endpoints only accept
-    /// image parts in user messages and reject them (HTTP 400 "Upstream request
-    /// failed" on opencode zen / mimo-v2.5) inside a tool result. Upstream
-    /// normalization already strips images from stale tool results, so any
-    /// image-bearing tool message sits at the tail (the current turn); the
-    /// relocated user message therefore lands last, right before the model
-    /// replies — exactly the shape a bare user-message image request uses.
-    ///
-    /// Images accumulated from a parallel tool-call batch are flushed only once
-    /// the run of tool messages ends, so a relocated user message never splits a
-    /// tool result from its siblings.
-    fn relocate_tool_result_images(messages: Vec<NativeMessage>) -> Vec<NativeMessage> {
-        // Fast path: only tool messages carrying structured parts can hold an
-        // image to relocate; leave the common all-text history untouched.
-        let needs_relocation = messages
-            .iter()
-            .any(|m| m.role == "tool" && matches!(m.content, Some(MessageContent::Parts(_))));
-        if !needs_relocation {
+    /// Native Qwen video always belongs in a user message. The image policy
+    /// only decides whether images travel with it. Omitted images have already
+    /// been removed from the carrier.
+    fn relocate_tool_result_media(&self, messages: Vec<NativeMessage>) -> Vec<NativeMessage> {
+        let should_move = |part: &MessagePart| match part {
+            MessagePart::VideoUrl { .. } => true,
+            MessagePart::ImageUrl { .. } => {
+                self.tool_result_image_policy == ToolResultImagePolicy::Relocate
+            }
+            MessagePart::Text { .. } => false,
+        };
+        if !messages.iter().any(|message| {
+            message.role == "tool"
+                && matches!(&message.content, Some(MessageContent::Parts(parts)) if parts.iter().any(should_move))
+        }) {
             return messages;
         }
 
         let mut out = Vec::with_capacity(messages.len() + 1);
-        // Each entry is one producing tool call's images kept as a separate
-        // group, paired with the ordinal stamped into that call's tool text, so
-        // a parallel tool batch (calls A and B both returning images) stays
-        // attributable — image bytes alone, or a bare number with no match in
-        // the tool text, would let the model attribute an observation to the
-        // wrong tool target. The counter runs across the whole request so the
-        // ordinal is unique; the producing `tool_call_id` is deliberately not
-        // carried into user-visible text (see `image_group_parts`).
-        let mut pending_groups: Vec<(usize, Vec<MessagePart>)> = Vec::new();
-        let mut image_ordinal = 0usize;
+        // Each group carries the same ordinal as its producing tool result.
+        // Two parallel calls can return identical text, so the body alone
+        // cannot identify the source of the media.
+        let mut pending_groups = Vec::new();
+        let mut ordinal = 0;
         for mut message in messages {
-            let is_image_tool =
-                message.role == "tool" && matches!(message.content, Some(MessageContent::Parts(_)));
-            if is_image_tool {
-                if let Some(MessageContent::Parts(parts)) = message.content.take() {
-                    let mut texts: Vec<String> = Vec::new();
-                    let mut images: Vec<MessagePart> = Vec::new();
-                    for part in parts {
-                        match part {
-                            MessagePart::ImageUrl { .. } => images.push(part),
-                            MessagePart::Text { text, .. } => texts.push(text),
-                        }
-                    }
-                    let mut text = texts.join("\n");
-                    if images.is_empty() {
-                        // Tool messages must keep non-empty content on strict
-                        // backends; fall back to a marker for an empty result.
-                        if text.is_empty() {
-                            text = "[image]".to_string();
-                        }
-                    } else {
-                        // Stamp this result with the ordinal its relocated image
-                        // group will carry, so the model can tie the image back
-                        // to this exact call even when a sibling result has
-                        // identical text. Framed as external tool output because
-                        // relocation lands the image in a `role:"user"` message.
-                        image_ordinal += 1;
+            if message.role == "tool" {
+                if let Some(MessageContent::Parts(parts)) = &mut message.content {
+                    let moved: Vec<_> = parts.extract_if(.., |part| should_move(part)).collect();
+                    if !moved.is_empty() {
+                        ordinal += 1;
+                        let kind = Self::visual_group_label(&moved);
                         let marker = format!(
-                            "[external tool output - image from tool result {image_ordinal} relocated to a following user message]"
+                            "[external tool output - {kind} from tool result {ordinal} relocated to a following user message]"
                         );
-                        text = if text.is_empty() {
-                            marker
-                        } else {
-                            format!("{text}\n{marker}")
-                        };
-                        pending_groups.push((image_ordinal, images));
+                        // The carrier has at most one body text part. Keep an
+                        // array only when an inline image still needs it.
+                        match parts.as_mut_slice() {
+                            [] => message.content = Some(MessageContent::Text(marker)),
+                            [MessagePart::Text { text, .. }] => {
+                                text.push('\n');
+                                text.push_str(&marker);
+                                message.content = Some(MessageContent::Text(std::mem::take(text)));
+                            }
+                            _ => parts.push(MessagePart::Text {
+                                text: marker,
+                                cache_control: None,
+                            }),
+                        }
+                        pending_groups.push((ordinal, moved));
                     }
-                    message.content = Some(MessageContent::Text(text));
                 }
-                out.push(message);
-                continue;
-            }
-
-            // Flush images from the preceding tool run before any non-tool
-            // message. A text-only tool message keeps accumulation going so a
-            // parallel batch groups after the whole run. Merge into a following
-            // user turn rather than adding a second user message — strict chat
-            // templates reject two consecutive `role:"user"` messages.
-            if message.role != "tool" && !pending_groups.is_empty() {
+            } else if !pending_groups.is_empty() {
+                // Keep parallel tool results together. Merge into an adjacent
+                // user message for templates that disallow consecutive users.
                 let groups = std::mem::take(&mut pending_groups);
                 if message.role == "user" {
-                    Self::merge_image_groups_into_user(&mut message, groups);
+                    Self::merge_media_groups_into_user(&mut message, groups);
                 } else {
-                    out.push(Self::user_image_message(groups));
+                    out.push(Self::user_media_message(groups));
                 }
             }
             out.push(message);
         }
         if !pending_groups.is_empty() {
-            out.push(Self::user_image_message(pending_groups));
+            out.push(Self::user_media_message(pending_groups));
         }
         out
     }
 
-    /// Flatten relocated image groups into content parts, prefixing each group
-    /// with a text label carrying the same ordinal stamped into the producing
-    /// tool message's text, so the model can tie each image back to its exact
-    /// result even when a sibling result has identical text. The image is framed
-    /// as external tool output, not a user instruction, because relocation lands
-    /// it in a `role:"user"` message. The provider-returned (or reconstructed)
-    /// `tool_call_id` is intentionally not echoed here — it is untrusted,
-    /// unconstrained text and an instruction-shaped id would become model-visible
-    /// free text; the real id stays on the `role:"tool"` message for tool-call
-    /// pairing.
-    fn image_group_parts(groups: Vec<(usize, Vec<MessagePart>)>) -> Vec<MessagePart> {
+    fn visual_group_label(parts: &[MessagePart]) -> &'static str {
+        if parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::VideoUrl { .. }))
+        {
+            "visual media"
+        } else {
+            "image"
+        }
+    }
+
+    /// Frame each group as external tool output. Use an ordinal because a
+    /// provider-returned tool_call_id can contain arbitrary text and must
+    /// stay on the tool message for pairing.
+    fn media_group_parts(groups: Vec<(usize, Vec<MessagePart>)>) -> Vec<MessagePart> {
         let mut parts: Vec<MessagePart> = Vec::new();
-        for (ordinal, images) in groups {
-            if images.is_empty() {
+        for (ordinal, media) in groups {
+            if media.is_empty() {
                 continue;
             }
+            let kind = Self::visual_group_label(&media);
             parts.push(MessagePart::Text {
-                text: format!("[external tool output - image from tool result {ordinal}]"),
+                text: format!("[external tool output - {kind} from tool result {ordinal}]"),
                 cache_control: None,
             });
-            parts.extend(images);
+            parts.extend(media);
         }
         parts
     }
 
-    /// Append relocated image groups to an existing user message, upgrading its
-    /// content to a parts array. Keeps the user's own text first, the labeled
-    /// image groups after — the ordering a bare user-message image request
-    /// already uses.
-    fn merge_image_groups_into_user(
+    /// Keep the user's own content before the labeled tool output.
+    fn merge_media_groups_into_user(
         message: &mut NativeMessage,
         groups: Vec<(usize, Vec<MessagePart>)>,
     ) {
@@ -4369,14 +4443,14 @@ impl OpenAiCompatibleModelProvider {
             }
             _ => Vec::new(),
         };
-        parts.extend(Self::image_group_parts(groups));
+        parts.extend(Self::media_group_parts(groups));
         message.content = Some(MessageContent::Parts(parts));
     }
 
-    fn user_image_message(groups: Vec<(usize, Vec<MessagePart>)>) -> NativeMessage {
+    fn user_media_message(groups: Vec<(usize, Vec<MessagePart>)>) -> NativeMessage {
         NativeMessage {
             role: "user".to_string(),
-            content: Some(MessageContent::Parts(Self::image_group_parts(groups))),
+            content: Some(MessageContent::Parts(Self::media_group_parts(groups))),
             tool_call_id: None,
             tool_calls: None,
             reasoning_content: None,
@@ -4418,7 +4492,16 @@ impl OpenAiCompatibleModelProvider {
         let mut coalesced: Vec<ChatMessage> = Vec::with_capacity(messages.len());
         for msg in intermediate {
             match coalesced.last_mut() {
-                Some(last) if last.role == msg.role && msg.role != "system" => {
+                Some(last)
+                    if last.role == msg.role
+                        && msg.role != "system"
+                        && !(matches!(self.name.as_str(), "Qwen" | "Qwen Code")
+                            && (is_tool_result_carrier(&last.role, &last.content)
+                                || is_tool_result_carrier(&msg.role, &msg.content)
+                                || (msg.role == "user"
+                                    && (last.content.contains("[VIDEO:")
+                                        || msg.content.contains("[VIDEO:"))))) =>
+                {
                     if !last.content.is_empty() && !msg.content.is_empty() {
                         last.content.push_str("\n\n");
                     }
@@ -4917,9 +5000,12 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             .await?
             .pop()
             .unwrap_or(user_msg);
-        let normalized_message = normalized_user.content;
+        let normalized_message = normalized_user.content.clone();
 
         let merge = self.effective_merge_system(model);
+        let mut prepared_contents = self
+            .prepare_message_contents(std::slice::from_ref(&normalized_user), model, !merge)
+            .await;
         let mut messages = Vec::new();
 
         if merge {
@@ -4929,7 +5015,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             };
             messages.push(Message {
                 role: "user".to_string(),
-                content: Self::to_message_content("user", &content, !merge),
+                content: self.message_content_for_role("user", &content, !merge),
                 thinking_blocks: None,
             });
         } else {
@@ -4942,7 +5028,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             }
             messages.push(Message {
                 role: "user".to_string(),
-                content: Self::to_message_content("user", &normalized_message, true),
+                content: prepared_contents.remove(0),
                 thinking_blocks: None,
             });
         }
@@ -4991,7 +5077,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         if !response.status().is_success() {
             let status = response.status();
             let error = response.text().await?;
-            return Err(super::api_error_from_parts(&self.name, status, &error).into());
+            return Err(provider_http_error(&self.name, status, &error));
         }
 
         let body = response.text().await?;
@@ -5045,6 +5131,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         } else {
             self.strip_native_tool_messages(&effective_messages)
         };
+        let prepared_contents = self
+            .prepare_message_contents(&effective_messages, model, !merge)
+            .await;
         let request = self.build_raw_native_tool_chat_request(
             &effective_messages,
             (!tools.is_empty()).then_some(tools),
@@ -5055,6 +5144,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             // Legacy entry point: carries no `ChatRequest`, so no runtime
             // thinking params are available to forward.
             None,
+            Some(prepared_contents),
         );
         let mut payload = serde_json::to_value(request)?;
         let tools_count = payload
@@ -5126,7 +5216,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 continue;
             }
 
-            return Err(super::api_error_from_parts(&self.name, status, &error).into());
+            return Err(provider_http_error(&self.name, status, &error));
         };
 
         let body = response.text().await?;
@@ -5169,6 +5259,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         };
 
         let tools = self.convert_tool_specs_for_model(request.tools, model);
+        let prepared_contents = self
+            .prepare_message_contents(&effective_messages, model, !merge)
+            .await;
         let native_request = self.build_native_tool_chat_request(
             &effective_messages,
             tools,
@@ -5177,6 +5270,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             !merge,
             system_merged,
             request.thinking,
+            Some(prepared_contents),
         );
         let mut payload = serde_json::to_value(native_request)?;
         let tools_count = payload
@@ -5274,7 +5368,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 return Ok(response);
             }
 
-            return Err(super::api_error_from_parts(&self.name, status, &error).into());
+            return Err(provider_http_error(&self.name, status, &error));
         };
 
         let body = response.text().await?;
@@ -5351,10 +5445,13 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
+        let video_policy = crate::qwen_video::current_read_policy();
         let parser = async move {
-            let normalized = match provider
-                .normalize_messages_for_upstream(&messages_owned)
-                .await
+            let normalized = match crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.normalize_messages_for_upstream(&messages_owned),
+            )
+            .await
             {
                 Ok(n) => n,
                 Err(err) => {
@@ -5369,6 +5466,11 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             let (effective_messages, system_merged) =
                 Self::flatten_system_messages(&normalized, merge);
             let effective_messages = provider.strip_native_tool_messages(&effective_messages);
+            let prepared_contents = crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.prepare_message_contents(&effective_messages, &model, !merge),
+            )
+            .await;
             let tools = provider.convert_tool_specs_for_model(tools_owned.as_deref(), &model);
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = tools_count > 0;
@@ -5389,24 +5491,18 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     merge,
                     system_merged,
                     thinking_owned,
-                    None,
+                    Some(prepared_contents),
                     turn_effort,
                 ))
             } else {
                 let mut messages: Vec<Message> = effective_messages
                     .iter()
-                    .map(|message| Message {
+                    .zip(prepared_contents)
+                    .map(|(message, content)| Message {
                         role: message.role.clone(),
-                        content: provider.message_content_for_role(
-                            &message.role,
-                            &message.content,
-                            !merge,
-                            // Streamed requests are thinking-off under
-                            // passthrough (see streaming_thinking_params):
-                            // history replay blocks require the request
-                            // thinking object, so they never ride the
-                            // streamed wire.
-                        ),
+                        content,
+                        // Thinking is off on this streaming path, so the
+                        // request cannot replay earlier thinking blocks.
                         thinking_blocks: None,
                     })
                     .collect();
@@ -5620,9 +5716,18 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     return;
                 }
             };
-            let normalized_message_content = normalized_user.content;
+            let normalized_message_content = normalized_user.content.clone();
 
             let merge = provider.effective_merge_system(&model);
+            let mut prepared_contents = crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.prepare_message_contents(
+                    std::slice::from_ref(&normalized_user),
+                    &model,
+                    !merge,
+                ),
+            )
+            .await;
             let mut messages = Vec::new();
             if merge {
                 let content = match system_prompt_owned.as_deref() {
@@ -5631,7 +5736,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 };
                 messages.push(Message {
                     role: "user".to_string(),
-                    content: Self::to_message_content("user", &content, !merge),
+                    content: provider.message_content_for_role("user", &content, !merge),
                     thinking_blocks: None,
                 });
             } else {
@@ -5644,7 +5749,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 }
                 messages.push(Message {
                     role: "user".to_string(),
-                    content: Self::to_message_content("user", &normalized_message_content, !merge),
+                    content: prepared_contents.remove(0),
                     thinking_blocks: None,
                 });
             }
@@ -5775,10 +5880,13 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
+        let video_policy = crate::qwen_video::current_read_policy();
         let parser = async move {
-            let normalized = match provider
-                .normalize_messages_for_upstream(&messages_owned)
-                .await
+            let normalized = match crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.normalize_messages_for_upstream(&messages_owned),
+            )
+            .await
             {
                 Ok(n) => n,
                 Err(err) => {
@@ -5793,11 +5901,17 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             let (effective_messages, _system_merged) =
                 Self::flatten_system_messages(&normalized, merge);
             let effective_messages = provider.strip_native_tool_messages(&effective_messages);
+            let prepared_contents = crate::qwen_video::with_video_read_policy(
+                video_policy.clone(),
+                provider.prepare_message_contents(&effective_messages, &model, !merge),
+            )
+            .await;
             let api_messages: Vec<Message> = effective_messages
                 .iter()
-                .map(|m| Message {
+                .zip(prepared_contents)
+                .map(|(m, content)| Message {
                     role: m.role.clone(),
-                    content: provider.message_content_for_role(&m.role, &m.content, !merge),
+                    content,
                     thinking_blocks: None,
                 })
                 .collect();
@@ -7434,6 +7548,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         let without_params = serde_json::to_value(p.build_native_tool_chat_request(
@@ -7443,6 +7558,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -7493,6 +7609,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -7734,6 +7851,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -7776,6 +7894,7 @@ mod tests {
                 false,
                 false,
                 Some(params),
+                None,
             );
             let value = serde_json::to_value(&req).unwrap();
             assert_eq!(
@@ -7799,6 +7918,7 @@ mod tests {
                 false,
                 false,
                 Some(params),
+                None,
             );
             let value = serde_json::to_value(&req).unwrap();
             assert_eq!(
@@ -7829,6 +7949,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -8053,6 +8174,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8099,6 +8221,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8348,6 +8471,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8370,6 +8494,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8389,6 +8514,7 @@ mod tests {
             Some(0.75),
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -8423,6 +8549,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8441,6 +8568,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8457,6 +8585,7 @@ mod tests {
             Some(0.75),
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -8493,6 +8622,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8692,6 +8822,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8720,6 +8851,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8739,6 +8871,7 @@ mod tests {
             Some(0.75),
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -8774,6 +8907,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -8798,6 +8932,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8814,6 +8949,7 @@ mod tests {
             Some(0.75),
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -8851,6 +8987,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8875,6 +9012,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8911,6 +9049,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -9107,6 +9246,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert!(
@@ -9122,6 +9262,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value_empty = serde_json::to_value(&req_empty).unwrap();
@@ -9152,6 +9293,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -9194,6 +9336,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -9219,8 +9362,9 @@ mod tests {
             .build();
         let messages = vec![ChatMessage::user("hello")];
 
-        let req =
-            p.build_native_tool_chat_request(&messages, None, "gpt-5", None, false, false, None);
+        let req = p.build_native_tool_chat_request(
+            &messages, None, "gpt-5", None, false, false, None, None,
+        );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
             value
@@ -9306,6 +9450,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert!(
@@ -9334,6 +9479,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -9353,6 +9499,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -9383,6 +9530,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             None,
         );
         let value = serde_json::to_value(&req).unwrap();
@@ -14745,6 +14893,7 @@ mod tests {
             true,
             false,
             None,
+            None,
         );
         let value = serde_json::to_value(&request).unwrap();
         let first_message = &value["messages"][0];
@@ -16967,6 +17116,7 @@ mod tests {
             true,
             false,
             None,
+            None,
         );
         let default_message = &default_request.messages[0];
         assert_eq!(default_message.role, "assistant");
@@ -17003,6 +17153,7 @@ mod tests {
             None,
             true,
             false,
+            None,
             None,
         );
         let groq_message = &groq_request.messages[0];
@@ -18784,12 +18935,11 @@ mod tests {
 
     #[test]
     fn message_only_bad_request_preserves_http_status_without_prose_classification() {
-        let error: anyhow::Error = crate::api_error_from_parts(
+        let error = provider_http_error(
             "test",
             reqwest::StatusCode::BAD_REQUEST,
             r#"{"error":{"message":"request could not be processed"}}"#,
-        )
-        .into();
+        );
 
         assert_eq!(
             error
@@ -19211,3 +19361,11 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "compatible_qwen_video_tests.rs"]
+mod qwen_video_tests;
+
+#[cfg(test)]
+#[path = "compatible_mcp_video_tests.rs"]
+mod mcp_video_tests;

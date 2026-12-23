@@ -48,6 +48,10 @@ impl ModelProvider for VisionOverrideProvider {
         true
     }
 
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        self.inner.supports_forced_tool_choice(model)
+    }
+
     fn supports_exact_request_replay(&self, request: ChatRequest<'_>, model: &str) -> bool {
         self.inner.supports_exact_request_replay(request, model)
     }
