@@ -1769,76 +1769,6 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             .await
     }
 
-    async fn chat_with_tool_round_policy_inner(
-        &self,
-        request: ProviderChatRequest<'_>,
-        model: &str,
-        temperature: Option<f64>,
-        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
-        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
-    ) -> anyhow::Result<ProviderChatResponse> {
-        if let Some(budget) = budget {
-            budget.ensure_available()?;
-        }
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
-        })?;
-        let (instructions, input) = build_responses_input(request.messages, model);
-        let instructions = instructions.filter(|text| !text.is_empty());
-        let tools = convert_tools(request.tools);
-        let tools_count = tools.as_ref().map_or(0, Vec::len);
-        let mut req = self.build_request(instructions, input, tools, model, temperature, false);
-        self.apply_profile_effort(&mut req, request.thinking_level, ReasoningCall::Turn);
-        if tools_count > 0
-            && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
-            && self.supports_single_tool_rounds(model)
-        {
-            req.parallel_tool_calls = Some(false);
-        }
-        if ::zeroclaw_log::debug_enabled() {
-            ::zeroclaw_log::record!(
-                DEBUG,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
-                    .with_attrs(::serde_json::json!({
-                        "provider": "openai",
-                        "alias": &self.alias,
-                        "request_api": "responses",
-                        "model": model,
-                        "stream": false,
-                        "tools_count": tools_count,
-                        "tool_choice": req.tool_choice.as_deref(),
-                        "parallel_tool_calls": req.parallel_tool_calls,
-                    })),
-                "openai responses provider request prepared"
-            );
-        }
-        let request = self
-            .apply_opencode_session_header(
-                self.http_client()
-                    .post(&self.responses_url)
-                    .header("Authorization", format!("Bearer {credential}")),
-            )
-            .json(&req);
-        let response = crate::bounded::send(request, budget, None).await?;
-        if !response.status().is_success() {
-            return Err(super::api_error("OpenAI", response).await);
-        }
-        let body: ResponsesApiBody = response.json().await?;
-        let mut output_blocks = crate::output::responses_blocks(&body.output);
-        if let Some(status) = &body.status {
-            output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
-                metadata: serde_json::json!({"kind":"finish", "protocol":"responses", "status":status, "incomplete_details":body.incomplete_details}),
-            });
-        }
-        Ok(ProviderChatResponse {
-            output_blocks,
-            text: extract_responses_api_text(&body),
-            tool_calls: extract_responses_api_tool_calls(&body),
-            usage: parse_responses_usage(body.usage.as_ref()),
-            reasoning_content: None,
-        })
-    }
-
     fn stream_chat(
         &self,
         request: ProviderChatRequest<'_>,
@@ -1957,6 +1887,78 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         };
 
         crate::stream_guard::parser_stream(parser, rx)
+    }
+}
+
+impl OpenAiResponsesModelProvider {
+    async fn chat_with_tool_round_policy_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
+        let credential = self.credential.as_ref().ok_or_else(|| {
+            anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
+        })?;
+        let (instructions, input) = build_responses_input(request.messages, model);
+        let instructions = instructions.filter(|text| !text.is_empty());
+        let tools = convert_tools(request.tools);
+        let tools_count = tools.as_ref().map_or(0, Vec::len);
+        let mut req = self.build_request(instructions, input, tools, model, temperature, false);
+        self.apply_profile_effort(&mut req, request.thinking_level, ReasoningCall::Turn);
+        if tools_count > 0
+            && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
+            && self.supports_single_tool_rounds(model)
+        {
+            req.parallel_tool_calls = Some(false);
+        }
+        if ::zeroclaw_log::debug_enabled() {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
+                    .with_attrs(::serde_json::json!({
+                        "provider": "openai",
+                        "alias": &self.alias,
+                        "request_api": "responses",
+                        "model": model,
+                        "stream": false,
+                        "tools_count": tools_count,
+                        "tool_choice": req.tool_choice.as_deref(),
+                        "parallel_tool_calls": req.parallel_tool_calls,
+                    })),
+                "openai responses provider request prepared"
+            );
+        }
+        let request = self
+            .apply_opencode_session_header(
+                self.http_client()
+                    .post(&self.responses_url)
+                    .header("Authorization", format!("Bearer {credential}")),
+            )
+            .json(&req);
+        let response = crate::bounded::send(request, budget, None).await?;
+        if !response.status().is_success() {
+            return Err(super::api_error("OpenAI", response).await);
+        }
+        let body: ResponsesApiBody = response.json().await?;
+        let mut output_blocks = crate::output::responses_blocks(&body.output);
+        if let Some(status) = &body.status {
+            output_blocks.push(zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
+                metadata: serde_json::json!({"kind":"finish", "protocol":"responses", "status":status, "incomplete_details":body.incomplete_details}),
+            });
+        }
+        Ok(ProviderChatResponse {
+            output_blocks,
+            text: extract_responses_api_text(&body),
+            tool_calls: extract_responses_api_tool_calls(&body),
+            usage: parse_responses_usage(body.usage.as_ref()),
+            reasoning_content: None,
+        })
     }
 }
 
