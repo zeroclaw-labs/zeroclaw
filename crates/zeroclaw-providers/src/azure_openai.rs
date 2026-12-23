@@ -2285,7 +2285,7 @@ auth_method = "managed_identity"
         assert_eq!(native[1].tool_call_id.as_deref(), Some("call_ok"));
         assert!(matches!(
             &native[1].content,
-            MessageContent::Text(value) if value == literal
+            Some(MessageContent::Text(value)) if value == literal
         ));
     }
 

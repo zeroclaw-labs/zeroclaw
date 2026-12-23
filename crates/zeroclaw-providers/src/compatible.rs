@@ -2212,25 +2212,6 @@ fn normalize_token_count_float(value: f64) -> Option<u64> {
 #[derive(Debug, Deserialize)]
 struct Choice {
     message: ResponseMessage,
-    #[serde(default)]
-    finish_reason: Option<String>,
-}
-
-impl Choice {
-    fn into_message(mut self) -> ResponseMessage {
-        if let Some(reason) = self.finish_reason {
-            self.message.output_blocks.push(
-                zeroclaw_api::model_provider::ProviderOutputBlock::ProtocolMetadata {
-                    metadata: serde_json::json!({
-                        "kind": "finish",
-                        "protocol": "chat_completions",
-                        "finish_reason": reason,
-                    }),
-                },
-            );
-        }
-        self.message
-    }
 }
 
 /// OpenAI Chat Completions may return assistant `message.content` as a string,
@@ -5818,7 +5799,7 @@ impl OpenAiCompatibleModelProvider {
             .choices
             .into_iter()
             .next()
-            .map(Choice::into_message)
+            .map(|choice| choice.message)
             .ok_or_else(|| {
                 ::zeroclaw_log::record!(
                     ERROR,
