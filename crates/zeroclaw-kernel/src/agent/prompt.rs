@@ -2295,7 +2295,9 @@ mod tests {
                 &[],
                 &[crate::agent::turn::results_collect::ToolRoundResult {
                     tool_call_id: native.then(|| "call-1".into()),
+                    tool_name: "session_prompt_list".into(),
                     output: "PRIVATE_CANARY".into(),
+                    success: true,
                     attachments: Vec::new(),
                 }],
                 "PRIVATE_CANARY",

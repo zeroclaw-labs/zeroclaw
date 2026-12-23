@@ -1443,11 +1443,9 @@ mod tests {
             )
             .await;
             let mut history = Vec::new();
-            let prepared_call = prepared.executable_calls[0]
-                .as_ref()
-                .expect("prepared test call should be executable");
+            let prepared_call = &prepared.executable_calls[0];
             let results = super::super::results_collect::collect_tool_results(
-                prepared.ordered_results.clone(),
+                std::mem::take(&mut prepared.ordered_results),
                 std::slice::from_ref(prepared_call),
                 &mut history,
                 &mut crate::agent::loop_detector::LoopDetector::new(Default::default()),

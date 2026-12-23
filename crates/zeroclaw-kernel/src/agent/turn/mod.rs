@@ -4397,8 +4397,23 @@ async fn run_tool_call_loop_scoped<'a>(
             }
         }
 
+        // Persist the execution facts before the result collector consumes the
+        // batch. This keeps the durable trace independent from the provider
+        // rendering path and avoids cloning large tool outcomes.
+        record_executed_outcomes(
+            &ctx,
+            &executed_completed_indices,
+            &executed_completed_calls,
+            &executed_completed_hook_contexts,
+            &executed_completed_stream_calls,
+            &completed_metadata,
+            &ordered_results,
+            iteration,
+        )
+        .await;
+
         let collected = collect_tool_results(
-            ordered_results.clone(),
+            ordered_results,
             tool_calls,
             turn_state.history,
             &mut loop_detector,
@@ -4437,18 +4452,6 @@ async fn run_tool_call_loop_scoped<'a>(
 
         let loop_stopped = preflight_loop_stopped;
 
-        // Record executed calls even when a detector stops the turn.
-        record_executed_outcomes(
-            &ctx,
-            &executed_completed_indices,
-            &executed_completed_calls,
-            &executed_completed_hook_contexts,
-            &executed_completed_stream_calls,
-            &completed_metadata,
-            &ordered_results,
-            iteration,
-        )
-        .await;
         if cancelled_mid_batch {
             // Completed calls already received their after hook; every other
             // executable context of the batch was interrupted before
@@ -9959,7 +9962,9 @@ mod sop_step_reassembly_tests {
             &[],
             &[results_collect::ToolRoundResult {
                 tool_call_id: None,
+                tool_name: "session_prompt_list".into(),
                 output: "LIST_CANARY".into(),
+                success: true,
                 attachments: Vec::new(),
             }],
             "LIST_CANARY",
@@ -10016,7 +10021,9 @@ mod sop_step_reassembly_tests {
             &[],
             &[results_collect::ToolRoundResult {
                 tool_call_id: Some("old-list".into()),
+                tool_name: "session_prompt_list".into(),
                 output: "RETENTION_LIST_CANARY".into(),
+                success: true,
                 attachments: Vec::new(),
             }],
             "RETENTION_LIST_CANARY",

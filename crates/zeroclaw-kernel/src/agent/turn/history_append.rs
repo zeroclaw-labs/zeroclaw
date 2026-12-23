@@ -89,7 +89,9 @@ mod tests {
             &[],
             &[ToolRoundResult {
                 tool_call_id: None,
+                tool_name: "session_prompt_list".into(),
                 output: result.clone(),
+                success: true,
                 attachments: Vec::new(),
             }],
             &result,
@@ -120,12 +122,16 @@ mod tests {
         let results = [
             ToolRoundResult {
                 tool_call_id: None,
+                tool_name: "session_prompt_list".into(),
                 output: "synthetic-private-prompt".into(),
+                success: true,
                 attachments: Vec::new(),
             },
             ToolRoundResult {
                 tool_call_id: Some("ordinary-id".into()),
+                tool_name: "ordinary_tool".into(),
                 output: "ordinary-output".into(),
+                success: true,
                 attachments: Vec::new(),
             },
         ];
@@ -187,7 +193,9 @@ mod tests {
             &[],
             &[ToolRoundResult {
                 tool_call_id: None,
+                tool_name: "ordinary_tool".into(),
                 output: marker.into(),
+                success: true,
                 attachments: Vec::new(),
             }],
             marker,
@@ -240,7 +248,9 @@ mod tests {
     ) -> ToolRoundResult {
         ToolRoundResult {
             tool_call_id: id.map(str::to_string),
+            tool_name: "ordinary_tool".into(),
             output: output.to_string(),
+            success: true,
             attachments,
         }
     }
@@ -279,7 +289,7 @@ mod tests {
 
         let private = "synthetic-private-prompt-with-media";
         for native in [false, true] {
-            let mut sensitive = result(
+            let sensitive = result(
                 native.then_some("prompt-call"),
                 private,
                 vec![image("/tmp/synthetic-carrier.png")],
@@ -343,7 +353,7 @@ mod tests {
                     target: invalid_target.into(),
                 };
                 let media = result(None, "ordinary media output", vec![invalid, valid.clone()]);
-                let mut prompt = result(None, private, Vec::new());
+                let prompt = result(None, private, Vec::new());
                 let mut history = Vec::new();
                 append_tool_round_to_history(
                     &mut history,
@@ -409,7 +419,7 @@ mod tests {
 
         let private = "synthetic-native-private-prompt";
         let attachment = image("/tmp/shot\nimage.png");
-        let mut prompt = result(Some("prompt-call"), private, vec![attachment.clone()]);
+        let prompt = result(Some("prompt-call"), private, vec![attachment.clone()]);
         let mut history = Vec::new();
         append_tool_round_to_history(
             &mut history,

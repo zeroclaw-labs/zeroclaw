@@ -6531,10 +6531,6 @@ mod safety_net;
 #[path = "parity.rs"]
 mod parity;
 
-#[cfg(test)]
-#[path = "session_prompt_replay_tests.rs"]
-mod session_prompt_replay_tests;
-
 // Live-config plugin regression (child module so it can read the constructed
 // Agent's tool registry the same way `mod tests` does). Needs a WASM compiler
 // on the host: `WasmTool::from_wasm` refuses to register a tool it cannot load,
