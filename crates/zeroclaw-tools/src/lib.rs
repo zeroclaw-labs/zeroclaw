@@ -6,6 +6,7 @@ pub mod attribution;
 mod config_file;
 pub mod helpers;
 pub(crate) mod i18n;
+pub mod identity_history;
 pub mod inventory;
 #[cfg(feature = "tool-microsoft365")]
 pub mod microsoft365;
