@@ -296,6 +296,27 @@ fn any_coding_cli_tool_enabled(root_config: &Config) -> bool {
         || (cfg!(feature = "tool-opencode-cli") && root_config.opencode_cli.enabled)
 }
 
+// Use the executor's resolved sandbox, including any fallback from "auto".
+// Only consult the requested backend to explain the choice to the operator.
+fn coding_cli_registration_warning(
+    sandbox: &dyn Sandbox,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+) -> Option<String> {
+    let reason = sandbox.coding_cli_unsupported_reason()?;
+    let selection = if matches!(
+        risk_profile.sandbox_config().backend,
+        zeroclaw_config::schema::SandboxBackend::Auto
+    ) {
+        "auto-selected"
+    } else {
+        "selected"
+    };
+    Some(format!(
+        "coding_cli: skipped registration because {selection} sandbox '{}' cannot run coding CLI tools: {reason}",
+        sandbox.name()
+    ))
+}
+
 /// Whether the Composio tool is registered for `config`: compiled in and
 /// enabled. Prompt builders consult this so the model is never told about a
 /// tool this build does not carry.
@@ -2162,7 +2183,6 @@ fn all_tools_with_runtime_on_thread(
     let browser_config = _browser_config;
     let has_shell_access = runtime.has_shell_access();
     let persistent_writes = runtime.has_filesystem_access();
-    let register_coding_cli_tools = has_shell_access && persistent_writes;
     let RuntimeShellAssembly {
         shell_tool,
         sandbox,
@@ -2953,12 +2973,22 @@ fn all_tools_with_runtime_on_thread(
         );
     }
 
+    let runtime_supports_coding_cli = has_shell_access && persistent_writes;
+    let sandbox_warning = if runtime_supports_coding_cli && any_coding_cli_tool_enabled(root_config)
+    {
+        coding_cli_registration_warning(sandbox.as_ref(), risk_profile)
+    } else {
+        None
+    };
+    let register_coding_cli_tools = runtime_supports_coding_cli && sandbox_warning.is_none();
     if any_coding_cli_tool_enabled(root_config) && !register_coding_cli_tools {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-            "coding_cli: skipped registration because runtime shell or filesystem access is unavailable"
+            sandbox_warning.as_deref().unwrap_or(
+                "coding_cli: skipped registration because runtime shell or filesystem access is unavailable"
+            )
         );
     }
 
@@ -5809,6 +5839,39 @@ permissions = ["http_client"]
         }
     }
 
+    #[test]
+    fn coding_cli_registration_checks_resolved_sandbox_even_for_auto() {
+        // Supply the result of selection directly so this does not depend on
+        // which isolation programs happen to be installed on the test host.
+        let docker = task_ssh_sandbox::TaskSshSandbox::new(Arc::new(
+            crate::security::docker::DockerSandbox::default(),
+        ));
+        for requested in ["auto", "docker"] {
+            let risk = zeroclaw_config::schema::RiskProfileConfig {
+                sandbox_enabled: Some(true),
+                sandbox_backend: Some(requested.into()),
+                ..Default::default()
+            };
+            let warning = coding_cli_registration_warning(&docker, &risk).unwrap();
+            assert!(warning.contains(docker.name()));
+            assert!(warning.contains(docker.coding_cli_unsupported_reason().unwrap()));
+            assert_eq!(warning.contains("auto-selected"), requested == "auto");
+            // A requested backend can fall back. Never gate on its name.
+            assert!(
+                coding_cli_registration_warning(&crate::security::NoopSandbox, &risk).is_none()
+            );
+        }
+    }
+
+    #[cfg(feature = "sandbox-bubblewrap")]
+    #[test]
+    fn coding_cli_registration_checks_bubblewrap() {
+        let backend = crate::security::bubblewrap::BubblewrapSandbox;
+        let warning = coding_cli_registration_warning(&backend, &Default::default()).unwrap();
+        assert!(warning.contains(backend.name()));
+        assert!(warning.contains(backend.coding_cli_unsupported_reason().unwrap()));
+    }
+
     #[cfg(all(
         feature = "tool-claude-code",
         feature = "tool-codex-cli",
@@ -5930,6 +5993,28 @@ permissions = ["http_client"]
     ))]
     #[tokio::test]
     async fn docker_without_workspace_mount_does_not_register_coding_cli_tools() {
+        assert_coding_cli_tools_omitted(false, "none");
+    }
+
+    #[cfg(all(
+        feature = "sandbox-bubblewrap",
+        feature = "tool-claude-code",
+        feature = "tool-codex-cli",
+        feature = "tool-opencode-cli"
+    ))]
+    #[tokio::test]
+    async fn bubblewrap_omits_coding_cli_tools_with_writable_workspace() {
+        if crate::security::bubblewrap::BubblewrapSandbox.is_available() {
+            assert_coding_cli_tools_omitted(true, "bubblewrap");
+        }
+    }
+
+    #[cfg(all(
+        feature = "tool-claude-code",
+        feature = "tool-codex-cli",
+        feature = "tool-opencode-cli"
+    ))]
+    fn assert_coding_cli_tools_omitted(mount_workspace: bool, backend: &str) {
         let tmp = TempDir::new().unwrap();
         let security = Arc::new(SecurityPolicy {
             autonomy: crate::security::AutonomyLevel::Full,
@@ -5948,13 +6033,13 @@ permissions = ["http_client"]
         };
         let mut cfg = test_config(&tmp);
         cfg.runtime.kind = zeroclaw_config::schema::RuntimeKind::Docker;
-        cfg.runtime.docker.mount_workspace = false;
+        cfg.runtime.docker.mount_workspace = mount_workspace;
         cfg.claude_code.enabled = true;
         cfg.codex_cli.enabled = true;
         cfg.opencode_cli.enabled = true;
         let risk = zeroclaw_config::schema::RiskProfileConfig {
-            sandbox_enabled: Some(false),
-            sandbox_backend: Some("none".to_string()),
+            sandbox_enabled: Some(backend != "none"),
+            sandbox_backend: Some(backend.to_string()),
             ..zeroclaw_config::schema::RiskProfileConfig::default()
         };
 
@@ -5990,7 +6075,7 @@ permissions = ["http_client"]
         for tool_name in ["claude_code", "codex_cli", "opencode_cli"] {
             assert!(
                 !names.contains(&tool_name),
-                "{tool_name} must not register without runtime filesystem access"
+                "{tool_name} must not register with mount_workspace={mount_workspace} and sandbox={backend}"
             );
         }
         assert!(
