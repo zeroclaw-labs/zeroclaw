@@ -4335,9 +4335,13 @@ impl Agent {
         Ok(prompt)
     }
 
+    /// The budget for session prompts saved during the turn that follows.
+    /// Adopts the published limits first, as that turn will: a prompt admitted
+    /// under a cap that has since been lowered would fail every later turn.
     pub fn session_prompt_budget(
-        &self,
+        &mut self,
     ) -> Result<zeroclaw_infra::session_backend::SessionPromptBudget> {
+        self.sync_config_generation();
         // A streamed primary turn always prepares both native and XML tool
         // protocol prompts so a provider fallback can switch dispatcher without
         // rebuilding the turn context. Admission must reserve the largest host
@@ -4854,12 +4858,12 @@ impl Agent {
             ));
         }
 
-        self.ensure_system_prompt()?;
-
-        // Pin one config generation for this whole turn BEFORE resolving a
-        // route, so the provider this turn may rebuild and the limits it
-        // reports come from the same generation.
+        // Pin one config generation for this whole turn BEFORE building a
+        // missing system prompt or resolving a route, so the prompt cap, the
+        // provider this turn may rebuild and the limits it reports come from
+        // the same generation.
         self.sync_config_generation();
+        self.ensure_system_prompt()?;
 
         let pacing = self.turn_pacing();
         let repetition_guard =
@@ -5543,6 +5547,11 @@ impl Agent {
         }
 
         // ── Preamble (identical to turn) ───────────────────────────────
+        // Pin one config generation for this whole turn BEFORE building a
+        // missing system prompt or resolving a route, so a mid-turn
+        // `model_switch` rebuilds the provider from the same generation the
+        // prompt cap and the limits below are resolved from.
+        self.sync_config_generation();
         self.ensure_system_prompt()
             .map_err(|error| StreamedTurnError {
                 error,
@@ -5551,10 +5560,6 @@ impl Agent {
             })?;
 
         let mut new_msgs: Vec<ConversationMessage> = Vec::new();
-        // Pin one config generation for this whole turn BEFORE resolving a
-        // route, so a mid-turn `model_switch` rebuilds the provider from the
-        // same generation the limits below are resolved from.
-        self.sync_config_generation();
         let pacing = self.turn_pacing();
         let repetition_guard =
             std::sync::Mutex::new(super::turn::repetition::RepetitionGuard::default());
@@ -13269,6 +13274,99 @@ mod tests {
                 ),
                 (true, 4, 4),
                 "exclude_memory, profile reassignment and profile removal must retain installed state"
+            );
+        }
+
+        /// An RPC-style agent whose installed prompt cap is `cap`.
+        fn live_prompt_cap_agent(
+            data_dir: &std::path::Path,
+            provider: Box<dyn ModelProvider>,
+            cap: usize,
+        ) -> (
+            Agent,
+            zeroclaw_config::live::LiveConfig,
+            zeroclaw_config::schema::Config,
+        ) {
+            let mut cfg = direct_live_generation_config(data_dir, "local", "model", 32_000, 10);
+            cfg.runtime_profiles
+                .get_mut("default")
+                .unwrap()
+                .max_system_prompt_chars = Some(cap);
+            let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+            let mut agent = test_agent_with_provider(provider, vec![Box::new(MockTool)]);
+            agent.agent_alias = "direct".into();
+            agent.config = cfg.resolved_agent_config("direct").unwrap();
+            agent.provider_switch_config = Some(ProviderSwitchConfig {
+                config: Some(Arc::new(cfg.clone())),
+                live_config: Some(live.handle()),
+                live: Some(live.handle()),
+            });
+            (agent, live, cfg)
+        }
+
+        #[tokio::test]
+        async fn a_raised_prompt_cap_recovers_a_session_that_could_not_start() {
+            for streamed in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let (provider, captured) = capturing_provider(true);
+                let (mut agent, live, mut cfg) = live_prompt_cap_agent(tmp.path(), provider, 100);
+                let attachment = "## Session Prompts\n- id: \"task\"; content: \"retain task\"\n";
+                for (cap, fits) in [(100, false), (100_000, true)] {
+                    cfg.runtime_profiles
+                        .get_mut("default")
+                        .unwrap()
+                        .max_system_prompt_chars = Some(cap);
+                    live.publish(live.next_revision().unwrap(), cfg.clone())
+                        .unwrap();
+                    // Each transport loads the session prompts again before a turn.
+                    agent.set_session_prompt_attachments(attachment.into());
+                    let outcome = if streamed {
+                        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+                        agent
+                            .turn_streamed("go", tx, None)
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| error.to_string())
+                    } else {
+                        agent
+                            .turn("go")
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| error.to_string())
+                    };
+                    if fits {
+                        outcome.expect("the raised cap must apply to the next turn");
+                    } else {
+                        let error = outcome.unwrap_err();
+                        assert!(
+                            error.contains("refusing to dispatch without them"),
+                            "{error}"
+                        );
+                    }
+                }
+                let requests = captured.lock();
+                assert_eq!(requests.len(), 1);
+                let system = requests[0].iter().find(|m| m.role == "system").unwrap();
+                assert!(system.content.ends_with(attachment));
+            }
+        }
+
+        #[test]
+        fn session_prompt_budget_uses_the_cap_of_the_turn_it_precedes() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (provider, _) = capturing_provider(true);
+            let (mut agent, live, mut cfg) = live_prompt_cap_agent(tmp.path(), provider, 100_000);
+            let attachment = "## Session Prompts\n- id: \"task\"; content: \"retain task\"\n";
+            assert!(agent.session_prompt_budget().unwrap().permits(attachment));
+
+            cfg.runtime_profiles
+                .get_mut("default")
+                .unwrap()
+                .max_system_prompt_chars = Some(100);
+            live.publish(live.next_revision().unwrap(), cfg).unwrap();
+            assert!(
+                !agent.session_prompt_budget().unwrap().permits(attachment),
+                "a prompt that no longer fits must be refused, not saved for the next turn to fail on"
             );
         }
 
