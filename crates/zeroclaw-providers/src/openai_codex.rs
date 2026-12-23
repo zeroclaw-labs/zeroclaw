@@ -559,7 +559,10 @@ fn split_leading_number(text: &str) -> (Option<u32>, &str) {
     let end = text
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(text.len());
-    (text[..end].parse().ok(), &text[end..])
+    match text.split_at_checked(end) {
+        Some((digits, rest)) => (digits.parse().ok(), rest),
+        None => (None, text),
+    }
 }
 
 /// Convert chat history to Responses `(instructions, input)`.
@@ -1027,7 +1030,9 @@ fn emit_responses_text_part(
     // The cursor only indexes ranges in the existing canonical accumulator;
     // a done frame can supply a suffix without retaining a second text copy.
     for range in state.emitted_text_parts.get(&key).into_iter().flatten() {
-        let observed = &state.text_accumulator[range.clone()];
+        let observed = state.text_accumulator.get(range.clone()).ok_or_else(|| {
+            StreamError::InvalidSse("invalid Responses text accumulator range".into())
+        })?;
         if !text
             .get(offset..)
             .is_some_and(|remaining| remaining.starts_with(observed))
@@ -1595,9 +1600,8 @@ fn parse_sse_turn(body: &str) -> anyhow::Result<ResponsesTurnResult> {
     let mut state = ResponsesStreamState::default();
     let mut remaining = body;
 
-    while let Some(idx) = remaining.find("\n\n") {
-        let chunk = &remaining[..idx];
-        remaining = &remaining[idx + 2..];
+    while let Some((chunk, tail)) = remaining.split_once("\n\n") {
+        remaining = tail;
         process_sse_chunk(chunk, &mut state)?;
     }
 
@@ -1819,9 +1823,9 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<Re
         is_sse |= body.trim_start().starts_with("event:") || body.trim_start().starts_with("data:");
         if is_sse {
             body = body.replace("\r\n", "\n");
-            while let Some(end) = body.find("\n\n") {
-                let chunk = body[..end].to_string();
-                body.drain(..end + 2);
+            while let Some((chunk, _)) = body.split_once("\n\n") {
+                let chunk = chunk.to_owned();
+                body.drain(..chunk.len() + "\n\n".len());
                 observe_responses_sse_chunk(&chunk, &mut state).await?;
                 if state.saw_completion {
                     body.clear();
