@@ -378,6 +378,21 @@ async fn qwen_channel_video_failures_and_history_still_dispatch() {
                 })
         })
     }
+    // Inspect decoded message text so escaped Windows paths are preserved,
+    // without accepting occurrences in unrelated JSON fields or video URLs.
+    let windows_path = r"C:\video\clip.mp4";
+    assert!(contains_message_text(
+        &serde_json::json!({"messages": [{"content": windows_path}]}),
+        windows_path
+    ));
+    assert!(contains_message_text(
+        &serde_json::json!({"messages": [{"content": [{"type": "text", "text": windows_path}]}]}),
+        windows_path
+    ));
+    assert!(!contains_message_text(
+        &serde_json::json!({"messages": [{"content": [{"type": "video_url", "video_url": {"url": windows_path}}]}]}),
+        windows_path
+    ));
     let unscoped = format!("[VIDEO:{}]", good.display());
     all_entries(provider.as_ref(), &unscoped, "qwen3.8-flash").await;
     assert_eq!(requests.lock().unwrap().len(), 8);

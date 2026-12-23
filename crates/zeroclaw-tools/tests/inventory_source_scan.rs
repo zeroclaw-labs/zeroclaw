@@ -2,7 +2,7 @@
 //! `zeroclaw_tools::inventory::BUILTIN_TOOLS`.
 //!
 //! The scan reads every Rust file under `crates/zeroclaw-tools/src`,
-//! `crates/zeroclaw-kernel/src/tools`, and the runtime subsystem tool trees, skipping `tests.rs` and `*_tests.rs`
+//! `crates/zeroclaw-kernel/src/tools`, the cron crate, and the remaining runtime subsystem tool trees, skipping `tests.rs` and `*_tests.rs`
 //! files and cutting each file at its first inline module gated on a `cfg` that
 //! names `test`. From what is left it collects the string literal returned by
 //! each `fn name(&self) -> &str` that sits in an `impl ... Tool for ...` block,
@@ -21,7 +21,7 @@ use zeroclaw_tools::inventory::is_builtin_tool_name;
 const SOURCE_TREES: [&str; 5] = [
     "crates/zeroclaw-tools/src",
     "crates/zeroclaw-kernel/src/tools",
-    "crates/zeroclaw-runtime/src/cron/tools",
+    "crates/zeroclaw-cron/src/tools",
     "crates/zeroclaw-runtime/src/skills/tools",
     "crates/zeroclaw-runtime/src/sop/tools",
 ];
@@ -219,8 +219,8 @@ fn scan_reads_both_source_trees_and_patterns() {
         ("execute_pipeline", "crates/zeroclaw-tools/src/"),
         ("shell", "crates/zeroclaw-kernel/src/tools/"),
         ("delegate", "crates/zeroclaw-kernel/src/tools/"),
-        ("cron_add", "crates/zeroclaw-runtime/src/cron/tools/"),
-        ("schedule", "crates/zeroclaw-runtime/src/cron/tools/"),
+        ("cron_add", "crates/zeroclaw-cron/src/tools/"),
+        ("schedule", "crates/zeroclaw-cron/src/tools/"),
         ("read_skill", "crates/zeroclaw-runtime/src/skills/tools/"),
         ("sop_list", "crates/zeroclaw-runtime/src/sop/tools/"),
     ] {

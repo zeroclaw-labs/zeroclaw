@@ -2,7 +2,7 @@
 
 This crate is a **temporary holding area**, not a permanent home. It contains 126K LOC of subsystems extracted from the original monolith that have not yet been decomposed into their final crate structure.
 
-Do not add new functionality here, unless the Core Team has granted a recorded exception (see below). The RFC's Phase 2-4 roadmap defines the decomposition plan: agent loop, gateway, channels orchestrator, daemon, cron, security, observability, hardware, TUI, skills, and doctor will each be extracted into dedicated crates or converted to WASM plugins.
+Do not add new functionality here, unless the Core Team has granted a recorded exception (see below). The RFC's Phase 2-4 roadmap defines the decomposition plan: agent loop, gateway, channels orchestrator, daemon, security, observability, hardware, TUI, skills, and doctor will each be extracted into dedicated crates or converted to WASM plugins.
 
 ## Exceptions
 
@@ -18,7 +18,7 @@ An exception permits continued work on a subsystem already held here. It never p
 
 ### Active exceptions
 
-> Note: The core execution kernel modules (`agent`, `announcement`, `composition`, `config_application`, `control_plane`, `hooks`, `identity`, `live_config_authority`, `peers`, `platform`, `plugin_runtime`, `plugin_state`, `ports`, `subagent`, and core `tools`) now live in `crates/zeroclaw-kernel` (with compatibility re-exports in `crates/zeroclaw-runtime`). Rows wholly covering extracted code have been retired; their historical records remain in Git. Mixed rows remain in force only for their scopes still in the holding crate. References to extracted `src/...` paths identify their new owners in `crates/zeroclaw-kernel/src/...`, not permissions to add code to the holding crate.
+> Note: The core execution kernel modules (`agent`, `announcement`, `composition`, `config_application`, `control_plane`, `hooks`, `identity`, `live_config_authority`, `peers`, `platform`, `plugin_runtime`, `plugin_state`, `ports`, `subagent`, and core `tools`) now live in `crates/zeroclaw-kernel` (with compatibility re-exports in `crates/zeroclaw-runtime`). Cron now lives in `crates/zeroclaw-cron` and retains runtime compatibility re-exports. Rows wholly covering extracted code have been retired; their historical records remain in Git. Mixed rows remain in force only for their scopes still in the holding crate. References to extracted `src/...` paths identify their new owners in `crates/zeroclaw-kernel` or `crates/zeroclaw-cron`, not permissions to add code to the holding crate.
 
 Of the [eight V4 placements approved in #13346](https://github.com/zeroclaw-labs/zeroclaw/pull/13346#pullrequestreview-6400878700), structured turn admission (including the knowledge graph quota) and native tool dispatch (including scheduled and plugin workers) moved entirely to `zeroclaw-kernel`. Neither grants a runtime exception.
 

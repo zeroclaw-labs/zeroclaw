@@ -357,6 +357,57 @@ mod tests {
         })
         .await;
     }
+    #[test]
+    fn canonical_upload_paths_still_obey_read_and_forbidden_roots() {
+        let own = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let workspace = own.path().canonicalize().unwrap();
+        let other_root = other.path().canonicalize().unwrap();
+        let uploads = workspace.join("uploads");
+        std::fs::create_dir(&uploads).unwrap();
+        let video = uploads.join("clip.mp4");
+        let outside = other_root.join("clip.mp4");
+        std::fs::write(&video, MP4).unwrap();
+        std::fs::write(&outside, MP4).unwrap();
+        let source = video.to_str().unwrap();
+        let outside_source = outside.to_str().unwrap();
+        let policy = SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            forbidden_paths: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_local_video(source, MAX_VIDEO_BYTES, &policy).unwrap(),
+            MP4
+        );
+        assert!(read_local_video(outside_source, MAX_VIDEO_BYTES, &policy).is_err());
+        assert!(read_local_video("../clip.mp4", MAX_VIDEO_BYTES, &policy).is_err());
+
+        let forbidden = SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            forbidden_paths: vec![uploads.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        assert!(read_local_video(source, MAX_VIDEO_BYTES, &forbidden).is_err());
+        let write_only = SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            allowed_roots_write_only: vec![other_root.clone()],
+            forbidden_paths: Vec::new(),
+            ..Default::default()
+        };
+        assert!(read_local_video(outside_source, MAX_VIDEO_BYTES, &write_only).is_err());
+        let read_only = SecurityPolicy {
+            workspace_dir: workspace,
+            allowed_roots_read_only: vec![other_root],
+            forbidden_paths: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_local_video(outside_source, MAX_VIDEO_BYTES, &read_only).unwrap(),
+            MP4
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn video_open_rejects_intermediate_directory_replacement() {

@@ -117,7 +117,7 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `channel` | `src/channels/**`, `crates/zeroclaw-channels/src/**` |
 | `gateway` | `src/gateway/**`, `crates/zeroclaw-gateway/src/**` |
 | `config` | `src/config/**`, `crates/zeroclaw-config/src/**` |
-| `cron` | `src/cron/**`, `crates/zeroclaw-runtime/src/cron/**` |
+| `cron` | `src/cron/**`, `crates/zeroclaw-cron/**` |
 | `daemon` | `src/daemon/**`, `crates/zeroclaw-runtime/src/daemon/**` |
 | `doctor` | `src/doctor/**`, `crates/zeroclaw-runtime/src/doctor/**` |
 | `health` | `crates/zeroclaw-runtime/src/health/**` |
@@ -272,7 +272,7 @@ Tools are grouped by logical function rather than one label per file.
 | `tool:browser` | `browser.rs`, `browser_delegate.rs`, `browser_open.rs`, `text_browser.rs`, `screenshot.rs` |
 | `tool:cloud` | `cloud_ops.rs`, `cloud_patterns.rs` |
 | `tool:composio` | `composio.rs` |
-| `tool:cron` | `crates/zeroclaw-runtime/src/tools/cron_add.rs`, `crates/zeroclaw-runtime/src/tools/cron_common.rs`, `crates/zeroclaw-runtime/src/tools/cron_list.rs`, `crates/zeroclaw-runtime/src/tools/cron_remove.rs`, `crates/zeroclaw-runtime/src/tools/cron_run.rs`, `crates/zeroclaw-runtime/src/tools/cron_runs.rs`, `crates/zeroclaw-runtime/src/tools/cron_update.rs` |
+| `tool:cron` | `crates/zeroclaw-cron/src/tools/cron_add.rs`, `crates/zeroclaw-cron/src/tools/cron_common.rs`, `crates/zeroclaw-cron/src/tools/cron_list.rs`, `crates/zeroclaw-cron/src/tools/cron_remove.rs`, `crates/zeroclaw-cron/src/tools/cron_run.rs`, `crates/zeroclaw-cron/src/tools/cron_runs.rs`, `crates/zeroclaw-cron/src/tools/cron_update.rs` |
 | `tool:delegate` | `crates/zeroclaw-kernel/src/tools/delegate.rs` |
 | `tool:file` | `crates/zeroclaw-tools/src/file_edit.rs`, `crates/zeroclaw-kernel/src/tools/file_read.rs`, `crates/zeroclaw-tools/src/file_write.rs`, `crates/zeroclaw-tools/src/glob_search.rs`, `crates/zeroclaw-tools/src/content_search.rs` |
 | `tool:google-workspace` | `google_workspace.rs` |

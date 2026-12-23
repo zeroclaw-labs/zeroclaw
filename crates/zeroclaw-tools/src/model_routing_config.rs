@@ -4539,8 +4539,26 @@ mod tests {
     /// A probe can take as long as the provider takes to answer. A config
     /// write another component saves in that window must survive the
     /// rollback: the rollback undoes what this call wrote, not the file.
-    #[tokio::test]
-    async fn set_default_rollback_keeps_a_config_write_made_during_the_probe() {
+    #[test]
+    fn set_default_rollback_keeps_a_config_write_made_during_the_probe() {
+        // This integration test holds multiple full Config values across a
+        // concurrent HTTP probe; use a bounded stack for the test harness.
+        std::thread::Builder::new()
+            .name("model-rollback-probe".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(set_default_rollback_keeps_a_config_write_during_probe());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn set_default_rollback_keeps_a_config_write_during_probe() {
         let _env_guard = env_override_test_lock().await;
         // The proxy_config tests route `model_provider.openai` through a
         // proxy while they run; the probe must reach the mock endpoint.
@@ -4596,8 +4614,26 @@ mod tests {
 
     /// When another writer sets the same model during the probe, that value
     /// is no longer this call's to undo.
-    #[tokio::test]
-    async fn set_default_rollback_keeps_another_writers_model_for_the_same_alias() {
+    #[test]
+    fn set_default_rollback_keeps_another_writers_model_for_the_same_alias() {
+        // Like the concurrent-write test above, this test polls config-loading
+        // futures alongside the probe and needs room for their debug frames.
+        std::thread::Builder::new()
+            .name("model-rollback-same-alias".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(set_default_rollback_keeps_another_writers_model());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn set_default_rollback_keeps_another_writers_model() {
         let _env_guard = env_override_test_lock().await;
         let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
         let tmp = TempDir::new().unwrap();

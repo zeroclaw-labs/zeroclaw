@@ -720,10 +720,19 @@ pub(crate) fn format_mcp_tool_result_for_model(
                                 None
                             };
                             if let Some(kind) = visual_kind {
-                                attachments.push(RenderedMarker {
-                                    target: abs_display.clone(),
-                                    kind,
-                                });
+                                // Video paths are reopened under the agent's filesystem
+                                // policy, whose first check compares the configured
+                                // workspace spelling lexically. Keep that spelling on
+                                // Windows (whether verbatim or ordinary), rather than
+                                // substituting the display or canonical namespace.
+                                let target = if kind == MarkerKind::Video {
+                                    video_attachment_path(workspace_dir, &materialized.abs_path)
+                                        .to_string_lossy()
+                                        .into_owned()
+                                } else {
+                                    abs_display.clone()
+                                };
+                                attachments.push(RenderedMarker { target, kind });
                                 // Visual media rides the attachment list; the
                                 // text references the plain path.
                                 abs_display
@@ -887,6 +896,26 @@ fn mime_from_filename(filename: &str) -> String {
         Some("json") => "application/json".into(),
         _ => "application/octet-stream".into(),
     }
+}
+
+// Keep the policy's workspace spelling without changing the file's generated
+// basename. Resolution and authorization still happen again at video read time.
+#[cfg(windows)]
+fn video_attachment_path(workspace: &Path, materialized: &Path) -> PathBuf {
+    if workspace.is_absolute()
+        && !workspace
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        && let Some(name) = materialized.file_name()
+    {
+        return workspace.join("uploads").join(name);
+    }
+    materialized.to_path_buf()
+}
+
+#[cfg(not(windows))]
+fn video_attachment_path(_workspace: &Path, materialized: &Path) -> PathBuf {
+    materialized.to_path_buf()
 }
 
 fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {

@@ -56,6 +56,7 @@
 /src/auth/**              @tidux @Audacity88
 /src/commands/**          @tidux @Audacity88
 /src/cron/**              @tidux @Audacity88
+/crates/zeroclaw-cron/**  @tidux @Audacity88
 /src/daemon/**            @tidux @Audacity88
 /src/doctor/**            @tidux @Audacity88
 /src/hooks/**             @tidux @Audacity88

@@ -2374,6 +2374,17 @@ mod tests {
     #[test]
     fn read_workspace_attachment_limited_confines_handle_and_bounds_size() {
         let root = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let ws = {
+            // Reproduce a non-canonical parent even on systems where the
+            // temporary directory is already canonical.
+            let parent = root.path().join("parent");
+            std::fs::create_dir(&parent).unwrap();
+            let parent_alias = root.path().join("parent-alias");
+            std::os::unix::fs::symlink(&parent, &parent_alias).unwrap();
+            parent_alias.join("workspace")
+        };
+        #[cfg(not(unix))]
         let ws = root.path().join("workspace");
         std::fs::create_dir_all(ws.join("sub")).unwrap();
         let inside = ws.join("sub/report.txt");
@@ -2451,7 +2462,7 @@ mod tests {
                 read_workspace_attachment_limited(
                     Some(&ws_alias),
                     canonical_inside.to_str().unwrap(),
-                    64
+                    64,
                 )
                 .unwrap()
                 .bytes,
