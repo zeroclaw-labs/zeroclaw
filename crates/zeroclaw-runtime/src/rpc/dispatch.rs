@@ -5,6 +5,8 @@ use super::session::DurableSession;
 use super::transport::RpcTransport;
 use super::turn::{TurnAttribution, TurnOutcome};
 use super::types::*;
+use crate::rpc::session::TranscriptCursorSlot;
+use zeroclaw_infra::session_backend::{TranscriptCursor, ViewWrite};
 
 const RPC_RELOAD_REPLY_FLUSH_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 const RPC_RELOAD_GATEWAY_SHUTDOWN_DELAY: std::time::Duration =
@@ -6088,6 +6090,7 @@ impl RpcDispatcher {
             .with_owner(self.tui_id.clone())
             .with_owner_principal(effective_owner.clone());
         let candidate_agent = Arc::clone(&candidate.agent);
+        let candidate_cursor = Arc::clone(&candidate.transcript_cursor);
         // Fresh sessions must claim capacity before creating durable rows.
         // Only a replacement can keep its existing slot throughout preparation.
         // A client-supplied id may replace its live entry: the resume
@@ -6308,103 +6311,27 @@ impl RpcDispatcher {
                             }
                         }
 
-                        // Fail closed: an unreadable transcript must not become
-                        // an empty history that a later turn authoritatively
+                        // Fail closed: an unreadable transcript or flag must
+                        // not become an empty history that a later turn
                         // persists over the existing durable session.
-                        let stored = match backend.try_load(&session_key) {
-                            Ok(stored) => stored,
-                            Err(e) => {
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                    .with_attrs(::serde_json::json!({
-                                        "session_key": session_key,
-                                        "error": format!("{}", e),
-                                    })),
-                                    "Failed to load RPC session transcript; refusing to open with unverified history"
-                                );
-                                return Err(rpc_err(
-                                    INTERNAL_ERROR,
-                                    "session restore unavailable; retry the connection",
-                                ));
-                            }
-                        };
-                        if !stored.is_empty() {
-                            // Breadcrumb provenance is the backend's own
-                            // canonical record alongside the transcript, never
-                            // inferred from message text. Set it BEFORE
-                            // seeding: seeding trims immediately if the
-                            // restored transcript is over the structured cap,
-                            // and that seed-time trim reads the agent's
-                            // current breadcrumb flag to decide whether a
-                            // leading synthetic marker counts as a real turn.
-                            match backend.get_session_trim_breadcrumb(&session_key) {
-                                Ok(opt) => {
-                                    agent.set_history_has_trim_breadcrumb(opt.unwrap_or(false));
-                                    seed_event = agent.seed_history_with_event(&stored);
-                                    message_count = stored.len();
-                                    // Seed-time trim only fires when the
-                                    // restored history exceeded the structured
-                                    // cap, so it dropped rows, not just
-                                    // relabeled them. Mirror the ACP restore
-                                    // contract: persist the retained
-                                    // projection and corrected breadcrumb
-                                    // before the session goes live, or a
-                                    // reconnect before the next prompt
-                                    // reloads the untrimmed durable prefix
-                                    // and repeats the trim, leaving the live
-                                    // agent and the durable session
-                                    // disagreeing.
-                                    if seed_event.is_some() {
-                                        let durable = zeroclaw_providers::durable_chat_messages(
-                                            agent.history(),
-                                        );
-                                        let session_prompts_enabled = self
-                                            .ctx
-                                            .config
-                                            .read()
-                                            .channels
-                                            .session_prompts_enabled;
-                                        if !replace_rpc_chat_conversation_state(
-                                            backend.as_ref(),
-                                            &session_id,
-                                            &session_key,
-                                            &durable,
-                                            agent.history_has_trim_breadcrumb(),
-                                            session_prompts_enabled,
-                                        ) {
-                                            return Err(rpc_err(
-                                                INTERNAL_ERROR,
-                                                "session restore unavailable; retry the connection",
-                                            ));
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    ::zeroclaw_log::record!(
-                                        WARN,
-                                        ::zeroclaw_log::Event::new(
-                                            module_path!(),
-                                            ::zeroclaw_log::Action::Note
-                                        )
-                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                        .with_attrs(::serde_json::json!({
-                                            "session_key": session_key,
-                                            "error": format!("{}", e),
-                                        })),
-                                        "Failed to read trim breadcrumb provenance for RPC restore; refusing to open with unverified history"
-                                    );
-                                    return Err(rpc_err(
-                                        INTERNAL_ERROR,
-                                        "session restore unavailable; retry the connection",
-                                    ));
-                                }
-                            }
-                        }
+                        let session_prompts_enabled =
+                            self.ctx.config.read().channels.session_prompts_enabled;
+                        let restored = restore_rpc_chat_history(
+                            backend.as_ref(),
+                            &mut agent,
+                            &session_id,
+                            &session_key,
+                            &candidate_cursor,
+                            session_prompts_enabled,
+                        )
+                        .map_err(|()| {
+                            rpc_err(
+                                INTERNAL_ERROR,
+                                "session restore unavailable; retry the connection",
+                            )
+                        })?;
+                        message_count = restored.0;
+                        seed_event = restored.1;
                     }
                 }
             }
@@ -8371,6 +8298,8 @@ impl RpcDispatcher {
                 let session = session.filter(|s| Arc::ptr_eq(&s.agent, &preparation_agent))
                     .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session was replaced"))?;
                 let expected_owner = session.owner_principal_id.clone();
+                let cursor = Arc::clone(&session.transcript_cursor);
+                let chat = matches!(session.chat_mode, crate::rpc::types::ChatMode::Chat);
                 let mut admit = |actual_owner: Option<&str>| -> anyhow::Result<LiveSessionEffect<'_>> {
                     if actual_owner != session.owner_principal_id.as_deref() {
                         return Err(SessionEffectDenied(rpc_err(FORBIDDEN, "Session not found or not owned by this principal")).into());
@@ -8408,8 +8337,43 @@ impl RpcDispatcher {
                 let result = if tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
                     tokio::task::block_in_place(work)
                 } else { work() };
-                result.map_err(|error| session_effect_error(error, "Failed to prepare RPC turn"))
+                result
+                    .map_err(|error| session_effect_error(error, "Failed to prepare RPC turn"))
+                    .map(|()| chat.then_some(cursor))
             }).await;
+            let checked = checked.and_then(|cursor| {
+                let (Some(cursor), Some(backend)) = (cursor, current.ctx.session_backend.as_ref())
+                else {
+                    return Ok(None);
+                };
+                let session_prompts_enabled =
+                    current.ctx.config.read().channels.session_prompts_enabled;
+                refresh_rpc_chat_history(
+                    backend.as_ref(),
+                    &mut guard,
+                    &preparation_sid,
+                    &cursor,
+                    session_prompts_enabled,
+                )
+                .map_err(|()| {
+                    // The turn was already marked running and will not start.
+                    let _ = backend.settle_stale_session_state(
+                        &format!("rpc_{preparation_sid}"),
+                        Some(&preparation_turn_id),
+                    );
+                    rpc_err(
+                        INTERNAL_ERROR,
+                        "session restore unavailable; retry the connection",
+                    )
+                })
+            });
+            let checked = match checked {
+                Ok(event) => {
+                    current.forward_seed_event(&preparation_sid, event).await;
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
             if let Err(error) = checked {
                 *preparation_error_for_task
                     .lock()
@@ -8726,14 +8690,25 @@ impl RpcDispatcher {
                     // already trimmed underneath it.
                     let agent = agent.lock().await;
                     let durable = zeroclaw_providers::durable_chat_messages(agent.history());
-                    replace_rpc_chat_conversation_state(
-                        backend.as_ref(),
-                        sid,
-                        &key,
-                        &durable,
-                        agent.history_has_trim_breadcrumb(),
-                        session_prompts_enabled,
-                    );
+                    let cursor = self
+                        .ctx
+                        .sessions
+                        .transcript_cursor(sid)
+                        .await
+                        .unwrap_or_default();
+                    let seen = *cursor.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(seen) = seen {
+                        let outcome = replace_rpc_chat_conversation_state(
+                            backend.as_ref(),
+                            sid,
+                            &key,
+                            &seen,
+                            &durable,
+                            agent.history_has_trim_breadcrumb(),
+                            session_prompts_enabled,
+                        );
+                        note_rpc_transcript_write(sid, &cursor, outcome.as_ref());
+                    }
                 }
             }
         }
@@ -9698,9 +9673,8 @@ impl RpcDispatcher {
             .session_backend
             .as_ref()
             .ok_or_else(|| rpc_err(INTERNAL_ERROR, "Session persistence is disabled"))?;
-        // Admission orders the append between turns: a running turn replaces
-        // the durable transcript with its own history when it finishes, which
-        // would erase an append written underneath it.
+        // Admission orders the append between turns, so it does not land inside
+        // a running turn's exchange.
         let key = Self::rpc_chat_writer_key(sid, authorized.clone())?;
         let append_target = Arc::clone(backend)
             .admit_existing_append(
@@ -9814,6 +9788,17 @@ impl RpcDispatcher {
                 })
             })
             .await?;
+        // The live Agent already holds this row, so its view moves past it and
+        // the next turn keeps the Agent's history. Any other row in between
+        // leaves the view behind, and that turn rebuilds from the store.
+        if let Some(slot) = self.ctx.sessions.transcript_cursor(sid).await {
+            let mut seen = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = *seen
+                && let Ok(Some(next)) = backend.advance_cursor(&key, &at, 1)
+            {
+                *seen = Some(next);
+            }
+        }
         to_result(SessionAppendResult {
             session_id: req.session_id.clone(),
             message_count: message_count.ok_or_else(|| {
@@ -17161,6 +17146,165 @@ pub(super) async fn forward_turn_event(
     }
 }
 
+/// Move `cursor` to what a write left behind. A stale view keeps its old
+/// cursor, which no longer matches, so the next turn rebuilds from the store.
+fn note_rpc_transcript_write(
+    session_id: &str,
+    cursor: &TranscriptCursorSlot,
+    outcome: Option<&ViewWrite>,
+) {
+    match outcome {
+        Some(ViewWrite::Written { cursor: next, .. }) => {
+            *cursor.lock().unwrap_or_else(|e| e.into_inner()) = Some(*next);
+        }
+        Some(ViewWrite::Stale) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"session_id": session_id})),
+                "Session transcript was reset during the turn; not writing the old history back"
+            );
+        }
+        Some(ViewWrite::Missing) | None => {}
+    }
+}
+
+/// Rows, flag and cursor of a Chat transcript. `Err` means it cannot be
+/// trusted; the reason has already been logged.
+fn read_rpc_chat_view(
+    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    session_key: &str,
+) -> Result<zeroclaw_infra::session_backend::ConversationView, ()> {
+    backend.read_conversation(session_key).map_err(|e| {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({
+                    "session_key": session_key,
+                    "error": format!("{}", e),
+                })),
+            "Failed to load RPC session transcript; refusing to run on unverified history"
+        );
+    })
+}
+
+/// Seed `agent` from a view of its durable Chat transcript and take that view
+/// as the Agent's cursor. Returns the trim notice seeding produced.
+fn seed_rpc_chat_view(
+    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    agent: &mut crate::agent::agent::Agent,
+    session_id: &str,
+    session_key: &str,
+    view: &zeroclaw_infra::session_backend::ConversationView,
+    cursor: &TranscriptCursorSlot,
+    session_prompts_enabled: bool,
+) -> Result<Option<crate::agent::agent::TurnEvent>, ()> {
+    *cursor.lock().unwrap_or_else(|e| e.into_inner()) = Some(view.cursor);
+    if view.messages.is_empty() {
+        return Ok(None);
+    }
+    // The flag is the backend's own record, never inferred from message text,
+    // and set before seeding: a seed-time trim reads it.
+    agent.set_history_has_trim_breadcrumb(view.breadcrumb_present.unwrap_or(false));
+    let seed_event = agent.seed_history_with_event(&view.messages);
+    // A seed-time trim dropped rows, so persist what was kept before the
+    // session runs, or a reconnect repeats the trim.
+    if seed_event.is_some() {
+        let durable = zeroclaw_providers::durable_chat_messages(agent.history());
+        let outcome = replace_rpc_chat_conversation_state(
+            backend,
+            session_id,
+            session_key,
+            &view.cursor,
+            &durable,
+            agent.history_has_trim_breadcrumb(),
+            session_prompts_enabled,
+        );
+        if outcome.is_none() {
+            return Err(());
+        }
+        note_rpc_transcript_write(session_id, cursor, outcome.as_ref());
+    }
+    Ok(seed_event)
+}
+
+/// Seed `agent` from its durable Chat transcript, reading rows, flag and
+/// cursor together, and return the row count and the trim notice.
+fn restore_rpc_chat_history(
+    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    agent: &mut crate::agent::agent::Agent,
+    session_id: &str,
+    session_key: &str,
+    cursor: &TranscriptCursorSlot,
+    session_prompts_enabled: bool,
+) -> Result<(usize, Option<crate::agent::agent::TurnEvent>), ()> {
+    let view = read_rpc_chat_view(backend, session_key)?;
+    let event = seed_rpc_chat_view(
+        backend,
+        agent,
+        session_id,
+        session_key,
+        &view,
+        cursor,
+        session_prompts_enabled,
+    )?;
+    Ok((view.messages.len(), event))
+}
+
+/// Rebuild a Chat Agent's history when the stored transcript moved since it
+/// was last read or written: an append by another writer, or a reset. Runs
+/// before the turn adds to the history. The Agent and its cursor change
+/// together, and only after a successful read.
+fn refresh_rpc_chat_history(
+    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    agent: &mut crate::agent::agent::Agent,
+    session_id: &str,
+    cursor: &TranscriptCursorSlot,
+    session_prompts_enabled: bool,
+) -> Result<Option<crate::agent::agent::TurnEvent>, ()> {
+    let key = format!("rpc_{session_id}");
+    let seen = *cursor.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(seen) = seen {
+        match backend.advance_cursor(&key, &seen, 0) {
+            Ok(Some(_)) => return Ok(None),
+            Ok(None) => {}
+            // Unreadable is not moved. The write at the end of the turn still
+            // checks the cursor, so running on the Agent's history is safe.
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "session_key": key,
+                            "error": format!("{}", e),
+                        })),
+                    "Could not check the stored transcript; keeping the Agent's history"
+                );
+                return Ok(None);
+            }
+        }
+    }
+    let view = read_rpc_chat_view(backend, &key)?;
+    // Never tied to the store and nothing stored: keep what the Agent holds.
+    if seen.is_none() && view.messages.is_empty() {
+        *cursor.lock().unwrap_or_else(|e| e.into_inner()) = Some(view.cursor);
+        return Ok(None);
+    }
+    agent.clear_history();
+    seed_rpc_chat_view(
+        backend,
+        agent,
+        session_id,
+        &key,
+        &view,
+        cursor,
+        session_prompts_enabled,
+    )
+}
+
 /// Replace the RPC chat session's durable transcript and breadcrumb flag
 /// with the agent's own authoritative post-turn history. A durable write
 /// failure here must not be silently swallowed: the turn is still reported
@@ -17168,19 +17312,18 @@ pub(super) async fn forward_turn_event(
 /// with what the caller claims was persisted, so failures are logged with
 /// session context for operators to notice.
 ///
-/// Returns `true` when the row was committed or there was nothing left to
-/// persist (session already deleted), and `false` when the durable write
-/// itself failed, so a restore-time caller can fail closed instead of
-/// letting the session go live against a store that still has the
-/// untrimmed prefix.
+/// Returns `None` when the durable write itself failed, so a restore-time
+/// caller can fail closed instead of letting the session go live against a
+/// store that still has the untrimmed prefix.
 fn replace_rpc_chat_conversation_state(
     backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
     session_id: &str,
     session_key: &str,
+    seen: &TranscriptCursor,
     durable: &[zeroclaw_providers::ChatMessage],
     breadcrumb_present: bool,
     session_prompts_enabled: bool,
-) -> bool {
+) -> Option<ViewWrite> {
     // RPC Chat is also a non-provider export boundary: its durable transcript
     // is exposed through session-history APIs and searchable SQLite storage.
     // Host-marked exchanges stay private across live disablement. Only
@@ -17191,12 +17334,10 @@ fn replace_rpc_chat_conversation_state(
         session_prompts_enabled,
     );
 
-    // Guarded replacement, not check-then-act: a delete committing between a
-    // separate existence probe and the write would be silently undone by the
-    // replace recreating the session row/files. When deletion already won
-    // (`Ok(false)`) there is nothing left to persist, so skip quietly.
-    match backend.replace_conversation_state_if_exists(session_key, &export, breadcrumb_present) {
-        Ok(_) => true,
+    // The backend keeps rows appended past `seen`, and writes nothing if the
+    // viewed rows were reset or the session deleted, all under one guard.
+    match backend.write_conversation_view(session_key, seen, &export, breadcrumb_present) {
+        Ok(outcome) => Some(outcome),
         Err(e) => {
             ::zeroclaw_log::record!(
                 WARN,
@@ -17208,7 +17349,7 @@ fn replace_rpc_chat_conversation_state(
                     })),
                 "Failed to persist authoritative post-turn conversation state"
             );
-            false
+            None
         }
     }
 }
@@ -18609,6 +18750,14 @@ mod tests {
         }
     }
 
+    /// The view a session would hold of `key` right now.
+    fn rpc_view_of(
+        backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+        key: &str,
+    ) -> TranscriptCursor {
+        backend.read_conversation(key).expect("read view").cursor
+    }
+
     #[test]
     fn replace_rpc_chat_conversation_state_logs_and_does_not_panic_on_durable_failure() {
         // The RPC chat completion path must not crash or hang when the
@@ -18624,6 +18773,7 @@ mod tests {
             &backend,
             "sess-1",
             "rpc_sess-1",
+            &rpc_view_of(&backend, "rpc_sess-1"),
             &durable,
             false,
             false,
@@ -18689,14 +18839,18 @@ mod tests {
         backend
             .set_session_prompt(key, "task", secret)
             .expect("attachment");
-        assert!(replace_rpc_chat_conversation_state(
-            &backend,
-            "disable_privacy",
-            key,
-            &history,
-            false,
-            true,
-        ));
+        assert!(
+            replace_rpc_chat_conversation_state(
+                &backend,
+                "disable_privacy",
+                key,
+                &rpc_view_of(&backend, key),
+                &history,
+                false,
+                true,
+            )
+            .is_some()
+        );
         assert!(
             backend
                 .load(key)
@@ -18707,14 +18861,18 @@ mod tests {
         // The provider retains its private working copy across the live toggle.
         history.push(ChatMessage::user(ordinary));
         history.push(ChatMessage::assistant("next turn complete"));
-        assert!(replace_rpc_chat_conversation_state(
-            &backend,
-            "disable_privacy",
-            key,
-            &history,
-            false,
-            false,
-        ));
+        assert!(
+            replace_rpc_chat_conversation_state(
+                &backend,
+                "disable_privacy",
+                key,
+                &rpc_view_of(&backend, key),
+                &history,
+                false,
+                false,
+            )
+            .is_some()
+        );
         drop(backend);
 
         let reopened = SqliteSessionBackend::new(temp.path()).expect("reopen session storage");
@@ -18770,14 +18928,18 @@ mod tests {
             "<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"content\":\"{marker}\"}}}}</tool_call>"
         ))];
 
-        assert!(replace_rpc_chat_conversation_state(
-            &backend,
-            "sess-disabled",
-            "rpc_sess-disabled",
-            &durable,
-            false,
-            false,
-        ));
+        assert!(
+            replace_rpc_chat_conversation_state(
+                &backend,
+                "sess-disabled",
+                "rpc_sess-disabled",
+                &rpc_view_of(&backend, "rpc_sess-disabled"),
+                &durable,
+                false,
+                false,
+            )
+            .is_some()
+        );
 
         let rewritten = backend.rewritten.lock().unwrap();
         assert_eq!(rewritten.len(), 1);
@@ -18831,6 +18993,7 @@ mod tests {
             &backend,
             "sess-gone",
             "rpc_sess-gone",
+            &rpc_view_of(&backend, "rpc_sess-gone"),
             &durable,
             false,
             false,
@@ -54199,6 +54362,286 @@ mod tests {
         }
     }
 
+    /// `session/append` seeds the live Agent and moves its view; a row from
+    /// another writer then makes the next turn rebuild from the store. Neither
+    /// is written twice or lost, and both reach the model.
+    #[tokio::test]
+    async fn rpc_chat_turns_neither_duplicate_nor_drop_appended_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+            4, 10, 60,
+        ));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reply = |text: &str| zeroclaw_providers::ChatResponse {
+            text: Some(text.into()),
+            tool_calls: Vec::new(),
+            usage: None,
+            reasoning_content: None,
+        };
+        let provider = PromptAttachmentRpcProvider {
+            requests: Arc::clone(&requests),
+            responses: std::sync::Mutex::new(vec![
+                reply("first reply"),
+                reply("second reply"),
+                reply("third reply"),
+            ]),
+        };
+        let agent = crate::agent::agent::Agent::builder()
+            .model_provider(Box::new(provider))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![],
+            ))
+            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+            .observer(Arc::new(crate::observability::noop::NoopObserver))
+            .tool_dispatcher(Box::new(crate::agent::dispatcher::XmlToolDispatcher))
+            .workspace_dir(tmp.path().to_path_buf())
+            .agent_alias("test-agent".to_string())
+            .exclude_memory(true)
+            .build()
+            .expect("test agent should build");
+        let sid = "rpc-appended-rows";
+        sessions
+            .insert(
+                sid.to_string(),
+                crate::rpc::session::RpcSession::new(
+                    agent,
+                    "test-agent",
+                    tmp.path().to_str().unwrap(),
+                    crate::rpc::types::ChatMode::Chat,
+                ),
+            )
+            .await
+            .unwrap();
+        let key = format!("rpc_{sid}");
+        backend.set_session_agent_alias(&key, "test-agent").unwrap();
+        let ctx = RpcContext::for_persistence_tests(
+            zeroclaw_config::schema::Config::default(),
+            Arc::clone(&sessions),
+            Some(backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            None,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-rpc-append:pid=1".into());
+
+        dispatcher
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "first turn"}))
+            .await
+            .expect("first turn");
+        dispatcher
+            .handle_session_append(&json!({"session_id": sid, "content": "appended note"}))
+            .await
+            .expect("append");
+        // Without the view moving, the next turn would rebuild and lose the
+        // Agent's structured history.
+        let slot = sessions.transcript_cursor(sid).await.unwrap();
+        let at = slot.lock().unwrap().expect("a turn has read the store");
+        assert!(
+            zeroclaw_infra::session_backend::SessionBackend::advance_cursor(
+                backend.as_ref(),
+                &key,
+                &at,
+                0,
+            )
+            .unwrap()
+            .is_some()
+        );
+        zeroclaw_infra::session_backend::SessionBackend::append(
+            backend.as_ref(),
+            &key,
+            &zeroclaw_providers::ChatMessage::user("from another agent"),
+        )
+        .unwrap();
+        for prompt in ["second turn", "third turn"] {
+            dispatcher
+                .handle_session_prompt(&json!({"session_id": sid, "prompt": prompt}))
+                .await
+                .expect("later turn");
+        }
+
+        let stored = zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), &key);
+        let requests = requests.lock().unwrap();
+        for needle in ["appended note", "from another agent"] {
+            let count = |rows: &[zeroclaw_providers::ChatMessage]| {
+                rows.iter()
+                    .filter(|row| row.role != "system" && row.content.contains(needle))
+                    .count()
+            };
+            assert_eq!(count(&stored), 1, "{needle}: {stored:?}");
+            assert_eq!(count(&requests[2]), 1, "{needle}: {:?}", requests[2]);
+        }
+    }
+
+    /// A turn that cannot read the store must leave the Agent's history and
+    /// cursor alone, or the next turn writes an emptied history over it.
+    /// The store says the view is stale but cannot be read: neither the
+    /// Agent's history nor its cursor may change.
+    #[test]
+    fn a_failed_rpc_reload_leaves_the_agent_and_its_view_alone() {
+        struct Unreadable;
+        impl zeroclaw_infra::session_backend::SessionBackend for Unreadable {
+            fn load(&self, _key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
+                Vec::new()
+            }
+            fn try_load(
+                &self,
+                _key: &str,
+            ) -> std::io::Result<Vec<zeroclaw_providers::ChatMessage>> {
+                Err(std::io::Error::other("synthetic read failure"))
+            }
+            fn append(
+                &self,
+                _key: &str,
+                _message: &zeroclaw_providers::ChatMessage,
+            ) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn remove_last(&self, _key: &str) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn advance_cursor(
+                &self,
+                _key: &str,
+                _seen: &TranscriptCursor,
+                _rows: usize,
+            ) -> std::io::Result<Option<TranscriptCursor>> {
+                Ok(None)
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap();
+        let held = rpc_view_of(&store, "rpc_s");
+        let cursor: TranscriptCursorSlot = Arc::new(std::sync::Mutex::new(Some(held)));
+        let mut agent = crate::agent::agent::Agent::builder()
+            .model_provider(Box::new(PromptAttachmentRpcProvider {
+                requests: Default::default(),
+                responses: std::sync::Mutex::new(Vec::new()),
+            }))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![],
+            ))
+            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+            .observer(Arc::new(crate::observability::noop::NoopObserver))
+            .tool_dispatcher(Box::new(crate::agent::dispatcher::XmlToolDispatcher))
+            .workspace_dir(tmp.path().to_path_buf())
+            .exclude_memory(true)
+            .build()
+            .expect("test agent should build");
+        agent.seed_history_with_event(&[zeroclaw_providers::ChatMessage::user("held")]);
+
+        assert!(refresh_rpc_chat_history(&Unreadable, &mut agent, "s", &cursor, false).is_err());
+
+        assert!(
+            zeroclaw_providers::durable_chat_messages(agent.history())
+                .iter()
+                .any(|message| message.content == "held")
+        );
+        assert_eq!(*cursor.lock().unwrap(), Some(held));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_store_does_not_let_a_later_rpc_turn_erase_the_transcript() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+            4, 10, 60,
+        ));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reply = |text: &str| zeroclaw_providers::ChatResponse {
+            text: Some(text.into()),
+            tool_calls: Vec::new(),
+            usage: None,
+            reasoning_content: None,
+        };
+        let provider = PromptAttachmentRpcProvider {
+            requests: Arc::clone(&requests),
+            responses: std::sync::Mutex::new(vec![
+                reply("first reply"),
+                reply("second reply"),
+                reply("third reply"),
+            ]),
+        };
+        let agent = crate::agent::agent::Agent::builder()
+            .model_provider(Box::new(provider))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![],
+            ))
+            .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+            .observer(Arc::new(crate::observability::noop::NoopObserver))
+            .tool_dispatcher(Box::new(crate::agent::dispatcher::XmlToolDispatcher))
+            .workspace_dir(tmp.path().to_path_buf())
+            .agent_alias("test-agent".to_string())
+            .exclude_memory(true)
+            .build()
+            .expect("test agent should build");
+        let sid = "rpc-appended-rows";
+        sessions
+            .insert(
+                sid.to_string(),
+                crate::rpc::session::RpcSession::new(
+                    agent,
+                    "test-agent",
+                    tmp.path().to_str().unwrap(),
+                    crate::rpc::types::ChatMode::Chat,
+                ),
+            )
+            .await
+            .unwrap();
+        let key = format!("rpc_{sid}");
+        backend.set_session_agent_alias(&key, "test-agent").unwrap();
+        let ctx = RpcContext::for_persistence_tests(
+            zeroclaw_config::schema::Config::default(),
+            Arc::clone(&sessions),
+            Some(backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            None,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-rpc-append:pid=1".into());
+
+        let prompt = |text: &str| json!({"session_id": sid, "prompt": text});
+        dispatcher
+            .handle_session_prompt(&prompt("first turn"))
+            .await
+            .expect("first turn");
+
+        let other = rusqlite::Connection::open(tmp.path().join("sessions/sessions.db")).unwrap();
+        other
+            .execute_batch("ALTER TABLE sessions RENAME TO sessions_off")
+            .unwrap();
+        let _ = dispatcher
+            .handle_session_prompt(&prompt("second turn"))
+            .await;
+        other
+            .execute_batch("ALTER TABLE sessions_off RENAME TO sessions")
+            .unwrap();
+        dispatcher
+            .handle_session_prompt(&prompt("third turn"))
+            .await
+            .expect("third turn");
+
+        let stored = zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), &key);
+        assert!(
+            stored.iter().any(|row| row.content.contains("first turn")),
+            "{stored:?}"
+        );
+        let requests = requests.lock().unwrap();
+        let last = requests.last().expect("the third turn reaches the model");
+        assert!(
+            last.iter().any(|row| row.content.contains("first turn")),
+            "{last:?}"
+        );
+    }
+
     #[tokio::test]
     async fn rpc_chat_session_prompt_mutation_is_persisted_and_injected_on_next_turn() {
         assert_rpc_chat_prompt_mutation_and_next_turn(false).await;
@@ -58021,7 +58464,7 @@ mod tests {
                 message,
                 ConversationMessage::Chat(chat) if chat.content == "a note from the operator"
             )),
-            "the live agent must see the append, or its next turn overwrites it"
+            "the live agent must see the append before its next turn"
         );
 
         let renamed = rpc(
@@ -59624,8 +60067,8 @@ mod tests {
         .await;
         assert!(appended.get("error").is_none(), "{appended}");
 
-        // The next turn replaces the durable transcript from the live Agent's
-        // history; the append must be in that history to survive it.
+        // The next turn writes the live Agent's history back; the append must
+        // be in it, once.
         send_prompt(&mut operator, 2, sid, 1).await;
         await_provider_start(&mut started).await;
         release.send(()).unwrap();
@@ -62176,25 +62619,43 @@ mod tests {
                 ChatMessage::assistant("Done."),
             ];
             ctx.sessions.seed_history(&session, &history).await;
-            assert!(replace_rpc_chat_conversation_state(
-                backend.as_ref(),
-                &session,
-                &key,
-                &history[..3],
-                false,
-                true,
-            ));
+            assert!(
+                replace_rpc_chat_conversation_state(
+                    backend.as_ref(),
+                    &session,
+                    &key,
+                    &zeroclaw_infra::session_backend::SessionBackend::read_conversation(
+                        backend.as_ref(),
+                        &key,
+                    )
+                    .unwrap()
+                    .cursor,
+                    &history[..3],
+                    false,
+                    true,
+                )
+                .is_some()
+            );
             disconnect(&ctx, &mut client).await;
             let later = Instant::now() + TIMEOUT;
             assert!(retire_orphaned_sessions(&ctx, later).await.is_empty());
-            assert!(replace_rpc_chat_conversation_state(
-                backend.as_ref(),
-                &session,
-                &key,
-                &history,
-                false,
-                true,
-            ));
+            assert!(
+                replace_rpc_chat_conversation_state(
+                    backend.as_ref(),
+                    &session,
+                    &key,
+                    &zeroclaw_infra::session_backend::SessionBackend::read_conversation(
+                        backend.as_ref(),
+                        &key,
+                    )
+                    .unwrap()
+                    .cursor,
+                    &history,
+                    false,
+                    true,
+                )
+                .is_some()
+            );
             assert!(
                 stored_contents(&backend, &key)
                     .iter()
