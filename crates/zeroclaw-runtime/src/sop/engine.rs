@@ -117,8 +117,8 @@ pub struct SopEngine {
     /// two results for it. The lease is process-local like the driver itself;
     /// the durable run state is unaffected by it.
     headless_drivers: std::collections::HashSet<String>,
-    /// Restoring a pause request does not make us its driver. Observe the
-    /// existing lease without renewing it until the driver parks or expires.
+    /// Restoring or requesting a pause does not make us its driver. Observe
+    /// the existing lease without renewing it until the driver parks or expires.
     observed_pauses: std::collections::HashSet<String>,
     /// Process-local retry ownership for runs no driver will ever advance
     /// whose first terminal write failed. Without it a transient store error
@@ -1427,7 +1427,10 @@ impl SopEngine {
             .get(run_id)
             .cloned()
             .ok_or_else(|| anyhow::Error::msg(format!("Active run not found: {run_id}")))?;
-        self.heartbeat_claim_for_run(&run);
+        // A control write by an observer is not evidence of driver liveness.
+        if !self.observed_pauses.contains(run_id) {
+            self.heartbeat_claim_for_run(&run);
+        }
         let persisted = self.persisted_run(&run);
         Ok((persisted, run))
     }
@@ -3771,12 +3774,20 @@ impl SopEngine {
             SopRunStatus::Running => {}
             status => bail!("Cannot pause run {run_id} in state {status}"),
         }
-        self.persist_operator_transition(
+        // Mark the observer before the request write, which otherwise
+        // renews the very lease maintenance must be able to see expire.
+        let observing = !self.headless_drivers.contains(run_id)
+            && self.observed_pauses.insert(run_id.to_owned());
+        let saved = self.persist_operator_transition(
             run_id,
             SopRunStatus::PauseRequested,
             "run_pause_requested",
             actor,
-        )
+        );
+        if observing && saved.is_err() {
+            self.observed_pauses.remove(run_id);
+        }
+        saved
     }
 
     fn operator_event(run: &SopRun, kind: &str, actor: Option<String>) -> SopEventRecord {
@@ -3846,13 +3857,26 @@ impl SopEngine {
         if run.status != SopRunStatus::PauseRequested {
             return Ok(None);
         }
+        // A driver has reached this boundary locally. A failed park now
+        // belongs to the pending-persist retry, not abandoned-run recovery.
+        self.observed_pauses.remove(run_id);
         run.status = SopRunStatus::PausedByOperator;
         let sop_name = run.sop_name.clone();
         let step = run.current_step;
         let reason = match self.persist_parked_snapshot_then_release_claim(run_id) {
             ParkPersistOutcome::Released => "paused_by_operator",
             ParkPersistOutcome::PersistFailed => "operator pause awaiting durable storage",
-            ParkPersistOutcome::Stale => return Err(self.drop_and_refuse(run_id)),
+            ParkPersistOutcome::Stale => {
+                // A cancellation may supersede the pause after either the
+                // pre-step check or the retry routing an already-finished step.
+                // Adopt once and consume only the result fenced by that write.
+                let mut stale = self.drop_and_refuse(run_id);
+                self.restore_finished_step_for_cancel(run_id, &mut stale);
+                return match self.finish_requested_cancellation(run_id)? {
+                    Some(cancelled) => Ok(Some(cancelled)),
+                    None => Err(stale),
+                };
+            }
             ParkPersistOutcome::CapacityFull => unreachable!("operator pauses are not approvals"),
         };
         Ok(Some(SopRunAction::Pending {
@@ -7113,7 +7137,11 @@ impl SopEngine {
     /// driver already owns the run, in which case the caller must not execute
     /// its steps: the owning driver will reach the same next action itself.
     pub(crate) fn try_lease_headless_driver(&mut self, run_id: &str) -> bool {
-        self.headless_drivers.insert(run_id.to_string())
+        let acquired = self.headless_drivers.insert(run_id.to_string());
+        if acquired {
+            self.observed_pauses.remove(run_id);
+        }
+        acquired
     }
 
     /// Release the headless-driver lease taken by `try_lease_headless_driver`.
@@ -11253,6 +11281,149 @@ mod tests {
             engine.advance_step(id, completed(2, "done")).unwrap(),
             SopRunAction::Completed { .. }
         ));
+    }
+
+    #[test]
+    fn operator_pause_requester_does_not_keep_a_lost_driver_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("driver.db");
+        let open = || {
+            let sop = test_sop("remote", SopExecutionMode::Auto, SopPriority::Normal);
+            engine_with_sops(vec![sop])
+                .with_store(Arc::new(crate::sop::SqliteRunStore::open(&db).unwrap()))
+        };
+        let mut driver = open();
+        let first = driver.start_run("remote", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        let mut requester = open();
+        requester.restore_runs();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let expiry = || {
+            conn.query_row(
+                "SELECT lease_expires FROM sop_claims WHERE run_id=?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let set_expiry = |value: &str| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE sop_claims SET lease_expires=?1 WHERE run_id=?2",
+                    [value, id]
+                )
+                .unwrap(),
+                1
+            );
+        };
+        set_expiry("2099-01-01T00:00:00Z");
+        requester.request_pause(id, None).unwrap();
+        requester.run_maintenance_tick();
+        assert_eq!(expiry(), "2099-01-01T00:00:00Z");
+        driver.run_maintenance_tick();
+        assert_ne!(expiry(), "2099-01-01T00:00:00Z");
+        assert_eq!(requester.store.claim_counts("remote").unwrap(), (1, 1));
+        drop(driver);
+        set_expiry("2000-01-01T00:00:00Z");
+        requester.run_maintenance_tick();
+        requester.run_maintenance_tick();
+        let stored = requester.store.load_run(id).unwrap().unwrap();
+        assert_eq!(stored.run.status, SopRunStatus::Failed);
+        assert!(stored.run.step_results.is_empty());
+        assert_eq!(requester.store.claim_counts("remote").unwrap(), (0, 0));
+        assert_eq!(
+            requester
+                .run_events(id)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "run_pause_request_lost")
+                .count(),
+            1
+        );
+        requester.start_run("remote", manual_event()).unwrap();
+    }
+
+    #[test]
+    fn operator_pause_local_driver_keeps_its_heartbeat() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("live", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop]).with_store(store.clone());
+        let first = driver.start_run("live", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        assert!(driver.try_lease_headless_driver(id));
+        driver.request_pause(id, None).unwrap();
+        store.expire_claim_now(id);
+        driver.run_maintenance_tick();
+        assert!(store.expired_claims(&now_iso8601()).unwrap().is_empty());
+        assert_eq!(store.claim_counts("live").unwrap(), (1, 1));
+        assert_eq!(
+            store.load_run(id).unwrap().unwrap().run.status,
+            SopRunStatus::PauseRequested
+        );
+    }
+
+    #[test]
+    fn operator_pause_cancel_wins_before_step_park() {
+        assert_cancel_wins_park(false);
+    }
+
+    #[test]
+    fn operator_pause_cancel_wins_retried_park_after_completed_step() {
+        assert_cancel_wins_park(true);
+    }
+
+    fn assert_cancel_wins_park(completed_step: bool) {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let lagging = Arc::new(LaggingLoadStore {
+            inner: store.clone(),
+            lagged: parking_lot::Mutex::new(None),
+        });
+        let sop = test_sop("race", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(lagging.clone());
+        let first = driver.start_run("race", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        let mut other = engine_with_sops(vec![sop]).with_store(store.clone());
+        other.restore_runs();
+        if completed_step {
+            // The pre-check sees Running. The next-step write must lose to pause.
+            *lagging.lagged.lock() = store.load_run(id).unwrap();
+        }
+        other.request_pause(id, None).unwrap();
+        let run_id = id.to_owned();
+        *store.before_park.lock() = Some(Box::new(move || {
+            assert_eq!(
+                other.cancel_run_idempotent(&run_id, None, None).unwrap(),
+                Some(CancelOutcome::Requested)
+            );
+        }));
+        let stop = if completed_step {
+            driver.advance_step(id, completed(1, "once"))
+        } else {
+            driver
+                .before_driver_step(id)
+                .map(|action| action.expect("must not execute"))
+        };
+        assert!(store.before_park.lock().is_none());
+        assert!(
+            matches!(stop, Ok(SopRunAction::Cancelled { .. })),
+            "{stop:?}"
+        );
+        assert_eq!(store.claim_counts("race").unwrap(), (0, 0));
+        driver.run_maintenance_tick();
+        let run = store.load_run(id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::Cancelled);
+        assert_eq!(run.step_results.len(), usize::from(completed_step));
+        if completed_step {
+            assert_eq!(run.step_results[0].step_number, 1);
+            assert_eq!(run.step_results[0].output, "once");
+        }
+        let events = store.list_events(id).unwrap();
+        assert_eq!(
+            events.iter().filter(|e| e.kind == "run_cancelled").count(),
+            1
+        );
+        assert!(!events.iter().any(|e| e.kind == "run_paused_by_operator"));
+        assert!(driver.resume_operator_pause(id, None).is_err());
     }
 
     #[test]
@@ -16286,6 +16457,7 @@ mod tests {
     /// keeping real expiring claims, so maintenance tests can prove retained
     /// claims are renewed rather than reaped.
     struct FailingSaveLeasedStore {
+        before_park: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
         inner: InMemoryRunStore,
         claims: std::sync::Mutex<std::collections::HashMap<String, ClaimToken>>,
         fail_save: std::sync::atomic::AtomicBool,
@@ -16298,6 +16470,7 @@ mod tests {
     impl FailingSaveLeasedStore {
         fn healthy() -> Self {
             Self {
+                before_park: Default::default(),
                 inner: InMemoryRunStore::new(),
                 claims: std::sync::Mutex::new(std::collections::HashMap::new()),
                 fail_save: std::sync::atomic::AtomicBool::new(false),
@@ -16310,6 +16483,7 @@ mod tests {
         }
         fn new() -> Self {
             Self {
+                before_park: Default::default(),
                 inner: InMemoryRunStore::new(),
                 claims: std::sync::Mutex::new(std::collections::HashMap::new()),
                 fail_save: std::sync::atomic::AtomicBool::new(true),
@@ -16322,6 +16496,7 @@ mod tests {
         }
         fn finish_fails() -> Self {
             Self {
+                before_park: Default::default(),
                 inner: InMemoryRunStore::new(),
                 claims: std::sync::Mutex::new(std::collections::HashMap::new()),
                 fail_save: std::sync::atomic::AtomicBool::new(false),
@@ -16334,6 +16509,7 @@ mod tests {
         }
         fn finish_and_marker_fail() -> Self {
             Self {
+                before_park: Default::default(),
                 inner: InMemoryRunStore::new(),
                 claims: std::sync::Mutex::new(std::collections::HashMap::new()),
                 fail_save: std::sync::atomic::AtomicBool::new(false),
@@ -16388,6 +16564,12 @@ mod tests {
             r: &PersistedRun,
             e: &SopEventRecord,
         ) -> Result<u64, StoreError> {
+            // Force a competing write between the driver's check and park CAS.
+            if e.kind == "run_paused_by_operator"
+                && let Some(hook) = self.before_park.lock().take()
+            {
+                hook();
+            }
             if self.should_fail_save() {
                 Err(StoreError::Backend("injected save_run failure".into()))
             } else {
