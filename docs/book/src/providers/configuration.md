@@ -420,13 +420,7 @@ level. Both keep the caller's native token budget.
 
 Single-call delegates carry only the level through their existing
 call path. They add no prompt, temperature or token-budget policy. Auxiliary
-one-shot calls do not inherit the turn's native level. Direct Agent response
-caching is bypassed for every explicit native override, including budgetless
-levels, to prevent cross-profile reuse. This applies to direct Agent and RPC
-turns even when the selected provider or model ignores the profile's native
-thinking level. A turn that would otherwise hit the response cache can make
-an extra provider request, increasing latency and potentially incurring
-additional token charges.
+one-shot calls do not inherit the turn's native level.
 
 For RPC and gateway WebSocket sessions, native Anthropic Messages requests
 to Claude Sonnet 5.5 and Opus 5.5 also use the opted-in profile level.

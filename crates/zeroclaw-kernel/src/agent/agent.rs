@@ -5194,11 +5194,11 @@ impl Agent {
     /// Run one streamed turn that can take steering messages mid-turn.
     ///
     /// The steering receiver is closed on every exit: success, error,
-    /// cancellation, a response-cache hit, and the returned future being
-    /// dropped. The caller usually lends the receiver (`&mut`) and keeps it
-    /// alive after the turn, so without the close a late `try_send` would
-    /// get `Ok` and the message would never be read. Closed, the sender sees
-    /// `Closed` and can send the text as an ordinary prompt instead.
+    /// cancellation, and the returned future being dropped. The caller
+    /// usually lends the receiver (`&mut`) and keeps it alive after the
+    /// turn, so without the close a late `try_send` would get `Ok` and the
+    /// message would never be read. Closed, the sender sees `Closed` and can
+    /// send the text as an ordinary prompt instead.
     pub async fn turn_streamed_with_steering_state(
         &mut self,
         user_message: &str,
