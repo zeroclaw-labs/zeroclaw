@@ -577,3 +577,53 @@ test('an older avatar response cannot replace a new alias or survive a permissio
   await act(async () => { setOidcSession(scoped); });
   assert.equal(renderer!.root.findAllByType('img').length, 0);
 });
+
+test('Discard all ignores a pending avatar upload without blocking a later selection', async (ctx) => {
+  const { default: AgentAvatarField } = await import('../components/sections/AgentAvatarField.tsx');
+  const { ConfigDraftProvider, useConfigDraft } = await import('../lib/draftStore.tsx');
+  const id = 'agents.ops.avatar';
+  let draft!: ReturnType<typeof useConfigDraft>;
+  function Field() {
+    draft = useConfigDraft();
+    const entry = draft.drafts[id];
+    return createElement(AgentAvatarField, {
+      id, value: entry && !entry.invalidNumber ? entry.input : 'existing.png',
+      onChange: value => draft.setDraft(id, value, value),
+    });
+  }
+
+  // Delay the HTTP response, not thumbnail creation. Discarding other edits
+  // leaves the saved avatar path unchanged while the request is in flight.
+  const blob = new Blob([Uint8Array.from(atob(png), c => c.charCodeAt(0))]);
+  const file = new File([blob], 'test.png', { type: 'image/png' });
+  const bitmap = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap');
+  const canvas = { getContext: () => ({ drawImage() {} }), toBlob: (done: (b: Blob) => void) => done(blob) };
+  Object.assign(document, { createElement: () => canvas });
+  Object.assign(globalThis, { createImageBitmap: async () => ({ width: 1, height: 1, close() {} }) });
+  ctx.after(() => {
+    Reflect.deleteProperty(document, 'createElement');
+    if (bitmap) Object.defineProperty(globalThis, 'createImageBitmap', bitmap);
+    else Reflect.deleteProperty(globalThis, 'createImageBitmap');
+  });
+  const uploads: Array<(r: Response) => void> = [];
+  ctx.mock.method(globalThis, 'fetch', (url: string) => {
+    assert.equal(url, '/api/upload?agent=ops');
+    return new Promise<Response>(resolve => uploads.push(resolve));
+  });
+  await act(async () => { renderer = create(createElement(ConfigDraftProvider, null, createElement(Field))); });
+  const picker = () => renderer!.root.findByProps({ type: 'file' });
+  const choose = () => act(async () => { picker().props.onChange({ target: { files: [file] } }); });
+  const path = `webui_uploads/webui_${'a'.repeat(32)}.png`;
+  await act(async () => draft.setDraft('agents.ops.name', 'edit'));
+  await choose();
+  assert.equal(uploads.length, 1);
+  assert.equal(picker().props.disabled, true);
+  await act(async () => draft.discardAll());
+  await act(async () => uploads[0]!(Response.json({ path })));
+  assert.deepEqual(draft.drafts, {});
+  assert.equal(picker().props.disabled, false);
+  await choose();
+  assert.equal(uploads.length, 2);
+  await act(async () => uploads[1]!(Response.json({ path })));
+  assert.deepEqual(draft.drafts, { [id]: { input: path, value: path } });
+});

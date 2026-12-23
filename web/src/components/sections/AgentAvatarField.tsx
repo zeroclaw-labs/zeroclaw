@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { uploadChatImage } from '../../lib/api';
 import { t } from '@/lib/i18n';
 import { useNavAccess } from '@/hooks/useNavAccess';
+import { useConfigDraft } from '../../lib/draftStore';
 import { avatarMime } from '../../lib/avatar';
 
 // Save only a small, static raster. Do not upload the original photograph or
@@ -29,33 +30,37 @@ async function thumbnail(file: File): Promise<Blob> {
 export default function AgentAvatarField({ id, value, onChange }: {
   id: string; value: string; onChange: (value: string) => void;
 }) {
+  const { discardGeneration } = useConfigDraft();
   const operator = useNavAccess().operatorPages;
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
-  const pending = useRef<File | null>(null);
-  useEffect(() => {
+  const pending = useRef<symbol | null>(null);
+  // Discard can leave the avatar path unchanged. Invalidate the pending
+  // result at commit time, before a late response can restage the path.
+  useLayoutEffect(() => {
     setBusy(false);
     setFailed(false);
     return () => { pending.current = null; };
-  }, [id, value, operator]);
+  }, [id, value, operator, discardGeneration]);
 
   async function upload(file: File) {
-    pending.current = file;
+    const request = Symbol();
+    pending.current = request;
     setBusy(true);
     setFailed(false);
     try {
       const png = await thumbnail(file);
-      if (pending.current !== file) return;
+      if (pending.current !== request) return;
       const alias = id.split('.')[1];
       if (!alias) throw new Error('alias');
       const { path } = await uploadChatImage(alias, png);
       const relative = /(?:^|[/\\])webui_uploads[/\\](webui_[0-9a-f]{32}\.png)$/.exec(path);
       if (!relative) throw new Error('path');
-      if (pending.current === file) onChange(`webui_uploads/${relative[1]}`);
+      if (pending.current === request) onChange(`webui_uploads/${relative[1]}`);
     } catch {
-      if (pending.current === file) setFailed(true);
+      if (pending.current === request) setFailed(true);
     } finally {
-      if (pending.current === file) setBusy(false);
+      if (pending.current === request) setBusy(false);
     }
   }
 
