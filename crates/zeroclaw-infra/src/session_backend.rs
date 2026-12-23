@@ -300,6 +300,51 @@ pub enum StaleSettlement {
     Unsupported,
 }
 
+/// Where a reader's view of a transcript ended. Assigned by the store and
+/// meaningful only to the store that issued it, within this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptCursor(pub(crate) CursorKind);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorKind {
+    /// SQLite: id of the last row seen, `0` for an empty transcript. Ids are
+    /// never reused, so only an empty view needs `stamp`: the session it was
+    /// taken from, `None` if there was none yet.
+    Row { id: i64, stamp: Option<u64> },
+    /// JSONL: length and hash of the bytes seen, and the resets and deletions
+    /// of the file by then, which an empty prefix cannot show.
+    Prefix {
+        bytes: usize,
+        hash: u64,
+        resets: u64,
+    },
+    /// Default implementation: number of rows seen.
+    Count(usize),
+}
+
+/// Rows, breadcrumb flag and cursor taken in one read.
+#[derive(Debug)]
+pub struct ConversationView {
+    pub messages: Vec<ChatMessage>,
+    pub breadcrumb_present: Option<bool>,
+    pub cursor: TranscriptCursor,
+}
+
+/// Outcome of [`SessionBackend::write_conversation_view`].
+#[derive(Debug)]
+pub enum ViewWrite {
+    /// `cursor` ends at the last row the writer supplied. `kept` are the rows
+    /// appended after its view, now stored behind them.
+    Written {
+        cursor: TranscriptCursor,
+        kept: Vec<ChatMessage>,
+    },
+    /// What the writer saw was reset or rewritten. Nothing was written.
+    Stale,
+    /// The session no longer exists. Nothing was written.
+    Missing,
+}
+
 /// What [`SessionBackend::reconcile_conversation_state`] should write, decided
 /// from the transcript and breadcrumb flag it was handed.
 #[derive(Debug)]
@@ -1004,6 +1049,73 @@ pub trait SessionBackend: Send + Sync {
         }
         self.replace_conversation_state(session_key, messages, breadcrumb_present)?;
         Ok(true)
+    }
+
+    /// Read the rows, the flag and the cursor of one state.
+    ///
+    /// The default implementations of this and the three methods below count
+    /// rows across separate calls: they are NOT atomic and cannot tell a
+    /// rewrite that kept the length. Both built-in backends override them.
+    fn read_conversation(&self, session_key: &str) -> std::io::Result<ConversationView> {
+        let messages = self.try_load(session_key)?;
+        let cursor = TranscriptCursor(CursorKind::Count(messages.len()));
+        Ok(ConversationView {
+            breadcrumb_present: self.get_session_trim_breadcrumb(session_key)?,
+            messages,
+            cursor,
+        })
+    }
+
+    /// Replace the rows up to `seen` with `messages` and keep the rows that
+    /// follow them. A writer that rebuilds a transcript from its own memory
+    /// must use this: a plain replacement drops what others appended.
+    fn write_conversation_view(
+        &self,
+        session_key: &str,
+        seen: &TranscriptCursor,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+    ) -> std::io::Result<ViewWrite> {
+        let CursorKind::Count(count) = seen.0 else {
+            return Ok(ViewWrite::Stale);
+        };
+        let stored = self.try_load(session_key)?;
+        if stored.len() < count {
+            return Ok(ViewWrite::Stale);
+        }
+        let kept = stored[count..].to_vec();
+        let mut merged = messages.to_vec();
+        merged.extend_from_slice(&kept);
+        if stored.is_empty() {
+            if !self.replace_conversation_state_if_exists(
+                session_key,
+                &merged,
+                breadcrumb_present,
+            )? {
+                return Ok(ViewWrite::Missing);
+            }
+        } else {
+            self.replace_conversation_state(session_key, &merged, breadcrumb_present)?;
+        }
+        Ok(ViewWrite::Written {
+            cursor: TranscriptCursor(CursorKind::Count(messages.len())),
+            kept,
+        })
+    }
+
+    /// The cursor `rows` rows past `seen`, only when exactly that many follow
+    /// it. `rows == 0` asks whether a view is still current.
+    fn advance_cursor(
+        &self,
+        session_key: &str,
+        seen: &TranscriptCursor,
+        rows: usize,
+    ) -> std::io::Result<Option<TranscriptCursor>> {
+        let CursorKind::Count(count) = seen.0 else {
+            return Ok(None);
+        };
+        let now = self.try_load(session_key)?.len();
+        Ok((now == count + rows).then_some(TranscriptCursor(CursorKind::Count(now))))
     }
 
     /// Read a session's transcript and breadcrumb flag, let `decide` choose
