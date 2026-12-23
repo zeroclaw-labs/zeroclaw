@@ -105,6 +105,7 @@
   - [Discord](./channels/discord.md)
   - [Slack](./channels/slack.md)
   - [Mattermost](./channels/mattermost.md)
+  - [Microsoft Teams](./channels/msteams.md)
   - [Zulip](./channels/zulip.md)
   - [LINE](./channels/line.md)
   - [Nextcloud Talk](./channels/nextcloud-talk.md)
