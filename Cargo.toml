@@ -3,10 +3,14 @@ members = [
   ".",
   "crates/zeroclaw-api",
   "crates/zeroclaw-buildinfo",
+  "crates/zeroclaw-desktop-proto",
   "crates/zeroclaw-rpc-proto",
   "crates/zeroclaw-rpc-client",
   "crates/zeroclaw-infra",
   "crates/zeroclaw-observability",
+  "crates/zeroclaw-security",
+  "crates/zeroclaw-service",
+  "crates/zeroclaw-tunnel",
   "crates/zeroclaw-i18n",
   "crates/zeroclaw-config",
   "crates/zeroclaw-dist",
@@ -23,12 +27,14 @@ members = [
   "crates/zeroclaw-channels",
   "crates/zeroclaw-tools",
   "crates/zeroclaw-sop-graph",
+  "crates/zeroclaw-kernel",
   "crates/zeroclaw-runtime",
   "crates/zeroclaw-eval",
   "apps/zerocode",
   "crates/zeroclaw-plugins",
   "crates/zeroclaw-plugins/tests/fixtures/channel-fixture",
   "crates/zeroclaw-plugins/tests/fixtures/channel-egress-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/channel-open-request-fixture",
   "crates/zeroclaw-plugins/tests/fixtures/channel-websocket-fixture",
   "crates/zeroclaw-plugins/tests/fixtures/egress-fixture",
   "crates/zeroclaw-plugins/tests/fixtures/memory-fixture",
@@ -46,13 +52,14 @@ members = [
   "apps/tauri",
   "tools/fill-translations",
   "xtask",
+  "xtask/mcp-echo-fixture",
   "tests/fixtures/runtime-composition-consumer",
 ]
-exclude = ["vendor/crossterm-0.29.0"]
+exclude = ["vendor/crossterm-0.29.0", "vendor/xmpp-parsers-0.23.0"]
 resolver = "2"
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/zeroclaw-labs/zeroclaw"
@@ -61,34 +68,39 @@ rust-version = "1.96.0"
 
 [workspace.dependencies]
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
-zeroclaw-api = { path = "crates/zeroclaw-api", version = "0.9.0" }
-zeroclaw-buildinfo = { path = "crates/zeroclaw-buildinfo", version = "0.9.0" }
-zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.9.0" }
-zeroclaw-i18n = { path = "crates/zeroclaw-i18n", version = "0.9.0" }
-zeroclaw-observability = { path = "crates/zeroclaw-observability", version = "0.9.0" }
-zeroclaw-config = { path = "crates/zeroclaw-config", version = "0.9.0", default-features = false }
-zeroclaw-dist = { path = "crates/zeroclaw-dist", version = "0.9.0" }
-zeroclaw-log = { path = "crates/zeroclaw-log", version = "0.9.0" }
-zeroclaw-tls = { path = "crates/zeroclaw-tls", version = "0.9.0" }
-zeroclaw-relay-proto = { path = "crates/zeroclaw-relay-proto", version = "0.9.0" }
-zeroclaw-rpc-proto = { path = "crates/zeroclaw-rpc-proto", version = "0.9.0" }
-zeroclaw-rpc-client = { path = "crates/zeroclaw-rpc-client", version = "0.9.0" }
-zerorelay = { path = "apps/zerorelay", version = "0.9.0" }
-zeroclaw-spawn = { path = "crates/zeroclaw-spawn", version = "0.9.0" }
-zeroclaw-commands = { path = "crates/zeroclaw-commands", version = "0.9.0" }
-zeroclaw-providers = { path = "crates/zeroclaw-providers", version = "0.9.0" }
-zeroclaw-memory = { path = "crates/zeroclaw-memory", version = "0.9.0" }
-zeroclaw-channels = { path = "crates/zeroclaw-channels", version = "0.9.0", default-features = false }
-zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.0" }
-zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.0", default-features = false }
-zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.0", default-features = false }
-zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.9.0" }
-zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.9.0" }
-zeroclaw-gateway = { path = "crates/zeroclaw-gateway", version = "0.9.0" }
-zeroclaw-hardware = { path = "crates/zeroclaw-hardware", version = "0.9.0" }
-zeroclaw-tool-call-parser = { path = "crates/zeroclaw-tool-call-parser", version = "0.9.0" }
-zeroclaw-macros = { path = "crates/zeroclaw-macros", version = "0.9.0" }
-zerocode = { path = "apps/zerocode", version = "0.9.0" }
+zeroclaw-api = { path = "crates/zeroclaw-api", version = "0.9.1" }
+zeroclaw-buildinfo = { path = "crates/zeroclaw-buildinfo", version = "0.9.1" }
+zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.9.1" }
+zeroclaw-i18n = { path = "crates/zeroclaw-i18n", version = "0.9.1" }
+zeroclaw-observability = { path = "crates/zeroclaw-observability", version = "0.9.1" }
+zeroclaw-security = { path = "crates/zeroclaw-security", version = "0.9.1" }
+zeroclaw-service = { path = "crates/zeroclaw-service", version = "0.9.1" }
+zeroclaw-tunnel = { path = "crates/zeroclaw-tunnel", version = "0.9.1" }
+zeroclaw-config = { path = "crates/zeroclaw-config", version = "0.9.1", default-features = false }
+zeroclaw-dist = { path = "crates/zeroclaw-dist", version = "0.9.1" }
+zeroclaw-log = { path = "crates/zeroclaw-log", version = "0.9.1" }
+zeroclaw-tls = { path = "crates/zeroclaw-tls", version = "0.9.1" }
+zeroclaw-relay-proto = { path = "crates/zeroclaw-relay-proto", version = "0.9.1" }
+zeroclaw-rpc-proto = { path = "crates/zeroclaw-rpc-proto", version = "0.9.1" }
+zeroclaw-rpc-client = { path = "crates/zeroclaw-rpc-client", version = "0.9.1" }
+zerorelay = { path = "apps/zerorelay", version = "0.9.1" }
+zeroclaw-spawn = { path = "crates/zeroclaw-spawn", version = "0.9.1" }
+zeroclaw-commands = { path = "crates/zeroclaw-commands", version = "0.9.1" }
+zeroclaw-providers = { path = "crates/zeroclaw-providers", version = "0.9.1" }
+zeroclaw-memory = { path = "crates/zeroclaw-memory", version = "0.9.1" }
+zeroclaw-channels = { path = "crates/zeroclaw-channels", version = "0.9.1", default-features = false }
+zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.1" }
+zeroclaw-a2a = { path = "crates/zeroclaw-a2a", version = "0.9.1" }
+zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.1", default-features = false }
+zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.1", default-features = false }
+zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.1", default-features = false }
+zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.9.1" }
+zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.9.1" }
+zeroclaw-gateway = { path = "crates/zeroclaw-gateway", version = "0.9.1" }
+zeroclaw-hardware = { path = "crates/zeroclaw-hardware", version = "0.9.1" }
+zeroclaw-tool-call-parser = { path = "crates/zeroclaw-tool-call-parser", version = "0.9.1" }
+zeroclaw-macros = { path = "crates/zeroclaw-macros", version = "0.9.1" }
+zerocode = { path = "apps/zerocode", version = "0.9.1" }
 directories = "6.0"
 sys-locale = "0.3"
 hmac = "0.12"
@@ -225,16 +237,21 @@ ring = { version = "0.17", optional = true }
 async-trait = "0.1"
 
 # Memory / persistence (migration.rs, behind agent-runtime)
-rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"], optional = true }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 
 # Interactive CLI prompts (memory CLI uses dialoguer unconditionally)
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
+similar = { version = "3.2", optional = true, default-features = false, features = ["text", "std"] }
+zeroize = { version = "1.8", optional = true }
 console = "0.16"
 crossterm = { version = "0.29", optional = true }
 
 # Binary discovery (init system detection)
 which = { version = "8.0", optional = true }
+# Pattern matching for routines event matcher (behind agent-runtime)
+glob = { version = "0.3", optional = true }
+regex = { version = "1.10", optional = true }
 
 # WebSocket client channels (Discord/Lark/DingTalk/Nostr)
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"], optional = true }
@@ -355,10 +372,12 @@ default = [
 # Channels are opt-in via the lean `default-channels` bundle, `channels-full`,
 # or individual `channel-*` features.
 agent-runtime = [
-    "dep:zeroclaw-i18n",
+    "dep:zeroclaw-i18n", "dep:similar", "dep:zeroize",
     "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
     "dep:rusqlite",
     "dep:which",
+    "dep:glob",
+    "dep:regex",
     "dep:crossterm",
     "dep:tokio-tungstenite",
     "dep:rustls",
@@ -380,7 +399,7 @@ channels-full = [
     "default-channels", "zeroclaw-channels/channels-full", "channel-lark",
     "channel-line",
     "channel-slack", "channel-signal",
-    "channel-mattermost", "channel-imessage",
+    "channel-mattermost", "channel-msteams", "channel-xmpp", "channel-zulip", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
     "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
     "channel-linq", "channel-nextcloud",
@@ -447,6 +466,9 @@ channel-discord = ["zeroclaw-channels/channel-discord"]
 channel-slack = ["zeroclaw-channels/channel-slack"]
 channel-signal = ["zeroclaw-channels/channel-signal"]
 channel-mattermost = ["zeroclaw-channels/channel-mattermost"]
+channel-msteams = ["zeroclaw-channels/channel-msteams"]
+channel-xmpp = ["zeroclaw-channels/channel-xmpp"]
+channel-zulip = ["zeroclaw-channels/channel-zulip"]
 channel-imessage = ["zeroclaw-channels/channel-imessage"]
 channel-dingtalk = ["zeroclaw-channels/channel-dingtalk"]
 channel-qq = ["zeroclaw-channels/channel-qq"]
@@ -604,7 +626,7 @@ tokio-tungstenite = "0.29"
 criterion = { version = "0.8", features = ["async_tokio"] }
 wiremock = "0.6"
 scopeguard = "1.2"
-rcgen = "0.13"
+rcgen = "0.14"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }
 # Also used by tests in builds without the relay CLI feature.
@@ -663,6 +685,9 @@ path = "tests/channel_websocket_e2e.rs"
 name = "agent_benchmarks"
 harness = false
 
-# Temporary upstream terminal EOF/error backport. See vendor/crossterm-0.29.0/PATCH.md.
 [patch.crates-io]
+# Temporary upstream terminal EOF/error backport. See vendor/crossterm-0.29.0/PATCH.md.
 crossterm = { path = "vendor/crossterm-0.29.0" }
+
+# Remove the XMPP chrono edge; provenance and API changes are in PATCH.md.
+xmpp-parsers = { path = "vendor/xmpp-parsers-0.23.0" }

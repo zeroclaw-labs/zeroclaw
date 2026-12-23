@@ -286,11 +286,58 @@ fn empty_unversioned_channel_table_produces_no_default_alias() {
     );
 }
 
-/// The V2 lens reads only `channels`, so a V2 file that also holds
-/// `channels_config` keeps both roots through the chain, and the schema
-/// cannot read the two together. The file migration refuses it, naming both,
-/// instead of writing a config that does not load, and leaves the file as it
-/// was.
+#[test]
+fn v2_channels_config_migrates_in_place() {
+    let raw = r#"
+schema_version = 2
+
+[channels_config.telegram]
+enabled = true
+bot_token = "keep-telegram"
+
+[channels_config.feishu]
+enabled = true
+app_id = "keep-feishu-app"
+app_secret = "keep-feishu-secret"
+
+[channels_config.discord_history]
+enabled = true
+bot_token = "keep-discord-history"
+"#;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, raw).expect("write V2 config");
+    migrate_file_in_place(&path)
+        .expect("in-place migration succeeds")
+        .expect("the V2 file was migrated");
+
+    let migrated = std::fs::read_to_string(&path).expect("read migrated config");
+    let cfg = migrate_to_current(&migrated).expect("migrated config loads strictly");
+    let table: toml::Table = toml::from_str(&migrated).expect("migrated TOML parses");
+    assert_eq!(
+        table["schema_version"].as_integer(),
+        Some(i64::from(CURRENT_SCHEMA_VERSION))
+    );
+    assert!(table.contains_key("channels"));
+    assert!(!table.contains_key("channels_config"));
+
+    let telegram = &cfg.channels.telegram["default"];
+    assert!(telegram.enabled);
+    assert_eq!(telegram.bot_token, "keep-telegram");
+
+    let feishu = &cfg.channels.lark["feishu"];
+    assert!(feishu.use_feishu);
+    assert_eq!(feishu.app_id, "keep-feishu-app");
+    assert_eq!(feishu.app_secret, "keep-feishu-secret");
+
+    let discord = &cfg.channels.discord["default"];
+    assert!(discord.archive);
+    assert_eq!(discord.bot_token, "keep-discord-history");
+}
+
+/// When a V2 file holds both channel roots, the chain leaves both spellings
+/// for the conflict check. The file migration refuses it, names both roots,
+/// and leaves the file as it was.
 #[test]
 fn v2_config_with_both_channel_roots_is_refused() {
     let raw = "schema_version = 2\n\n\

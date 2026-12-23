@@ -213,6 +213,7 @@ impl FileEditTool {
         let display_path = path.to_owned();
         let old_string = old_string.to_owned();
         let new_string = new_string.to_owned();
+        let history_read = self.persistent_writes && crate::identity_history::admitted();
         tokio::task::spawn_blocking(move || {
             let parent_dir = match open_absolute_dir_nofollow(&resolved_parent) {
                 Ok(dir) => dir,
@@ -268,6 +269,13 @@ impl FileEditTool {
                 });
             }
 
+            let mut capture = crate::identity_history::Capture::begin(
+                &security,
+                &parent_dir,
+                &resolved_target,
+                history_read,
+            )
+            .map_err(crate::identity_history::capture_error)?;
             let mut file = match open_file_nofollow(&parent_dir, Path::new(&file_name)) {
                 Ok(file) => file,
                 Err(error) if error.is_denied() => {
@@ -321,6 +329,15 @@ impl FileEditTool {
 
             let new_content = content.replacen(old_string.as_str(), new_string.as_str(), 1);
 
+            if let Some(history) = &mut capture {
+                history
+                    .before(
+                        &parent_dir,
+                        Some(content.as_bytes()),
+                        new_content.as_bytes(),
+                    )
+                    .map_err(crate::identity_history::capture_error)?;
+            }
             match write_file_atomic(&parent_dir, Path::new(&file_name), new_content.as_bytes()) {
                 Ok(()) => Ok(ToolResult {
                     success: true,
