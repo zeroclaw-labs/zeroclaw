@@ -5101,18 +5101,6 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         Ok(legacy_history_text(&message))
     }
 
-    async fn chat_with_attempt_budget(
-        &self,
-        request: crate::traits::ChatRequest<'_>,
-        model: &str,
-        temperature: Option<f64>,
-        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
-        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
-    ) -> anyhow::Result<crate::traits::ChatResponse> {
-        self.chat_inner(request, model, temperature, Some(budget))
-            .await
-    }
-
     async fn chat_with_history(
         &self,
         messages: &[ChatMessage],
@@ -5250,12 +5238,16 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         Ok(result)
     }
 
-    async fn chat(
+    async fn chat_inner(
         &self,
         request: ProviderChatRequest<'_>,
         model: &str,
         temperature: Option<f64>,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
     ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
         let exact_request_replay = exact_request_replay_active();
         let credential = self.resolve_credential().await?;
 
@@ -5315,17 +5307,21 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         }
 
         let url = self.chat_completions_url();
+        let mut previous_error = None;
         let response = loop {
-            let response = match self
-                .apply_opencode_session_header(self.apply_auth_header(
-                    self.http_client().post(&url).json(&payload),
-                    credential.as_deref(),
-                )?)
-                .send()
-                .await
-            {
+            let request = self.apply_opencode_session_header(self.apply_auth_header(
+                self.http_client().post(&url).json(&payload),
+                credential.as_deref(),
+            )?);
+            let response = match budget {
+                Some(budget) => {
+                    crate::bounded::send(request, Some(budget), previous_error.take()).await
+                }
+                None => request.send().await.map_err(anyhow::Error::from),
+            };
+            let response = match response {
                 Ok(response) => response,
-                Err(chat_error) => return Err(chat_error.into()),
+                Err(chat_error) => return Err(chat_error),
             };
             if response.status().is_success() {
                 break response;
@@ -5358,6 +5354,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         })),
                     "compatible provider retrying with reasoning effort disabled after endpoint capability rejection"
                 );
+                if budget.is_some() {
+                    previous_error = Some(provider_http_error(&self.name, status, &error));
+                }
                 continue;
             }
 
@@ -5405,6 +5404,27 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         let mut result = self.parse_native_response(message);
         result.usage = usage;
         Ok(result)
+    }
+
+    async fn chat(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        self.chat_inner(request, model, temperature, None).await
+    }
+
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        self.chat_inner(request, model, temperature, Some(budget))
+            .await
     }
 
     fn supports_native_tools(&self) -> bool {
