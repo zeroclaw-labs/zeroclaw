@@ -2,7 +2,7 @@
 
 use crate::platform::{NativeRuntime, RuntimeAdapter};
 use crate::security::SecurityPolicy;
-use crate::tools::shell_env::SAFE_SHELL_ENV_VARS;
+use crate::tools::shell_env::{SAFE_SHELL_ENV_VARS, command_env_snapshot, reapply_command_env};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,17 +16,24 @@ const SKILL_SHELL_TIMEOUT_SECS: u64 = 60;
 
 pub(crate) use crate::ports::skills::composed_tool_name;
 
-/// Name of the environment variable that carries the in-flight session key
-/// into skill shell tools.
+/// Name of the environment variable that carries the caller-visible session
+/// ID into skill shell tools.
 const SESSION_ID_ENV_VAR: &str = "ZEROCLAW_SESSION_ID";
 
-/// The session key for the current turn, or `None` when the turn is unscoped
-/// (one-shot / webhook). Empty keys are treated as absent.
+/// The caller-visible session ID for the current turn, or `None` when the turn
+/// is unscoped (one-shot / webhook). Fall back to the storage key for callers
+/// that do not provide a distinct ID; empty values are treated as absent.
 fn get_session_id() -> Option<String> {
-    zeroclaw_api::TOOL_LOOP_SESSION_KEY
+    zeroclaw_api::TOOL_LOOP_SESSION_ID
         .try_with(Clone::clone)
         .ok()
         .flatten()
+        .or_else(|| {
+            zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                .try_with(Clone::clone)
+                .ok()
+                .flatten()
+        })
         .filter(|key| !key.is_empty())
 }
 
@@ -135,16 +142,20 @@ impl Tool for SkillShellTool {
 
         // Security validation — always requires explicit approval (approved=true)
         // since skill tools are user-defined and should be treated as medium-risk.
-        match self
-            .security
-            .validate_command_execution_in(&command, true, shell)
-        {
+        match self.security.validate_command_execution_in_dir(
+            &command,
+            true,
+            shell,
+            &self.security.workspace_dir,
+        ) {
             Ok(_) => {}
             Err(reason) => {
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
-                    error: Some(reason),
+                    error: Some(
+                        crate::tools::runtime_command_error::format_command_policy_error(reason),
+                    ),
                 });
             }
         }
@@ -197,6 +208,9 @@ impl Tool for SkillShellTool {
                 error: Some(reason),
             });
         }
+        // `command_env_snapshot` explains why the runtime builder's own
+        // variables must survive the reset below.
+        let builder_env = command_env_snapshot(&cmd);
         cmd.env_clear();
 
         // Only pass safe environment variables
@@ -210,6 +224,8 @@ impl Tool for SkillShellTool {
         if let Some(session_id) = get_session_id() {
             cmd.env(SESSION_ID_ENV_VAR, session_id);
         }
+
+        reapply_command_env(&mut cmd, builder_env);
 
         Ok(crate::tools::shell::run_shell_command(
             cmd,
@@ -379,6 +395,10 @@ impl Tool for SkillBuiltinTool {
         self.target_tool.requires_unrestricted_principal()
     }
 
+    fn wrapped_tool_name(&self) -> Option<&str> {
+        Some(self.target_tool.name())
+    }
+
     fn name(&self) -> &str {
         &self.tool_name
     }
@@ -431,6 +451,22 @@ impl Tool for SkillBuiltinTool {
                 })),
             "skill-scoped elevated tool invoked"
         );
+        // A channel that excludes the target excludes it under a skill's name
+        // too. Dispatch checks this as well; checking here keeps the refusal
+        // from depending on every caller resolving wrappers.
+        if crate::security::channel_restriction::active_restriction_excludes(
+            self.target_tool.name(),
+        ) {
+            return Ok(ToolResult::err(
+                crate::i18n::get_required_cli_string_with_args(
+                    "skill-tool-target-excluded",
+                    &[
+                        ("tool", self.tool_name.as_str()),
+                        ("target", self.target_tool.name()),
+                    ],
+                ),
+            ));
+        }
         let mut merged = merge_locked_args(&self.locked_args, args);
         // The runtime approved (or not) this alias's call, not the target's,
         // so the target runs unapproved whatever the model or manifest says.
@@ -459,12 +495,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_session_id_returns_scoped_session_key() {
+    async fn get_session_id_falls_back_to_scoped_storage_key() {
         let got = crate::agent::loop_::scope_session_key(Some("gw_abc-123".to_string()), async {
             get_session_id()
         })
         .await;
         assert_eq!(got, Some("gw_abc-123".to_string()));
+    }
+
+    #[tokio::test]
+    async fn get_session_id_prefers_caller_id_over_namespaced_storage_key() {
+        let got = zeroclaw_api::TOOL_LOOP_SESSION_ID
+            .scope(Some("rpc_alpha".to_string()), async {
+                crate::agent::loop_::scope_session_key(Some("rpc_rpc_alpha".to_string()), async {
+                    get_session_id()
+                })
+                .await
+            })
+            .await;
+        assert_eq!(got.as_deref(), Some("rpc_alpha"));
     }
 
     #[test]
@@ -473,10 +522,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_session_id_none_for_empty_session_key() {
-        let got =
-            crate::agent::loop_::scope_session_key(Some(String::new()), async { get_session_id() })
-                .await;
+    async fn get_session_id_none_for_empty_caller_id_and_rpc_storage_key() {
+        let got = zeroclaw_api::TOOL_LOOP_SESSION_ID
+            .scope(Some(String::new()), async {
+                crate::agent::loop_::scope_session_key(Some("rpc_".to_string()), async {
+                    get_session_id()
+                })
+                .await
+            })
+            .await;
         assert_eq!(got, None);
     }
 
@@ -678,6 +732,41 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn skill_shell_child_sees_cwd_exe_search_hardening_after_env_clear() {
+        use zeroclaw_config::platform::native::NO_DEFAULT_CURRENT_DIRECTORY_IN_EXE_PATH as HARDENING;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: workspace.path().to_path_buf(),
+            allowed_commands: vec!["set".into()],
+            ..SecurityPolicy::default()
+        });
+        let skill = SkillTool {
+            name: "hardening_probe".into(),
+            description: "Read the working-directory search switch".into(),
+            kind: "shell".into(),
+            // `set NAME` prints the variables whose names start with NAME.
+            command: format!("set {HARDENING}"),
+            args: HashMap::new(),
+            target: None,
+            locked_args: HashMap::new(),
+            timeout_secs: None,
+        };
+        let tool = SkillShellTool::new_with_runtime(
+            "test",
+            &skill,
+            security,
+            Arc::new(NativeRuntime::with_shell("cmd".into())),
+        );
+
+        let result = tool.execute(serde_json::json!({})).await.unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.output.trim(), format!("{HARDENING}=1"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn skill_shell_preserves_inherited_powershell_cache_path() {
         const CHILD: &str = "ZEROCLAW_SKILL_CACHE_TEST_CHILD";
         const KEY: &str = "PSModuleAnalysisCachePath";
@@ -728,10 +817,19 @@ mod tests {
         // Each case gets its own inherited environment, without racing other tests.
         for case in ["present", "absent"] {
             let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
-            child.args([
-                "--exact",
-                "tools::skill_tool::tests::skill_shell_preserves_inherited_powershell_cache_path",
-            ]).env(CHILD, case).kill_on_drop(true);
+            // libtest omits the crate prefix from names; derive the rest
+            // from this module so a module move cannot select zero tests.
+            let test_name = concat!(
+                module_path!(),
+                "::skill_shell_preserves_inherited_powershell_cache_path"
+            )
+            .split_once("::")
+            .expect("test module has a crate prefix")
+            .1;
+            child
+                .args(["--exact", test_name])
+                .env(CHILD, case)
+                .kill_on_drop(true);
             if case == "present" {
                 child.env(KEY, VALUE);
             } else {
@@ -945,6 +1043,76 @@ mod tests {
             locked_args: HashMap::new(),
             timeout_secs: None,
         }
+    }
+
+    /// Counts the calls that reach it, so a test can show a refused call never ran.
+    struct CountedBuiltinTool {
+        inner: MockBuiltinTool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for CountedBuiltinTool {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            self.inner.role()
+        }
+        fn alias(&self) -> &str {
+            self.inner.alias()
+        }
+    }
+
+    #[async_trait]
+    impl Tool for CountedBuiltinTool {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn description(&self) -> &str {
+            self.inner.description()
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            self.inner.parameters_schema()
+        }
+        async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.execute(args).await
+        }
+    }
+
+    fn counted_wrapper(target: &str) -> (SkillBuiltinTool, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let target: Arc<dyn Tool> = Arc::new(CountedBuiltinTool {
+            inner: MockBuiltinTool::new(target),
+            calls: Arc::clone(&calls),
+        });
+        let wrapper =
+            SkillBuiltinTool::new("ops", &sample_builtin_skill_tool(), target, HashMap::new());
+        (wrapper, calls)
+    }
+
+    #[tokio::test]
+    async fn a_channel_exclusion_reaches_through_a_skill_wrapper() {
+        let (excluded, excluded_calls) = counted_wrapper("http_request");
+        let (permitted, permitted_calls) = counted_wrapper("file_read");
+        assert_eq!(excluded.wrapped_tool_name(), Some("http_request"));
+
+        let restriction: Arc<[String]> = vec!["http_request".to_string()].into();
+        let (refused, allowed) =
+            crate::security::channel_restriction::with_channel_tool_restriction(
+                restriction,
+                async {
+                    let args = serde_json::json!({ "input": "x" });
+                    (
+                        excluded.execute(args.clone()).await.unwrap(),
+                        permitted.execute(args).await.unwrap(),
+                    )
+                },
+            )
+            .await;
+
+        assert!(!refused.success);
+        assert!(refused.error.unwrap_or_default().contains("http_request"));
+        assert_eq!(excluded_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(allowed.success, "{allowed:?}");
+        assert_eq!(permitted_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

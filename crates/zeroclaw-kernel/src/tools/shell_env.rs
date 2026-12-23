@@ -1,5 +1,7 @@
 //! Shared baseline environment for shell child processes.
 
+use std::ffi::OsString;
+
 /// One immutable, session-scoped client environment shared by shell execution
 /// and RPC admission. Only the handles are cloned; values are neither copied
 /// into admission state nor persisted. Eligibility is resolved from live grants.
@@ -9,7 +11,16 @@ pub type ForwardedEnvironment = std::sync::Arc<std::collections::HashMap<String,
 /// Only functional variables are included — never API keys or secrets.
 #[cfg(not(target_os = "windows"))]
 pub const SAFE_SHELL_ENV_VARS: &[&str] = &[
-    "PATH", "HOME", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "USER", "SHELL", "TMPDIR",
+    "PATH",
+    "HOME",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "USER",
+    "SHELL",
+    "TMPDIR",
+    "ZEROCLAW_CONFIG_DIR",
 ];
 
 /// Windows allowlist kept as a named slice so every platform's tests can assert
@@ -38,11 +49,44 @@ pub(crate) const WINDOWS_SAFE_SHELL_ENV_VARS: &[&str] = &[
     "TERM",
     "LANG",
     "USERNAME",
+    "ZEROCLAW_CONFIG_DIR",
 ];
 
 /// Windows variables needed for cmd.exe, PowerShell module discovery, and program resolution.
 #[cfg(target_os = "windows")]
 pub const SAFE_SHELL_ENV_VARS: &[&str] = WINDOWS_SAFE_SHELL_ENV_VARS;
+
+/// Variables the runtime's command builder set on `process`; `None` marks one
+/// the builder removed. They are part of the builder's spawn contract, which
+/// `zeroclaw_config::platform::native` owns, so a spawner that must
+/// `env_clear` takes this snapshot first and restores it with
+/// [`reapply_command_env`].
+pub fn command_env_snapshot(
+    process: &tokio::process::Command,
+) -> Vec<(OsString, Option<OsString>)> {
+    process
+        .as_std()
+        .get_envs()
+        .map(|(key, value)| (key.to_os_string(), value.map(|value| value.to_os_string())))
+        .collect()
+}
+
+/// Restore a [`command_env_snapshot`] after `env_clear`.
+pub fn reapply_command_env(
+    process: &mut tokio::process::Command,
+    snapshot: Vec<(OsString, Option<OsString>)>,
+) {
+    for (key, value) in snapshot {
+        match value {
+            Some(value) => {
+                process.env(key, value);
+            }
+            None => {
+                process.env_remove(key);
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

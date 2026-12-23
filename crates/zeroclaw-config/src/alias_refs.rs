@@ -1,6 +1,7 @@
 //! Alias reference discovery for typed delete-with-cascade
 
-use crate::schema::Config;
+use crate::schema::{Config, expand_tilde_path};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AliasKind {
@@ -385,6 +386,9 @@ fn delete_provider(
 }
 
 fn scrub_model_provider_refs(cfg: &mut Config, target: &str) {
+    if cfg.goal.verifier.model_provider.trim() == target {
+        cfg.goal.verifier.model_provider = crate::providers::ModelProviderRef::default();
+    }
     for agent in cfg.agents.values_mut() {
         if agent.classifier_provider.trim() == target {
             agent.classifier_provider = crate::providers::ModelProviderRef::default();
@@ -552,6 +556,7 @@ fn delete_channel(
 /// is never scrubbed (a delete carrying one is refused before reaching here).
 /// Comparisons `.trim()` to mirror `find_all_references` and `validate()`.
 fn scrub_channel_refs(cfg: &mut Config, target: &str) {
+    cfg.channels.debounce_ms_by_alias.remove(target);
     for agent in cfg.agents.values_mut() {
         agent.channels.retain(|ch| ch.trim() != target);
     }
@@ -610,6 +615,66 @@ pub struct RenameReport {
     /// The alias the entry now lives under.
     pub new_alias: String,
     pub dirty_paths: Vec<String>,
+}
+
+/// Keep the original CLI fallback even when no home directory can be found.
+pub fn wechat_state_dir(configured: Option<&str>) -> PathBuf {
+    const DEFAULT: &str = "~/.zeroclaw/wechat";
+    let dir = expand_tilde_path(configured.unwrap_or(DEFAULT));
+    if dir == Path::new(DEFAULT) {
+        ".zeroclaw/wechat".into()
+    } else {
+        dir
+    }
+}
+
+/// Explicit paths reserve both their spelling and any existing filesystem alias.
+pub fn wechat_dir_claimed(cfg: &Config, dir: &Path) -> bool {
+    let real = std::cell::LazyCell::new(|| dir.canonicalize().ok());
+    cfg.channels
+        .wechat
+        .values()
+        .filter_map(|c| c.state_dir.as_deref())
+        .any(|value| {
+            let path = wechat_state_dir(Some(value));
+            path == dir
+                || real
+                    .as_ref()
+                    .is_some_and(|p| path.canonicalize().as_ref().ok() == Some(p))
+        })
+}
+
+/// Per-alias fallback for WeChat installations with multiple CLI accounts.
+/// An invalid key must never address a directory outside the data root.
+pub fn wechat_alias_dir(cfg: &Config, alias: &str) -> PathBuf {
+    let key: String = url::form_urlencoded::byte_serialize(alias.as_bytes()).collect();
+    let mut dir = cfg.data_dir.join("wechat").join(format!("alias-{key}"));
+    // A renamed account may still own this path when its old name is reused.
+    let mut index = 0;
+    while wechat_dir_claimed(cfg, &dir) {
+        index += 1;
+        dir.set_file_name(format!("alias-{key}.{index}"));
+    }
+    dir
+}
+
+// The old name can be reused immediately. Pin its directory in the same
+// config change without rewriting account.json outside the config commit.
+fn renamed_wechat_dir(cfg: &Config, old: &str, legacy: PathBuf) -> Option<String> {
+    let scoped = wechat_alias_dir(cfg, old);
+    if scoped.join("account.json").is_file() {
+        return Some(scoped.to_string_lossy().into_owned());
+    }
+    if wechat_dir_claimed(cfg, &legacy) {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        login_alias: String,
+    }
+    let file = std::fs::File::open(legacy.join("account.json")).ok()?;
+    let owner: Owner = serde_json::from_reader(file).ok()?;
+    (owner.login_alias == old).then(|| legacy.to_string_lossy().into_owned())
 }
 
 /// Why a [`rename_with_cascade`] did not complete. Unlike [`CascadeError`] there
@@ -672,6 +737,13 @@ pub fn rename_with_cascade(
         Ok(true) => {}
         Ok(false) => return Err(RenameError::NotFound(entry_path(kind, old_alias))),
         Err(e) => return Err(RenameError::InvalidName(e)),
+    }
+
+    if section == "channels.wechat" && cfg.channels.wechat[new_alias].state_dir.is_none() {
+        let dir = renamed_wechat_dir(cfg, old_alias, wechat_state_dir(None));
+        if let Some(channel) = cfg.channels.wechat.get_mut(new_alias) {
+            channel.state_dir = dir;
+        }
     }
 
     // Rewrite every referrer old → new. Mirrors the `collect_*_refs` walks
@@ -852,6 +924,10 @@ fn rewrite_model_provider_refs(
     let old_target = format!("{family}.{old}");
     let new_target = format!("{family}.{new}");
     let mut dirty = Vec::new();
+    if cfg.goal.verifier.model_provider.trim() == old_target {
+        cfg.goal.verifier.model_provider = new_target.as_str().into();
+        dirty.push("goal.verifier.model_provider".to_string());
+    }
     for (name, agent) in cfg.agents.iter_mut() {
         let mut touched = false;
         if agent.model_provider.trim() == old_target {
@@ -955,6 +1031,13 @@ fn rewrite_channel_refs(cfg: &mut Config, channel_type: &str, old: &str, new: &s
     let old_target = format!("{channel_type}.{old}");
     let new_target = format!("{channel_type}.{new}");
     let mut dirty = Vec::new();
+    if let Some(ms) = cfg.channels.debounce_ms_by_alias.remove(&old_target) {
+        cfg.channels
+            .debounce_ms_by_alias
+            .entry(new_target.clone())
+            .or_insert(ms);
+        dirty.push("channels.debounce_ms_by_alias".to_string());
+    }
     for (name, agent) in cfg.agents.iter_mut() {
         let mut touched = false;
         for ch in agent.channels.iter_mut() {
@@ -1073,6 +1156,22 @@ fn collect_provider_refs(
     let target = format!("{family}.{alias}");
     match category {
         ProviderCategory::Models => {
+            if cfg.goal.verifier.model_provider.trim() == target {
+                let site = if cfg.goal.enabled {
+                    RefSite::hard(
+                        "goal.verifier.model_provider".to_string(),
+                        ScrubAction::Refuse,
+                        cfg.goal.verifier.model_provider.as_str(),
+                    )
+                } else {
+                    RefSite::soft(
+                        "goal.verifier.model_provider".to_string(),
+                        ScrubAction::ClearOptional,
+                        cfg.goal.verifier.model_provider.as_str(),
+                    )
+                };
+                sites.push(site);
+            }
             for (name, agent) in sorted_agents(cfg) {
                 if agent.model_provider.trim() == target {
                     sites.push(RefSite::hard(
@@ -1175,6 +1274,15 @@ fn collect_provider_refs(
 
 fn collect_channel_refs(cfg: &Config, channel_type: &str, alias: &str, sites: &mut Vec<RefSite>) {
     let target = format!("{channel_type}.{alias}");
+    if cfg.channels.debounce_ms_by_alias.contains_key(&target) {
+        sites.push(RefSite::soft(
+            format!("channels.debounce_ms_by_alias[{target}]"),
+            ScrubAction::RemoveMapKey {
+                key: target.clone(),
+            },
+            &target,
+        ));
+    }
     // validate() trims channel refs before resolving (agent channels
     // schema.rs:17183, peer-group channel :17418); trim the stored value before
     // matching, mirror the dotted-vs-bare rule, and keep the raw text.
@@ -1992,6 +2100,48 @@ mod tests {
     }
 
     #[test]
+    fn goal_verifier_provider_follows_model_alias_lifecycle() {
+        let mut cfg = cfg_with_provider("anthropic", "default");
+        cfg.goal.enabled = true;
+        cfg.goal.default_token_limit = Some(0);
+        cfg.goal.default_cost_limit_usd = Some(0.0);
+        cfg.goal.verifier.model_provider = "anthropic.default".into();
+        let kind = provider_kind("anthropic");
+
+        let plan = plan_delete(&cfg, &kind, "default");
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|site| site.path == "goal.verifier.model_provider"),
+            "the enabled mandatory verifier must block provider deletion: {plan:?}"
+        );
+
+        let report = rename_with_cascade(&mut cfg, &kind, "default", "primary")
+            .expect("provider rename rewrites the verifier reference");
+        assert_eq!(
+            cfg.goal.verifier.model_provider.as_str(),
+            "anthropic.primary"
+        );
+        assert!(
+            report
+                .dirty_paths
+                .iter()
+                .any(|path| path == "goal.verifier.model_provider")
+        );
+
+        cfg.goal.enabled = false;
+        let report = delete_with_cascade(&mut cfg, &kind, "primary", CascadePolicy::RefuseOnHard)
+            .expect("disabled optional verifier reference is scrubbed on deletion");
+        assert!(
+            report
+                .applied
+                .iter()
+                .any(|site| site.path == "goal.verifier.model_provider")
+        );
+        assert!(cfg.goal.verifier.model_provider.is_empty());
+    }
+
+    #[test]
     fn cascade_scrubs_whitespace_padded_refs() {
         // scrub must trim like find/validate, else a padded ref find() flags is
         // left behind and the post-condition fails.
@@ -2419,6 +2569,26 @@ mod tests {
 
     // ── delete_with_cascade (channels) ──────────────────────────────────────
 
+    #[test]
+    fn wechat_rename_reserves_tagged_default_before_alias_reuse() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().to_path_buf();
+        let mut cfg = Config {
+            data_dir: legacy.clone(),
+            ..Default::default()
+        };
+        std::fs::write(legacy.join("account.json"), br#"{"login_alias":"office"}"#).unwrap();
+        assert_eq!(renamed_wechat_dir(&cfg, "other", legacy.clone()), None);
+        let dir = renamed_wechat_dir(&cfg, "office", legacy.clone());
+        assert_eq!(dir.as_deref(), legacy.to_str());
+        cfg.channels
+            .wechat
+            .entry("work".into())
+            .or_default()
+            .state_dir = dir;
+        assert_eq!(renamed_wechat_dir(&cfg, "office", legacy), None);
+    }
+
     fn channel_kind() -> AliasKind {
         AliasKind::Channel {
             channel_type: "discord".to_string(),
@@ -2430,6 +2600,47 @@ mod tests {
             .unwrap_or_default()
             .iter()
             .any(|k| k == alias)
+    }
+
+    #[test]
+    fn debounce_override_follows_channel_rename_and_delete() {
+        let mut cfg = empty_config();
+        cfg.create_map_key("channels.discord", "main").unwrap();
+        cfg.channels
+            .debounce_ms_by_alias
+            .insert("discord.main".into(), 250);
+        cfg.channels
+            .debounce_ms_by_alias
+            .insert("signal.main".into(), 800);
+        let kind = channel_kind();
+        let rename = rename_with_cascade(&mut cfg, &kind, "main", "primary").unwrap();
+        assert_eq!(cfg.channels.debounce_ms_by_alias["discord.primary"], 250);
+        assert!(
+            !cfg.channels
+                .debounce_ms_by_alias
+                .contains_key("discord.main")
+        );
+        assert!(
+            rename
+                .dirty_paths
+                .iter()
+                .any(|path| path == "channels.debounce_ms_by_alias")
+        );
+
+        let delete =
+            delete_with_cascade(&mut cfg, &kind, "primary", CascadePolicy::RefuseOnHard).unwrap();
+        assert!(
+            delete
+                .dirty_paths()
+                .iter()
+                .any(|path| path == "channels.debounce_ms_by_alias")
+        );
+        assert!(
+            !cfg.channels
+                .debounce_ms_by_alias
+                .contains_key("discord.primary")
+        );
+        assert_eq!(cfg.channels.debounce_ms_by_alias["signal.main"], 800);
     }
 
     #[test]

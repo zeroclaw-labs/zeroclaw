@@ -3,7 +3,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(target_os = "linux", test))]
 use std::time::Duration;
 
 /// What the writer can establish about a clipboard copy.
