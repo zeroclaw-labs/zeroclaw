@@ -9,10 +9,12 @@ name: Docker Hub Mirror
 # decides which tags belong to the release, and moves a floating tag only when
 # GHCR's copy of it already points at this release.
 #
-# Docker Publish calls this after every run that pushed images. A manual
-# dispatch copies a release again (after a Docker Hub outage, or for a release
-# published before this workflow existed); it prints the plan without copying
-# unless `push` is set.
+# Docker Publish calls this after every run that pushed a stable release.
+# Release Stable calls it too when a pushed tag started the release, because
+# Docker Publish is then a separate run that doesn't wait for the default and
+# Debian images. A manual dispatch copies a release again (after a Docker Hub
+# outage, or for a release published before this workflow existed); it prints
+# the plan without copying unless `push` is set.
 #
 # The token is the `DOCKERHUB_TOKEN` secret of the `docker-hub` environment.
 # Each caller passes it on by name (GitHub resolves an environment secret only
@@ -56,7 +58,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # Every run that copies shares this one group, whatever release it is for
-    # and whether Docker Publish or a person started it. The script reads which
+    # and whether a workflow or a person started it. The script reads which
     # digest each GHCR tag points at and then writes that to Docker Hub, so two
     # overlapping runs could put a floating tag back on an older release.
     # `queue: max` keeps every waiting copy; by default a newer arrival cancels

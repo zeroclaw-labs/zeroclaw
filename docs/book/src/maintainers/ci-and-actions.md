@@ -229,7 +229,7 @@ GitHub Latest before building and again before promoting each signed image
 digest. If Latest changes during a build, the versioned image may already
 be published. Check its digest and the current floating tag before retrying.
 
-Every run that pushes ends with the `docker-hub` job, which calls Docker Hub Mirror for the release.
+Every run that pushes a stable release ends with the `docker-hub` job, which calls Docker Hub Mirror for it.
 
 ### Docker Hub Mirror (`docker-hub-mirror.yml`)
 
@@ -239,9 +239,9 @@ The script copies the release's pinned tags (`vX.Y.Z`, `vX.Y.Z-debian`, `<stem>-
 
 Copies run one at a time. The script reads GHCR's tags and then writes them to Docker Hub, so a copy of an older release that overlapped a newer one could put `latest` back. Every run that copies therefore waits in one shared concurrency group, for every release and for both ways of starting it, and reads the tags only once it is its turn. Waiting copies are kept in order, not cancelled. Dry runs copy nothing and don't wait.
 
-Docker Publish calls it from its `docker-hub` job after the image jobs finish, including when one matrix leg failed, and only for a `v*` release ref. To copy a release again, for example after a Docker Hub outage, dispatch it with the release tag: it prints the plan unless `push` is set.
+Docker Publish calls it from its `docker-hub` job after the image jobs finish, including when one matrix leg failed, and only for a stable release tag; prerelease images stay on GHCR. A release started by a tag push calls it once more, from Release Stable after its `docker` job: Docker Publish is then a separate run, and its copy can finish before the default and Debian images exist. To copy a release again, for example after a Docker Hub outage, dispatch it with the release tag: it prints the plan unless `push` is set.
 
-The token lives in the `docker-hub` environment as `DOCKERHUB_TOKEN`. GitHub resolves an environment secret in a reusable workflow only when each caller passes it on by name, so `release-stable-manual.yml` passes that one secret to Docker Publish, which passes it to the mirror. Without the token, a copy is skipped with a warning annotation and the run stays green.
+The token lives in the `docker-hub` environment as `DOCKERHUB_TOKEN`. GitHub resolves an environment secret in a reusable workflow only when each caller passes it on by name, so `release-stable-manual.yml` passes that one secret to Docker Publish, which passes it to the mirror, and to its own mirror call. Without the token, a copy is skipped with a warning annotation and the run stays green.
 
 ### Discord Release (`discord-release.yml`)
 

@@ -260,6 +260,8 @@ fn docker_hub_receives_copies_of_published_images_not_rebuilds() {
         "!cancelled()",
         "(inputs.push || github.event_name == 'push')",
         "startsWith(inputs.release_ref || github.ref_name, 'v')",
+        // The copy script refuses a prerelease tag, which Docker Publish builds.
+        "!contains(inputs.release_ref || github.ref_name, '-')",
         "uses: ./.github/workflows/docker-hub-mirror.yml",
         "release_ref: ${{ inputs.release_ref || github.ref_name }}",
         "\n    permissions:\n      contents: read\n    secrets:\n      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}",
@@ -282,6 +284,22 @@ fn docker_hub_receives_copies_of_published_images_not_rebuilds() {
         1,
         "the release must pass Docker Publish no secret but the Docker Hub token"
     );
+
+    // A pushed tag runs Docker Publish beside the release, so that copy can
+    // miss the default and Debian images. The release copies once they exist.
+    let tag_push_copy = top_level_job(&release, "docker-hub");
+    for required in [
+        "needs: [validate, docker]",
+        "if: ${{ !cancelled() && github.event_name == 'push' && needs.docker.result == 'success' }}",
+        "uses: ./.github/workflows/docker-hub-mirror.yml",
+        "release_ref: ${{ needs.validate.outputs.tag }}",
+        "\n    permissions:\n      contents: read\n    secrets:\n      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}",
+    ] {
+        assert!(
+            tag_push_copy.contains(required),
+            "the tag-push release's Docker Hub call is missing invariant: {required}"
+        );
+    }
 
     let mirror = workflow("docker-hub-mirror.yml");
     let copy_job = top_level_job(&mirror, "mirror");
