@@ -25,10 +25,14 @@ use zeroclaw_api::model_provider::ChatMessage;
 use zeroclaw_api::tool_carrier::{classify, is_tool_result_carrier, rebuild_carrier};
 
 // Qwen's compatible API documents raw Base64 video files strictly below 7 MB.
+#[cfg(test)]
 const MAX_VIDEO_BYTES: usize = 7_000_000 - 1;
+#[cfg(test)]
 const PREFIX: &str = "[VIDEO:";
+#[cfg(test)]
 const DATA_PREFIX: &str = "data:video/mp4;base64,";
 
+#[cfg(test)]
 pub(crate) fn supports_model(model: &str) -> bool {
     // Keep the transport scoped to documented video-capable model families.
     [
@@ -52,11 +56,13 @@ pub(crate) fn supports_model(model: &str) -> bool {
 
 /// A dispatch-local result. Only successfully loaded references become videos;
 /// retained text is never scanned again by the wire serializer.
+#[cfg(test)]
 pub(crate) struct PreparedVideoMessage {
     pub text: String,
     pub videos: Vec<String>,
 }
 
+#[cfg(test)]
 pub(crate) async fn prepare_messages(
     messages: &[ChatMessage],
     model: &str,
@@ -143,6 +149,7 @@ pub(crate) async fn prepare_messages(
     prepared
 }
 
+#[cfg(test)]
 async fn load_video(source: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
     let bytes = if let Some(encoded) = source.strip_prefix(DATA_PREFIX) {
         ensure!(
@@ -172,6 +179,7 @@ async fn load_video(source: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn read_local_video(
     source: &str,
     limit: usize,
@@ -203,6 +211,7 @@ fn read_local_video(
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn open_video_file_nofollow(resolved: &std::path::Path) -> anyhow::Result<cap_std::fs::File> {
     #[cfg(unix)]
     use cap_fs_ext::OpenOptionsSyncExt;
