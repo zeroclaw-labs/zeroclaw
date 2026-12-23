@@ -20,6 +20,13 @@ Traditional carrier voice: the agent picks up, transcribes the caller, replies w
 
 {{#config-fields channels.voice_call}}
 
+`auth_token` is a secret. A value that begins with `enc2:` or `enc:` is read as
+stored ciphertext, so a provider token that happens to begin that way is not used as written and
+normally stops the config from loading; store it in 1Password and set `auth_token` to its
+`op://vault/item/field` reference instead.
+
+{{#secret-config channels.voice_call.<alias>.auth_token}}
+
 ## Voice Wake (local wake-word)
 
 Runs locally, listens on the mic, triggers agent interaction when it hears the wake phrase. Useful for:
@@ -37,7 +44,9 @@ The agent doesn't send audio anywhere; wake detection is local. Only post-wake s
 
 ## TTS (outbound speech synthesis)
 
-TTS is an output service channels call into, not its own inbound channel. Global defaults live under `tts`. TTS provider instances are configured under `providers.tts.<type>.<alias>` (OpenAI, ElevenLabs, Google, Edge, Piper) and selected per agent via the agent's `tts_provider`. See [Model Providers](../providers/overview.md) for the provider entries and per-agent wiring. Provider API keys are secrets; set them through the gateway, zerocode, or `zeroclaw config set`, never in plaintext.
+ TTS is an output service channels call into, not its own inbound channel. Global defaults live under `tts`. TTS provider instances are configured under `providers.tts.<type>.<alias>` (OpenAI, ElevenLabs, Google, Edge, Piper) and selected per agent via the agent's `tts_provider`. See [Model Providers](../providers/overview.md) for the provider entries and per-agent wiring. Provider API keys are secrets; set them through the gateway, zerocode, or `zeroclaw config set`, never in plaintext.
+
+> **OpenAI-compatible TTS requires `model`.** OpenAI retires its legacy Speech API models (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`) on **2027-01-06**, and the provider no longer falls back to `tts-1`. Set `providers.tts.openai.<alias>.model` explicitly for an OpenAI-compatible endpoint (for example a self-hosted Kokoro-FastAPI, openedai-speech, or Groq endpoint); entries without it are skipped and reported by `zeroclaw doctor`.
 
 ---
 

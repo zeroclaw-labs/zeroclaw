@@ -142,8 +142,10 @@ if [[ "$translate" -eq 1 ]]; then
     sync_args+=(--config-dir "$CONFIG_DIR")
   fi
   ( cd "$REPO_ROOT" && cargo "${sync_args[@]}" )
-  ( cd "$REPO_ROOT" && cargo mdbook check )
 fi
+
+# Prepared and freshly translated catalogues must pass the same release checks.
+( cd "$REPO_ROOT" && cargo mdbook check --release-examples )
 
 if [[ -n "$(git -C "$SUBMODULE_PATH" status --porcelain)" ]]; then
   git -C "$SUBMODULE_PATH" add -A

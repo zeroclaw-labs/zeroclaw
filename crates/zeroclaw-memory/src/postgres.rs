@@ -380,6 +380,10 @@ impl Memory for PostgresMemory {
         "postgres"
     }
 
+    fn upserts_by_owner_and_key(&self) -> bool {
+        true
+    }
+
     async fn store(
         &self,
         key: &str,
@@ -1070,16 +1074,19 @@ mod tests {
             .unwrap();
 
         runtime.block_on(async {
-            let memory = PostgresMemory::new(
-                "ci",
-                &database_url,
-                &schema.name,
-                "memories",
-                Some(5),
-                Some(false),
-                None,
-            )
-            .unwrap();
+            let reopen = || {
+                PostgresMemory::new(
+                    "ci",
+                    &database_url,
+                    &schema.name,
+                    "memories",
+                    Some(5),
+                    Some(false),
+                    None,
+                )
+                .expect("open PostgreSQL memory backend")
+            };
+            let memory = reopen();
 
             memory
                 .store(
@@ -1090,10 +1097,54 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            drop(memory);
+            let memory = reopen();
             let stored = memory.get("ci_key").await.unwrap().unwrap();
             assert_eq!(stored.content, "PostgreSQL CI value");
+            assert_eq!(stored.category, MemoryCategory::Core);
+            assert_eq!(stored.session_id.as_deref(), Some("ci_session"));
             assert_eq!(memory.count().await.unwrap(), 1);
             assert!(memory.health_check().await);
+
+            assert!(memory.upserts_by_owner_and_key());
+            let memory = crate::ScannedMemory::new(
+                memory,
+                &zeroclaw_config::schema::MemoryPolicyConfig {
+                    max_entries_per_category: 1,
+                    max_entries_per_namespace: 1,
+                    ..Default::default()
+                },
+            );
+            memory
+                .store(
+                    "ci_key",
+                    "PostgreSQL CI updated value",
+                    MemoryCategory::Core,
+                    Some("ci_session"),
+                )
+                .await
+                .unwrap();
+            drop(memory);
+            let memory = reopen();
+            let stored = memory.get("ci_key").await.unwrap().unwrap();
+            assert_eq!(stored.content, "PostgreSQL CI updated value");
+            assert_eq!(stored.category, MemoryCategory::Core);
+            assert_eq!(stored.session_id.as_deref(), Some("ci_session"));
+            assert_eq!(memory.count().await.unwrap(), 1);
+
+            let entries = memory
+                .list(Some(&MemoryCategory::Core), Some("ci_session"))
+                .await
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].content, "PostgreSQL CI updated value");
+            assert!(
+                memory
+                    .list(Some(&MemoryCategory::Core), Some("ci_other_session"))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
 
             let sibling_id = memory.ensure_agent_uuid("sibling").await.unwrap();
             memory
@@ -1128,6 +1179,9 @@ mod tests {
                 .await
                 .unwrap();
             assert!(memory.forget("ci_key").await.unwrap());
+            drop(memory);
+            let memory = reopen();
+            assert!(memory.get("ci_key").await.unwrap().is_none());
             assert_eq!(memory.count().await.unwrap(), 0);
             assert!(!memory.forget("ci_key").await.unwrap());
         });

@@ -520,8 +520,8 @@ impl AcpServer {
             policy.resolved_enable_mcp(config, agent_alias),
             policy.exclude_memory,
             &capabilities,
-            self.sop_engine.clone(),
-            self.sop_audit.clone(),
+            self.sop_engine.clone().map(Into::into),
+            self.sop_audit.clone().map(Into::into),
             self.canvas_store.clone(),
             self.store.clone(),
             live,
@@ -2787,6 +2787,7 @@ impl AcpServer {
             let consolidation_config = self.config_snapshot();
             let memory_config = consolidation_config.memory.clone();
             let assistant_resp = result_text.clone();
+            let record_session_id = session_id.clone();
             zeroclaw_spawn::spawn!(async move {
                 let Some((model_provider, model, temperature)) = build_consolidation_model(
                     &consolidation_config,
@@ -2794,14 +2795,19 @@ impl AcpServer {
                     &consolidation_model,
                 ) else {
                     ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_category(::zeroclaw_log::EventCategory::Channel),
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                            .with_category(::zeroclaw_log::EventCategory::Channel)
+                            .with_attrs(::serde_json::json!({
+                                "session_id": record_session_id,
+                                "reason": "no consolidation model",
+                            })),
                         "ACP memory consolidation skipped"
                     );
                     return;
                 };
-                if let Err(e) = zeroclaw_memory::consolidation::consolidate_turn(
+                let mut report = zeroclaw_memory::consolidation::ConsolidationReport::default();
+                let result = zeroclaw_memory::consolidation::consolidate_turn_reporting(
                     model_provider.as_ref(),
                     &model,
                     temperature,
@@ -2809,17 +2815,33 @@ impl AcpServer {
                     &memory_config,
                     &user_prompt_for_consolidation,
                     &assistant_resp,
+                    &mut report,
                 )
-                .await
-                {
-                    ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_category(::zeroclaw_log::EventCategory::Channel)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                        "ACP memory consolidation skipped"
-                    );
-                }
+                .await;
+                // Keys only, never memory content: the record that links
+                // each stored row to its session.
+                let mut attrs = ::serde_json::json!({
+                    "session_id": record_session_id,
+                    "daily_key": report.daily_key,
+                    "core_keys": report.core_keys,
+                    "merged_keys": report.merged_keys,
+                    "duplicates_skipped": report.duplicates_skipped,
+                });
+                let outcome = match result {
+                    Ok(()) => ::zeroclaw_log::EventOutcome::Success,
+                    Err(e) => {
+                        attrs["error"] = ::serde_json::Value::String(format!("{e}"));
+                        ::zeroclaw_log::EventOutcome::Failure
+                    }
+                };
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                        .with_category(::zeroclaw_log::EventCategory::Channel)
+                        .with_outcome(outcome)
+                        .with_attrs(attrs),
+                    "ACP memory consolidation recorded"
+                );
             });
         }
 
@@ -3822,6 +3844,7 @@ impl AcpServer {
             trust: TrustClass::Untrusted,
             origin: TurnOrigin::Interactive,
             internal_principal: None,
+            thread_ts: None,
         });
 
         match tx.try_send(steering_input) {
@@ -3955,11 +3978,9 @@ fn to_acp_raw_input(name: &str, args: &Value) -> Value {
             let new_text = args.get("new_string").cloned().unwrap_or(Value::Null);
             serde_json::json!({ "path": path, "oldText": old_text, "newText": new_text })
         }
-        "file_write" => {
-            let path = args.get("path").cloned().unwrap_or(Value::Null);
-            let new_text = args.get("content").cloned().unwrap_or(Value::Null);
-            serde_json::json!({ "path": path, "newText": new_text })
-        }
+        // Keep write arguments as input, not an ACP creation diff. There is no
+        // oldText evidence, even when replaying a successfully completed call.
+        "file_write" => args.clone(),
         _ => args.clone(),
     }
 }
@@ -3972,11 +3993,7 @@ fn to_acp_content(name: &str, args: &Value) -> Value {
             let new_text = args.get("new_string").cloned().unwrap_or(Value::Null);
             serde_json::json!([{ "type": "diff", "path": path, "oldText": old_text, "newText": new_text }])
         }
-        "file_write" => {
-            let path = args.get("path").cloned().unwrap_or(Value::Null);
-            let new_text = args.get("content").cloned().unwrap_or(Value::Null);
-            serde_json::json!([{ "type": "diff", "path": path, "newText": new_text }])
-        }
+        "file_write" => serde_json::json!([]),
         _ => serde_json::json!([]),
     }
 }
@@ -4077,6 +4094,7 @@ fn map_tool_kind(name: &str) -> &'static str {
         | "hardware_memory_map"
         | "hardware_memory_read"
         | "image_info"
+        | "read_image"
         | "linkedin"
         | "microsoft365"
         | "model_routing_config"
@@ -5459,7 +5477,6 @@ mod tests {
         );
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn session_new_agent_init_failure_log_is_attributed_and_redacted() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -6991,7 +7008,7 @@ mod tests {
     }
 
     #[test]
-    fn file_write_raw_input_uses_acp_diff_field_names() {
+    fn file_write_input_does_not_claim_a_creation_diff() {
         let call = notification_for_turn_event(
             "sid",
             &TurnEvent::ToolCall {
@@ -7006,26 +7023,33 @@ mod tests {
         let v = serde_json::to_value(call.unwrap()).unwrap();
         let raw = &v["params"]["update"]["rawInput"];
         assert_eq!(raw["path"], "src/new.rs");
-        assert_eq!(raw["newText"], "fn main() {}");
+        assert_eq!(raw["content"], "fn main() {}");
         assert!(
             raw.get("oldText").is_none(),
             "oldText must not appear in file_write rawInput"
         );
         assert!(
-            raw.get("content").is_none(),
-            "content must not appear in rawInput"
+            raw.get("newText").is_none(),
+            "write input must not imply a creation diff"
         );
 
-        let content = &v["params"]["update"]["content"];
-        assert!(content.is_array(), "file_write must emit a content array");
-        let diff = &content[0];
-        assert_eq!(diff["type"], "diff");
-        assert_eq!(diff["path"], "src/new.rs");
-        assert_eq!(diff["newText"], "fn main() {}");
-        assert!(
-            diff.get("oldText").is_none(),
-            "oldText must be absent for file_write diff"
-        );
+        assert!(v["params"]["update"].get("content").is_none());
+        // History replay must make the same decision as a live pending call.
+        let history = ConversationMessage::AssistantToolCalls {
+            text: None,
+            tool_calls: vec![zeroclaw_api::model_provider::ToolCall {
+                id: "tc-2".into(),
+                name: "file_write".into(),
+                arguments: serde_json::json!({"path": "src/new.rs", "content": "fn main() {}"})
+                    .to_string(),
+                extra_content: None,
+            }],
+            reasoning_content: None,
+        };
+        let replay = history_notifications_for_message("sid", &history, &mut HashMap::new());
+        let replay = serde_json::to_value(&replay[0]).unwrap();
+        assert!(replay["params"]["update"].get("content").is_none());
+        assert_eq!(replay["params"]["update"]["rawInput"], *raw);
     }
 
     #[test]
@@ -7131,6 +7155,7 @@ mod tests {
             tool_call_id: "tc-replay".into(),
             content: " M acp_server.rs".into(),
             tool_name: "shell".into(),
+            session_prompt_tool_result: false,
         }]);
         let result_notes = history_notifications_for_message("sid", &result, &mut titles);
         assert_eq!(
@@ -8240,6 +8265,7 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "toolu_read_1".to_string(),
                 content: "port = 8080".to_string(),
                 tool_name: "read_file".to_string(),
@@ -8328,6 +8354,7 @@ mod tests {
                 reasoning_content: None,
             }),
             seed_row(ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
@@ -8345,6 +8372,7 @@ mod tests {
         })];
         partial.push(seed_row(ConversationMessage::ToolResults(vec![
             ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
