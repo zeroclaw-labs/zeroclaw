@@ -4554,6 +4554,8 @@ pub(crate) mod tests {
     fn response_usage_metadata_maps_to_token_usage() {
         let usage = GeminiUsageMetadata {
             prompt_token_count: Some(120),
+            tool_use_prompt_token_count: None,
+            tool_use_prompt_token_count: None,
             candidates_token_count: Some(40),
             cached_content_token_count: None,
             thoughts_token_count: None,
@@ -4571,6 +4573,7 @@ pub(crate) mod tests {
     fn empty_usage_metadata_maps_to_none() {
         let usage = GeminiUsageMetadata {
             prompt_token_count: None,
+            tool_use_prompt_token_count: None,
             candidates_token_count: None,
             cached_content_token_count: None,
             thoughts_token_count: None,
@@ -4941,6 +4944,7 @@ pub(crate) mod tests {
     fn usage_metadata_maps_cached_and_thought_tokens() {
         let usage = GeminiUsageMetadata {
             prompt_token_count: Some(500),
+            tool_use_prompt_token_count: None,
             candidates_token_count: Some(80),
             cached_content_token_count: Some(300),
             thoughts_token_count: Some(45),
