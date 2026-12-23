@@ -371,8 +371,11 @@ pub(crate) fn split_base64_image_data_uri(
         return Err(ImageDataUriRejection::NotADataUri);
     };
 
-    let header = &rest[..comma];
-    let payload = rest[comma + 1..].trim();
+    let header = rest.get(..comma).expect("comma is on a UTF-8 boundary");
+    let payload = rest
+        .get(comma + 1..)
+        .expect("comma is on a UTF-8 boundary")
+        .trim();
 
     // Matched case-sensitively, exactly as `normalize_data_uri` does, but on a
     // whole parameter rather than a substring. `contains(";base64")` also
@@ -719,18 +722,28 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
     let mut loadable_spans: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
 
-    while let Some(rel_start) = content[cursor..].find(IMAGE_MARKER_PREFIX) {
+    while let Some(rel_start) = content
+        .get(cursor..)
+        .expect("cursor is on a UTF-8 boundary")
+        .find(IMAGE_MARKER_PREFIX)
+    {
         let start = cursor + rel_start;
         retain_marker_text(
             &mut cleaned,
             materialize,
             &mut text_bytes,
             &mut retained_ends_with_whitespace,
-            &content[cursor..start],
+            content
+                .get(cursor..start)
+                .expect("marker start is on a UTF-8 boundary"),
         );
 
         let marker_start = start + IMAGE_MARKER_PREFIX.len();
-        let Some(rel_end) = content[marker_start..].find(']') else {
+        let Some(rel_end) = content
+            .get(marker_start..)
+            .expect("marker start is on a UTF-8 boundary")
+            .find(']')
+        else {
             let marker_len = content.len() - marker_start;
             if marker_len > MAX_IMAGE_MARKER_BYTES {
                 rejected_count += 1;
@@ -746,7 +759,9 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
                     materialize,
                     &mut text_bytes,
                     &mut retained_ends_with_whitespace,
-                    &content[start..],
+                    content
+                        .get(start..)
+                        .expect("marker start is on a UTF-8 boundary"),
                 );
             }
             cursor = content.len();
@@ -771,14 +786,20 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
         // as provider-visible prose. Placeholder/prose markers retain their
         // historical literal treatment.
         if end - marker_start > MAX_IMAGE_MARKER_BYTES {
-            match marker_span_class(&content[marker_start..end]) {
+            match marker_span_class(
+                content
+                    .get(marker_start..end)
+                    .expect("marker bounds are on UTF-8 boundaries"),
+            ) {
                 MarkerSpanClass::Prose => {
                     retain_marker_text(
                         &mut cleaned,
                         materialize,
                         &mut text_bytes,
                         &mut retained_ends_with_whitespace,
-                        &content[start..=end],
+                        content
+                            .get(start..=end)
+                            .expect("marker bounds are on UTF-8 boundaries"),
                     );
                 }
                 MarkerSpanClass::Loadable | MarkerSpanClass::Undecidable => {
@@ -804,7 +825,11 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
         // undecidable image-shaped span is refused with the same fixed note
         // rather than preserved verbatim: its body is attacker-controlled
         // text wearing an image marker's shape.
-        match marker_span_class(&content[marker_start..end]) {
+        match marker_span_class(
+            content
+                .get(marker_start..end)
+                .expect("marker bounds are on UTF-8 boundaries"),
+        ) {
             MarkerSpanClass::Prose => {
                 // Preserve the original marker text (placeholders like
                 // `[IMAGE:...]` or `[IMAGE:<path>]` should survive as prose
@@ -814,7 +839,9 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
                     materialize,
                     &mut text_bytes,
                     &mut retained_ends_with_whitespace,
-                    &content[start..=end],
+                    content
+                        .get(start..=end)
+                        .expect("marker bounds are on UTF-8 boundaries"),
                 );
             }
             MarkerSpanClass::Undecidable => {
@@ -830,7 +857,11 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
                 loadable_count += 1;
                 loadable_spans.push((marker_start, end));
                 if collect_refs {
-                    let candidate = collapse_wrapped_marker(&content[marker_start..end]);
+                    let candidate = collapse_wrapped_marker(
+                        content
+                            .get(marker_start..end)
+                            .expect("marker bounds are on UTF-8 boundaries"),
+                    );
                     #[cfg(test)]
                     record_candidate_ownership(candidate.len());
                     refs.push(candidate.into_owned());
@@ -847,7 +878,9 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
             materialize,
             &mut text_bytes,
             &mut retained_ends_with_whitespace,
-            &content[cursor..],
+            content
+                .get(cursor..)
+                .expect("cursor is on a UTF-8 boundary"),
         );
     }
 
@@ -2696,7 +2729,10 @@ fn trim_image_markers(text: &str, drop_here: usize) -> String {
         let retained: Vec<String> = retained_spans
             .iter()
             .map(|&(start, end)| {
-                let candidate = collapse_wrapped_marker(&text[start..end]);
+                let candidate = collapse_wrapped_marker(
+                    text.get(start..end)
+                        .expect("marker bounds are on UTF-8 boundaries"),
+                );
                 #[cfg(test)]
                 record_candidate_ownership(candidate.len());
                 candidate.into_owned()
@@ -3122,8 +3158,13 @@ async fn normalize_data_uri(
         .into());
     };
 
-    let header = &source[..comma_idx];
-    let payload = source[comma_idx + 1..].trim();
+    let header = source
+        .get(..comma_idx)
+        .expect("comma is on a UTF-8 boundary");
+    let payload = source
+        .get(comma_idx + 1..)
+        .expect("comma is on a UTF-8 boundary")
+        .trim();
 
     if !header.contains(";base64") {
         return Err(MultimodalError::InvalidMarker {
