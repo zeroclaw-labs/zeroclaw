@@ -10,6 +10,7 @@ mod recipe {
 }
 
 pub fn install() {
+    zeroclaw_runtime::install_default_ports();
     let _ = zeroclaw_runtime::composition::register_config_backed_factory(
         zeroclaw_runtime::composition::ConfigBackedFactory::new(
             recipe::capabilities,
