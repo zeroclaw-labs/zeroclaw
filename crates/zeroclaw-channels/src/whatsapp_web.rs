@@ -507,6 +507,7 @@ struct MediaCollectionOptions {
     include_document: bool,
     include_audio_documents: bool,
     include_video: bool,
+    max_audio_bytes: Option<usize>,
 }
 
 #[cfg(feature = "whatsapp-web")]
@@ -1329,6 +1330,11 @@ impl WhatsAppWebChannel {
             }
         }
 
+        let max_audio_bytes = context
+            .transcription_config
+            .as_ref()
+            .and_then(|c| c.max_audio_bytes);
+
         let mut attachments = Vec::new();
         if let Some(attachment) = fallback_media_attachment {
             attachments.push(attachment);
@@ -1342,6 +1348,7 @@ impl WhatsAppWebChannel {
                 include_document,
                 include_audio_documents: false,
                 include_video,
+                max_audio_bytes,
             },
             &mut attachments,
         )
@@ -1367,6 +1374,7 @@ impl WhatsAppWebChannel {
                     include_document: true,
                     include_audio_documents: non_ptt_enabled,
                     include_video: true,
+                    max_audio_bytes,
                 },
                 &mut attachments,
             )
@@ -1945,11 +1953,44 @@ impl WhatsAppWebChannel {
     }
 
     #[cfg(feature = "whatsapp-web")]
+    fn push_attachment_within_limit(
+        file_name: String,
+        data: Vec<u8>,
+        mime_type: Option<String>,
+        max_bytes: Option<usize>,
+        attachments: &mut Vec<MediaAttachment>,
+    ) -> bool {
+        if let Some(limit) = max_bytes
+            && data.len() > limit
+        {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                &format!(
+                    "skipping WhatsApp media attachment (downloaded {} bytes exceeds {} byte limit)",
+                    data.len(),
+                    limit
+                )
+            );
+            return false;
+        }
+
+        attachments.push(MediaAttachment {
+            file_name,
+            data,
+            mime_type,
+            marker: None,
+        });
+        true
+    }
+
+    #[cfg(feature = "whatsapp-web")]
     async fn push_downloaded_attachment(
         client: &whatsapp_rust::Client,
         downloadable: &dyn whatsapp_rust::download::Downloadable,
         file_name: String,
         mime_type: Option<String>,
+        max_bytes: Option<usize>,
         attachments: &mut Vec<MediaAttachment>,
     ) {
         let data = match client.download(downloadable).await {
@@ -1969,12 +2010,7 @@ impl WhatsAppWebChannel {
             }
         };
 
-        attachments.push(MediaAttachment {
-            file_name,
-            data,
-            mime_type,
-            marker: None,
-        });
+        Self::push_attachment_within_limit(file_name, data, mime_type, max_bytes, attachments);
     }
 
     /// Sanitize an inbound attachment filename to a single safe path component.
@@ -2375,6 +2411,7 @@ impl WhatsAppWebChannel {
                 image as &dyn Downloadable,
                 file_name,
                 Some(mime),
+                None,
                 attachments,
             )
             .await;
@@ -2396,6 +2433,7 @@ impl WhatsAppWebChannel {
                 video as &dyn Downloadable,
                 file_name,
                 Some(mime),
+                None,
                 attachments,
             )
             .await;
@@ -2417,6 +2455,7 @@ impl WhatsAppWebChannel {
                 audio as &dyn Downloadable,
                 file_name,
                 Some(mime),
+                None,
                 attachments,
             )
             .await;
@@ -2426,17 +2465,33 @@ impl WhatsAppWebChannel {
             && let Some(document) = base.document_message.as_option()
         {
             let (file_name, mime) = Self::resolve_document_filename_and_mime(document, file_prefix);
-            if !Self::is_audio_document_attachment(&file_name, &mime)
-                || options.include_audio_documents
-            {
-                Self::push_downloaded_attachment(
-                    client,
-                    document as &dyn Downloadable,
-                    file_name,
-                    Some(mime),
-                    attachments,
-                )
-                .await;
+            let is_audio_doc = Self::is_audio_document_attachment(&file_name, &mime);
+            if !is_audio_doc || options.include_audio_documents {
+                if is_audio_doc
+                    && let (Some(max_bytes), Some(file_len)) =
+                        (options.max_audio_bytes, document.file_length)
+                    && file_len > max_bytes as u64
+                {
+                    ::zeroclaw_log::record!(
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                        &format!(
+                            "skipping WhatsApp audio document attachment ({} bytes exceeds {} byte limit)",
+                            file_len, max_bytes
+                        )
+                    );
+                } else {
+                    let max_bytes = is_audio_doc.then_some(options.max_audio_bytes).flatten();
+                    Self::push_downloaded_attachment(
+                        client,
+                        document as &dyn Downloadable,
+                        file_name,
+                        Some(mime),
+                        max_bytes,
+                        attachments,
+                    )
+                    .await;
+                }
             } else {
                 ::zeroclaw_log::record!(
                     DEBUG,
@@ -2463,6 +2518,7 @@ impl WhatsAppWebChannel {
                 sticker as &dyn Downloadable,
                 file_name,
                 Some(mime),
+                None,
                 attachments,
             )
             .await;
@@ -10315,6 +10371,220 @@ mod tests {
                 .expect("wiremock records requests")
                 .is_empty(),
             "MediaPipeline must not upload audio documents when transcribe_non_ptt_audio is false"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn quoted_audio_documents_enforce_global_max_audio_bytes_before_media_pipeline() {
+        use wacore::types::message::{MessageInfo, MessageSource};
+        use wacore_binary::jid::Jid;
+        use whatsapp_rust::TokioRuntime;
+        use whatsapp_rust::bot::Bot;
+        use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
+        use whatsapp_rust_ureq_http_client::UreqHttpClient;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "text": "quoted recording transcript" })),
+            )
+            .mount(&server)
+            .await;
+
+        // Reproduce the MediaPipeline typed-only fallback where the pipeline's
+        // TranscriptionManager starts from `empty()` with no global byte limit,
+        // and the provider itself accepts larger files.
+        let mut typed = zeroclaw_config::providers::TranscriptionProviders::default();
+        typed.local_whisper.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig {
+                uri: format!("{}/v1/audio/transcriptions", server.uri()),
+                bearer_token: None,
+                model: None,
+                max_audio_bytes: 100 * 1024 * 1024,
+                timeout_secs: 30,
+                ..Default::default()
+            },
+        );
+        let pipeline_manager = zeroclaw_providers::transcription::TranscriptionManager::empty()
+            .with_typed_providers(&typed)
+            .with_agent_transcription_provider("local_whisper.default");
+        let pipeline_config = zeroclaw_config::schema::MediaPipelineConfig {
+            enabled: true,
+            transcribe_audio: true,
+            describe_images: true,
+            summarize_video: true,
+        };
+        let pipeline = crate::orchestrator::media_pipeline::MediaPipeline::new(
+            &pipeline_config,
+            Some(&pipeline_manager),
+            false,
+        );
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let store = Arc::new(crate::whatsapp_storage::RusqliteStore::new(tmp.path()).unwrap());
+        let bot = Bot::builder()
+            .with_backend_arc(store)
+            .with_transport_factory(TokioWebSocketTransportFactory::new())
+            .with_http_client(UreqHttpClient::new())
+            .with_runtime(TokioRuntime)
+            .build()
+            .await
+            .unwrap();
+        let client = bot.client();
+
+        let transcription_config = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            transcribe_non_ptt_audio: true,
+            max_audio_bytes: Some(512),
+            ..Default::default()
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let context = WhatsAppInboundContext {
+            poll_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            tx,
+            alias: Arc::new("quoted-audio-limit-test".to_string()),
+            peer_resolver: Arc::new(|| vec!["+15551234567".to_string()]),
+            allowed_groups_resolver: Arc::new(Vec::new),
+            mode: zeroclaw_config::schema::WhatsAppWebMode::Personal,
+            dm_policy: zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
+            group_policy: zeroclaw_config::schema::WhatsAppChatPolicy::Allowlist,
+            self_chat_mode: false,
+            mention_only: false,
+            passive_group_context: false,
+            bot_phone: Arc::new(Mutex::new(None)),
+            bot_lid: Arc::new(Mutex::new(None)),
+            dm_mention_patterns: Arc::new(Vec::new()),
+            group_mention_patterns: Arc::new(Vec::new()),
+            transcription_config: Some(transcription_config),
+            transcription_manager: None,
+            voice_chats: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            workspace_dir: None,
+        };
+
+        // 1. Over-limit quoted audio document (declared file_length > max_audio_bytes)
+        //    is skipped before download and never reaches the provider.
+        let quoted_over_limit = waproto::whatsapp::Message {
+            extended_text_message: waproto::whatsapp::message::ExtendedTextMessage {
+                text: Some("what did they say?".to_string()),
+                context_info: waproto::whatsapp::ContextInfo {
+                    quoted_message: waproto::whatsapp::Message {
+                        document_message: waproto::whatsapp::message::DocumentMessage {
+                            file_name: Some("meeting.m4a".to_string()),
+                            mimetype: Some("audio/mp4".to_string()),
+                            file_length: Some(1024),
+                            ..Default::default()
+                        }
+                        .into(),
+                        ..Default::default()
+                    }
+                    .into(),
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        };
+        let event = single_message_event(
+            Arc::new(quoted_over_limit),
+            Arc::new(MessageInfo {
+                source: MessageSource {
+                    chat: Jid::pn("15551234567"),
+                    sender: Jid::pn("15551234567"),
+                    is_from_me: false,
+                    is_group: false,
+                    ..Default::default()
+                },
+                id: "quoted-over-limit-1".to_string(),
+                r#type: "text".to_string(),
+                push_name: "test_user".to_string(),
+                timestamp: chrono::Utc::now(),
+                ..Default::default()
+            }),
+        );
+
+        WhatsAppWebChannel::handle_inbound_message_event(&event, &client, &context).await;
+        let dispatched = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("reply message must dispatch")
+            .expect("channel sender must remain open");
+        assert_eq!(dispatched.content, "what did they say?");
+        assert!(dispatched.attachments.is_empty());
+        assert_eq!(
+            pipeline
+                .process(&dispatched.content, &dispatched.attachments)
+                .await,
+            "what did they say?"
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("wiremock records requests")
+                .is_empty(),
+            "over-limit quoted audio document must make zero provider requests"
+        );
+
+        // 2. Post-download actual byte count enforcement (missing/inaccurate
+        //    declared file_length): over-limit payload is dropped with zero
+        //    provider requests.
+        let mut over_attachments = Vec::new();
+        assert!(!WhatsAppWebChannel::push_attachment_within_limit(
+            "quoted-meeting.m4a".to_string(),
+            vec![0u8; 600],
+            Some("audio/mp4".to_string()),
+            Some(512),
+            &mut over_attachments,
+        ));
+        assert!(over_attachments.is_empty());
+        assert_eq!(
+            pipeline
+                .process("what did they say?", &over_attachments)
+                .await,
+            "what did they say?"
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("wiremock records requests")
+                .is_empty(),
+            "post-download over-limit audio attachment must make zero provider requests"
+        );
+
+        // 3. In-limit control: a quoted audio document at the exact byte limit
+        //    is attached and transcribed once by MediaPipeline.
+        let mut in_limit_attachments = Vec::new();
+        assert!(WhatsAppWebChannel::push_attachment_within_limit(
+            "quoted-meeting.m4a".to_string(),
+            vec![0u8; 512],
+            Some("audio/mp4".to_string()),
+            Some(512),
+            &mut in_limit_attachments,
+        ));
+        assert_eq!(in_limit_attachments.len(), 1);
+        let enriched = pipeline
+            .process("what did they say?", &in_limit_attachments)
+            .await;
+        assert_eq!(
+            enriched,
+            "[Audio transcription: quoted recording transcript]\n\nwhat did they say?"
+        );
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .expect("wiremock records requests")
+                .len(),
+            1
         );
     }
 
