@@ -3381,6 +3381,35 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(60));
     }
 
+    /// An edit during the first wait moves the interval and keeps the offset.
+    /// A wait that outlives the last config writer still runs its full length.
+    #[tokio::test(start_paused = true)]
+    async fn live_heartbeat_retime_keeps_the_first_offset() {
+        let mut config = Config::default();
+        config.heartbeat.interval_minutes = 45;
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let live = authority.live_handle();
+        let start = tokio::time::Instant::now();
+        let mut offset = Some(Duration::from_secs(7));
+        {
+            let mut wait = std::pin::pin!(wait_for_heartbeat_tick(&live, None, &mut offset));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            tokio::time::advance(Duration::from_secs(30)).await;
+            config.heartbeat.interval_minutes = 1;
+            authority.publish_for_test(config);
+            wait.await;
+        }
+        assert_eq!(start.elapsed(), Duration::from_secs(67));
+        assert_eq!(offset, None);
+
+        drop(authority);
+        offset = Some(Duration::from_secs(5));
+        wait_for_heartbeat_tick(&live, None, &mut offset).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(132));
+        assert_eq!(offset, None);
+    }
+
     /// The reload drain must report the connections that were still unwinding
     /// when its budget expired, not silently declare the generation retired.
     #[tokio::test(start_paused = true)]

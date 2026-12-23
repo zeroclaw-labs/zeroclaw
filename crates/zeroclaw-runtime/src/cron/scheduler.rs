@@ -4550,6 +4550,68 @@ mod tests {
             assert_eq!(total(), 1);
         }
 
+        /// The running loop follows a published cadence, counted from its last
+        /// poll and not from the delayed start that woke it since. That start
+        /// keeps its deadline through an unrelated edit.
+        #[tokio::test(start_paused = true)]
+        async fn a_published_cadence_counts_from_the_last_poll_and_keeps_jitter_deadlines() {
+            let tmp = TempDir::new().unwrap();
+            let mut config = poll_test_config(&tmp, 1).await;
+            config.scheduler.jitter_secs = 30;
+            config.reliability.scheduler_poll_secs = 3_600;
+            let job = overdue(&config, 1_000..2_000, "echo delayed");
+            let offset = dispatch_offset(&config, TEST_AGENT, Some(&job.id));
+            // A refused run is recorded without a process, which would race
+            // the paused clock.
+            config
+                .risk_profiles
+                .entry(TEST_AGENT.into())
+                .or_default()
+                .level = crate::security::AutonomyLevel::ReadOnly;
+            let mut edited = config.clone();
+            let authority = crate::LiveConfigAuthority::new(config.clone());
+            let capability = authority.execution_capability();
+            let events = None;
+            let cancel = CancellationToken::new();
+            let component = unique_component("scheduler-cadence");
+            let start = time::Instant::now();
+            let poll = poll_due_jobs(
+                &config,
+                &events,
+                &cancel,
+                Some(&capability),
+                &component,
+                scheduler_period(config.reliability.scheduler_poll_secs),
+            );
+            tokio::pin!(poll);
+
+            assert!(!drive_until(poll.as_mut(), Duration::from_millis(500), || false).await);
+            edited.scheduler.max_run_history = 900;
+            authority.publish_for_test(edited.clone());
+            let ran = || !runs_oldest_first(&config, &job).is_empty();
+            assert!(drive_until(poll.as_mut(), Duration::from_secs(5), ran).await);
+            let late = start.elapsed() - offset;
+            assert!(late < Duration::from_millis(50), "{late:?}");
+
+            let rest = Duration::from_secs(3) - start.elapsed();
+            assert!(!drive_until(poll.as_mut(), rest, || false).await);
+            edited.reliability.scheduler_poll_secs = 5;
+            authority.publish_for_test(edited);
+            let last_poll = || {
+                crate::health::snapshot().components[&component]
+                    .last_ok
+                    .clone()
+            };
+            let before = last_poll();
+            let polled = || last_poll() != before;
+            assert!(drive_until(poll.as_mut(), Duration::from_secs(60), polled).await);
+            let next = start.elapsed();
+            assert!(
+                (Duration::from_secs(5)..Duration::from_millis(5_050)).contains(&next),
+                "{next:?}"
+            );
+        }
+
         #[tokio::test]
         async fn jitter_catch_up_staggers_all_overdue_jobs_even_with_one_slot() {
             let tmp = TempDir::new().unwrap();
