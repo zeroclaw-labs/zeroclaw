@@ -2147,3 +2147,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "embedded_video_tests.rs"]
+mod embedded_video_tests;

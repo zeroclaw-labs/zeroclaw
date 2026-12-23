@@ -20824,10 +20824,7 @@ mod tests {
                 );
             }
             let marked_suffix = format!("Answer: [42]\n\n{marker}");
-            assert_eq!(
-                error.committed_response.ends_with(&marked_suffix),
-                delivered
-            );
+            assert!(error.committed_response.ends_with(&marked_suffix));
             assert!(error.committed_response.contains(FIXTURE_SECRET));
             assert_eq!(
                 error
