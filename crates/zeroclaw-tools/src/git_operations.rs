@@ -1375,24 +1375,56 @@ impl GitOperationsTool {
     }
 
     /// Drop the stash entry whose commit id is `stash_commit`, wherever it now
-    /// sits in the stash list, or nothing when it is gone. Git has no
-    /// compare-and-drop, so the entry is located by id immediately before
-    /// the drop instead of assuming it is still `stash@{0}`.
-    async fn drop_stash_entry(&self, stash_commit: &str, working_dir: &Path) -> anyhow::Result<()> {
+    /// sits in the stash list. Returns whether that entry was dropped.
+    ///
+    /// Git drops by position only, so another Git process changing the list
+    /// between the lookup and the drop can make the position name a
+    /// different entry. Git reports the id of the entry it dropped; when that
+    /// is not `stash_commit`, the dropped entry is stored again under its
+    /// previous message, so no unrelated work is lost, and the restored
+    /// entry stays in the list. An entry already gone counts as dropped.
+    async fn drop_stash_entry(
+        &self,
+        stash_commit: &str,
+        working_dir: &Path,
+    ) -> anyhow::Result<bool> {
         let listing = self
             .run_git_read_command(
-                &["--no-optional-locks", "stash", "list", "--format=%H"],
+                &["--no-optional-locks", "stash", "list", "--format=%H%x09%gs"],
                 working_dir,
             )
             .await?;
-        if let Some(index) = listing.lines().position(|id| id.trim() == stash_commit) {
-            self.run_git_command(
+        let entries: Vec<(&str, &str)> = listing
+            .lines()
+            .map(|line| line.split_once('\t').unwrap_or((line, "")))
+            .collect();
+        let Some(index) = entries.iter().position(|(id, _)| *id == stash_commit) else {
+            return Ok(true);
+        };
+        let dropped_output = self
+            .run_git_command(
                 &["stash", "drop", &format!("stash@{{{index}}}")],
                 working_dir,
             )
             .await?;
+        let dropped_ids: Vec<&str> = dropped_output
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .filter(|token| matches!(token.len(), 40 | 64))
+            .collect();
+        if dropped_ids.contains(&stash_commit) {
+            return Ok(true);
         }
-        Ok(())
+        for id in dropped_ids {
+            let message = entries
+                .iter()
+                .find(|(listed, _)| *listed == id)
+                .map(|(_, subject)| *subject)
+                .filter(|subject| !subject.is_empty())
+                .unwrap_or("restored stash entry");
+            self.run_git_command(&["stash", "store", "-m", message, id], working_dir)
+                .await?;
+        }
+        Ok(false)
     }
 
     /// Check a stash action's mutation set against `deny_write`. `push`/`save`
@@ -3122,10 +3154,17 @@ impl GitOperationsTool {
                     .run_git_command(&["stash", "apply", &stash_commit], working_dir)
                     .await;
                 match applied {
-                    Ok(output) => self
-                        .drop_stash_entry(&stash_commit, working_dir)
-                        .await
-                        .map(|()| output),
+                    Ok(output) => match self.drop_stash_entry(&stash_commit, working_dir).await {
+                        Ok(true) => Ok(output),
+                        Ok(false) => Ok(format!(
+                            "{output}{}",
+                            crate::i18n::get_required_tool_string_with_args(
+                                "tool-git-operations-note-stash-kept",
+                                &[("commit", stash_commit.as_str())],
+                            )
+                        )),
+                        Err(e) => Err(e),
+                    },
                     Err(e) => Err(e),
                 }
             }
@@ -8745,6 +8784,57 @@ mod tests {
             run_git(&root, &["stash", "list", "--format=%H"]),
             unchecked,
             "only the restored entry is dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn stash_pop_cleanup_never_loses_an_entry_stored_before_the_drop() {
+        // Another Git process stores an entry after the restore located its
+        // entry's position and before the drop, so `stash@{0}` now names the
+        // unrelated entry. The cleanup must not lose it: it is stored again
+        // and the restored entry stays in the list.
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt", "other.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        let ident = ["-c", "user.email=t@t", "-c", "user.name=t"];
+        std::fs::write(root.join("other.txt"), "unrelated work").unwrap();
+        let unrelated = run_git(&root, &[&ident[..], &["stash", "create"]].concat());
+        run_git(&root, &["checkout", "--", "other.txt"]);
+        std::fs::write(root.join("notes.txt"), "checked change").unwrap();
+        run_git(
+            &root,
+            &[&ident[..], &["stash", "push", "-m", "checked"]].concat(),
+        );
+        let checked = run_git(&root, &["rev-parse", "refs/stash"]);
+
+        // Mutating commands: 1 = apply, 2 = drop.
+        let tool = racing_tool_at(&root, 2, &["stash", "store", "-m", "unrelated", &unrelated]);
+        let result = tool
+            .execute(json!({"operation": "stash", "action": "pop"}))
+            .await
+            .unwrap();
+        assert!(
+            result.success,
+            "the restore itself succeeded: {:?}",
+            result.error
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "checked change"
+        );
+        let listed = run_git(&root, &["stash", "list", "--format=%H"]);
+        assert!(
+            listed.lines().any(|id| id == unrelated),
+            "the unrelated entry must survive: {listed}"
+        );
+        assert!(
+            listed.lines().any(|id| id == checked),
+            "the restored entry stays listed: {listed}"
+        );
+        assert!(
+            result.output.as_str().contains(&checked),
+            "the result must say the restored entry was kept: {:?}",
+            result.output
         );
     }
 
