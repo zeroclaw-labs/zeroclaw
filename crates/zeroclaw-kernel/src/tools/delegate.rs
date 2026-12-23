@@ -5527,7 +5527,10 @@ impl DelegateTool {
         .await
     }
 
-    async fn execute_agentic_with_admission(
+    /// Builds the child turn's future directly in its heap pin. Unoptimized
+    /// builds reserve frame space for by-value futures, and this step stays
+    /// live beneath each nested delegate turn. Construction runs no child work.
+    fn execute_agentic_with_admission(
         &self,
         agent_name: &str,
         agent_config: &AliasedAgentConfig,
@@ -5538,8 +5541,8 @@ impl DelegateTool {
         temperature: Option<f64>,
         admission: DelegateAdmission,
         target_config: Option<&Config>,
-    ) -> anyhow::Result<ToolResult> {
-        self.execute_agentic_with_approval_registry(
+    ) -> std::pin::Pin<Box<impl Future<Output = anyhow::Result<ToolResult>>>> {
+        Box::pin(self.execute_agentic_with_approval_registry(
             agent_name,
             agent_config,
             provider_type,
@@ -5552,8 +5555,7 @@ impl DelegateTool {
                 target_config,
                 registry: &crate::agent::loop_::live_approval_channel_registry,
             },
-        )
-        .await
+        ))
     }
 
     async fn execute_agentic_with_approval_registry(
@@ -20163,6 +20165,47 @@ mod tests {
             .get(alias)
             .expect("fixture agent exists")
             .clone()
+    }
+
+    #[test]
+    fn agentic_delegate_future_does_not_inline_the_child_turn() {
+        // Nested delegate turns must not retain the whole child future inline
+        // in every forwarding frame on the executor's stack.
+        let temp = TempDir::new().unwrap();
+        let config = bounded_subdelegation_fixture(
+            &temp,
+            "http://127.0.0.1:9",
+            &[
+                ("caller", &["middle"]),
+                ("middle", &["leaf"]),
+                ("leaf", &[]),
+            ],
+            &["caller", "middle"],
+            3,
+            true,
+            false,
+        );
+        let tool = bounded_subdelegation_tool(&config);
+        let provider = DelegateCallThenFinalModelProvider::new("leaf");
+        let middle_config = bounded_agent_config(&config, "middle");
+        let future = tool.execute_agentic_with_admission(
+            "middle",
+            &middle_config,
+            "custom.local",
+            "test-model",
+            &provider,
+            "run",
+            None,
+            DelegateAdmission::Required,
+            None,
+        );
+        let size = std::mem::size_of_val(&future);
+        drop(future);
+        assert!(provider.tool_message().is_none());
+        assert!(
+            size <= 2 * std::mem::size_of::<usize>(),
+            "agentic delegation future is {size} bytes"
+        );
     }
 
     #[tokio::test]
