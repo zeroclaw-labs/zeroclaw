@@ -3138,6 +3138,9 @@ impl AnthropicModelProvider {
                                 output_tokens,
                                 cached_input_tokens,
                                 cache_creation_input_tokens,
+                                reasoning_tokens: None,
+                                provider_total_tokens: None,
+                                provider_cost_usd: None,
                             })
                         } else {
                             None

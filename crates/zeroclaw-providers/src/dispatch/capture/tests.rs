@@ -3,11 +3,135 @@ use zeroclaw_api::attribution::{Attributable, Role};
 use zeroclaw_api::session_events::capture::scope_provider_capture;
 use zeroclaw_api::session_events::payloads::{StoredPayload, content_leaf, nested_refs};
 use zeroclaw_infra::session_events::open_event_store;
-use zeroclaw_kernel::session::{
-    EffectIntent, PermissionResolver, SessionCoordinator, SessionError,
-};
 
-struct Allow;
+struct FixtureAdmission {
+    store: Arc<dyn SessionEventStore>,
+    stream: SessionStreamId,
+    branch: BranchId,
+    turn: TurnId,
+}
+
+struct FixtureObservation {
+    admission: Arc<FixtureAdmission>,
+    invocation: InvocationId,
+    started_event_id: EventId,
+}
+
+#[async_trait::async_trait]
+impl ProviderAdmissionPort for FixtureAdmission {
+    async fn admit(
+        &self,
+        intent: ProviderDispatchIntent,
+    ) -> anyhow::Result<Arc<dyn ProviderObservationPort>> {
+        let messages = PayloadRecord::json("session.reasoning/v1", &intent.messages)?;
+        let tools = PayloadRecord::json("session.bytes/v1", &intent.tools)?;
+        let request = PayloadRecord::json(
+            "session.request/v1",
+            &serde_json::json!({
+                "messages_ref": StoredPayloadRef::from(&messages),
+                "tools_ref": StoredPayloadRef::from(&tools),
+                "temperature": intent.temperature,
+                "thinking": intent.thinking,
+                "tool_round_policy": intent.tool_round_policy,
+            }),
+        )?;
+        let route = PayloadRecord::json(
+            "session.route/v1",
+            &serde_json::json!({
+                "actual_dispatch": {
+                    "provider_ref": intent.provider_ref,
+                    "model": intent.model,
+                }
+            }),
+        )?;
+        let invocation = InvocationId::new();
+        let mut prepared = SessionEvent::typed(
+            self.stream,
+            EventData::ProviderRequestPrepared {
+                context_event_id: EventId::new(),
+                request_ref: StoredPayloadRef::from(&request),
+                route_attribution_ref: StoredPayloadRef::from(&route),
+                purpose: ProviderPurpose::Main,
+            },
+            EventActor::System {
+                component: "provider_capture_fixture".into(),
+            },
+        )?;
+        prepared.branch_id = Some(self.branch.clone());
+        prepared.turn_id = Some(self.turn.clone());
+        prepared.invocation_id = Some(invocation.clone());
+        let mut started = SessionEvent::typed(
+            self.stream,
+            EventData::ProviderAttemptStarted {
+                prepared_event_id: prepared.event_id.clone(),
+                previous_attempt_event_id: intent.previous_attempt_event_id,
+                idempotency_ref: None,
+            },
+            prepared.actor.clone(),
+        )?;
+        started.branch_id = prepared.branch_id.clone();
+        started.turn_id = prepared.turn_id.clone();
+        started.invocation_id = Some(invocation.clone());
+        let head = self.store.head(&self.stream)?;
+        self.store.append_batch(AppendRequest {
+            stream_id: self.stream,
+            expected_head: head,
+            idempotency_key: format!("fixture-provider-start:{}", started.event_id),
+            events: vec![prepared, started.clone()],
+            payloads: vec![messages, tools, request, route],
+            erasure_reference_commitment: None,
+        })?;
+        Ok(Arc::new(FixtureObservation {
+            admission: Arc::new(self.clone()),
+            invocation,
+            started_event_id: started.event_id,
+        }))
+    }
+}
+
+impl Clone for FixtureAdmission {
+    fn clone(&self) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+            stream: self.stream,
+            branch: self.branch.clone(),
+            turn: self.turn.clone(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderObservationPort for FixtureObservation {
+    fn started_event_id(&self) -> EventId {
+        self.started_event_id.clone()
+    }
+
+    async fn observe(
+        &self,
+        data: EventData,
+        payloads: Vec<PayloadRecord>,
+    ) -> anyhow::Result<AppendReceipt> {
+        let mut event = SessionEvent::typed(
+            self.admission.stream,
+            data,
+            EventActor::System {
+                component: "provider_capture_fixture".into(),
+            },
+        )?;
+        event.branch_id = Some(self.admission.branch.clone());
+        event.turn_id = Some(self.admission.turn.clone());
+        event.invocation_id = Some(self.invocation.clone());
+        let head = self.admission.store.head(&self.admission.stream)?;
+        Ok(self.admission.store.append_batch(AppendRequest {
+            stream_id: self.admission.stream,
+            expected_head: head,
+            idempotency_key: format!("fixture-provider-observe:{}", event.event_id),
+            events: vec![event],
+            payloads,
+            erasure_reference_commitment: None,
+        })?)
+    }
+}
 
 struct DelayedObservationPort {
     inner: Arc<dyn ProviderObservationPort>,
@@ -1979,11 +2103,6 @@ async fn native_provider_tool_activity_preserves_real_ids_and_absence() {
         );
     }
 }
-impl PermissionResolver for Allow {
-    fn authorize(&self, _intent: &EffectIntent) -> Result<(), SessionError> {
-        Ok(())
-    }
-}
 struct Harness {
     _dir: tempfile::TempDir,
     store: Arc<dyn SessionEventStore>,
@@ -2077,9 +2196,13 @@ impl Harness {
                 erasure_reference_commitment: None,
             })
             .expect("fixture commit");
-        let coordinator = Arc::new(SessionCoordinator::new(Arc::clone(&store)));
-        let admission =
-            coordinator.provider_capture(stream, branch, turn, context_id, Arc::new(Allow));
+        let _ = context_id;
+        let admission = Arc::new(FixtureAdmission {
+            store: Arc::clone(&store),
+            stream,
+            branch,
+            turn,
+        });
         Self {
             _dir: dir,
             store,
