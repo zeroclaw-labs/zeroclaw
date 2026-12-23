@@ -634,6 +634,11 @@ fn provider_reference(provider: &dyn ModelProvider) -> String {
     provider.dispatch_reference().to_string()
 }
 
+/// Short-lived identity used by capability-route recovery for one logical call.
+fn receiver_identity(provider: &dyn ModelProvider) -> usize {
+    std::ptr::from_ref(provider).cast::<()>() as usize
+}
+
 fn capture_messages(system_prompt: Option<&str>, message: &str) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
     if let Some(system) = system_prompt {
@@ -646,6 +651,7 @@ fn capture_messages(system_prompt: Option<&str>, message: &str) -> Vec<ChatMessa
 async fn accounted_chat_call<'a, F>(
     provider: &'a dyn ModelProvider,
     model: &'a str,
+    structured: bool,
     intent: zeroclaw_api::session_events::capture::ProviderDispatchIntent,
     future: F,
 ) -> anyhow::Result<ChatResponse>
@@ -656,14 +662,41 @@ where
         .await
         .map_err(capture::stop)?;
     let provider_ref = provider_reference(provider);
+    let receiver = receiver_identity(provider);
+    let requested = model;
     let model = model.to_string();
     let mut future = Box::pin(future);
     let mut attempt = accounting::AttemptState::unstarted(provider_ref, model);
+    let mut recovery = None;
+    let mut started = false;
     let result = futures_util::future::poll_fn(move |cx| {
-        attempt.start();
-        let mut poll = || Pin::as_mut(&mut future).poll(cx);
+        if structured && !started {
+            started = true;
+            match accounting::cap_recovery_for_chat(receiver, requested) {
+                Ok(position) => recovery = position,
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+        if structured {
+            attempt.start_structured(receiver);
+        } else {
+            attempt.start();
+        }
+        let mut poll = || {
+            if structured {
+                accounting::poll_cap_chat(recovery.as_ref(), || Pin::as_mut(&mut future).poll(cx))
+            } else {
+                Pin::as_mut(&mut future).poll(cx)
+            }
+        };
         let result = match attempt.lease() {
-            Some(lease) => lease.poll_scope(poll),
+            Some(lease) => {
+                if structured {
+                    lease.poll_structured(poll)
+                } else {
+                    lease.poll_scope(poll)
+                }
+            }
             None => poll(),
         };
         if let Poll::Ready(result) = &result
@@ -671,9 +704,7 @@ where
         {
             match result {
                 Ok(response) => lease.finish_response(response),
-                Err(error) => {
-                    lease.finish_error_with_usage(crate::reliable::terminal_error_usage(error))
-                }
+                Err(error) => finish_provider_error(lease, error),
             }
         }
         result
@@ -707,6 +738,14 @@ where
         return result.map_err(capture::stop);
     }
     result
+}
+
+fn finish_provider_error(lease: &accounting::AttemptLease, error: &anyhow::Error) {
+    if let Some(incomplete) = crate::anthropic_incomplete_from_error(error) {
+        lease.record_native_incomplete(incomplete.output_limit_usage().cloned());
+    } else {
+        lease.finish_error_with_usage(crate::reliable::terminal_error_usage(error));
+    }
 }
 
 async fn accounted_string_call<'a, F>(
@@ -828,7 +867,7 @@ impl ProviderDispatch {
             messages: &messages,
             ..request
         };
-        accounted_chat_call(&*self.inner, model, intent, async move {
+        accounted_chat_call(&*self.inner, model, true, intent, async move {
             zeroclaw_log::scope!(
                 model: model,
                 => self.inner.chat_with_tool_round_policy(request, model, temperature, policy)
@@ -852,6 +891,7 @@ impl ProviderDispatch {
         let result = accounted_chat_call(
             &*self.inner,
             model,
+            true,
             capture::intent(
                 &*self.inner,
                 model,
@@ -970,6 +1010,7 @@ impl ProviderDispatch {
             model = %model,
         );
         let provider_ref = provider_reference(&*self.inner);
+        let receiver = receiver_identity(&*self.inner);
         let model_name = model.to_string();
         let mut intent = capture::intent(
             &*self.inner,
@@ -1003,11 +1044,11 @@ impl ProviderDispatch {
         let mut inner_stream = inner_stream;
         let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
         stream::poll_fn(move |cx| {
-            attempt.start();
+            attempt.start_structured(receiver);
             let _enter = model_scope.enter();
             let mut poll = || inner_stream.as_mut().poll_next(cx);
             let result = match attempt.lease() {
-                Some(lease) => lease.poll_scope(poll),
+                Some(lease) => lease.poll_structured(poll),
                 None => poll(),
             };
             if let Some(lease) = attempt.lease() {
@@ -1016,6 +1057,11 @@ impl ProviderDispatch {
                         lease.observe_stream_usage(usage.clone());
                     }
                     Poll::Ready(Some(Ok(StreamEvent::Final))) => lease.finish_stream(),
+                    Poll::Ready(Some(Err(crate::traits::StreamError::AnthropicIncomplete(
+                        error,
+                    )))) => {
+                        lease.record_native_incomplete(error.output_limit_usage().cloned());
+                    }
                     Poll::Ready(Some(Err(_))) | Poll::Ready(None) => lease.set_unknown(),
                     Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
                 }
@@ -1306,6 +1352,7 @@ impl ProviderDispatch {
         accounted_chat_call(
             &*self.inner,
             model,
+            false,
             capture::intent(
                 &*self.inner,
                 model,
@@ -1420,7 +1467,7 @@ impl<'a> ProviderDispatchRef<'a> {
             messages: &messages,
             ..request
         };
-        accounted_chat_call(self.inner, model, intent, async move {
+        accounted_chat_call(self.inner, model, true, intent, async move {
             zeroclaw_log::scope!(
                 model: model,
                 => self.inner.chat_with_tool_round_policy(request, model, temperature, policy)
@@ -1450,7 +1497,7 @@ impl<'a> ProviderDispatchRef<'a> {
             request.thinking,
         );
         intent.tool_round_policy = policy;
-        accounted_chat_call(self.inner, model, intent, async move {
+        accounted_chat_call(self.inner, model, true, intent, async move {
             let result = zeroclaw_log::scope!(
                 model: model,
                 => self.inner.chat_with_attempt_budget(request, model, temperature, policy, budget)
@@ -1579,6 +1626,7 @@ impl<'a> ProviderDispatchRef<'a> {
             model = %model,
         );
         let provider_ref = provider_reference(self.inner);
+        let receiver = receiver_identity(self.inner);
         let model_name = model.to_string();
         let mut intent = capture::intent(
             self.inner,
@@ -1612,11 +1660,11 @@ impl<'a> ProviderDispatchRef<'a> {
         let mut inner_stream = inner_stream;
         let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
         stream::poll_fn(move |cx| {
-            attempt.start();
+            attempt.start_structured(receiver);
             let _enter = model_scope.enter();
             let mut poll = || inner_stream.as_mut().poll_next(cx);
             let result = match attempt.lease() {
-                Some(lease) => lease.poll_scope(poll),
+                Some(lease) => lease.poll_structured(poll),
                 None => poll(),
             };
             if let Some(lease) = attempt.lease() {
@@ -1625,6 +1673,11 @@ impl<'a> ProviderDispatchRef<'a> {
                         lease.observe_stream_usage(usage.clone());
                     }
                     Poll::Ready(Some(Ok(StreamEvent::Final))) => lease.finish_stream(),
+                    Poll::Ready(Some(Err(crate::traits::StreamError::AnthropicIncomplete(
+                        error,
+                    )))) => {
+                        lease.record_native_incomplete(error.output_limit_usage().cloned());
+                    }
                     Poll::Ready(Some(Err(_))) | Poll::Ready(None) => lease.set_unknown(),
                     Poll::Pending | Poll::Ready(Some(Ok(_))) => {}
                 }
@@ -1917,6 +1970,7 @@ impl<'a> ProviderDispatchRef<'a> {
         accounted_chat_call(
             self.inner,
             model,
+            false,
             capture::intent(
                 self.inner,
                 model,

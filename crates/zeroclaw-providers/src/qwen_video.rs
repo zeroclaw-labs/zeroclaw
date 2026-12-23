@@ -1,5 +1,7 @@
 //! Qwen Chat Completions video-file input. Files remain files until dispatch.
+#[cfg(test)]
 use anyhow::{Context, bail, ensure};
+#[cfg(test)]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::sync::Arc;
 use zeroclaw_config::policy::SecurityPolicy;
@@ -20,8 +22,11 @@ pub async fn with_video_read_policy<F: std::future::Future>(
 pub(crate) fn current_read_policy() -> Option<Arc<SecurityPolicy>> {
     VIDEO_READ_POLICY.try_with(Clone::clone).ok().flatten()
 }
+#[cfg(test)]
 use zeroclaw_api::media::MarkerKind;
+#[cfg(test)]
 use zeroclaw_api::model_provider::ChatMessage;
+#[cfg(test)]
 use zeroclaw_api::tool_carrier::{classify, is_tool_result_carrier, rebuild_carrier};
 
 // Qwen's compatible API documents raw Base64 video files strictly below 7 MB.
