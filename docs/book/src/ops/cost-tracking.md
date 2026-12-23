@@ -251,6 +251,10 @@ Parallel or background delegation and agent-peer turns are also unavailable
 to Goals: they run in spawned tasks without the parent accounting scope. They
 may be enabled only if Goal policy permits the execution form and its child
 admission and settlement are verified. External-peer messaging is unchanged.
+Parallel pipelines are likewise unavailable during Goal execution; sequential
+pipelines retain their normal behavior. SOP steps that invoke a model still
+need Goal accounting or a pre-dispatch refusal in the receiving host before
+that host can enable Goal execution.
 
 ## Per-agent attribution
 
