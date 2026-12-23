@@ -208,15 +208,28 @@ impl GoalOperationRequest {
     }
 }
 
+/// How an observed attempt's known token counts may be priced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoalUsagePricing {
+    /// Apply the ordinary rate sheet to known counts; this does not imply
+    /// that the attempt's usage is complete.
+    RateSheet,
+    /// The provider establishes that the attempt was not billed.
+    NotBilled,
+    /// Usage is known but the provider charge cannot be determined.
+    ChargeUnknown,
+    /// Attribution or token partitioning cannot be trusted for pricing.
+    Untrusted,
+}
+
 /// One observed usage event attributed to the actual provider route.
 #[derive(Clone, Debug)]
 pub struct GoalUsageEvent {
     pub provider_ref: String,
     pub model: String,
     pub usage: TokenUsage,
-    /// False when retained token dimensions cannot be priced reliably because
-    /// cache metadata is malformed or the model identity is unattributed.
-    pub priceable: bool,
+    /// Pricing disposition, independent of usage-accounting completeness.
+    pub pricing: GoalUsagePricing,
 }
 
 /// Full accounting projection for one admitted logical Goal operation.
@@ -234,7 +247,7 @@ impl GoalOperationSettlement {
         use crate::task::GoalAccountingState;
 
         let invalid_event = self.events.iter().any(|event| {
-            if !event.priceable
+            if event.pricing == GoalUsagePricing::Untrusted
                 || event.provider_ref.trim().is_empty()
                 || event.model.trim().is_empty()
             {
@@ -521,7 +534,7 @@ mod tests {
                     cache_creation_input_tokens: Some(0),
                     ..Default::default()
                 },
-                priceable: false,
+                pricing: GoalUsagePricing::Untrusted,
             }],
         };
 

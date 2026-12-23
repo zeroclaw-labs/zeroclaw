@@ -1553,7 +1553,10 @@ mod run_model_query_tests {
             assert_eq!(summary.cached_input_tokens, None);
             assert_eq!(event.usage.cached_input_tokens, Some(0));
             assert_eq!(event.usage.cache_creation_input_tokens, Some(0));
-            assert!(event.priceable);
+            assert_eq!(
+                event.pricing,
+                zeroclaw_goal::accounting::GoalUsagePricing::RateSheet
+            );
         }
         assert!(ordinary_root.path().join("state/costs.jsonl").exists());
         assert!(!goal_root.path().join("state/costs.jsonl").exists());
@@ -2132,11 +2135,12 @@ mod run_model_query_tests {
                 if terminal_priced { 0 } else { 55 }
             );
             let expected_terminal_cost = if terminal_priced { 170.0 / 1e6 } else { 0.0 };
-            let first_ledger_cost = if invalid_first {
-                100.0 / 1e6
-            } else {
-                120.0 / 1e6
-            };
+            let first_ledger_cost = if invalid_first { 0.0 } else { 120.0 / 1e6 };
+            assert_eq!(rows[0].usage.pricing_available, !invalid_first);
+            assert_eq!(
+                rows[0].usage.unpriced_tokens,
+                if invalid_first { 100 } else { 0 }
+            );
             assert!((rows[0].usage.cost_usd - first_ledger_cost).abs() < 1e-12);
             assert!((rows[1].usage.cost_usd - expected_terminal_cost).abs() < 1e-12);
             assert_eq!(summaries.len(), if invalid_first { 1 } else { 2 });
@@ -2424,6 +2428,524 @@ mod run_model_query_tests {
         assert_eq!(recorded.input_tokens, 80);
         assert_eq!(recorded.output_tokens, 5);
         assert_eq!(recorded.last_input_tokens, 0);
+    }
+
+    async fn check_goal_fallback_chargeability(
+        category: Option<&str>,
+        prior_output: u64,
+        missing_output: bool,
+        expected_first_cost: Option<f64>,
+        token_limit: Option<u64>,
+        cost_limit: Option<f64>,
+        admission_expected: bool,
+        ordinary_budget_check: bool,
+    ) {
+        check_goal_fallback_chargeability_inner(
+            category,
+            prior_output,
+            missing_output,
+            expected_first_cost,
+            token_limit,
+            cost_limit,
+            admission_expected,
+            ordinary_budget_check,
+            false,
+        )
+        .await;
+    }
+
+    async fn check_goal_fallback_chargeability_inner(
+        category: Option<&str>,
+        prior_output: u64,
+        missing_output: bool,
+        expected_first_cost: Option<f64>,
+        token_limit: Option<u64>,
+        cost_limit: Option<f64>,
+        admission_expected: bool,
+        ordinary_budget_check: bool,
+        reopen: bool,
+    ) {
+        use std::collections::HashMap;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry};
+        use zeroclaw_providers::anthropic::AnthropicModelProvider;
+
+        let server = MockServer::start().await;
+        let mut fallback = serde_json::json!({
+            "type": "fallback",
+            "from": {"model": "model-a"},
+            "to": {"model": "model-b"}
+        });
+        if let Some(category) = category {
+            fallback["trigger"] = serde_json::json!({"type": "refusal", "category": category});
+        }
+        let mut prior = serde_json::json!({
+            "type": "message", "model": "model-a", "input_tokens": 535
+        });
+        if !missing_output {
+            prior["output_tokens"] = serde_json::json!(prior_output);
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "model-b",
+                "content": [fallback, {"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 412, "output_tokens": 264, "iterations": [
+                    prior,
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 412, "output_tokens": 264}
+                ]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&server.uri())
+            .server_fallback_models(vec!["model-b".into()])
+            .build();
+        let (store, _, fixture_tracker, scope, directory) = if reopen {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Arc::new(
+                crate::control_plane::SqliteTaskStore::new(&directory.path().join("control"))
+                    .unwrap(),
+            );
+            crate::goal_accounting::tests::fixture_with_store(store, directory).await
+        } else {
+            crate::goal_accounting::tests::fixture().await
+        };
+        let tracker = if ordinary_budget_check {
+            Arc::new(
+                crate::cost::CostTracker::new(
+                    zeroclaw_config::schema::CostConfig {
+                        enabled: true,
+                        daily_limit_usd: 0.5,
+                        ..Default::default()
+                    },
+                    directory.path(),
+                )
+                .unwrap(),
+            )
+        } else {
+            fixture_tracker
+        };
+        assert_eq!(
+            store
+                .update_session_goal_limits(
+                    scope.task_id(),
+                    scope.session_id(),
+                    scope.execution_epoch(),
+                    token_limit,
+                    cost_limit,
+                )
+                .await
+                .unwrap(),
+            zeroclaw_goal::GoalTransitionResult::Applied
+        );
+        let pricing = Arc::new(HashMap::from([(
+            "anthropic.test".to_string(),
+            HashMap::from([
+                (
+                    "model-a.input".to_string(),
+                    if ordinary_budget_check { 1000.0 } else { 1.0 },
+                ),
+                ("model-a.output".to_string(), 2.0),
+                ("model-b.input".to_string(), 3.0),
+                ("model-b.output".to_string(), 4.0),
+            ]),
+        )]));
+        let factory = crate::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
+            store.clone() as Arc<dyn GoalTaskRegistry>,
+            Arc::clone(&tracker),
+            "main",
+            Arc::new(crate::goal_accounting::ModelProviderGoalUsagePricer::new(
+                Arc::clone(&pricing),
+            )),
+        )
+        .unwrap();
+        let context = ToolLoopCostTrackingContext::new(Arc::clone(&tracker), pricing);
+        let messages = [ChatMessage::user("hello")];
+        let mut summaries = Vec::new();
+        zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(Some(factory.for_scope(scope.clone())), async {
+                TOOL_LOOP_COST_TRACKING_CONTEXT
+                    .scope(Some(context), async {
+                        ResolvedModelAccess {
+                            model_provider: &provider,
+                            provider_name: "anthropic.test",
+                            model: "model-a",
+                            dispatch_model: "model-a",
+                            temperature: None,
+                        }
+                        .run_model_query(
+                            ChatRequest {
+                                messages: &messages,
+                                tools: None,
+                                thinking: None,
+                                thinking_level: None,
+                            },
+                            &mut summaries,
+                        )
+                        .await
+                        .expect("provider returns a fallback response");
+                    })
+                    .await;
+            })
+            .await;
+        if ordinary_budget_check {
+            let exceeded = matches!(
+                tracker.check_budget(0.0).unwrap(),
+                zeroclaw_config::cost::types::BudgetCheck::Exceeded { .. }
+            );
+            assert_eq!(
+                exceeded,
+                category == Some("bio"),
+                "ordinary daily budget must use Goal-settled actual charges"
+            );
+        }
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert_eq!(
+            goal.accounting_state,
+            if missing_output {
+                GoalAccountingState::Invalid
+            } else {
+                GoalAccountingState::Complete
+            }
+        );
+        let ledger = std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+        let rows: Vec<zeroclaw_config::cost::types::CostRecord> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        if reopen {
+            let reopened_store =
+                crate::control_plane::SqliteTaskStore::new(&directory.path().join("control"))
+                    .unwrap();
+            let reopened_goal = reopened_store
+                .get_goal_task(scope.task_id())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reopened_goal.accounting_state, goal.accounting_state);
+            assert_eq!(reopened_goal.pending_call_id, goal.pending_call_id);
+            let reopened_tracker =
+                crate::cost::CostTracker::new(Default::default(), directory.path()).unwrap();
+            assert_eq!(
+                reopened_tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap(),
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap(),
+            );
+            assert_eq!(
+                std::fs::read_to_string(directory.path().join("state/costs.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                2
+            );
+        }
+        assert_eq!(rows[0].usage.total_tokens, 535 + prior_output);
+        assert_eq!(
+            rows[0].usage.pricing_available,
+            expected_first_cost.is_some()
+        );
+        assert_eq!(
+            rows[0].usage.unpriced_tokens,
+            if expected_first_cost.is_some() {
+                0
+            } else {
+                535 + prior_output
+            }
+        );
+        assert!((rows[0].usage.cost_usd - expected_first_cost.unwrap_or(0.0)).abs() < 1e-12);
+        assert_eq!(rows[1].usage.total_tokens, 676);
+        assert!((rows[1].usage.cost_usd - 0.002292).abs() < 1e-12);
+        if !missing_output {
+            match (summaries[0].cost_usd, expected_first_cost) {
+                (Some(actual), Some(expected)) => assert!((actual - expected).abs() < 1e-12),
+                (None, None) => {}
+                mismatch => panic!("unexpected first-attempt cost: {mismatch:?}"),
+            }
+        }
+        let next = factory.for_scope(scope);
+        let admission = next
+            .admit(GoalOperationRequest::new("anthropic.test", "model-a"))
+            .await;
+        if admission_expected {
+            admission.expect("the next operation is within the evaluable budget");
+            next.release_unstarted().await.unwrap();
+        } else {
+            assert!(admission.is_err(), "the next operation must be refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_unbilled_fallback_retains_tokens_at_known_zero_cost() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_unbilled_fallback_retains_tokens_at_known_zero_cost",
+            "ZEROCLAW_GOAL_UNBILLED_TEST_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability(
+            Some("cyber"),
+            0,
+            false,
+            Some(0.0),
+            Some(2_000),
+            Some(1.0),
+            true,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_unknown_fallback_charge_remains_unpriced_but_complete() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_unknown_fallback_charge_remains_unpriced_but_complete",
+            "ZEROCLAW_GOAL_UNKNOWN_CHARGE_TEST_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability(None, 0, false, None, Some(2_000), None, true, false)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn goal_unrecognized_fallback_charge_remains_unpriced_but_complete() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_unrecognized_fallback_charge_remains_unpriced_but_complete",
+            "ZEROCLAW_GOAL_UNRECOGNIZED_CHARGE_TEST_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability(
+            Some("unrecognized"),
+            0,
+            false,
+            None,
+            Some(2_000),
+            None,
+            true,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_unbilled_fallback_tokens_still_exhaust_token_budget() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_unbilled_fallback_tokens_still_exhaust_token_budget",
+            "ZEROCLAW_GOAL_UNBILLED_LIMIT_TEST_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability(
+            Some("cyber"),
+            0,
+            false,
+            Some(0.0),
+            Some(1_211),
+            None,
+            false,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_unknown_fallback_charge_refuses_cost_limited_admission() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_unknown_fallback_charge_refuses_cost_limited_admission",
+            "ZEROCLAW_GOAL_UNKNOWN_COST_LIMIT_TEST_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability(
+            None,
+            0,
+            false,
+            None,
+            Some(2_000),
+            Some(1.0),
+            false,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_billed_fallback_charges_actual_model_rate() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_billed_fallback_charges_actual_model_rate",
+            "ZEROCLAW_GOAL_BILLED_TEST_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability(
+            Some("bio"),
+            0,
+            false,
+            Some(0.000535),
+            Some(2_000),
+            Some(1.0),
+            true,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_fallback_with_output_is_billed_even_for_unbilled_refusal() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_fallback_with_output_is_billed_even_for_unbilled_refusal",
+            "ZEROCLAW_GOAL_OUTPUT_BILLED_TEST_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability(
+            Some("cyber"),
+            10,
+            false,
+            Some(0.000555),
+            Some(2_000),
+            Some(1.0),
+            true,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_fallback_missing_output_keeps_unknown_charge_unpriced() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_fallback_missing_output_keeps_unknown_charge_unpriced",
+            "ZEROCLAW_GOAL_MISSING_OUTPUT_TEST_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability(
+            Some("cyber"),
+            0,
+            true,
+            None,
+            Some(2_000),
+            None,
+            false,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_fallback_missing_output_bio_keeps_unknown_charge_unpriced() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_fallback_missing_output_bio_keeps_unknown_charge_unpriced",
+            "ZEROCLAW_GOAL_MISSING_BIO_OUTPUT_TEST_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability(
+            Some("bio"),
+            0,
+            true,
+            None,
+            Some(2_000),
+            None,
+            false,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_fallback_missing_output_with_cost_limit_keeps_unknown_charge_unpriced() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_fallback_missing_output_with_cost_limit_keeps_unknown_charge_unpriced",
+            "ZEROCLAW_GOAL_MISSING_COST_LIMIT_TEST_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability(
+            Some("cyber"),
+            0,
+            true,
+            None,
+            Some(2_000),
+            Some(1.0),
+            false,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_unbilled_fallback_survives_store_and_tracker_reopen() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_unbilled_fallback_survives_store_and_tracker_reopen",
+            "ZEROCLAW_GOAL_UNBILLED_REOPEN_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability_inner(
+            Some("cyber"),
+            0,
+            false,
+            Some(0.0),
+            Some(2_000),
+            None,
+            true,
+            false,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_unbilled_fallback_preserves_ordinary_daily_budget() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_unbilled_fallback_preserves_ordinary_daily_budget",
+            "ZEROCLAW_GOAL_UNBILLED_ORDINARY_BUDGET_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability(
+            Some("cyber"),
+            0,
+            false,
+            Some(0.0),
+            Some(2_000),
+            None,
+            true,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn goal_billed_fallback_exhausts_ordinary_daily_budget() {
+        if super::super::run_anthropic_test_in_fresh_process(
+            "agent::turn::execution::run_model_query_tests::goal_billed_fallback_exhausts_ordinary_daily_budget",
+            "ZEROCLAW_GOAL_BILLED_ORDINARY_BUDGET_CHILD",
+        ) {
+            return;
+        }
+        check_goal_fallback_chargeability(
+            Some("bio"),
+            0,
+            false,
+            Some(0.535),
+            Some(2_000),
+            None,
+            true,
+            true,
+        )
+        .await;
     }
 
     async fn check_fallback_refusal_chargeability(

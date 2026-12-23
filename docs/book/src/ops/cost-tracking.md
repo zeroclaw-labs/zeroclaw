@@ -189,6 +189,12 @@ be determined, its tokens are retained as unpriced and its recorded cost is a
 lower bound. An unattributed attempt remains unpriced even when provider
 evidence establishes that it was not billed.
 
+Goal Mode counts known-unbilled attempts toward token limits at zero cost.
+An undetermined charge remains unpriced and prevents further execution when
+the Goal has a cost limit. When a known billable attempt reports only some
+usage counters, Goal Mode prices the known counts as a lower bound but still
+stops because its accounting is incomplete.
+
 Ledger rows written before these fields existed deserialize with
 `pricing_available = true` and `unpriced_tokens = 0`. Zero spend on a legacy
 row therefore does **not** prove that historical pricing was available; the

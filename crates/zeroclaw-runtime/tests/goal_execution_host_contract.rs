@@ -1677,6 +1677,12 @@ enum AnthropicCase {
     CompleteHandoffStreamed,
     UnattributedTerminal,
     CostLimitedUnpricedHandoff,
+    KnownUnbilledFallback,
+    KnownUnbilledFallbackStreamed,
+    UnknownChargeFallback,
+    MissingOutputFallback,
+    UnattributedTerminalRefusal,
+    AllRefused(&'static str),
 }
 
 struct ExecutionScript {
@@ -1751,18 +1757,63 @@ impl ScriptedLease {
         }
 
         let server = MockServer::start().await;
-        let streamed = matches!(case, AnthropicCase::CompleteHandoffStreamed);
-        let content = if matches!(case, AnthropicCase::NoHandoff) {
+        let streamed = matches!(
+            case,
+            AnthropicCase::CompleteHandoffStreamed | AnthropicCase::KnownUnbilledFallbackStreamed
+        );
+        let chargeability_case = matches!(
+            case,
+            AnthropicCase::KnownUnbilledFallback
+                | AnthropicCase::KnownUnbilledFallbackStreamed
+                | AnthropicCase::UnknownChargeFallback
+                | AnthropicCase::MissingOutputFallback
+                | AnthropicCase::AllRefused(_)
+        );
+        let content = if chargeability_case {
+            let mut fallback = serde_json::json!({
+                "type": "fallback", "from": {"model": "model-a"}, "to": {"model": "model-b"}
+            });
+            if !matches!(case, AnthropicCase::UnknownChargeFallback) {
+                fallback["trigger"] = serde_json::json!({"type": "refusal", "category": "cyber"});
+            }
+            if matches!(case, AnthropicCase::AllRefused(_)) {
+                serde_json::json!([fallback])
+            } else {
+                serde_json::json!([fallback, {"type": "text", "text": "done"}])
+            }
+        } else if matches!(case, AnthropicCase::UnattributedTerminalRefusal) {
+            serde_json::json!([{"type": "fallback", "trigger": {"type": "refusal", "category": "cyber"}}])
+        } else if matches!(case, AnthropicCase::NoHandoff) {
             serde_json::json!([{"type": "text", "text": "done"}])
         } else {
             serde_json::json!([{"type": "fallback"}, {"type": "text", "text": "done"}])
         };
         let refusal = matches!(
             case,
-            AnthropicCase::HandoffRefusal | AnthropicCase::CompleteRefusal
+            AnthropicCase::HandoffRefusal
+                | AnthropicCase::CompleteRefusal
+                | AnthropicCase::UnattributedTerminalRefusal
+                | AnthropicCase::AllRefused(_)
         );
-        let terminal_input = if streamed { 12 } else { 50 };
-        let mut usage = serde_json::json!({"input_tokens": terminal_input, "output_tokens": 5});
+        let terminal_input =
+            if chargeability_case || matches!(case, AnthropicCase::UnattributedTerminalRefusal) {
+                412
+            } else if streamed {
+                12
+            } else {
+                50
+            };
+        let terminal_output = if matches!(case, AnthropicCase::AllRefused(_)) {
+            0
+        } else if chargeability_case {
+            264
+        } else if matches!(case, AnthropicCase::UnattributedTerminalRefusal) {
+            0
+        } else {
+            5
+        };
+        let mut usage =
+            serde_json::json!({"input_tokens": terminal_input, "output_tokens": terminal_output});
         if matches!(
             case,
             AnthropicCase::MissingTerminalModel
@@ -1770,7 +1821,13 @@ impl ScriptedLease {
                 | AnthropicCase::CompleteHandoff
                 | AnthropicCase::CompleteHandoffStreamed
                 | AnthropicCase::UnattributedTerminal
+                | AnthropicCase::UnattributedTerminalRefusal
                 | AnthropicCase::CostLimitedUnpricedHandoff
+                | AnthropicCase::KnownUnbilledFallback
+                | AnthropicCase::KnownUnbilledFallbackStreamed
+                | AnthropicCase::UnknownChargeFallback
+                | AnthropicCase::MissingOutputFallback
+                | AnthropicCase::AllRefused(_)
         ) {
             let terminal = if matches!(
                 case,
@@ -1778,12 +1835,24 @@ impl ScriptedLease {
                     | AnthropicCase::CompleteHandoff
                     | AnthropicCase::CompleteHandoffStreamed
                     | AnthropicCase::CostLimitedUnpricedHandoff
+                    | AnthropicCase::KnownUnbilledFallback
+                    | AnthropicCase::KnownUnbilledFallbackStreamed
+                    | AnthropicCase::UnknownChargeFallback
+                    | AnthropicCase::MissingOutputFallback
+                    | AnthropicCase::AllRefused(_)
             ) {
-                serde_json::json!({"type": "fallback_message", "model": "model-b", "input_tokens": terminal_input, "output_tokens": 5})
+                serde_json::json!({"type": "fallback_message", "model": "model-b", "input_tokens": terminal_input, "output_tokens": terminal_output})
             } else {
                 serde_json::json!({"type": "fallback_message"})
             };
-            let first = if streamed {
+            let first = if chargeability_case {
+                let mut first =
+                    serde_json::json!({"type": "message", "model": "model-a", "input_tokens": 535});
+                if !matches!(case, AnthropicCase::MissingOutputFallback) {
+                    first["output_tokens"] = serde_json::json!(0);
+                }
+                first
+            } else if streamed {
                 serde_json::json!({"type": "message", "model": "model-a", "input_tokens": 10,
                     "cache_read_input_tokens": 4, "cache_creation_input_tokens": 1, "output_tokens": 2})
             } else {
@@ -1797,7 +1866,13 @@ impl ScriptedLease {
             "stop_reason": if refusal { "refusal" } else { "end_turn" },
             "usage": usage
         });
-        if matches!(case, AnthropicCase::UnattributedTerminal) {
+        if let AnthropicCase::AllRefused(category) = case {
+            response_body["stop_details"] = serde_json::json!({"category": category});
+        }
+        if matches!(
+            case,
+            AnthropicCase::UnattributedTerminal | AnthropicCase::UnattributedTerminalRefusal
+        ) {
             response_body.as_object_mut().unwrap().remove("model");
         }
         Mock::given(method("POST"))
@@ -2074,7 +2149,7 @@ impl GoalSessionExecutionLease for ScriptedLease {
                             cache_creation_input_tokens: Some(0),
                             ..Default::default()
                         },
-                        priceable: true,
+                        pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                     };
                 accounting
                     .settle(GoalOperationSettlement {
@@ -2125,7 +2200,7 @@ impl GoalSessionExecutionLease for ScriptedLease {
                                 cache_creation_input_tokens: Some(0),
                                 ..Default::default()
                             },
-                            priceable: true,
+                            pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                         }],
                     })
                     .await?;
@@ -2157,7 +2232,7 @@ impl GoalSessionExecutionLease for ScriptedLease {
                             cache_creation_input_tokens: Some(0),
                             ..Default::default()
                         },
-                        priceable: true,
+                        pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                     }],
                 };
                 if matches!(fault, Some(ScriptedFault::AbandonWithBlockedLedger)) {
@@ -2191,7 +2266,10 @@ impl GoalSessionExecutionLease for ScriptedLease {
         };
         match fault {
             Some(ScriptedFault::PauseDuringVerifier) => self.pause(scope).await,
-            Some(ScriptedFault::ParentAnthropic(AnthropicCase::CompleteHandoffStreamed)) => {
+            Some(ScriptedFault::ParentAnthropic(
+                AnthropicCase::CompleteHandoffStreamed
+                | AnthropicCase::KnownUnbilledFallbackStreamed,
+            )) => {
                 let accounting = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
                     .try_with(Clone::clone)?
                     .expect("fixture requires Goal accounting");
@@ -3736,6 +3814,355 @@ async fn engine_classifies_real_anthropic_fallback_accounting() {
             assert!((usage[1].4.unwrap() - terminal.usage.cost_usd).abs() < 1e-12);
         }
     }
+}
+
+fn isolate_anthropic_chargeability_case(name: &str, marker: &str) -> bool {
+    if std::env::var_os(marker).is_some() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1", "--nocapture"])
+        .env(marker, "1")
+        .output()
+        .expect("run isolated Anthropic Goal test");
+    assert!(
+        output.status.success(),
+        "isolated test failed: {}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+async fn check_engine_fallback_chargeability(case: AnthropicCase) {
+    use std::collections::HashMap;
+
+    let mut fixture = EngineFixture::new(
+        &[],
+        &[SCRIPTED_COMPLETE],
+        Some(ScriptedFault::ParentAnthropic(case)),
+    )
+    .await;
+    assert_eq!(
+        fixture
+            .store
+            .update_session_goal_limits(
+                fixture.scope.task_id(),
+                fixture.scope.session_id(),
+                fixture.scope.execution_epoch(),
+                Some(2_000),
+                Some(1.0),
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+    let (tracker, _) = real_goal_accounting(&fixture);
+    let pricing = Arc::new(HashMap::from([(
+        "primary".to_owned(),
+        HashMap::from([
+            ("model-a.input".to_owned(), 1.0),
+            ("model-a.output".to_owned(), 2.0),
+            ("model-b.input".to_owned(), 3.0),
+            ("model-b.output".to_owned(), 4.0),
+        ]),
+    )]));
+    let factory = Arc::new(
+        zeroclaw_runtime::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
+            fixture.store.clone() as Arc<dyn GoalTaskRegistry>,
+            Arc::clone(&tracker),
+            "main",
+            Arc::new(zeroclaw_runtime::goal_accounting::ModelProviderGoalUsagePricer::new(pricing)),
+        )
+        .unwrap(),
+    );
+    let result = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await;
+    let known_unbilled = matches!(
+        case,
+        AnthropicCase::KnownUnbilledFallback | AnthropicCase::KnownUnbilledFallbackStreamed
+    );
+    let missing_output = matches!(case, AnthropicCase::MissingOutputFallback);
+    if known_unbilled {
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(fixture.task().await.status, TaskStatus::Completed);
+        assert!(
+            fixture
+                .steps()
+                .iter()
+                .any(|step| matches!(step, ScriptedStep::Verifier(_)))
+        );
+    } else {
+        assert!(result.is_err());
+        assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+        assert_eq!(
+            fixture.reason().await.as_deref(),
+            Some(if missing_output {
+                "accounting_missing_or_invalid"
+            } else {
+                "pricing_unavailable"
+            })
+        );
+        assert!(
+            !fixture
+                .steps()
+                .iter()
+                .any(|step| matches!(step, ScriptedStep::Verifier(_)))
+        );
+    }
+    let goal = fixture
+        .store
+        .get_goal_task(fixture.scope.task_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        goal.accounting_state,
+        if missing_output {
+            GoalAccountingState::Invalid
+        } else {
+            GoalAccountingState::Complete
+        }
+    );
+    if matches!(case, AnthropicCase::KnownUnbilledFallbackStreamed) {
+        let script = fixture.driver.script.lock().unwrap();
+        let prior = script.events.iter().find_map(|event| match event {
+            zeroclaw_api::agent::TurnEvent::Usage {
+                model,
+                cost_usd,
+                accepted,
+                ..
+            } if model == "model-a" && !accepted => Some(*cost_usd),
+            _ => None,
+        });
+        assert_eq!(
+            prior,
+            Some(Some(0.0)),
+            "the declined attempt is visibly free"
+        );
+        return;
+    }
+    let rows: Vec<zeroclaw_config::cost::types::CostRecord> =
+        std::fs::read_to_string(&fixture.driver.ledger_file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].usage.total_tokens, 535);
+    assert_eq!(rows[0].usage.pricing_available, known_unbilled);
+    assert_eq!(
+        rows[0].usage.unpriced_tokens,
+        if known_unbilled { 0 } else { 535 }
+    );
+    assert_eq!(rows[0].usage.cost_usd, 0.0);
+    assert_eq!(rows[1].usage.total_tokens, 676);
+    assert!((rows[1].usage.cost_usd - 0.002292).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn engine_known_unbilled_fallback_completes_with_exact_usage() {
+    if isolate_anthropic_chargeability_case(
+        "engine_known_unbilled_fallback_completes_with_exact_usage",
+        "ZEROCLAW_ENGINE_UNBILLED_TEST_CHILD",
+    ) {
+        return;
+    }
+    check_engine_fallback_chargeability(AnthropicCase::KnownUnbilledFallback).await;
+}
+
+#[tokio::test]
+async fn engine_streams_known_unbilled_fallback_as_zero_cost() {
+    if isolate_anthropic_chargeability_case(
+        "engine_streams_known_unbilled_fallback_as_zero_cost",
+        "ZEROCLAW_ENGINE_UNBILLED_STREAM_TEST_CHILD",
+    ) {
+        return;
+    }
+    check_engine_fallback_chargeability(AnthropicCase::KnownUnbilledFallbackStreamed).await;
+}
+
+#[tokio::test]
+async fn engine_unknown_fallback_charge_stops_cost_limited_goal() {
+    if isolate_anthropic_chargeability_case(
+        "engine_unknown_fallback_charge_stops_cost_limited_goal",
+        "ZEROCLAW_ENGINE_UNKNOWN_CHARGE_TEST_CHILD",
+    ) {
+        return;
+    }
+    check_engine_fallback_chargeability(AnthropicCase::UnknownChargeFallback).await;
+}
+
+#[tokio::test]
+async fn engine_missing_output_fails_accounting_without_pricing_unknown_charge() {
+    if isolate_anthropic_chargeability_case(
+        "engine_missing_output_fails_accounting_without_pricing_unknown_charge",
+        "ZEROCLAW_ENGINE_MISSING_OUTPUT_TEST_CHILD",
+    ) {
+        return;
+    }
+    check_engine_fallback_chargeability(AnthropicCase::MissingOutputFallback).await;
+}
+
+#[tokio::test]
+async fn engine_unattributed_terminal_refusal_never_becomes_known_free() {
+    if isolate_anthropic_chargeability_case(
+        "engine_unattributed_terminal_refusal_never_becomes_known_free",
+        "ZEROCLAW_ENGINE_UNATTRIBUTED_REFUSAL_CHILD",
+    ) {
+        return;
+    }
+    let mut fixture = EngineFixture::new(
+        &[],
+        &[],
+        Some(ScriptedFault::ParentAnthropic(
+            AnthropicCase::UnattributedTerminalRefusal,
+        )),
+    )
+    .await;
+    let (_tracker, factory) = real_goal_accounting(&fixture);
+    let result = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+    assert!(
+        !fixture
+            .steps()
+            .iter()
+            .any(|step| matches!(step, ScriptedStep::Verifier(_)))
+    );
+    let goal = fixture
+        .store
+        .get_goal_task(fixture.scope.task_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.accounting_state, GoalAccountingState::OutcomeUnknown);
+    let rows: Vec<zeroclaw_config::cost::types::CostRecord> =
+        std::fs::read_to_string(&fixture.driver.ledger_file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].usage.total_tokens, 412);
+    assert!(!rows[1].usage.pricing_available);
+    assert_eq!(rows[1].usage.unpriced_tokens, 412);
+}
+
+async fn check_engine_all_refused(category: &'static str, terminal_cost: Option<f64>) {
+    use std::collections::HashMap;
+
+    let mut fixture = EngineFixture::new(
+        &[],
+        &[],
+        Some(ScriptedFault::ParentAnthropic(AnthropicCase::AllRefused(
+            category,
+        ))),
+    )
+    .await;
+    let (tracker, _) = real_goal_accounting(&fixture);
+    let pricing = Arc::new(HashMap::from([(
+        "primary".to_owned(),
+        HashMap::from([
+            ("model-a.input".to_owned(), 1.0),
+            ("model-a.output".to_owned(), 2.0),
+            ("model-b.input".to_owned(), 3.0),
+            ("model-b.output".to_owned(), 4.0),
+        ]),
+    )]));
+    let factory = Arc::new(
+        zeroclaw_runtime::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
+            fixture.store.clone() as Arc<dyn GoalTaskRegistry>,
+            tracker,
+            "main",
+            Arc::new(zeroclaw_runtime::goal_accounting::ModelProviderGoalUsagePricer::new(pricing)),
+        )
+        .unwrap(),
+    );
+    let result = fixture
+        .runtime
+        .execution_engine(factory)
+        .run(
+            &host_settings(&fixture.config),
+            fixture.request.take().unwrap(),
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+    assert_eq!(
+        fixture.reason().await.as_deref(),
+        Some("parent_operation_failed")
+    );
+    assert!(
+        !fixture
+            .steps()
+            .iter()
+            .any(|step| matches!(step, ScriptedStep::Verifier(_)))
+    );
+    let rows: Vec<zeroclaw_config::cost::types::CostRecord> =
+        std::fs::read_to_string(&fixture.driver.ledger_file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].usage.total_tokens, 412);
+    assert_eq!(rows[1].usage.pricing_available, terminal_cost.is_some());
+    assert!((rows[1].usage.cost_usd - terminal_cost.unwrap_or(0.0)).abs() < 1e-12);
+    assert_eq!(
+        rows[1].usage.unpriced_tokens,
+        if terminal_cost.is_some() { 0 } else { 412 }
+    );
+    assert_eq!(rows[0].usage.total_tokens, 535);
+    assert!(rows[0].usage.pricing_available);
+    assert_eq!(rows[0].usage.cost_usd, 0.0);
+}
+
+#[tokio::test]
+async fn engine_all_refused_unbilled_remains_parent_failure() {
+    if isolate_anthropic_chargeability_case(
+        "engine_all_refused_unbilled_remains_parent_failure",
+        "ZEROCLAW_ENGINE_ALL_UNBILLED_CHILD",
+    ) {
+        return;
+    }
+    check_engine_all_refused("cyber", Some(0.0)).await;
+}
+
+#[tokio::test]
+async fn engine_all_refused_billed_remains_parent_failure() {
+    if isolate_anthropic_chargeability_case(
+        "engine_all_refused_billed_remains_parent_failure",
+        "ZEROCLAW_ENGINE_ALL_BILLED_CHILD",
+    ) {
+        return;
+    }
+    check_engine_all_refused("bio", Some(0.001236)).await;
+}
+
+#[tokio::test]
+async fn engine_all_refused_unknown_remains_parent_failure() {
+    if isolate_anthropic_chargeability_case(
+        "engine_all_refused_unknown_remains_parent_failure",
+        "ZEROCLAW_ENGINE_ALL_UNKNOWN_CHILD",
+    ) {
+        return;
+    }
+    check_engine_all_refused("unrecognized", None).await;
 }
 
 #[tokio::test]

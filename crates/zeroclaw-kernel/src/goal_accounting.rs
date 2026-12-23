@@ -19,7 +19,7 @@ use zeroclaw_goal::{
         GoalAbandonmentSettlement, GoalAccountingFailure, GoalOperationAccounting,
         GoalOperationAccountingFactory, GoalOperationFenced, GoalOperationGuard,
         GoalOperationRequest, GoalOperationSettlement, GoalUnsettledOperation, GoalUsageEvent,
-        GoalUsagePrice, GoalUsagePricer, combine_accounting_state,
+        GoalUsagePrice, GoalUsagePricer, GoalUsagePricing, combine_accounting_state,
     },
     task::{
         GoalBlocker, GoalBlockerKind, GoalDispatchStart, GoalPauseReason, GoalPauseState, TaskGoal,
@@ -511,8 +511,8 @@ impl GoalOperationAccountant {
         ensure!(input != 0 || output != 0, "Goal usage is all zero");
 
         let mut pricing_error = None;
-        let price = if event.priceable {
-            match self
+        let price = match event.pricing {
+            GoalUsagePricing::RateSheet => match self
                 .pricer
                 .price(&event.provider_ref, &event.model, &event.usage)
                 .and_then(|price| {
@@ -527,14 +527,19 @@ impl GoalOperationAccountant {
                     pricing_error = Some(error);
                     None
                 }
-            }
-        } else {
-            None
+            },
+            GoalUsagePricing::NotBilled => Some(GoalUsagePrice {
+                cost_usd: 0.0,
+                unpriced_tokens: 0,
+                pricing_available: true,
+                timestamp: chrono::Utc::now(),
+            }),
+            GoalUsagePricing::ChargeUnknown | GoalUsagePricing::Untrusted => None,
         };
         let price = price.unwrap_or_else(|| {
             // Keep the observed token lower bound, but do not report a dollar
-            // figure based on an unknown model, invalid cache-token partition,
-            // or failed pricing.
+            // figure based on unknown charges, an unknown model, invalid
+            // cache-token partition, or failed pricing.
             GoalUsagePrice {
                 cost_usd: 0.0,
                 unpriced_tokens: input + output,
@@ -2840,7 +2845,7 @@ pub(crate) mod tests {
                     provider_ref: "fallback".to_owned(),
                     model: "model".to_owned(),
                     usage: usage(10, 2),
-                    priceable: true,
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                 }],
             })
             .await
@@ -2925,7 +2930,7 @@ pub(crate) mod tests {
                     provider_ref: "fallback".to_owned(),
                     model: "model".to_owned(),
                     usage: usage(2, 1),
-                    priceable: true,
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                 }],
             })
             .await
@@ -3642,7 +3647,7 @@ pub(crate) mod tests {
                         provider_ref: "fallback".to_owned(),
                         model: "model".to_owned(),
                         usage: usage(10, 2),
-                        priceable: true,
+                        pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                     }],
                 })
                 .await
@@ -3765,7 +3770,7 @@ pub(crate) mod tests {
                     provider_ref: "fallback".to_owned(),
                     model: "model".to_owned(),
                     usage: usage(41, 0),
-                    priceable: true,
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                 }],
             })
             .await
@@ -3822,7 +3827,7 @@ pub(crate) mod tests {
                         cache_creation_input_tokens: Some(300),
                         ..Default::default()
                     },
-                    priceable: true,
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                 }],
             })
             .await
@@ -3885,7 +3890,7 @@ pub(crate) mod tests {
                     provider_ref: "fallback".to_owned(),
                     model: "model".to_owned(),
                     usage: usage(41, 2),
-                    priceable: true,
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                 }],
             })
             .await
@@ -3951,7 +3956,7 @@ pub(crate) mod tests {
                     provider_ref: "fallback".to_owned(),
                     model: "model".to_owned(),
                     usage: usage(10, 5),
-                    priceable: false,
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::Untrusted,
                 }],
             })
             .await
@@ -3982,7 +3987,7 @@ pub(crate) mod tests {
                     provider_ref: "primary".to_owned(),
                     model: "model".to_owned(),
                     usage: usage(8, 3),
-                    priceable: true,
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
                 }],
             })
             .await
@@ -4098,7 +4103,7 @@ pub(crate) mod tests {
             provider_ref: provider_ref.to_owned(),
             model: "model".to_owned(),
             usage: usage(input, output),
-            priceable: true,
+            pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
         }
     }
 
