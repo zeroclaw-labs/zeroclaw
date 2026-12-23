@@ -72229,9 +72229,16 @@ Done."#;
                     assert_eq!(
                         history
                             .iter()
-                            .filter(|m| {
+                            .enumerate()
+                            .filter(|(index, m)| {
                                 if role == "tool" {
-                                    m.role == "tool" && m.content.contains("65000")
+                                    m.role == "tool"
+                                        && m.content.contains("65000")
+                                        && history[..*index]
+                                            .iter()
+                                            .rev()
+                                            .find(|previous| previous.role == "assistant")
+                                            .is_some_and(|previous| previous.content.contains(id))
                                 } else {
                                     m.role == role && m.content.contains(id)
                                 }

@@ -15,7 +15,21 @@ fn tool_call_id(row: &ChatMessage) -> Option<String> {
 }
 
 fn carrier_ids(row: &ChatMessage) -> Vec<String> {
-    row.tool_calls.iter().map(|call| call.id.clone()).collect()
+    if !row.tool_calls.is_empty() {
+        return row.tool_calls.iter().map(|call| call.id.clone()).collect();
+    }
+    serde_json::from_str::<serde_json::Value>(&row.content)
+        .ok()
+        .and_then(|value| value.get("tool_calls").cloned())
+        .and_then(|calls| calls.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|call| {
+            call.get("id")
+                .and_then(|id| id.as_str())
+                .map(str::to_string)
+        })
+        .collect()
 }
 
 /// The pairing rule strict OpenAI-compatible providers enforce: every `tool`
