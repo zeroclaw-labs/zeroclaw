@@ -857,6 +857,7 @@ mod graceful_summary_metering_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }

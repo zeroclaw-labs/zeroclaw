@@ -989,6 +989,7 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
         fn call(raw: &str) -> ToolCall {
@@ -1005,6 +1006,7 @@ mod tests {
                 tool_calls: calls,
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
         async fn run_outcome(

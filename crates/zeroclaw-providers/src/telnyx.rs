@@ -217,6 +217,7 @@ impl TelnyxModelProvider {
             messages: api_messages,
             temperature,
             max_tokens: self.max_tokens,
+            thinking_level: None,
         };
 
         let client = match budget {
@@ -302,6 +303,7 @@ impl ModelProvider for TelnyxModelProvider {
             messages,
             temperature,
             max_tokens: self.max_tokens,
+            thinking_level: None,
         };
 
         let response = self
@@ -515,6 +517,7 @@ mod tests {
             ],
             temperature: Some(0.7),
             max_tokens: None,
+            thinking_level: None,
         };
 
         let json = serde_json::to_string(&req).unwrap();

@@ -127,6 +127,7 @@ async fn skill_review_routes_vision_through_the_turns_binding() {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             }]))),
             capabilities: ProviderCapabilities::default(),
         };
@@ -198,6 +199,7 @@ async fn skill_review_fork_records_cost_usage_under_parent_scope() {
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }]))),
         capabilities: ProviderCapabilities::default(),
     };
@@ -273,6 +275,7 @@ async fn skill_review_fork_respects_budget_under_parent_scope() {
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }]))),
         capabilities: ProviderCapabilities::default(),
     };
@@ -395,12 +398,14 @@ async fn skill_review_fork_survives_history_trim_without_panic() {
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
             ChatResponse {
                 text: Some("Nothing to save.".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             },
         ]))),
         capabilities: ProviderCapabilities {
@@ -468,6 +473,7 @@ async fn reflected_skill_creation_records_cost_usage_under_parent_scope() {
                 ..Default::default()
             }),
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }]))),
         capabilities: ProviderCapabilities::default(),
     };
@@ -585,6 +591,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SkillHookProvider {
             tool_calls,
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }

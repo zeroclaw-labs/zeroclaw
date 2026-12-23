@@ -638,6 +638,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }),
                 Reply::Error => anyhow::bail!("upstream unavailable"),
                 Reply::Hang => std::future::pending().await,

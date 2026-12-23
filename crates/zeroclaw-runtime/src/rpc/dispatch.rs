@@ -54291,18 +54291,21 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 zeroclaw_providers::ChatResponse {
                     text: Some("first turn complete".into()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
                 zeroclaw_providers::ChatResponse {
                     text: Some("second turn complete".into()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 },
             ]),
         };

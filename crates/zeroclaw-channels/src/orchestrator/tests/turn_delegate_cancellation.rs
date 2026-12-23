@@ -207,6 +207,7 @@ impl ModelProvider for FanOutProvider {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         let last = request.messages.last();
         if last.is_some_and(|message| message.role == "tool") {
@@ -239,6 +240,7 @@ impl ModelProvider for FanOutProvider {
             ],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }

@@ -709,6 +709,7 @@ impl ModelProvider for OpenAiModelProvider {
             min_p: self.min_p,
             max_tokens: self.max_tokens,
             reasoning_effort: effort.map(|effort| effort.as_str().to_owned()),
+            thinking_level: None,
         };
 
         let response = self
@@ -3606,6 +3607,7 @@ mod tests {
             min_p: None,
             max_tokens: None,
             reasoning_effort: None,
+            thinking_level: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"role\":\"system\""));
@@ -3627,6 +3629,7 @@ mod tests {
             min_p: None,
             max_tokens: None,
             reasoning_effort: None,
+            thinking_level: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("system"));

@@ -35340,6 +35340,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             } else {
                 Ok(zeroclaw_providers::ChatResponse {
@@ -35347,6 +35348,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -35555,6 +35557,7 @@ BTC is currently around $65,000 based on latest tool output."#
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         }))
     }
 
@@ -41688,6 +41691,7 @@ api_key = "other-key"
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -42134,6 +42138,7 @@ api_key = "other-key"
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -42335,6 +42340,7 @@ api_key = "other-key"
                     ..Default::default()
                 }),
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -56612,6 +56618,7 @@ api_key = "other-key"
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -72137,6 +72144,7 @@ Done."#;
                 tool_calls,
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -72443,6 +72451,7 @@ Done."#;
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 });
             }
             match self.calls.fetch_add(1, Ordering::SeqCst) {
@@ -72456,12 +72465,14 @@ Done."#;
                     }],
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }),
                 1 if self.summarize => Ok(zeroclaw_providers::ChatResponse {
                     text: Some("Summary of the completed operation.".into()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
+                    output_blocks: Vec::new(),
                 }),
                 1 => std::future::pending().await,
                 _ => {
@@ -72471,6 +72482,7 @@ Done."#;
                         tool_calls: Vec::new(),
                         usage: None,
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     })
                 }
             }

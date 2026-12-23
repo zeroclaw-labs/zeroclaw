@@ -117,6 +117,7 @@ impl ModelProvider for StrictNativeToolProvider {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         if request.tools.is_none() {
             return Ok(text("Summary: the price lookup did not finish."));
@@ -139,6 +140,7 @@ impl ModelProvider for StrictNativeToolProvider {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             });
         }
         Ok(text("Answer: ok"))

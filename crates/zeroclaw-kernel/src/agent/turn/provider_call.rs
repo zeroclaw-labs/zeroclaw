@@ -1450,6 +1450,7 @@ mod streaming_fallback_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             })
         }
     }
@@ -3210,6 +3211,7 @@ mod streaming_fallback_tests {
                             ..Default::default()
                         }),
                         reasoning_content: None,
+                        output_blocks: Vec::new(),
                     }),
                     Reply::Auth => Err(anyhow::Error::msg("401 Unauthorized")),
                     Reply::VisibleLimit => Err(AnthropicIncompleteError::new(
