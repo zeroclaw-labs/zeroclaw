@@ -1203,19 +1203,18 @@ impl BedrockModelProvider {
                 // Only handle data URIs (base64 encoded images)
                 if let Some(rest) = src.strip_prefix("data:")
                     && let Some((mime, after_semi)) = rest.split_once(';')
+                    && let Some(b64) = after_semi.strip_prefix("base64,")
                 {
-                    if let Some(b64) = after_semi.strip_prefix("base64,") {
-                        let format = Self::image_format_for_mime(mime);
-                        blocks.push(ContentBlock::Image(ImageWrapper {
-                            image: ImageBlock {
-                                format: format.to_string(),
-                                source: ImageSource {
-                                    bytes: b64.to_string(),
-                                },
+                    let format = Self::image_format_for_mime(mime);
+                    blocks.push(ContentBlock::Image(ImageWrapper {
+                        image: ImageBlock {
+                            format: format.to_string(),
+                            source: ImageSource {
+                                bytes: b64.to_string(),
                             },
-                        }));
-                        continue;
-                    }
+                        },
+                    }));
+                    continue;
                 }
                 // Non-data-uri image: just include as text reference
                 blocks.push(ContentBlock::Text(TextBlock {

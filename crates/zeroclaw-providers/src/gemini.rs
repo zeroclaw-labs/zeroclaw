@@ -145,15 +145,14 @@ fn build_parts(content: &str) -> Vec<Part> {
     for uri in &image_refs {
         if let Some(rest) = uri.strip_prefix("data:")
             && let Some((mime, payload)) = rest.split_once(';')
+            && let Some(b64) = payload.strip_prefix("base64,")
         {
-            if let Some(b64) = payload.strip_prefix("base64,") {
-                parts.push(Part::Inline {
-                    inline_data: InlineData {
-                        mime_type: mime.to_string(),
-                        data: b64.to_string(),
-                    },
-                });
-            }
+            parts.push(Part::Inline {
+                inline_data: InlineData {
+                    mime_type: mime.to_string(),
+                    data: b64.to_string(),
+                },
+            });
         }
     }
     if parts.is_empty() {
