@@ -3147,6 +3147,7 @@ impl AnthropicModelProvider {
         requested_model: &str,
         observation: Option<NativeIncompleteObserver>,
         native_thinking: bool,
+        capture: bool,
     ) where
         R: tokio::io::AsyncBufRead + Unpin,
     {
@@ -3978,7 +3979,11 @@ impl AnthropicModelProvider {
         commit_safeguard_fallback(None);
         Self::record_response_transformations(&native_response);
         Self::check_refusal(&native_response, model)?;
-        Self::check_output_limit(&native_response, request.thinking.is_some())?;
+        Self::check_output_limit(
+            &native_response,
+            request.thinking.is_some(),
+            zeroclaw_api::session_events::capture::current_provider_admission().is_some(),
+        )?;
         let safeguard_notice = Self::server_fallback_notice(&native_response, model);
         let parsed = Self::parse_native_response(native_response);
         if !parsed.is_semantically_empty_terminal() {
@@ -4117,7 +4122,11 @@ impl ModelProvider for AnthropicModelProvider {
         commit_safeguard_fallback(None);
         Self::record_response_transformations(&chat_response);
         Self::check_refusal(&chat_response, model)?;
-        Self::check_output_limit(&chat_response, false)?;
+        Self::check_output_limit(
+            &chat_response,
+            false,
+            zeroclaw_api::session_events::capture::current_provider_admission().is_some(),
+        )?;
         let safeguard_notice = Self::server_fallback_notice(&chat_response, model);
         let parsed = Self::parse_native_response(chat_response);
         let result = Self::require_terminal_text(parsed);
@@ -4441,8 +4450,12 @@ impl ModelProvider for AnthropicModelProvider {
                 Self::record_response_transformations(&parsed);
                 Self::check_refusal(&parsed, &requested_model)
                     .map_err(|refusal| StreamError::ModelRefusal(Box::new(refusal)))?;
-                Self::check_output_limit(&parsed, true)
-                    .map_err(|incomplete| StreamError::AnthropicIncomplete(Box::new(incomplete)))?;
+                Self::check_output_limit(
+                    &parsed,
+                    true,
+                    zeroclaw_api::session_events::capture::current_provider_admission().is_some(),
+                )
+                .map_err(|incomplete| StreamError::AnthropicIncomplete(Box::new(incomplete)))?;
                 let safeguard_notice = Self::server_fallback_notice(&parsed, &requested_model);
                 let response = Self::parse_native_response(parsed);
                 if !response.is_semantically_empty_terminal() {
@@ -11819,12 +11832,12 @@ data: {\"type\":\"message_stop\"}\n\n";
         let empty: NativeChatResponse =
             serde_json::from_str(r#"{"stop_reason":"max_tokens","content":[]}"#).unwrap();
         assert!(
-            !AnthropicModelProvider::check_output_limit(&missing, false)
+            !AnthropicModelProvider::check_output_limit(&missing, false, false)
                 .unwrap_err()
                 .recovery_eligible
         );
         assert!(
-            AnthropicModelProvider::check_output_limit(&empty, false)
+            AnthropicModelProvider::check_output_limit(&empty, false, false)
                 .unwrap_err()
                 .recovery_eligible
         );
@@ -11848,7 +11861,8 @@ data: {\"type\":\"message_stop\"}\n\n";
             "usage": {"input_tokens": u64::MAX, "cache_read_input_tokens": 1, "output_tokens": 0}
         }))
         .unwrap();
-        let error = AnthropicModelProvider::check_output_limit(&response, false).unwrap_err();
+        let error =
+            AnthropicModelProvider::check_output_limit(&response, false, false).unwrap_err();
         let usage = error.output_limit_usage().unwrap();
         assert_eq!(usage.input_tokens, None);
         assert_eq!(usage.output_tokens, Some(0));
