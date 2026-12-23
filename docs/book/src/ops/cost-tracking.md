@@ -246,7 +246,9 @@ Goal budget applies before dispatch; an already-dispatched call may finish and
 exceed it, with its usage settled. If a parent turn has requested
 tools, its host must verify their pairing and durably checkpoint its partial
 session history before that pause. Incomplete usage and an unverified tool
-phase still follow their own failure policies.
+phase still follow their own failure policies. A host that re-enters the tool
+loop during one logical turn must retain the same `ToolLoopRecovery` across
+entries, so a later refusal cannot forget earlier tool work.
 
 Until their Goal accounting is wired and verified, `llm_task`, model-routing
 probes, single-call delegation, and Codex web search are refused inside a
@@ -261,7 +263,9 @@ admission and settlement are verified. External-peer messaging is unchanged.
 Parallel pipelines are likewise unavailable during Goal execution; sequential
 pipelines retain their normal behavior. SOP steps that invoke a model still
 need Goal accounting or a pre-dispatch refusal in the receiving host before
-that host can enable Goal execution.
+that host can enable Goal execution. Post-turn memory consolidation runs in
+a separate task outside the tool-local guard; receiving hosts must likewise
+account for its model calls or prevent them during Goal execution.
 
 The execution contracts described here do not by themselves enable a Goal
 host. Before enabling one, the host must durably fence a tool phase until its

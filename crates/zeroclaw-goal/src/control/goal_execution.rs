@@ -124,8 +124,10 @@ impl GoalExecutionEngine {
     /// acquisition or its config refusal, resume-response append, and history
     /// access—make no durable lifecycle change. The owning caller must settle
     /// the exact execution epoch when such an error follows a transition.
-    /// After the first parent operation, a clean ordinary spend refusal pauses
-    /// the exact Goal; a competing transition returns `Fenced`. Other errors
+    /// After the first parent operation, a fully accounted refusal by the Goal
+    /// budget or an ordinary spend limit pauses the exact Goal. If tool work
+    /// began, the host must first checkpoint the refused parent turn. A
+    /// competing transition during that refusal returns `Fenced`. Other errors
     /// record a guarded Failed disposition or leave a competing transition
     /// intact. Restart reconciliation owns an epoch the store cannot write.
     pub async fn run(

@@ -2067,6 +2067,11 @@ pub(crate) fn run_tool_call_loop_with_guard<'a>(
     ))
 }
 
+/// Run one tool loop with fresh recovery state.
+///
+/// Goal hosts that re-enter the loop during one logical turn must instead use
+/// [`run_tool_call_loop_with_recovery`] with the same [`ToolLoopRecovery`], so
+/// earlier tool work remains visible to the refusal checkpoint.
 pub fn run_tool_call_loop(
     p: ToolLoop<'_>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
