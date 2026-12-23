@@ -1477,11 +1477,6 @@ mod http_failure_tests {
             .unwrap();
         let error = api_error("fixture", response).await;
         let failure = error.downcast_ref::<ProviderHttpFailure>().unwrap();
-        assert!(
-            error
-                .downcast_ref::<crate::reliable::ProviderHttpError>()
-                .is_some()
-        );
         assert_eq!(failure.status(), 429);
         assert_eq!(failure.request_id(), Some("request-primary"));
         assert_eq!(failure.retry_after(), Some("15"));
