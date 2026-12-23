@@ -3416,7 +3416,9 @@ impl AnthropicModelProvider {
                         {
                             return;
                         }
-                        if capture {
+                        let emits_positioned_block = block_type == "redacted_thinking"
+                            || !matches!(block_type, "text" | "thinking" | "tool_use");
+                        if capture && emits_positioned_block {
                             let position = ProviderContentPosition {
                                 output_index: 0,
                                 content_index: event
