@@ -1016,6 +1016,16 @@ pub struct ModelProviderConfig {
     #[tab(Connection)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
+    /// Override the wire field name for reasoning content on chat-completions
+    /// requests. Unset (default) sends the canonical `reasoning_content`;
+    /// set to `"reasoning"` for backends that only accept that alias (some
+    /// vLLM builds). Honored by compatible adapters sending Chat Completions.
+    /// Actual Responses adapters and branded clients ignore it. Choose a key
+    /// dedicated to reasoning: reusing an existing message field overwrites
+    /// that field. Stored assistant history stays under `reasoning_content`.
+    #[tab(Connection)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_key: Option<String>,
     /// Model identifier to send with each request: the ID string from the model_provider's catalog (e.g. `gpt-4o`, `claude-sonnet-4-5`, `llama-3.3-70b`). Must match a model the model_provider actually serves on this account.
     #[tab(Model)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59925,6 +59935,10 @@ allowed_users = []
             ("max_context_tokens", "a token count"),
             ("chunk_max_tokens", "a token count"),
             ("budget_tokens", "a token count"),
+            (
+                "providers.models.*.*.reasoning_key",
+                "the JSON field name for reasoning content in chat requests",
+            ),
             (
                 "idempotency_max_keys",
                 "how many idempotency keys the gateway remembers",
