@@ -3532,6 +3532,7 @@ impl OpenAiCompatibleModelProvider {
             .map(|(message, prepared)| {
                 let prepared_message = ChatMessage {
                     content: prepared.text,
+                    attachments: prepared.attachments,
                     ..message.clone()
                 };
                 let content = self.message_content_for_role(&prepared_message, allow);
@@ -3683,11 +3684,20 @@ impl OpenAiCompatibleModelProvider {
         }
         let media_parts: Vec<MessagePart> = attachments
             .iter()
-            .filter(|marker| marker.kind == AttachmentKind::Image)
-            .map(|marker| MessagePart::ImageUrl {
-                image_url: ImageUrlPart {
-                    url: marker.target.clone(),
-                },
+            .filter_map(|marker| match marker.kind {
+                AttachmentKind::Image => Some(MessagePart::ImageUrl {
+                    image_url: ImageUrlPart {
+                        url: marker.target.clone(),
+                    },
+                }),
+                AttachmentKind::Video if matches!(self.name.as_str(), "Qwen" | "Qwen Code") => {
+                    Some(MessagePart::VideoUrl {
+                        video_url: ImageUrlPart {
+                            url: marker.target.clone(),
+                        },
+                    })
+                }
+                _ => None,
             })
             .collect();
         if media_parts.is_empty() {

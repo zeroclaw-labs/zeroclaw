@@ -55,6 +55,7 @@ pub(crate) fn supports_model(model: &str) -> bool {
 pub(crate) struct PreparedVideoMessage {
     pub text: String,
     pub videos: Vec<String>,
+    pub attachments: Vec<zeroclaw_api::media::AttachmentReference>,
 }
 
 pub(crate) async fn prepare_messages(
@@ -68,7 +69,38 @@ pub(crate) async fn prepare_messages(
         let mut result = PreparedVideoMessage {
             text: message.content.clone(),
             videos: Vec::new(),
+            attachments: message.attachments.clone(),
         };
+        if message.tool_result.is_some() {
+            let mut retained = Vec::with_capacity(message.attachments.len());
+            for mut attachment in std::mem::take(&mut result.attachments) {
+                if attachment.kind != AttachmentKind::Video {
+                    retained.push(attachment);
+                    continue;
+                }
+                let unavailable = if !current_tools.contains(&index) {
+                    Some("video omitted from an earlier user turn".to_string())
+                } else if !supports_model(model) {
+                    Some("Qwen model does not support video-file input".to_string())
+                } else {
+                    match load_video(&attachment.target, remaining_bytes).await {
+                        Ok(bytes) => {
+                            remaining_bytes -= bytes.len();
+                            attachment.target = format!("{DATA_PREFIX}{}", STANDARD.encode(bytes));
+                            retained.push(attachment);
+                            None
+                        }
+                        Err(error) => Some(format!("video unavailable: {error:#}")),
+                    }
+                };
+                if let Some(notice) = unavailable {
+                    result.text.push_str(&format!("\n[tool {notice}]"));
+                }
+            }
+            result.attachments = retained;
+            prepared.push(result);
+            continue;
+        }
         if let Some(mut carrier) = classify(&message.role, &message.content) {
             if !carrier.declared
                 || !carrier
