@@ -1851,11 +1851,11 @@ mod tests {
         let ca_key = KeyPair::generate().unwrap();
         let mut ca_params = CertificateParams::new(vec!["Email test CA".into()]).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_cert = rcgen::CertifiedIssuer::self_signed(ca_params, &ca_key).unwrap();
         let server_key = KeyPair::generate().unwrap();
         let server_cert = CertificateParams::new(vec!["localhost".into()])
             .unwrap()
-            .signed_by(&server_key, &ca_cert, &ca_key)
+            .signed_by(&server_key, &ca_cert)
             .unwrap();
         let ca_file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(ca_file.path(), ca_cert.pem()).unwrap();
@@ -3953,9 +3953,11 @@ mod tests {
             cancellation_token: None,
             attachments: Vec::new(),
             in_reply_to: None,
+            merged_in_reply_to: Vec::new(),
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            error_notice: false,
             unfurl: Default::default(),
         }
     }

@@ -53,13 +53,14 @@ tool-composio = Execute actions on 1000+ apps via Composio (Gmail, Notion, GitHu
 
 tool-content-search = Search file contents by regex pattern within the workspace. Supports ripgrep (rg) with grep or internal fallback. Output modes: 'content' (matching lines with context), 'files_with_matches' (file paths only), 'count' (match counts per file). Example: pattern='fn main', include='*.rs', output_mode='content'.
 
-tool-cron-add = Create a scheduled cron job (shell or agent) with cron/at/every schedules. Use job_type='agent' with a prompt to run the AI agent on schedule. To deliver output to a channel (Discord, Telegram, Slack, Mattermost, Matrix), set delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}. This is the preferred tool for sending scheduled/delayed messages to users via channels.
+tool-cron-add = Create a scheduled cron job (shell or agent) with cron/at/after/every schedules. Use job_type='agent' with a prompt to run the AI agent on schedule. For relative one-shot reminders such as 'in 10 minutes' or 'after 2 hours', use schedule={"{"}"kind":"after","after_seconds":...{"}"}; the runtime resolves it with the live clock when the tool executes. To deliver output to a configured channel, set delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}. For webhook deliveries that must thread through the originating conversation, also set delivery.thread_id="<reply_target>". Omitted delivery defaults to the current conversation only in supported channel turns with a reply target; otherwise it keeps mode 'none'. When delivery.mode is 'none', output is recorded in run history and no channel delivery is attempted. Do not say a reminder has a delivery destination unless the created job output has delivery_configured=true. This is the preferred tool for sending scheduled/delayed messages to users via channels.
+tool-cron-add-param-delivery = Optional delivery config to send job output to a channel after each run. When created from a supported channel turn with a reply target, omitted fields default to announcing back to that conversation. Otherwise omitted delivery keeps mode 'none': output is recorded in run history but no channel delivery is attempted.
 
-tool-cron-list = List all scheduled cron jobs
+tool-cron-list = List the scheduled cron jobs owned by this agent, including delivery configuration. delivery_configured=false means job output is recorded but no delivery channel destination is configured.
 
 tool-cron-remove = Remove a cron job by id
 
-tool-cron-run = Force-run a cron job immediately and record run history
+tool-cron-run = Force-run a cron job immediately and record run history. The output field is execution output, not proof of delivery; do not treat reminder text there as evidence that the user received or will receive a message. Use delivery, output_delivered, and delivery_configured to describe delivery accurately.
 
 tool-cron-runs = List recent run history for a cron job
 
@@ -120,6 +121,7 @@ tool-file-write-error-parent-binding = Failed to resolve the file-write parent p
 tool-file-write-error-missing-name = Invalid path: missing file name
 tool-file-write-error-runtime-config = Runtime configuration files cannot be changed with file_write: '{ $path }'
 tool-file-write-error-capability-binding = Failed to bind the file-write parent to an authorized directory
+tool-identity-history-unavailable = Cannot preserve identity history. The file was not replaced.
 tool-file-write-error-symlink = Refusing to write through a symlink: '{ $path }'
 tool-filesystem-boundary-error-symlink = Refusing to follow a symlink at '{ $path }'
 tool-filesystem-boundary-error-contained = Path must be relative and contained: '{ $path }'
@@ -296,7 +298,35 @@ tool-web-fetch = Fetch a web page and return its content as clean plain text. HT
 tool-web-fetch-error-provenance = web_fetch refused: {$host} was not named by the user, this exact link did not appear earlier in the conversation (a message, a search result or a fetched page), and the host is not on the known-sites list. Search for the page and open a result link.
 tool-web-fetch-error-provenance-url = web_fetch refused: the URL could not be parsed
 
-tool-web-search-tool = Search the web for information. Returns relevant search results with titles, URLs, and descriptions. Use this to find current information, news, or research topics.
+tool-web-search-tool = Search the web for information. Returns search results, or a cited answer and source URLs with the Codex backend. Use this to find current information, news, or research topics.
+tool-web-search-tool-error-http-summary = { $provider } search failed
+tool-web-search-tool-error-codex-http = Codex search returned HTTP { $status }
+tool-web-search-tool-error-codex-not-found = The configured Codex search profile was not found.
+tool-web-search-tool-error-codex-unreadable = Codex search could not read the local account store.
+tool-web-search-tool-error-codex-mismatch = The Codex search token and the stored account ID belong to different accounts.
+tool-web-search-tool-error-codex-credentials = Codex search needs an OAuth profile with an access token and an account ID.
+tool-web-search-tool-error-codex-query = Codex search requires a query of 1–8192 bytes.
+tool-web-search-tool-error-codex-endpoint = Codex search requires the native Codex endpoint.
+tool-web-search-tool-error-codex-client = Codex search could not initialize the HTTP client.
+tool-web-search-tool-error-codex-request = Codex search could not prepare the request.
+tool-web-search-tool-error-codex-transport = The Codex search request failed or timed out.
+tool-web-search-tool-error-codex-interrupted = The Codex search response stream was interrupted.
+tool-web-search-tool-error-codex-too-large = The Codex search response exceeded the size limit.
+tool-web-search-tool-error-codex-invalid-response = Codex search returned an invalid response.
+tool-web-search-tool-error-codex-incomplete = Codex search did not complete.
+tool-web-search-tool-error-codex-uncited = Codex did not return a completed search with a cited answer.
+tool-web-search-tool-error-codex-failed = Codex search failed.
+tool-web-search-tool-error-codex-reload = The Codex billing profile changed. Reload before searching; no request was sent.
+tool-web-search-tool-error-codex-external = Codex search cannot use a 1Password access-token reference. Select a profile with a locally stored OAuth access token.
+tool-web-search-tool-error-codex-expired = The research token expired. Run `zeroclaw auth refresh --model-provider openai-codex --profile PROFILE` with the configured profile. If refresh does not renew it, sign in again with `zeroclaw auth login --model-provider openai-codex --profile NAME`. For login use the short name without the `openai-codex:` prefix. Login activates that profile; restore your chat profile with `zeroclaw auth use` if needed.
+tool-web-search-tool-error-codex-reauth = The research access token expired before its stored expiry. Sign in again with `zeroclaw auth login --model-provider openai-codex --profile NAME`. Use the short name without the `openai-codex:` prefix. Login activates that profile; restore your chat profile with `zeroclaw auth use` if needed.
+tool-web-search-tool-error-codex-changed = Codex search settings changed before dispatch; no request was sent.
+tool-web-search-tool-error-codex-revoked = Codex search is no longer enabled
+tool-web-search-tool-error-codex-model = Codex search requires [web_search] codex_model
+tool-web-search-tool-error-codex-profile = Codex search requires [web_search] codex_auth_profile
+tool-web-search-tool-error-codex-store = Codex search requires the configured auth store
+tool-web-search-tool-error-codex-budget = Codex search requires an action budget
+tool-web-search-tool-error-codex-rate-limited = Rate limit exceeded: too many actions in the last hour
 tool-web-search-tool-error-duckduckgo-blocked = DuckDuckGo is rate-limiting this machine. Do not retry or rephrase the search; wait a few minutes, fetch known URLs directly with web_fetch, or configure SearXNG, Brave, or Tavily as the web_search provider.
 tool-web-search-tool-error-rate-limited = The search provider is rate-limiting these searches. Do not retry or rephrase the search in this turn; answer from the results you already have, or fetch known URLs directly with web_fetch.
 tool-web-search-tool-error-searxng-not-configured = SearXNG instance URL not configured. Set [web_search] searxng_instance_url in config.toml, or override it with the ZEROCLAW_web_search__searxng_instance_url environment variable.

@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use zeroclaw_api::tool::ToolSpec;
 
 mod catalog;
+pub mod search;
 pub mod usage;
 
 const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
