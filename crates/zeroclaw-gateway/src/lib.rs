@@ -18148,26 +18148,29 @@ mod accept_error_tests {
                 .status()
                 .is_success()
         );
-        // A live keep-alive connection can finish after the handover.
-        // The first response proves it left the listen backlog.
+        // One keep-alive connection serves requests before, across and after
+        // both moves. The first response proves it left the listen backlog.
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        async fn read_head(held: &mut tokio::io::BufReader<tokio::net::TcpStream>) -> String {
+            let mut head = String::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !head.ends_with("\r\n\r\n") {
+                    assert!(held.read_line(&mut head).await.unwrap() > 0);
+                }
+            })
+            .await
+            .unwrap();
+            head
+        }
         let mut held =
             tokio::io::BufReader::new(tokio::net::TcpStream::connect(old).await.unwrap());
         held.get_mut()
             .write_all(b"HEAD /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .unwrap();
-        let mut header = String::new();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !header.ends_with("\r\n\r\n") {
-                assert!(held.read_line(&mut header).await.unwrap() > 0);
-            }
-        })
-        .await
-        .unwrap();
-        assert!(header.starts_with("HTTP/1.1 200"));
+        assert!(read_head(&mut held).await.starts_with("HTTP/1.1 200"));
         held.get_mut()
-            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+            .write_all(b"HEAD /health HTTP/1.1\r\nHost: localhost\r\n")
             .await
             .unwrap();
         drop(occupied);
@@ -18207,19 +18210,8 @@ mod accept_error_tests {
                 )
         );
         assert!(tokio::net::TcpStream::connect(old).await.is_err());
-        held.get_mut()
-            .write_all(b"Connection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let mut response_text = String::new();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            held.read_to_string(&mut response_text),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(response_text.starts_with("HTTP/1.1 200"));
+        held.get_mut().write_all(b"\r\n").await.unwrap();
+        assert!(read_head(&mut held).await.starts_with("HTTP/1.1 200"));
         let current: serde_json::Value = client
             .get(format!("http://{destination}/api/status"))
             .send()
@@ -18256,6 +18248,19 @@ mod accept_error_tests {
                 .unwrap(),
             Some(old)
         );
+        held.get_mut()
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response_text = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            held.read_to_string(&mut response_text),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(response_text.starts_with("HTTP/1.1 200"));
         assert!(!*reloaded.borrow());
         // Simulate a prior publication with no socket activation. Reverting
         // it over HTTP must reuse the socket, not bind over its own address.

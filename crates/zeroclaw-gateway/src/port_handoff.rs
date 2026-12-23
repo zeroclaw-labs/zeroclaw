@@ -326,6 +326,59 @@ mod tests {
         assert_eq!(&message, b"open");
     }
 
+    /// A connection outlives the listener that accepted it and keeps that port
+    /// in use. Binding the port again works only while both listeners allow
+    /// address reuse, which `std` and Tokio set everywhere except on Windows.
+    #[tokio::test]
+    async fn gateway_port_handoff_returns_to_a_port_with_an_open_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (original, listener, _stop) = fixture(false).await;
+        let first = SocketAddr::from(([127, 0, 0, 1], original.gateway.port));
+        let mut client = TcpStream::connect(first).await.unwrap();
+        let (mut held, _) = listener.accept(None).await.unwrap();
+        let mut moved = original.clone();
+        moved.gateway.port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let leave = listener.clone().prepare(&moved).unwrap().unwrap();
+        assert!(leave());
+        assert_eq!(listener.bound_port(), Some(moved.gateway.port));
+        // Control: without address reuse, the open connection blocks a bind.
+        #[cfg(unix)]
+        assert_eq!(
+            tokio::net::TcpSocket::new_v4()
+                .unwrap()
+                .bind(first)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        let come_back = listener.clone().prepare(&original).unwrap().unwrap();
+        assert!(come_back());
+        assert_eq!(listener.bound_port(), Some(first.port()));
+        let mut fresh = TcpStream::connect(first).await.unwrap();
+        let (mut served, peer) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept(None))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(peer, fresh.local_addr().unwrap());
+        assert_eq!(served.local_addr().unwrap(), first);
+        // The connection from before both moves works, and so does the new one.
+        for (near, far) in [(&mut client, &mut held), (&mut fresh, &mut served)] {
+            let mut message = [0u8; 4];
+            near.write_all(b"ping").await.unwrap();
+            far.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"ping");
+            far.write_all(b"pong").await.unwrap();
+            near.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"pong");
+        }
+    }
+
     #[tokio::test]
     async fn gateway_port_handoff_scopes_and_retires_one_owner() {
         let (mut candidate, listener, _stop) = fixture(false).await;
