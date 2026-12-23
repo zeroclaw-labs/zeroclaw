@@ -2350,11 +2350,12 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let messages = request.messages.to_vec();
         let tools = request.tools.map(|items| items.to_vec());
         let thinking_level = request.thinking_level;
+        let reasoning_effort = zeroclaw_api::reasoning_effort_override();
         let model = model.to_string();
         let count_tokens = options.count_tokens;
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
-        let parser = async move {
+        let parser = zeroclaw_api::REASONING_EFFORT_OVERRIDE.scope(reasoning_effort, async move {
             let prepared = match crate::multimodal::prepare_messages_for_provider(
                 &messages,
                 crate::multimodal::ImagePreparationPolicy::new(
@@ -2450,7 +2451,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 provider.stream_idle_bound(),
             )
             .await;
-        };
+        });
 
         crate::stream_guard::parser_stream(parser, rx)
     }
