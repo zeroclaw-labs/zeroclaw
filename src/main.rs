@@ -13954,6 +13954,11 @@ Add pricing to the active provider profile or supply a catalog entry."
                     }
                 };
 
+                // The daemon's `config/set` refuses to clear a secret, so that
+                // write stays on the local save below.
+                #[cfg(feature = "agent-runtime")]
+                let supervised =
+                    supervised && daemon_replays_write(&config, &path, &selected_value);
                 #[cfg(feature = "agent-runtime")]
                 let offline_ownership = if supervised {
                     match crate::alias_cli::route_config_mutation(
