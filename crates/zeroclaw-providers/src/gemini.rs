@@ -4555,7 +4555,6 @@ pub(crate) mod tests {
         let usage = GeminiUsageMetadata {
             prompt_token_count: Some(120),
             tool_use_prompt_token_count: None,
-            tool_use_prompt_token_count: None,
             candidates_token_count: Some(40),
             cached_content_token_count: None,
             thoughts_token_count: None,
