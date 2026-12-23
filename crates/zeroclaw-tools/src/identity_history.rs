@@ -642,7 +642,7 @@ mod tests {
             workspace_dir,
             data_dir: Some(base.to_owned()),
             autonomy: AutonomyLevel::Supervised,
-            // `SOUL.md` is a default write guardrail (RFC #6996); an operator
+            // `SOUL.md` is a default write guardrail; an operator
             // who lets the agent edit it lists it as an exception, which is
             // the only configuration where its history is captured.
             guardrail_exceptions: vec!["SOUL.md".into()],
@@ -840,7 +840,7 @@ mod tests {
 
     #[tokio::test]
     async fn soul_md_stays_guardrailed_without_an_operator_exception() -> Result<()> {
-        // Under the default guardrails (RFC #6996) the agent cannot write
+        // Under the default guardrails the agent cannot write
         // `SOUL.md`, so there is nothing to capture; `AGENTS.md` is not a
         // guardrail and keeps its history.
         let tmp = tempfile::tempdir()?;
