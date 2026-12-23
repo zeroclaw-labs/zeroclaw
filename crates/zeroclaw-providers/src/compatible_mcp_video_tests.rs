@@ -1,9 +1,8 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::sync::Arc;
-use zeroclaw_api::model_provider::{ChatMessage, ToolResultMessage};
+use zeroclaw_api::model_provider::{ChatMessage, ToolCall as ModelToolCall, ToolResultMessage};
 use zeroclaw_api::tool_carrier::render_prompt_tool_carrier;
-use zeroclaw_providers::ToolCall;
 
 const MP4: &[u8] = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
 
@@ -66,7 +65,7 @@ async fn declared_tool_video_relocates_with_images_and_expires_at_the_next_user_
                 ChatMessage::user("Observe"),
                 ChatMessage::assistant_tool_calls(
                     "",
-                    vec![ToolCall {
+                    vec![ModelToolCall {
                         id: "call-video".into(),
                         name: "capture".into(),
                         arguments: "{}".into(),
