@@ -1320,8 +1320,41 @@ pub(crate) struct NativeMemoryOrigin {
 
 type NativeMemorySnapshotEntry = (Arc<dyn Tool>, Option<Arc<NativeMemoryOrigin>>);
 
+/// The native tools whose instance captures a `SecurityPolicy` for the
+/// workspace they read, write or run in. Like [`NativeMemoryKind`], a kind is
+/// stamped only by the fixed native constructors, so a supplied tool that reuses
+/// one of these names is never taken for one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum NativeWorkspaceKind {
+    Shell,
+    Path(NativePathKind),
+}
+
+/// The path-bound native tools, all built by [`native_workspace_tool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum NativePathKind {
+    FileRead,
+    FileWrite,
+    FileEdit,
+    GlobSearch,
+    ContentSearch,
+}
+
+/// Witness that `actual` was built by the native constructor of `kind` with
+/// `built_with`, the policy that supplies its workspace, path rules, sandbox
+/// roots and command policy.
+#[derive(Clone)]
+pub(crate) struct NativeWorkspaceOrigin {
+    pub(crate) kind: NativeWorkspaceKind,
+    actual: std::sync::Weak<dyn Tool>,
+    pub(crate) built_with: Arc<SecurityPolicy>,
+    /// The environment a `Shell` instance overlays on its safe-env snapshot.
+    pub(crate) forwarded_env: Option<ForwardedEnvironment>,
+}
+
 #[derive(Default)]
 struct MemoryOriginRecords {
+    workspace: Vec<NativeWorkspaceOrigin>,
     native: Vec<Arc<NativeMemoryOrigin>>,
     supplied: Vec<std::sync::Weak<dyn Tool>>,
     #[cfg(test)]
@@ -1445,6 +1478,44 @@ impl NativeMemoryOrigins {
                 (Arc::clone(actual), witness)
             })
             .collect()
+    }
+
+    /// Record that `actual` is the native `kind` tool built with `built_with`.
+    pub(crate) fn stamp_workspace(
+        &self,
+        kind: NativeWorkspaceKind,
+        actual: &Arc<dyn Tool>,
+        built_with: &Arc<SecurityPolicy>,
+        forwarded_env: Option<ForwardedEnvironment>,
+    ) {
+        let mut records = self.0.lock();
+        records
+            .workspace
+            .retain(|entry| entry.actual.strong_count() != 0);
+        records.workspace.push(NativeWorkspaceOrigin {
+            kind,
+            actual: Arc::downgrade(actual),
+            built_with: Arc::clone(built_with),
+            forwarded_env,
+        });
+    }
+
+    /// The workspace witness of `actual`, when the native constructors built it.
+    pub(crate) fn workspace_origin(&self, actual: &Arc<dyn Tool>) -> Option<NativeWorkspaceOrigin> {
+        let mut records = self.0.lock();
+        records
+            .workspace
+            .retain(|entry| entry.actual.strong_count() != 0);
+        records
+            .workspace
+            .iter()
+            .find(|entry| {
+                entry
+                    .actual
+                    .upgrade()
+                    .is_some_and(|owned| Arc::ptr_eq(&owned, actual))
+            })
+            .cloned()
     }
 
     pub(crate) fn mark_supplied(&self, actual: &Arc<dyn Tool>) {
@@ -1754,6 +1825,100 @@ fn runtime_shell_assembly(
         shell_tool,
         sandbox,
     }
+}
+
+/// The one constructor of the path-bound native tools. The production registry
+/// and a bounded delegate's per-target rebuild both call it, so a target's tool
+/// cannot differ from the caller's except in the policy it is built with. The
+/// shell needs a runtime and a sandbox: see [`native_shell_tool`].
+pub(crate) fn native_workspace_tool(
+    kind: NativePathKind,
+    security: &Arc<SecurityPolicy>,
+    persistent_writes: bool,
+) -> Arc<dyn Tool> {
+    match kind {
+        NativePathKind::FileRead => Arc::new(RateLimitedTool::new(
+            PathGuardedTool::new(
+                FileReadTool::new_with_persistence(security.clone(), persistent_writes),
+                security.clone(),
+            ),
+            security.clone(),
+        )),
+        NativePathKind::FileWrite => Arc::new(RateLimitedTool::new(
+            PathGuardedTool::new(
+                FileWriteTool::new_with_persistence(security.clone(), persistent_writes),
+                security.clone(),
+            ),
+            security.clone(),
+        )),
+        NativePathKind::FileEdit => Arc::new(RateLimitedTool::new(
+            PathGuardedTool::new(
+                FileEditTool::new_with_persistence(security.clone(), persistent_writes),
+                security.clone(),
+            ),
+            security.clone(),
+        )),
+        NativePathKind::GlobSearch => Arc::new(RateLimitedTool::new(
+            PathGuardedTool::new(GlobSearchTool::new(security.clone()), security.clone()),
+            security.clone(),
+        )),
+        NativePathKind::ContentSearch => Arc::new(RateLimitedTool::new(
+            PathGuardedTool::new(ContentSearchTool::new(security.clone()), security.clone()),
+            security.clone(),
+        )),
+    }
+}
+
+/// Finish a runtime-assembled shell tool the way the production registry does:
+/// timeout, forwarded environment, persistence and the rate limiter.
+fn native_shell_tool(
+    shell_tool: ShellTool,
+    security: &Arc<SecurityPolicy>,
+    root_config: &Config,
+    forwarded_env: Option<ForwardedEnvironment>,
+    persistent_writes: bool,
+) -> Arc<dyn Tool> {
+    Arc::new(RateLimitedTool::new(
+        shell_tool
+            .with_timeout_secs(if security.shell_timeout_secs > 0 {
+                security.shell_timeout_secs
+            } else {
+                root_config.shell_tool.timeout_secs
+            })
+            .with_shared_tui_env(forwarded_env)
+            .with_persistent_writes(persistent_writes),
+        security.clone(),
+    ))
+}
+
+/// A shell tool for a bounded delegate's target: the target's policy, workspace
+/// and sandbox on the caller's runtime. Fails when that sandbox cannot start,
+/// as the production registry does.
+pub(crate) fn bounded_target_shell_tool(
+    security: &Arc<SecurityPolicy>,
+    runtime: &Arc<dyn RuntimeAdapter>,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+    root_config: &Config,
+    forwarded_env: Option<ForwardedEnvironment>,
+) -> anyhow::Result<Arc<dyn Tool>> {
+    let persistent_writes = runtime.has_filesystem_access();
+    let RuntimeShellAssembly {
+        shell_tool,
+        sandbox,
+    } = runtime_shell_assembly(
+        Arc::clone(security),
+        Arc::clone(runtime),
+        risk_profile,
+        root_config,
+    );
+    sandbox.check_initialization().map_err(anyhow::Error::new)?;
+    Ok(native_shell_tool(
+        shell_tool,
+        security,
+        root_config,
+        forwarded_env,
+        persistent_writes,
+    ))
 }
 
 /// Assemble a shell tool through the same runtime/sandbox ownership seam used
@@ -2234,36 +2399,44 @@ fn all_tools_with_runtime_on_thread(
             );
         };
     }
+    // Every path-bound native tool is stamped with the policy it is built with,
+    // so a bounded delegate can rebuild it for a target of another risk profile
+    // instead of lending the target the caller's instance.
+    let stamp_workspace = |kind: NativeWorkspaceKind,
+                           tool: Arc<dyn Tool>,
+                           forwarded_env: Option<ForwardedEnvironment>|
+     -> Arc<dyn Tool> {
+        memory_origins.stamp_workspace(kind, &tool, security, forwarded_env);
+        tool
+    };
+    let native_workspace = |kind: NativePathKind| -> Arc<dyn Tool> {
+        stamp_workspace(
+            NativeWorkspaceKind::Path(kind),
+            native_workspace_tool(kind, security, persistent_writes),
+            None,
+        )
+    };
     if has_shell_access {
         register_tool!(
             "shell",
-            Arc::new(RateLimitedTool::new(
-                shell_tool
-                    .with_timeout_secs(if security.shell_timeout_secs > 0 {
-                        security.shell_timeout_secs
-                    } else {
-                        root_config.shell_tool.timeout_secs
-                    })
-                    .with_shared_tui_env(tui_env)
-                    .with_persistent_writes(persistent_writes),
-                security.clone(),
-            ))
+            stamp_workspace(
+                NativeWorkspaceKind::Shell,
+                native_shell_tool(
+                    shell_tool,
+                    security,
+                    root_config,
+                    tui_env.clone(),
+                    persistent_writes,
+                ),
+                tui_env.clone(),
+            )
         );
     } else {
         // No shell on this runtime: keep the name reserved so a plugin cannot
         // claim it, but expose no tool that could only fail.
         let _ = select_tool!("shell");
     }
-    register_tool!(
-        "file_read",
-        Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(
-                FileReadTool::new_with_persistence(security.clone(), persistent_writes),
-                security.clone(),
-            ),
-            security.clone(),
-        ))
-    );
+    register_tool!("file_read", native_workspace(NativePathKind::FileRead));
     register_tool!(
         "deliver_file",
         Arc::new(RateLimitedTool::new(
@@ -2271,39 +2444,12 @@ fn all_tools_with_runtime_on_thread(
             security.clone(),
         ))
     );
-    register_tool!(
-        "file_write",
-        Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(
-                FileWriteTool::new_with_persistence(security.clone(), persistent_writes),
-                security.clone(),
-            ),
-            security.clone(),
-        ))
-    );
-    register_tool!(
-        "file_edit",
-        Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(
-                FileEditTool::new_with_persistence(security.clone(), persistent_writes),
-                security.clone(),
-            ),
-            security.clone(),
-        ))
-    );
-    register_tool!(
-        "glob_search",
-        Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(GlobSearchTool::new(security.clone()), security.clone()),
-            security.clone(),
-        ))
-    );
+    register_tool!("file_write", native_workspace(NativePathKind::FileWrite));
+    register_tool!("file_edit", native_workspace(NativePathKind::FileEdit));
+    register_tool!("glob_search", native_workspace(NativePathKind::GlobSearch));
     register_tool!(
         "content_search",
-        Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(ContentSearchTool::new(security.clone()), security.clone()),
-            security.clone(),
-        ))
+        native_workspace(NativePathKind::ContentSearch)
     );
     let cron_request = crate::ports::cron::CronToolBuildRequest {
         config: &config,

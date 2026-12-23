@@ -439,6 +439,141 @@ impl BoundedMemoryActTool {
     }
 }
 
+/// A shell rebuilt for a cross-profile bounded target runs under the target's
+/// own policy, workspace and sandbox. The caller's command policy stays
+/// authoritative for it (`delegation.md`, "inherited caller-owned command
+/// tools"), so every ancestor policy must also admit the command. The target's
+/// policy is the last in the chain and is enforced by the shell itself.
+struct BoundedCommandTool {
+    inner: Arc<dyn Tool>,
+    policies: Arc<BoundedMemoryPolicyChain>,
+    runtime: Arc<dyn crate::platform::RuntimeAdapter>,
+    forwarded_env: Option<crate::tools::ForwardedEnvironment>,
+    /// Where the inner shell runs the command: the target's workspace.
+    cwd: PathBuf,
+}
+
+impl BoundedMemoryPolicyChain {
+    pub(crate) fn wrap_command_tool(
+        self: &Arc<Self>,
+        inner: Arc<dyn Tool>,
+        runtime: Arc<dyn crate::platform::RuntimeAdapter>,
+        forwarded_env: Option<crate::tools::ForwardedEnvironment>,
+        cwd: PathBuf,
+    ) -> Arc<dyn Tool> {
+        Arc::new(BoundedCommandTool {
+            inner,
+            policies: Arc::clone(self),
+            runtime,
+            forwarded_env,
+            cwd,
+        })
+    }
+}
+
+impl BoundedCommandTool {
+    /// The first ancestor refusal of the command, in root-to-target order. The
+    /// `approved` flag is read as the inner shell reads it: the bounded child
+    /// loop never turns a target-profile approval into one (call_prep.rs), so
+    /// an ancestor that needs an operator's approval refuses here as it does
+    /// for an inherited caller shell. Ancestors are checked without charging:
+    /// they share the target's tracker, which the shell charges once.
+    fn ancestor_refusal(&self, args: &serde_json::Value) -> Option<ToolResult> {
+        let command = args.get("command").and_then(serde_json::Value::as_str)?;
+        let approved = args
+            .get("approved")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let effective_path = self
+            .forwarded_env
+            .as_ref()
+            .and_then(|env| env.get("PATH"))
+            .map(std::ffi::OsStr::new);
+        let target =
+            zeroclaw_config::policy::ShellTarget::of(self.runtime.as_ref(), effective_path);
+        self.policies
+            .0
+            .iter()
+            .take(self.policies.0.len().saturating_sub(1))
+            .find_map(|policy| {
+                policy
+                    .validate_command_execution_in_dir(
+                        command,
+                        approved,
+                        policy.command_shell(target),
+                        &self.cwd,
+                    )
+                    .err()
+            })
+            .map(|reason| ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(super::runtime_command_error::format_command_policy_error(
+                    reason,
+                )),
+            })
+    }
+}
+
+impl zeroclaw_api::attribution::Attributable for BoundedCommandTool {
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        self.inner.role()
+    }
+    fn alias(&self) -> &str {
+        self.inner.alias()
+    }
+    fn tool_provenance(&self) -> zeroclaw_api::attribution::ToolProvenance {
+        self.inner.tool_provenance()
+    }
+}
+
+#[async_trait]
+impl Tool for BoundedCommandTool {
+    fn requires_unrestricted_principal(&self) -> bool {
+        self.inner.requires_unrestricted_principal()
+    }
+    fn wrapped_tool_name(&self) -> Option<&str> {
+        self.inner.wrapped_tool_name()
+    }
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        self.inner.parameters_schema()
+    }
+    fn output_schema(&self) -> Option<serde_json::Value> {
+        self.inner.output_schema()
+    }
+    fn param_domains(&self) -> Vec<(&'static str, zeroclaw_api::tool::OptionDomain)> {
+        self.inner.param_domains()
+    }
+    fn invocation_triggers(&self) -> Vec<String> {
+        self.inner.invocation_triggers()
+    }
+    fn spec(&self) -> zeroclaw_api::tool::ToolSpec {
+        self.inner.spec()
+    }
+    async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        if let Some(refused) = self.ancestor_refusal(&args) {
+            return Ok(refused);
+        }
+        self.inner.execute(args).await
+    }
+    async fn execute_with_context(
+        &self,
+        args: serde_json::Value,
+        context: &zeroclaw_api::tool::ToolExecutionContext,
+    ) -> anyhow::Result<ToolResult> {
+        if let Some(refused) = self.ancestor_refusal(&args) {
+            return Ok(refused);
+        }
+        self.inner.execute_with_context(args, context).await
+    }
+}
+
 impl Default for OwnedParentTools {
     fn default() -> Self {
         Self {
@@ -1725,6 +1860,70 @@ impl DelegateTool {
             });
         }
         (replacements, Arc::downgrade(&binding))
+    }
+
+    /// The target's own instance of a path-bound native tool the caller built
+    /// with another risk profile's policy, or `None` when the instance is kept.
+    ///
+    /// `delegation.md`: a bounded target that shares the caller's risk profile
+    /// inherits the caller's session workspace boundary; a cross-profile target
+    /// runs under its own resolved policy. The caller's instance captured the
+    /// caller's policy when it was built, so reusing it would run the target in
+    /// the caller's workspace and under the caller's path rules. Only an
+    /// instance the native constructors stamped is rebuilt; a supplied tool of
+    /// the same name is never replaced. `Err` is a refusal to build the set.
+    fn workspace_tool_for_target(
+        &self,
+        tool: &Arc<dyn Tool>,
+        target_policy: &Arc<SecurityPolicy>,
+        policies: &Arc<BoundedMemoryPolicyChain>,
+        runtime: &Arc<dyn crate::platform::RuntimeAdapter>,
+        construction: crate::composition::RegistryConstruction,
+        config: Option<&Config>,
+        target_risk_profile: &RiskProfileConfig,
+    ) -> Result<Option<Arc<dyn Tool>>, ()> {
+        let origins = &self.parent_tools.origins;
+        let Some(origin) = origins.workspace_origin(tool) else {
+            return Ok(None);
+        };
+        if origin.built_with.risk_profile_name == target_policy.risk_profile_name {
+            return Ok(None);
+        }
+        if construction == crate::composition::RegistryConstruction::SuppliedOnly {
+            return Err(());
+        }
+        let rebuilt = match origin.kind {
+            crate::tools::NativeWorkspaceKind::Path(kind) => crate::tools::native_workspace_tool(
+                kind,
+                target_policy,
+                runtime.has_filesystem_access(),
+            ),
+            crate::tools::NativeWorkspaceKind::Shell => {
+                let config = config.or(self.root_config.as_deref()).ok_or(())?;
+                let shell = crate::tools::bounded_target_shell_tool(
+                    target_policy,
+                    runtime,
+                    target_risk_profile,
+                    config,
+                    origin.forwarded_env.clone(),
+                )
+                .map_err(|_| ())?;
+                policies.wrap_command_tool(
+                    shell,
+                    Arc::clone(runtime),
+                    origin.forwarded_env.clone(),
+                    target_policy.workspace_dir.clone(),
+                )
+            }
+        };
+        // A further bounded hop must find this instance native too.
+        origins.stamp_workspace(
+            origin.kind,
+            &rebuilt,
+            target_policy,
+            origin.forwarded_env.clone(),
+        );
+        Ok(Some(rebuilt))
     }
 
     fn bounded_parent_tools(
@@ -5786,6 +5985,8 @@ impl DelegateTool {
                     )
                 });
                 let mut bounded_base_tools = Vec::with_capacity(inherited.len() + 1);
+                let target_policy_chain = self.memory_policies_for_target(&target_policy);
+                let mut rebuilt_workspace_tools = false;
                 for (tool, origin) in inherited {
                     let effective = if let Some(origin) = origin {
                         let Some(replacement) = target_memory_tools
@@ -5796,9 +5997,29 @@ impl DelegateTool {
                         };
                         Arc::clone(replacement)
                     } else {
-                        tool
+                        match self.workspace_tool_for_target(
+                            &tool,
+                            &target_policy,
+                            &target_policy_chain,
+                            &bounded_runtime,
+                            construction,
+                            target_config,
+                            target_risk_profile,
+                        ) {
+                            Ok(Some(rebuilt)) => {
+                                rebuilt_workspace_tools = true;
+                                rebuilt
+                            }
+                            Ok(None) => tool,
+                            Err(()) => return Ok(Self::bounded_tools_refusal(agent_name)),
+                        }
                     };
                     bounded_base_tools.push(effective);
+                }
+                if rebuilt_workspace_tools {
+                    // The target works in its own workspace, so its prompt names that
+                    // one, not the caller's.
+                    sub_workspace = Some(target_policy.workspace_dir.clone());
                 }
                 let target_parent_tools = Arc::new(RwLock::new(bounded_base_tools.clone()));
 
@@ -19235,6 +19456,401 @@ mod tests {
         assert!(result.success, "got: {:?}", result.error);
     }
 
+    /// A model that makes one tool call and finishes, keeping the system prompt
+    /// it was given and the tool result it got back.
+    struct WorkspaceProbeModelProvider {
+        tool_name: &'static str,
+        tool_arguments: String,
+        system_prompts: std::sync::Mutex<Vec<String>>,
+        tool_messages: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl WorkspaceProbeModelProvider {
+        fn new(tool_name: &'static str, tool_arguments: serde_json::Value) -> Self {
+            Self {
+                tool_name,
+                tool_arguments: tool_arguments.to_string(),
+                system_prompts: std::sync::Mutex::new(Vec::new()),
+                tool_messages: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for WorkspaceProbeModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("the workspace probe must use the tool-call loop")
+        }
+
+        async fn chat(
+            &self,
+            request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            if let Some(system) = request.messages.iter().find(|m| m.role == "system") {
+                self.system_prompts
+                    .lock()
+                    .unwrap()
+                    .push(system.content.clone());
+            }
+            if let Some(tool_message) = request.messages.iter().find(|m| m.role == "tool") {
+                self.tool_messages
+                    .lock()
+                    .unwrap()
+                    .push(tool_message.content.clone());
+                return Ok(ChatResponse {
+                    text: Some("done".to_string()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                });
+            }
+            Ok(ChatResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: "workspace_probe".to_string(),
+                    name: self.tool_name.to_string(),
+                    arguments: self.tool_arguments.clone(),
+                    extra_content: None,
+                }],
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for WorkspaceProbeModelProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "WorkspaceProbeModelProvider"
+        }
+    }
+
+    /// A caller and an agentic bounded target, each with a workspace of its
+    /// own, and a caller registry holding the path-bound native tools built by
+    /// the production constructors with the caller's policy.
+    struct BoundedWorkspaceFixture {
+        _tmp: TempDir,
+        tool: DelegateTool,
+        target_agent: AliasedAgentConfig,
+        caller_workspace: PathBuf,
+        target_workspace: PathBuf,
+    }
+
+    fn bounded_workspace_fixture(
+        caller_profile: RiskProfileConfig,
+        target_profile: RiskProfileConfig,
+        shared_profile: bool,
+    ) -> BoundedWorkspaceFixture {
+        use crate::tools::{NativePathKind, NativeWorkspaceKind};
+        use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
+
+        let tmp = TempDir::new().unwrap();
+        let caller_workspace = tmp.path().join("caller-workspace");
+        let target_workspace = tmp.path().join("target-workspace");
+        std::fs::create_dir_all(&caller_workspace).unwrap();
+        std::fs::create_dir_all(&target_workspace).unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        let target_profile_name = if shared_profile { "caller" } else { "target" };
+        config.risk_profiles.insert(
+            "caller".to_string(),
+            RiskProfileConfig {
+                delegation_policy: DelegationPolicy {
+                    mode: DelegationMode::Allow,
+                },
+                ..caller_profile
+            },
+        );
+        if !shared_profile {
+            config
+                .risk_profiles
+                .insert("target".to_string(), target_profile);
+        }
+        config.runtime_profiles.insert(
+            "agentic".to_string(),
+            RuntimeProfileConfig {
+                agentic: true,
+                ..RuntimeProfileConfig::default()
+            },
+        );
+        let mut caller = AliasedAgentConfig {
+            risk_profile: "caller".into(),
+            model_provider: "ollama.caller".into(),
+            delegates: vec![DelegateTargetConfig::bounded("target")],
+            ..AliasedAgentConfig::default()
+        };
+        caller.workspace.path = Some(caller_workspace.clone());
+        let mut target = AliasedAgentConfig {
+            risk_profile: target_profile_name.into(),
+            runtime_profile: "agentic".into(),
+            model_provider: "ollama.target".into(),
+            ..AliasedAgentConfig::default()
+        };
+        target.workspace.path = Some(target_workspace.clone());
+        config.agents.insert("caller".to_string(), caller);
+        config.agents.insert("target".to_string(), target);
+        let config = Arc::new(config);
+
+        let caller_policy =
+            Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
+        let runtime: Arc<dyn crate::platform::RuntimeAdapter> = Arc::new(NativeRuntime::new());
+        let origins = crate::tools::NativeMemoryOrigins::default();
+        let mut parent_tools: Vec<Arc<dyn Tool>> = Vec::new();
+        for kind in [
+            NativePathKind::FileRead,
+            NativePathKind::FileWrite,
+            NativePathKind::FileEdit,
+            NativePathKind::GlobSearch,
+            NativePathKind::ContentSearch,
+        ] {
+            let built = crate::tools::native_workspace_tool(
+                kind,
+                &caller_policy,
+                runtime.has_filesystem_access(),
+            );
+            origins.stamp_workspace(
+                NativeWorkspaceKind::Path(kind),
+                &built,
+                &caller_policy,
+                None,
+            );
+            parent_tools.push(built);
+        }
+        let caller_risk_profile = config
+            .risk_profile_for_agent("caller")
+            .expect("caller risk profile resolves");
+        let shell = crate::tools::bounded_target_shell_tool(
+            &caller_policy,
+            &runtime,
+            caller_risk_profile,
+            &config,
+            None,
+        )
+        .expect("the caller shell builds");
+        origins.stamp_workspace(NativeWorkspaceKind::Shell, &shell, &caller_policy, None);
+        parent_tools.push(shell);
+
+        let tool = DelegateTool::new(config.agents.clone(), None, Arc::clone(&caller_policy))
+            .with_root_config(Arc::clone(&config))
+            .with_caller_alias("caller")
+            .with_runtime(runtime)
+            .with_workspace_dir(caller_workspace.clone())
+            .with_risk_profiles(config.risk_profiles.clone())
+            .with_runtime_profiles(config.runtime_profiles.clone())
+            .with_owned_parent_tools_for_test(Arc::new(RwLock::new(parent_tools)), origins);
+        let target_agent = config.agents.get("target").expect("target agent").clone();
+        BoundedWorkspaceFixture {
+            _tmp: tmp,
+            tool,
+            target_agent,
+            caller_workspace,
+            target_workspace,
+        }
+    }
+
+    fn full_profile_allowing(tools: &[&str], commands: &[&str]) -> RiskProfileConfig {
+        RiskProfileConfig {
+            level: AutonomyLevel::Full,
+            allowed_tools: tools.iter().map(|tool| tool.to_string()).collect(),
+            allowed_commands: commands.iter().map(|command| command.to_string()).collect(),
+            ..RiskProfileConfig::default()
+        }
+    }
+
+    async fn run_bounded_workspace_probe(
+        fixture: &BoundedWorkspaceFixture,
+        provider: &WorkspaceProbeModelProvider,
+    ) {
+        let result = fixture
+            .tool
+            .execute_agentic(
+                "target",
+                &fixture.target_agent,
+                "ollama",
+                "test-model",
+                provider,
+                "run",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "the child should finish: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn bounded_cross_profile_file_write_lands_in_target_workspace() {
+        let fixture = bounded_workspace_fixture(
+            full_profile_allowing(&[], &["ls"]),
+            full_profile_allowing(&["file_write"], &["ls"]),
+            false,
+        );
+        let provider = WorkspaceProbeModelProvider::new(
+            "file_write",
+            json!({"path": "probe.txt", "content": "from the target"}),
+        );
+
+        run_bounded_workspace_probe(&fixture, &provider).await;
+
+        assert_eq!(
+            std::fs::read_to_string(fixture.target_workspace.join("probe.txt")).ok(),
+            Some("from the target".to_string()),
+            "a cross-profile target writes in its own workspace: {:?}",
+            provider.tool_messages.lock().unwrap()
+        );
+        assert!(
+            !fixture.caller_workspace.join("probe.txt").exists(),
+            "the caller's workspace must not receive the target's write"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_same_profile_file_write_keeps_caller_session_workspace() {
+        let fixture = bounded_workspace_fixture(
+            full_profile_allowing(&["file_write"], &["ls"]),
+            RiskProfileConfig::default(),
+            true,
+        );
+        let provider = WorkspaceProbeModelProvider::new(
+            "file_write",
+            json!({"path": "probe.txt", "content": "same profile"}),
+        );
+
+        run_bounded_workspace_probe(&fixture, &provider).await;
+
+        assert_eq!(
+            std::fs::read_to_string(fixture.caller_workspace.join("probe.txt")).ok(),
+            Some("same profile".to_string()),
+            "a same-profile target inherits the caller's session workspace: {:?}",
+            provider.tool_messages.lock().unwrap()
+        );
+        assert!(!fixture.target_workspace.join("probe.txt").exists());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn bounded_cross_profile_shell_runs_in_target_workspace() {
+        let fixture = bounded_workspace_fixture(
+            full_profile_allowing(&[], &["touch"]),
+            full_profile_allowing(&["shell"], &["touch"]),
+            false,
+        );
+        let provider =
+            WorkspaceProbeModelProvider::new("shell", json!({"command": "touch probe.txt"}));
+
+        run_bounded_workspace_probe(&fixture, &provider).await;
+
+        assert!(
+            fixture.target_workspace.join("probe.txt").exists(),
+            "the target's shell runs in the target's workspace: {:?}",
+            provider.tool_messages.lock().unwrap()
+        );
+        assert!(!fixture.caller_workspace.join("probe.txt").exists());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn bounded_cross_profile_shell_keeps_caller_command_policy() {
+        // The target's own policy would run `touch`; the caller's does not
+        // list it, and `delegation.md` keeps the caller's command policy
+        // authoritative for the shell a bounded target inherits.
+        let fixture = bounded_workspace_fixture(
+            full_profile_allowing(&[], &["ls"]),
+            full_profile_allowing(&["shell"], &["touch"]),
+            false,
+        );
+        let provider =
+            WorkspaceProbeModelProvider::new("shell", json!({"command": "touch probe.txt"}));
+
+        run_bounded_workspace_probe(&fixture, &provider).await;
+
+        assert!(!fixture.target_workspace.join("probe.txt").exists());
+        assert!(!fixture.caller_workspace.join("probe.txt").exists());
+        assert!(
+            provider
+                .tool_messages
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|message| message.contains("Command not allowed by security policy")),
+            "the refusal comes from the caller's command policy: {:?}",
+            provider.tool_messages.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_cross_profile_prompt_names_target_workspace() {
+        let fixture = bounded_workspace_fixture(
+            full_profile_allowing(&[], &["ls"]),
+            full_profile_allowing(&["file_read"], &["ls"]),
+            false,
+        );
+        let provider = WorkspaceProbeModelProvider::new("file_read", json!({"path": "absent.txt"}));
+
+        run_bounded_workspace_probe(&fixture, &provider).await;
+
+        let prompts = provider.system_prompts.lock().unwrap();
+        let prompt = prompts.first().expect("the child received a system prompt");
+        assert!(
+            prompt.contains(&fixture.target_workspace.display().to_string()),
+            "the prompt names the target's workspace: {prompt}"
+        );
+        assert!(
+            !prompt.contains(&fixture.caller_workspace.display().to_string()),
+            "the prompt must not name the caller's workspace: {prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_supplied_tool_named_like_a_native_one_is_not_replaced() {
+        // Only an instance the native constructors stamped is rebuilt. A tool a
+        // host supplied under the same name keeps its own behaviour.
+        let fixture = bounded_workspace_fixture(
+            full_profile_allowing(&[], &["ls"]),
+            full_profile_allowing(&["file_write"], &["ls"]),
+            false,
+        );
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let supplied: Arc<dyn Tool> = Arc::new(CountingEchoTool {
+            name: "file_write",
+            executions: Arc::clone(&executions),
+        });
+        let origins = crate::tools::NativeMemoryOrigins::default();
+        let tool = fixture
+            .tool
+            .with_owned_parent_tools_for_test(Arc::new(RwLock::new(vec![supplied])), origins);
+        let fixture = BoundedWorkspaceFixture { tool, ..fixture };
+        let provider = WorkspaceProbeModelProvider::new("file_write", json!({"value": "ping"}));
+
+        run_bounded_workspace_probe(&fixture, &provider).await;
+
+        assert_eq!(
+            executions.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the supplied tool ran, not a native replacement"
+        );
+    }
     #[tokio::test]
     async fn bounded_agentic_tools_drop_deliver_file_without_acp_transport() {
         use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
