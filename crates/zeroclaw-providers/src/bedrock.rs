@@ -720,6 +720,8 @@ pub struct BedrockModelProvider {
     cred_cache: Mutex<Option<AwsCredentials>>,
     #[cfg(test)]
     test_endpoint: Option<String>,
+    #[cfg(test)]
+    test_base_url: Option<String>,
 }
 
 /// Typed builder for [`BedrockModelProvider`].
@@ -787,7 +789,9 @@ impl BedrockBuilder {
             timeout_secs: self.timeout_secs.unwrap_or(120),
             cred_cache: Mutex::new(None),
             #[cfg(test)]
-            test_endpoint: TEST_BASE_URL.try_with(Clone::clone).ok(),
+            test_endpoint: None,
+            #[cfg(test)]
+            test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 
@@ -809,7 +813,9 @@ impl BedrockBuilder {
             timeout_secs: self.timeout_secs.unwrap_or(120),
             cred_cache: Mutex::new(None),
             #[cfg(test)]
-            test_endpoint: TEST_BASE_URL.try_with(Clone::clone).ok(),
+            test_endpoint: None,
+            #[cfg(test)]
+            test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 }
@@ -886,7 +892,11 @@ impl BedrockModelProvider {
 
     fn converse_url(&self, region: &str, model_id: &str) -> String {
         #[cfg(test)]
-        if let Some(base_url) = &self.test_endpoint {
+        if let Some(endpoint) = &self.test_endpoint {
+            return endpoint.clone();
+        }
+        #[cfg(test)]
+        if let Some(base_url) = &self.test_base_url {
             return format!("{base_url}/model/{model_id}/converse");
         }
         Self::endpoint_url(region, model_id)
@@ -2123,6 +2133,7 @@ pub(crate) mod tests {
             timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         let result = model_provider
             .chat_with_system(None, "hello", "anthropic.claude-sonnet-4-6", Some(0.7))
@@ -2827,6 +2838,7 @@ pub(crate) mod tests {
             timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         let result = model_provider.warmup().await;
         assert!(result.is_ok());
@@ -2841,6 +2853,7 @@ pub(crate) mod tests {
             timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         let caps = model_provider.capabilities();
         assert!(caps.native_tool_calling);
@@ -3195,6 +3208,7 @@ credential_process=some-command
             timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
     }
@@ -3209,6 +3223,7 @@ credential_process=some-command
             timeout_secs: 120,
             cred_cache: Mutex::new(Some(make_creds(Some(future)))),
             test_endpoint: None,
+            test_base_url: None,
         };
         let cached = model_provider.cached_credentials();
         assert!(cached.is_some());
@@ -3225,6 +3240,7 @@ credential_process=some-command
             timeout_secs: 120,
             cred_cache: Mutex::new(Some(make_creds(Some(past)))),
             test_endpoint: None,
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
     }
@@ -3239,6 +3255,7 @@ credential_process=some-command
             timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
         model_provider.cache_credentials(&make_creds(Some(future)));
