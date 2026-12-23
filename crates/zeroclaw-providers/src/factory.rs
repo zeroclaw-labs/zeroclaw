@@ -322,6 +322,9 @@ pub fn apply_compat_options(
     if let Some(ref effort) = opts.reasoning_effort {
         b = b.reasoning_effort(Some(effort.clone()));
     }
+    if let Some(ref k) = opts.reasoning_key {
+        b = b.reasoning_key(Some(k.clone()));
+    }
     if opts.reasoning_effort_passthrough {
         b = b.with_reasoning_effort_passthrough();
     }
@@ -599,10 +602,11 @@ pub(crate) fn fallback_auth_ready_for_alias(
 }
 
 use zeroclaw_config::schema::{
-    Ai21ModelProviderConfig, AihubmixModelProviderConfig, AnthropicModelProviderConfig,
-    AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
-    AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtomicChatModelProviderConfig,
-    AuthMode, AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
+    Ai21ModelProviderConfig, AigrowModelProviderConfig, AihubmixModelProviderConfig,
+    AnthropicModelProviderConfig, AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig,
+    ArceeModelProviderConfig, AstraiModelProviderConfig, AtlasCloudModelProviderConfig,
+    AtmorouterModelProviderConfig, AtomicChatModelProviderConfig, AuthMode,
+    AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
     BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
     CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
     CloudflareModelProviderConfig, CohereModelProviderConfig, CopilotModelProviderConfig,
@@ -626,10 +630,10 @@ use zeroclaw_config::schema::{
     OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
     QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
     SambanovaModelProviderConfig, SglangModelProviderConfig, SiliconflowModelProviderConfig,
-    StandardComputeModelProviderConfig, StepfunModelProviderConfig, SyntheticModelProviderConfig,
-    TelnyxModelProviderConfig, TogetherModelProviderConfig, UpstageModelProviderConfig,
-    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
-    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    StandardComputeModelProviderConfig, StepfunModelProviderConfig, Synap402ModelProviderConfig,
+    SyntheticModelProviderConfig, TelnyxModelProviderConfig, TogetherModelProviderConfig,
+    UpstageModelProviderConfig, VeniceModelProviderConfig, VercelModelProviderConfig,
+    VllmModelProviderConfig, XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
     ZerorouterModelProviderConfig,
 };
 
@@ -760,6 +764,27 @@ impl CompatFamilySpec for InferenceNetModelProviderConfig {
 impl CompatFamilySpec for MartllmModelProviderConfig {
     const DISPLAY: &'static str = "MartLLM";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::MartllmEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for AtmorouterModelProviderConfig {
+    const DISPLAY: &'static str = "AtmoRouter";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::AtmorouterEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for AigrowModelProviderConfig {
+    const DISPLAY: &'static str = "AIGROW";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::AigrowEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for Synap402ModelProviderConfig {
+    const DISPLAY: &'static str = "Synap";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::Synap402Endpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
@@ -1479,6 +1504,7 @@ fn normalize_ollama_compat_base_url(api_url: Option<&str>) -> String {
 }
 
 fn build_ollama_compat_provider(
+    config: &OllamaModelProviderConfig,
     alias: &str,
     key: Option<&str>,
     api_url: Option<&str>,
@@ -1486,6 +1512,11 @@ fn build_ollama_compat_provider(
 ) -> crate::compatible::OpenAiCompatibleBuilder {
     let base_url = normalize_ollama_compat_base_url(api_url);
     let ollama_key = key.map(str::trim).filter(|value| !value.is_empty());
+    let timeout_secs = opts
+        .provider_timeout_secs
+        .filter(|secs| *secs > 0)
+        .or(config.base.timeout_secs.filter(|secs| *secs > 0))
+        .unwrap_or(crate::ollama::TIMEOUT_SECS_DEFAULT);
     let mut b = OpenAiCompatibleModelProvider::builder(alias)
         .display_name("Ollama")
         .base_url(&base_url)
@@ -1493,6 +1524,7 @@ fn build_ollama_compat_provider(
         .credential(ollama_key)
         .auth_style(AuthStyle::Bearer)
         .vision(true)
+        .timeout_secs(timeout_secs)
         .local_model_tool_sanitize()
         .public_model_listing();
     if opts.merge_system_into_user {
@@ -1511,9 +1543,14 @@ impl FamilyProviderFactory for OllamaModelProviderConfig {
         api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
+        // The builder resolves the timeout from explicit runtime options or
+        // the typed config, then applies the family default. Keep
+        // apply_compat_options from overwriting it with a zero/fallback value.
+        let mut effective_opts = opts.clone();
+        effective_opts.provider_timeout_secs = None;
         Ok(apply_compat_options(
-            build_ollama_compat_provider(alias, key, api_url, opts),
-            opts,
+            build_ollama_compat_provider(self, alias, key, api_url, opts),
+            &effective_opts,
         ))
     }
 
@@ -1625,6 +1662,8 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
         let auth_service = crate::auth::AuthService::new(&state_dir, opts.secrets_encrypt);
         let mut b = crate::gemini::GeminiModelProvider::builder(alias)
             .base_url(api_url)
+            .api_mode(self.api_mode)
+            .oauth_mode(self.oauth_mode)
             .api_key(key)
             .max_tokens(opts.provider_max_tokens)
             .extra_headers(opts.extra_headers.clone())
@@ -1718,11 +1757,13 @@ impl FamilyProviderFactory for AzureModelProviderConfig {
                  `[providers.models.azure.<alias>] deployment = \"...\"` in config.toml.",
             )
         })?;
+        self.validate_auth(alias)?;
         let api_version = self.api_version.as_deref();
         let mut builder = crate::azure_openai::AzureOpenAiModelProvider::builder(alias)
             .resource_name(resource)
             .deployment_name(deployment)
             .credential(key)
+            .identity_auth(self.auth_method, self.managed_identity_client_id.as_deref())
             .api_version(api_version)
             .reasoning_effort(opts.reasoning_effort.clone())
             .max_tokens(opts.provider_max_tokens);
@@ -1730,6 +1771,10 @@ impl FamilyProviderFactory for AzureModelProviderConfig {
             builder = builder.timeout_secs(t);
         }
         Ok(Box::new(builder.build()))
+    }
+
+    fn fallback_auth_ready(&self, key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
+        !self.auth_method.is_api_key() || has_api_key(key)
     }
 }
 
@@ -3087,6 +3132,42 @@ mod tests {
     }
 
     #[test]
+    fn synap402_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, Synap402Endpoint};
+        assert_eq!(
+            <Synap402ModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            Synap402Endpoint::default().uri(),
+            "schema Synap402Endpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(Synap402Endpoint::default().uri(), "https://synap402.com/v1");
+    }
+
+    #[test]
+    fn atmorouter_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{AtmorouterEndpoint, ModelEndpoint};
+        assert_eq!(
+            <AtmorouterModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            AtmorouterEndpoint::default().uri(),
+            "schema AtmorouterEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            AtmorouterEndpoint::default().uri(),
+            "https://atmorouter.dev/v1"
+        );
+    }
+
+    #[test]
+    fn aigrow_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{AigrowEndpoint, ModelEndpoint};
+        assert_eq!(
+            <AigrowModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            AigrowEndpoint::default().uri(),
+            "schema AigrowEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(AigrowEndpoint::default().uri(), "https://aigrow.gg/v1");
+    }
+
+    #[test]
     fn martllm_default_url_matches_schema_endpoint() {
         use zeroclaw_config::schema::{MartllmEndpoint, ModelEndpoint};
         assert_eq!(
@@ -3786,6 +3867,47 @@ mod tests {
     }
 
     #[test]
+    fn forced_tool_choice_is_limited_to_verified_anthropic_routes() {
+        let opts = ModelProviderRuntimeOptions::default();
+        let config = AnthropicModelProviderConfig::default();
+        let official = config
+            .create_provider("test", Some("test-key"), None, &opts)
+            .unwrap();
+        for model in [
+            "claude-sonnet-4-6",
+            "claude-opus-5",
+            "claude-fable-5",
+            "claude-haiku-5-5",
+        ] {
+            assert!(official.supports_forced_tool_choice(model), "{model}");
+        }
+        for model in [
+            "claude-sonnet-5-5",
+            "claude-opus-5-5-fast",
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-mythos-5-1",
+            "claude-mythos-5-2",
+        ] {
+            assert!(!official.supports_forced_tool_choice(model), "{model}");
+        }
+        let custom = config
+            .create_provider(
+                "test",
+                Some("test-key"),
+                Some("https://custom.example"),
+                &opts,
+            )
+            .unwrap();
+        assert!(!custom.supports_forced_tool_choice("claude-sonnet-4-6"));
+        let openai = OpenAIModelProviderConfig::default()
+            .create_provider("test", Some("test-key"), None, &opts)
+            .unwrap();
+        assert!(openai.supports_native_tools());
+        assert!(!openai.supports_forced_tool_choice("gpt-4o"));
+    }
+
+    #[test]
     fn openai_factory_defaults_new_provider_to_responses_wire() {
         // Creating a new OpenAI provider slot (create_map_key / ensure) uses
         // OpenAIModelProviderConfig::default(), which must select responses.
@@ -4363,6 +4485,7 @@ mod tests {
     #[test]
     fn ollama_factory_uses_no_credential_when_key_absent() {
         let provider = build_ollama_compat_provider(
+            &OllamaModelProviderConfig::default(),
             "default",
             None,
             Some("http://192.168.1.100:11434/v1"),
@@ -4378,6 +4501,7 @@ mod tests {
     #[test]
     fn ollama_factory_normalizes_host_root_to_openai_compat_base() {
         let provider = build_ollama_compat_provider(
+            &OllamaModelProviderConfig::default(),
             "default",
             None,
             Some("http://192.168.1.100:11434"),
@@ -4391,6 +4515,7 @@ mod tests {
     #[test]
     fn ollama_factory_normalizes_legacy_api_path_to_openai_compat_base() {
         let provider = build_ollama_compat_provider(
+            &OllamaModelProviderConfig::default(),
             "default",
             None,
             Some("https://ollama.com/api"),
@@ -4404,6 +4529,7 @@ mod tests {
     #[test]
     fn ollama_factory_preserves_typed_api_key_for_official_cloud() {
         let provider = build_ollama_compat_provider(
+            &OllamaModelProviderConfig::default(),
             "default",
             Some("  ollama-key  "),
             Some("https://ollama.com/v1"),
@@ -4412,6 +4538,184 @@ mod tests {
         .build();
 
         assert_eq!(provider.credential.as_deref(), Some("ollama-key"));
+    }
+
+    #[test]
+    fn ollama_factory_uses_family_default_timeout_when_unset() {
+        let provider = build_ollama_compat_provider(
+            &OllamaModelProviderConfig::default(),
+            "default",
+            None,
+            None,
+            &ModelProviderRuntimeOptions::default(),
+        )
+        .build();
+
+        assert_eq!(provider.timeout_secs, crate::ollama::TIMEOUT_SECS_DEFAULT);
+    }
+
+    #[test]
+    fn ollama_factory_preserves_configured_timeout() {
+        let config = OllamaModelProviderConfig {
+            base: zeroclaw_config::schema::ModelProviderConfig {
+                timeout_secs: Some(200),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let provider = build_ollama_compat_provider(
+            &config,
+            "default",
+            None,
+            None,
+            &ModelProviderRuntimeOptions::default(),
+        )
+        .build();
+
+        assert_eq!(provider.timeout_secs, 200);
+    }
+
+    #[test]
+    fn ollama_factory_ignores_zero_timeout() {
+        let config = OllamaModelProviderConfig {
+            base: zeroclaw_config::schema::ModelProviderConfig {
+                timeout_secs: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let provider = build_ollama_compat_provider(
+            &config,
+            "default",
+            None,
+            None,
+            &ModelProviderRuntimeOptions::default(),
+        )
+        .build();
+
+        assert_eq!(provider.timeout_secs, crate::ollama::TIMEOUT_SECS_DEFAULT);
+    }
+
+    #[tokio::test]
+    async fn ollama_factory_honors_explicit_options_timeout_without_typed_entry() {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+
+        let opts = ModelProviderRuntimeOptions {
+            provider_timeout_secs: Some(1),
+            ..Default::default()
+        };
+        let provider = OllamaModelProviderConfig::default()
+            .create_provider("local", None, Some(&server.uri()), &opts)
+            .expect("Ollama provider should build");
+        let error = provider
+            .chat_with_system(None, "hello", "test-model", None)
+            .await
+            .expect_err("explicit 1s runtime timeout should reject slow Ollama response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected an HTTP timeout, got {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_legacy_factory_honors_explicit_options_timeout() {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+
+        let opts = ModelProviderRuntimeOptions {
+            provider_timeout_secs: Some(1),
+            provider_api_url: Some(server.uri()),
+            ..Default::default()
+        };
+        let provider = crate::create_model_provider_with_options("ollama", None, &opts)
+            .expect("legacy Ollama factory should build");
+        let error = provider
+            .chat_with_system(None, "hello", "test-model", None)
+            .await
+            .expect_err("explicit 1s runtime timeout should reach the legacy Ollama factory");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected an HTTP timeout, got {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_factory_uses_configured_timeout_when_options_unset() {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(&server)
+            .await;
+
+        let config = OllamaModelProviderConfig {
+            base: zeroclaw_config::schema::ModelProviderConfig {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let provider = config
+            .create_provider(
+                "local",
+                None,
+                Some(&server.uri()),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("Ollama provider should build");
+        let error = provider
+            .chat_with_system(None, "hello", "test-model", None)
+            .await
+            .expect_err("configured 1s timeout should reject slow Ollama response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected an HTTP timeout, got {error:#}"
+        );
     }
 
     #[test]

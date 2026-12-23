@@ -18,6 +18,7 @@ tokio::task_local! {
 pub struct ToolExecutionContext {
     cancellation_token: Option<CancellationToken>,
     agent_alias: Option<std::sync::Arc<str>>,
+    native_file_read: bool,
 }
 
 /// The execution future was dropped because its owner cancelled the call.
@@ -30,6 +31,7 @@ impl ToolExecutionContext {
         Self {
             cancellation_token,
             agent_alias: None,
+            native_file_read: false,
         }
     }
 
@@ -41,6 +43,18 @@ impl ToolExecutionContext {
             .filter(|alias| !alias.trim().is_empty())
             .map(Into::into);
         self
+    }
+
+    /// Set by the dispatcher only when the effective turn can use native
+    /// file_read without another approval. Path checks still apply.
+    #[must_use]
+    pub fn with_native_file_read(mut self, permitted: bool) -> Self {
+        self.native_file_read = permitted;
+        self
+    }
+
+    pub fn native_file_read(&self) -> bool {
+        self.native_file_read
     }
 
     pub fn agent_alias(&self) -> Option<&str> {

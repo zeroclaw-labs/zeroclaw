@@ -8,7 +8,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use chrono::Local;
 use parking_lot::{Mutex, RwLock};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -36,6 +36,7 @@ fn acquire_sqlite_startup_lock() -> MutexGuard<'static, ()> {
 pub struct SqliteMemory {
     alias: String,
     conn: Arc<Mutex<Connection>>,
+    snapshot_path: Option<Arc<Path>>,
     embedder: Arc<RwLock<Arc<dyn EmbeddingProvider>>>,
     vector_weight: f32,
     keyword_weight: f32,
@@ -69,6 +70,7 @@ impl SqliteMemory {
         Ok(Self {
             alias: alias.to_string(),
             conn: Arc::new(Mutex::new(conn)),
+            snapshot_path: None,
             embedder: Arc::new(RwLock::new(Arc::new(
                 zeroclaw_providers::embedding::NoopEmbedding,
             ))),
@@ -97,6 +99,7 @@ impl SqliteMemory {
         Ok(Self {
             alias: alias.to_string(),
             conn: Arc::new(Mutex::new(conn)),
+            snapshot_path: Some(super::snapshot::snapshot_path(workspace_dir).into()),
             embedder: Arc::new(RwLock::new(embedder)),
             vector_weight,
             keyword_weight,
@@ -446,32 +449,46 @@ impl SqliteMemory {
         Ok(count)
     }
 
-    // Count the final scope inside the same transaction as the upsert.
-    // The limit checks expect the number of *other* active entries, so an
-    // in-place update does not consume a second slot.
-    fn commit_store(
-        tx: rusqlite::Transaction<'_>,
-        policy: &PolicyEnforcer,
+    // Take the write lock before reading the old row. Another writer may have
+    // moved it or filled the target scope while we computed the embedding.
+    // An active row keeps its slot in each unchanged scope even if the limit
+    // has since been lowered below the current count.
+    fn begin_checked_store<'a>(
+        conn: &'a Connection,
+        policy: Option<&PolicyEnforcer>,
+        agent_id: Option<&str>,
+        physical_key: &str,
         key: &str,
         namespace: &str,
         category: &str,
-    ) -> anyhow::Result<()> {
-        let others = |ns, cat| -> anyhow::Result<usize> {
-            let count = Self::scope_count(&tx, ns, cat)?;
-            Ok(usize::try_from(count.saturating_sub(1))?)
+    ) -> anyhow::Result<Option<Transaction<'a>>> {
+        let Some(policy) = policy else {
+            return Ok(None);
         };
-        if policy.limits_namespaces() {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let (same_namespace, same_category) = tx
+            .query_row(
+                "SELECT namespace IS ?3, category IS ?4 FROM memories
+                 WHERE agent_id = COALESCE(?1, (SELECT id FROM agents WHERE alias = 'default' LIMIT 1))
+                   AND key = ?2 AND superseded_by IS NULL",
+                params![agent_id, physical_key, namespace, category],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        if policy.limits_namespaces() && !same_namespace {
+            let count = Self::scope_count(&tx, Some(namespace), None)?;
             policy
-                .check_namespace_limit(others(Some(namespace), None)?)
+                .check_namespace_limit(usize::try_from(count)?)
                 .map_err(|e| e.store_error(key, namespace))?;
         }
-        if policy.limits_categories() {
+        if policy.limits_categories() && !same_category {
+            let count = Self::scope_count(&tx, None, Some(category))?;
             policy
-                .check_category_limit(others(None, Some(category))?)
+                .check_category_limit(usize::try_from(count)?)
                 .map_err(|e| e.store_error(key, namespace))?;
         }
-        tx.commit()?;
-        Ok(())
+        Ok(Some(tx))
     }
 
     async fn store_row_with_metadata(
@@ -533,10 +550,15 @@ impl SqliteMemory {
                     Self::PRIVATE_KEY_PREFIX
                 );
             }
-            let tx = policy
-                .as_ref()
-                .map(|_| conn.unchecked_transaction())
-                .transpose()?;
+            let tx = Self::begin_checked_store(
+                &conn,
+                policy.as_deref(),
+                aid.as_deref(),
+                &key,
+                &key,
+                &ns,
+                &cat,
+            )?;
             let changed = conn.execute(
                 "INSERT INTO memories (
                     id, key, content, category, embedding, created_at, updated_at,
@@ -579,10 +601,33 @@ impl SqliteMemory {
             if changed == 0 {
                 anyhow::bail!("cannot overwrite a private or superseded memory; use a new key");
             }
-            if let (Some(tx), Some(policy)) = (tx, policy) {
-                Self::commit_store(tx, &policy, &key, &ns, &cat)?;
+            if let Some(tx) = tx {
+                tx.commit()?;
             }
             Ok(())
+        })
+        .await?
+    }
+
+    // Each caller limits the DELETE to its own scope. Recovery depends on
+    // whether the entire store is empty, regardless of who removed the last row.
+    async fn delete_memories(
+        &self,
+        delete: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<usize> + Send + 'static,
+    ) -> anyhow::Result<usize> {
+        let conn = self.conn.clone();
+        let snapshot_path = self.snapshot_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock();
+            let tx = conn.transaction()?;
+            let affected = delete(&tx)?;
+            if affected > 0
+                && let Some(path) = snapshot_path
+            {
+                super::snapshot::record_clear_if_empty(&tx, &path)?;
+            }
+            tx.commit()?;
+            Ok(affected)
         })
         .await?
     }
@@ -1740,6 +1785,10 @@ impl Memory for SqliteMemory {
         "sqlite"
     }
 
+    fn upserts_by_owner_and_key(&self) -> bool {
+        true
+    }
+
     fn refresh_embedder(
         &self,
         model_provider: &str,
@@ -1932,34 +1981,28 @@ impl Memory for SqliteMemory {
     }
 
     async fn forget(&self, key: &str) -> anyhow::Result<bool> {
-        let conn = self.conn.clone();
         let key = key.to_string();
-
-        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            let conn = conn.lock();
-            let affected = conn.execute(
+        self.delete_memories(move |tx| {
+            tx.execute(
                 "DELETE FROM memories WHERE key = ?1 AND principal_id IS NULL",
                 params![key],
-            )?;
-            Ok(affected > 0)
+            )
         })
-        .await?
+        .await
+        .map(|affected| affected > 0)
     }
 
     async fn forget_for_agent(&self, key: &str, agent_id: &str) -> anyhow::Result<bool> {
-        let conn = self.conn.clone();
         let key = key.to_string();
         let agent_id = agent_id.to_string();
-
-        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            let conn = conn.lock();
-            let affected = conn.execute(
+        self.delete_memories(move |tx| {
+            tx.execute(
                 "DELETE FROM memories WHERE key = ?1 AND agent_id = ?2 AND principal_id IS NULL",
                 params![key, agent_id],
-            )?;
-            Ok(affected > 0)
+            )
         })
-        .await?
+        .await
+        .map(|affected| affected > 0)
     }
 
     async fn store_for_principal(
@@ -1989,7 +2032,8 @@ impl Memory for SqliteMemory {
             // The scope's agent must exist as a row: a principal permitted
             // only a non-default agent stores under that agent from the
             // first write, the same way the shared plane ensures aliases.
-            zeroclaw_config::schema::v2::sqlite_ensure_agent_uuid(&conn, &agent_alias)?;
+            let agent_id =
+                zeroclaw_config::schema::v2::sqlite_ensure_agent_uuid(&conn, &agent_alias)?;
             // Every scope dimension travels in the statement that stores the
             // row (atomic predicate). The physical key is an injective encoding
             // of (owner, namespace, tenant, key), so a conflict on the
@@ -2001,19 +2045,22 @@ impl Memory for SqliteMemory {
             // scope dimension: the guard fails the update to zero rows and the
             // write is refused rather than reported as stored. `IS` is used
             // throughout so a NULL tenant compares equal to a NULL tenant.
-            let tx = policy
-                .as_ref()
-                .map(|_| conn.unchecked_transaction())
-                .transpose()?;
+            let tx = Self::begin_checked_store(
+                &conn,
+                policy.as_deref(),
+                Some(&agent_id),
+                &physical_key,
+                &visible_key,
+                &namespace,
+                &cat,
+            )?;
             let changed = conn.execute(
                 "INSERT INTO memories (
                     id, key, content, category, created_at, updated_at,
                     session_id, namespace, importance, agent_id, tenant_id, principal_id
                  )
                  VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0.5,
-                    (SELECT id FROM agents WHERE alias = ?9 LIMIT 1),
-                    ?10, ?11
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0.5, ?9, ?10, ?11
                  )
                  ON CONFLICT(agent_id, key) DO UPDATE SET
                     content = excluded.content,
@@ -2034,7 +2081,7 @@ impl Memory for SqliteMemory {
                     now,
                     sid,
                     namespace,
-                    agent_alias,
+                    agent_id,
                     tenant_id,
                     principal
                 ],
@@ -2045,8 +2092,8 @@ impl Memory for SqliteMemory {
                      {agent_alias:?}; the private plane cannot overwrite it"
                 );
             }
-            if let (Some(tx), Some(policy)) = (tx, policy) {
-                Self::commit_store(tx, &policy, &visible_key, &namespace, &cat)?;
+            if let Some(tx) = tx {
+                tx.commit()?;
             }
             Ok(())
         })
@@ -2214,12 +2261,10 @@ impl Memory for SqliteMemory {
         scope: &PrincipalScope,
         key: &str,
     ) -> anyhow::Result<bool> {
-        let conn = self.conn.clone();
         let scope = scope.clone();
         let physical_key = Self::principal_physical_key(&scope, key);
 
-        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            let conn = conn.lock();
+        self.delete_memories(move |tx| {
             // Ownership predicate and delete are one statement.
             let (scope_sql, mut param_values) = Self::scope_predicate(&scope, "", 2);
             let sql = format!("DELETE FROM memories WHERE key = ?1{scope_sql}");
@@ -2228,10 +2273,10 @@ impl Memory for SqliteMemory {
                 .iter()
                 .map(std::convert::AsRef::as_ref)
                 .collect();
-            let affected = conn.execute(&sql, params_ref.as_slice())?;
-            Ok(affected > 0)
+            tx.execute(&sql, params_ref.as_slice())
         })
-        .await?
+        .await
+        .map(|affected| affected > 0)
     }
 
     async fn count_for_principal(&self, scope: &PrincipalScope) -> anyhow::Result<usize> {
@@ -2317,21 +2362,19 @@ impl Memory for SqliteMemory {
         scope: &PrincipalScope,
         namespace: &str,
     ) -> anyhow::Result<usize> {
-        let conn = self.conn.clone();
         // The purged namespace is the one named, within the scope's owner,
         // agent and tenant.
         let scope = scope.clone().with_namespace(Some(namespace.to_string()));
-        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let conn = conn.lock();
+        self.delete_memories(move |tx| {
             let (scope_sql, param_values) = Self::scope_predicate(&scope, "", 1);
             let sql = format!("DELETE FROM memories WHERE 1=1{scope_sql}");
             let params_ref: Vec<&dyn rusqlite::types::ToSql> = param_values
                 .iter()
                 .map(std::convert::AsRef::as_ref)
                 .collect();
-            Ok(conn.execute(&sql, params_ref.as_slice())?)
+            tx.execute(&sql, params_ref.as_slice())
         })
-        .await?
+        .await
     }
 
     async fn purge_session_for_principal(
@@ -2339,11 +2382,9 @@ impl Memory for SqliteMemory {
         scope: &PrincipalScope,
         session_id: &str,
     ) -> anyhow::Result<usize> {
-        let conn = self.conn.clone();
         let scope = scope.clone();
         let session_id = session_id.to_string();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let conn = conn.lock();
+        self.delete_memories(move |tx| {
             let (scope_sql, mut param_values) = Self::scope_predicate(&scope, "", 2);
             let sql = format!("DELETE FROM memories WHERE session_id = ?1{scope_sql}");
             param_values.insert(0, Box::new(session_id));
@@ -2351,9 +2392,9 @@ impl Memory for SqliteMemory {
                 .iter()
                 .map(std::convert::AsRef::as_ref)
                 .collect();
-            Ok(conn.execute(&sql, params_ref.as_slice())?)
+            tx.execute(&sql, params_ref.as_slice())
         })
-        .await?
+        .await
     }
 
     // The legacy bulk deletes act on the SHARED plane only (`principal_id
@@ -2363,33 +2404,25 @@ impl Memory for SqliteMemory {
     // carries the owner.
 
     async fn purge_namespace(&self, namespace: &str) -> anyhow::Result<usize> {
-        let conn = self.conn.clone();
         let namespace = namespace.to_string();
-
-        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let conn = conn.lock();
-            let affected = conn.execute(
+        self.delete_memories(move |tx| {
+            tx.execute(
                 "DELETE FROM memories WHERE namespace = ?1 AND principal_id IS NULL",
                 params![namespace],
-            )?;
-            Ok(affected)
+            )
         })
-        .await?
+        .await
     }
 
     async fn purge_session(&self, session_id: &str) -> anyhow::Result<usize> {
-        let conn = self.conn.clone();
         let session_id = session_id.to_string();
-
-        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let conn = conn.lock();
-            let affected = conn.execute(
+        self.delete_memories(move |tx| {
+            tx.execute(
                 "DELETE FROM memories WHERE session_id = ?1 AND principal_id IS NULL",
                 params![session_id],
-            )?;
-            Ok(affected)
+            )
         })
-        .await?
+        .await
     }
 
     async fn purge_session_for_agent(
@@ -2397,36 +2430,28 @@ impl Memory for SqliteMemory {
         session_id: &str,
         agent_id: &str,
     ) -> anyhow::Result<usize> {
-        let conn = self.conn.clone();
         let session_id = session_id.to_string();
         let agent_id = agent_id.to_string();
-
-        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let conn = conn.lock();
-            let affected = conn.execute(
+        self.delete_memories(move |tx| {
+            tx.execute(
                 "DELETE FROM memories WHERE session_id = ?1 AND agent_id = ?2 \
                  AND principal_id IS NULL",
                 params![session_id, agent_id],
-            )?;
-            Ok(affected)
+            )
         })
-        .await?
+        .await
     }
 
     async fn purge_agent(&self, agent_alias: &str) -> anyhow::Result<usize> {
-        let conn = self.conn.clone();
         let agent_alias = agent_alias.to_string();
-
-        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let conn = conn.lock();
-            let affected = conn.execute(
+        self.delete_memories(move |tx| {
+            tx.execute(
                 "DELETE FROM memories WHERE agent_id = (SELECT id FROM agents WHERE alias = ?1 LIMIT 1) \
                  AND principal_id IS NULL",
                 params![agent_alias],
-            )?;
-            Ok(affected)
+            )
         })
-        .await?
+        .await
     }
 
     async fn rename_agent(&self, from: &str, to: &str) -> anyhow::Result<usize> {

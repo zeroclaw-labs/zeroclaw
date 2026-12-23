@@ -31,6 +31,43 @@ To restrict the bot, narrow with `channel_ids`, `team_ids`, or `discover_dms`.
 
 {{#config-fields channels.mattermost}}
 
+## Inbound files
+
+To let the agent read uploads, set a download budget on the channel alias.
+Downloads are off by default. For example, to accept up to 10 MiB per post
+and keep files for three days, add these settings to the existing alias.
+
+```toml
+[channels.mattermost.default]
+max_file_size_mb = 10
+file_retention_days = 3
+```
+
+In both listening modes, the bot fetches files from the configured Mattermost
+server after checking the sender and mention rules. An allowed direct message
+can contain just a file. The bot considers the first ten file IDs, with a
+combined limit of 20 MiB even if you set a higher budget. A failed download
+doesn't discard the caption or files already received. If a body exceeds the
+budget while streaming or the stream breaks, the bot skips remaining files.
+Audio identified in post metadata continues to use the existing transcription
+settings.
+
+Supported images go to the vision model within the multimodal size limit.
+Other files reach the agent as local paths. Only enable downloads for peers
+you trust to supply content to the agent. Files are visible to tools with
+access to the same agent workspace, including across conversations.
+
+The listener stores files under `mattermost_files_<alias>/` in that workspace.
+It checks for expired files at startup and hourly while downloads are enabled.
+Retention defaults to seven days, with a minimum of one day. Older chat
+references can stop working after cleanup. Setting `max_file_size_mb = 0`
+stops downloads and cleanup. Remove any remaining cached files manually.
+
+The listener reads the current limits for each post and cleanup pass. Reload
+the daemon after changing the owning agent, workspace or server. Downloads
+and cleanup pause if the live configuration points to a different destination
+than the running listener.
+
 ## Channel discovery
 
 There are two scoping modes.

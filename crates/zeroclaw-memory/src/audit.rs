@@ -487,6 +487,10 @@ impl<M: Memory> Memory for AuditedMemory<M> {
         self.inner.supersede(superseded_ids, new_id).await
     }
 
+    fn upserts_by_owner_and_key(&self) -> bool {
+        self.inner.upserts_by_owner_and_key()
+    }
+
     async fn count_in_scope(
         &self,
         namespace: Option<&str>,

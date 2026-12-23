@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 
@@ -38,6 +39,122 @@ const GIFT_WRAP_BACKDATE_SECS: u64 = 2 * 24 * 60 * 60;
 /// Slack on top of the backdate window for clock skew between peers.
 const CATCH_UP_MARGIN_SECS: u64 = 60 * 60;
 const CATCH_UP_LOOKBACK_SECS: u64 = GIFT_WRAP_BACKDATE_SECS + CATCH_UP_MARGIN_SECS;
+
+/// Largest JSON-escaped content, in bytes, of one outgoing DM part. A NIP-17
+/// gift wrap of a rumor holding this much content serializes to under
+/// 64 KiB, the event size limit of common relays. NIP-04 parts use the same
+/// bound.
+const MAX_DM_PART_JSON_BYTES: usize = 28_000;
+
+/// Most parts one reply may be split into. Part `i` is dated `i` seconds
+/// after the first, and relays reject events dated far in the future
+/// (900 s on some), so the last part stays well inside that window.
+const MAX_DM_PARTS: usize = 60;
+
+/// Bytes `c` takes inside a JSON string, as serde_json escapes it.
+fn json_escaped_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        c if c < ' ' => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// Split `text` into consecutive slices whose JSON-escaped length is at most
+/// `budget` bytes. A cut prefers a paragraph break, then a line break, then a
+/// space in the latter half of the slice, else falls on the last whole char
+/// that fits. Concatenating the slices yields `text`.
+fn split_for_dm(text: &str, budget: usize) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut cost = 0;
+        let mut hard = rest.len();
+        for (i, c) in rest.char_indices() {
+            cost += json_escaped_len(c);
+            if cost > budget {
+                hard = i;
+                break;
+            }
+        }
+        if hard == rest.len() {
+            parts.push(rest);
+            break;
+        }
+        if hard == 0 {
+            // The budget is smaller than one char; emit the char to progress.
+            hard = rest.chars().next().map_or(rest.len(), char::len_utf8);
+        }
+        // `hard` and `cut` are char boundaries: `hard` comes from
+        // `char_indices`, and `cut` ends an ASCII separator inside `window`.
+        // A non-boundary would end the loop with the remainder as one part.
+        let (window, _) = rest.split_at_checked(hard).unwrap_or((rest, ""));
+        let cut = ["\n\n", "\n", " "]
+            .iter()
+            .find_map(|sep| {
+                window
+                    .rfind(sep)
+                    .map(|i| i + sep.len())
+                    .filter(|&i| i > window.len() / 2)
+            })
+            .unwrap_or(hard);
+        let (part, tail) = rest.split_at_checked(cut).unwrap_or((rest, ""));
+        parts.push(part);
+        rest = tail;
+    }
+    parts
+}
+
+/// Split a reply into DM parts, or refuse it before anything is sent when it
+/// needs more than [`MAX_DM_PARTS`].
+fn split_reply(text: &str) -> Result<Vec<&str>> {
+    let parts = split_for_dm(text, MAX_DM_PART_JSON_BYTES);
+    if parts.len() > MAX_DM_PARTS {
+        anyhow::bail!(
+            "Nostr reply needs {} parts, more than the {MAX_DM_PARTS} allowed; nothing was sent",
+            parts.len()
+        );
+    }
+    Ok(parts)
+}
+
+/// `created_at` of part `index`: the first at `now`, each later part one
+/// second after the previous, so clients that sort DMs by timestamp show the
+/// parts in order and after the message being answered.
+fn part_created_at(now: u64, index: usize) -> u64 {
+    now.saturating_add(index as u64)
+}
+
+/// Fail unless at least one relay accepted the event. nostr-sdk returns `Ok`
+/// even when every relay rejected it.
+fn require_accepted<T: std::fmt::Debug>(output: &Output<T>) -> Result<()> {
+    if output.success.is_empty() {
+        anyhow::bail!(
+            "No relay accepted the event ({} rejected)",
+            output.failed.len()
+        );
+    }
+    Ok(())
+}
+
+/// Send `parts` in order and stop at the first failure. Parts already
+/// accepted are not resent.
+async fn send_parts_in_order<'a, F, Fut>(parts: &[&'a str], mut send_part: F) -> Result<()>
+where
+    F: FnMut(usize, &'a str) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let total = parts.len();
+    for (index, part) in parts.iter().enumerate() {
+        send_part(index, part).await.with_context(|| {
+            format!(
+                "Nostr reply part {} of {total} not sent; earlier parts were sent",
+                index + 1
+            )
+        })?;
+    }
+    Ok(())
+}
 
 /// Persisted inbox position for one Nostr channel alias.
 ///
@@ -236,6 +353,81 @@ async fn dispatch_and_record(
     true
 }
 
+/// How long the inbox relay list publisher waits for relays to connect.
+const INBOX_RELAYS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Attempts to publish the inbox relay list to relays that have not yet
+/// accepted it, and the pause between attempts.
+const INBOX_RELAYS_ATTEMPTS: u32 = 10;
+const INBOX_RELAYS_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// NIP-17 DM relay list (kind 10050): one `relay` tag per URL, empty content.
+fn inbox_relays_event(relays: impl IntoIterator<Item = RelayUrl>) -> EventBuilder {
+    EventBuilder::new(Kind::InboxRelays, "").tags(relays.into_iter().map(Tag::relay))
+}
+
+/// Publish `inbox_relays` as the bot's NIP-17 DM relay list, to every relay
+/// the client is connected to. NIP-17 clients send DMs only to the relays in
+/// this list. Relays that do not accept it are retried a bounded number of
+/// times, so one that is down at start still gets the list; the number that
+/// remain is logged, without their URLs, which may be private.
+async fn publish_inbox_relays(client: &Client, inbox_relays: Vec<RelayUrl>) {
+    let event = match client
+        .sign_event_builder(inbox_relays_event(inbox_relays))
+        .await
+    {
+        Ok(event) => event,
+        Err(e) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({ "error": format!("{e:#}") })),
+                "Failed to sign the Nostr DM relay list"
+            );
+            return;
+        }
+    };
+    let mut pending: HashSet<RelayUrl> = client.relays().await.into_keys().collect();
+    let mut last_error = None;
+    for attempt in 1..=INBOX_RELAYS_ATTEMPTS {
+        client
+            .wait_for_connection(INBOX_RELAYS_CONNECT_TIMEOUT)
+            .await;
+        match client.send_event_to(pending.iter(), &event).await {
+            Ok(output) => {
+                for url in &output.success {
+                    pending.remove(url);
+                }
+            }
+            Err(e) => last_error = Some(format!("{e:#}")),
+        }
+        if pending.is_empty() {
+            return;
+        }
+        if attempt < INBOX_RELAYS_ATTEMPTS {
+            tokio::time::sleep(INBOX_RELAYS_RETRY_INTERVAL).await;
+        }
+    }
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(
+                ::serde_json::json!({ "relays_failed": pending.len(), "error": last_error })
+            ),
+        "Relays did not take the Nostr DM relay list"
+    );
+}
+
+/// Aborts the wrapped task when dropped, tying it to the scope that holds it.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Nostr channel supporting NIP-04 (legacy) and NIP-17 (gift-wrapped) private messages.
 /// Replies use the same protocol the sender used. Unsolicited sends default to NIP-17.
 pub struct NostrChannel {
@@ -250,6 +442,9 @@ pub struct NostrChannel {
     /// Tracks last-seen protocol per sender pubkey so replies match.
     sender_protocols: Arc<RwLock<HashMap<PublicKey, NostrProtocol>>>,
     ack_reactions: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Resolves the relay URLs to advertise as the bot's DM inbox, read at
+    /// each listen start. Empty advertises nothing.
+    inbox_relays: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Data dir holding the inbox cursor. Without it, messages sent while
     /// the channel was down are not caught up after a restart.
     data_dir: Option<PathBuf>,
@@ -268,7 +463,12 @@ impl NostrChannel {
         let keys = Keys::parse(private_key).context("Invalid Nostr private key")?;
         let public_key = keys.public_key();
 
-        let client = Client::builder().signer(keys).build();
+        // NIP-42: answer relay AUTH challenges with the bot key. The pool
+        // then re-sends REQs and EVENTs the relay refused as auth-required.
+        let client = Client::builder()
+            .signer(keys)
+            .opts(ClientOptions::new().automatic_authentication(true))
+            .build();
         for relay in &relays {
             client
                 .add_relay(relay.as_str())
@@ -284,6 +484,7 @@ impl NostrChannel {
             peer_resolver,
             sender_protocols: Arc::new(RwLock::new(HashMap::new())),
             ack_reactions: Arc::new(|| false),
+            inbox_relays: Arc::new(Vec::new),
             data_dir: None,
         })
     }
@@ -291,6 +492,37 @@ impl NostrChannel {
     pub fn with_ack_reactions(mut self, enabled: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.ack_reactions = enabled;
         self
+    }
+
+    pub fn with_inbox_relays(
+        mut self,
+        inbox_relays: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.inbox_relays = inbox_relays;
+        self
+    }
+
+    /// The relays to advertise as the bot's DM inbox. An invalid entry is
+    /// logged by position and disables advertising, so a partial list is
+    /// never published.
+    fn advertised_inbox_relays(&self) -> Vec<RelayUrl> {
+        let mut relays = Vec::new();
+        for (index, url) in (self.inbox_relays)().iter().enumerate() {
+            match RelayUrl::parse(url) {
+                Ok(url) => relays.push(url),
+                Err(_) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({ "index": index })),
+                        "Invalid relay URL in Nostr inbox_relays; not publishing a DM relay list"
+                    );
+                    return Vec::new();
+                }
+            }
+        }
+        relays
     }
 
     /// `None` unless acks are on and the rumor is a NIP-17 chat message
@@ -425,6 +657,84 @@ impl NostrChannel {
             crate::allowlist::Match::Sensitive,
         )
     }
+
+    /// Send one DM in `protocol`. `created_at` dates the NIP-17 rumor or the
+    /// NIP-04 event; `None` lets nostr-sdk use the current time.
+    async fn send_part(
+        &self,
+        recipient: PublicKey,
+        protocol: NostrProtocol,
+        content: &str,
+        created_at: Option<Timestamp>,
+    ) -> Result<()> {
+        match protocol {
+            NostrProtocol::Nip17 => {
+                // NIP-17: gift-wrapped private message
+                match created_at {
+                    None => {
+                        self.client
+                            .send_private_msg(recipient, content, None)
+                            .await
+                            .context("Failed to send NIP-17 message")?;
+                    }
+                    Some(created_at) => {
+                        let rumor = EventBuilder::private_msg_rumor(recipient, content)
+                            .custom_created_at(created_at)
+                            .build(self.public_key);
+                        let signer = self.client.signer().await.context("No signer on client")?;
+                        let wrap = EventBuilder::gift_wrap(&signer, &recipient, rumor, [])
+                            .await
+                            .context("Failed to send NIP-17 message")?;
+                        let output = self
+                            .client
+                            .send_event(&wrap)
+                            .await
+                            .context("Failed to send NIP-17 message")?;
+                        require_accepted(&output)?;
+                    }
+                }
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    &format!(
+                        "Sent NIP-17 message to {}",
+                        recipient.to_bech32().unwrap_or_default()
+                    )
+                );
+            }
+            NostrProtocol::Nip04 => {
+                // NIP-04: legacy encrypted DM (kind 4)
+                let signer = self.client.signer().await.context("No signer on client")?;
+                let encrypted = signer
+                    .nip04_encrypt(&recipient, content)
+                    .await
+                    .context("NIP-04 encryption failed")?;
+                let mut builder = EventBuilder::new(Kind::EncryptedDirectMessage, encrypted)
+                    .tag(Tag::public_key(recipient));
+                if let Some(created_at) = created_at {
+                    builder = builder.custom_created_at(created_at);
+                }
+                let output = self
+                    .client
+                    .send_event_builder(builder)
+                    .await
+                    .context("Failed to send NIP-04 message")?;
+                if created_at.is_some() {
+                    require_accepted(&output)?;
+                }
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    &format!(
+                        "Sent NIP-04 message to {}",
+                        recipient.to_bech32().unwrap_or_default()
+                    )
+                );
+            }
+        }
+
+        Ok(())
+    }
 }
 
 impl ::zeroclaw_api::attribution::Attributable for NostrChannel {
@@ -452,47 +762,18 @@ impl Channel for NostrChannel {
             map.get(&recipient).copied().unwrap_or(NostrProtocol::Nip17)
         };
 
-        match protocol {
-            NostrProtocol::Nip17 => {
-                // NIP-17: gift-wrapped private message
-                self.client
-                    .send_private_msg(recipient, &message.content, None)
-                    .await
-                    .context("Failed to send NIP-17 message")?;
-                ::zeroclaw_log::record!(
-                    DEBUG,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                    &format!(
-                        "Sent NIP-17 message to {}",
-                        recipient.to_bech32().unwrap_or_default()
-                    )
-                );
-            }
-            NostrProtocol::Nip04 => {
-                // NIP-04: legacy encrypted DM (kind 4)
-                let signer = self.client.signer().await.context("No signer on client")?;
-                let encrypted = signer
-                    .nip04_encrypt(&recipient, &message.content)
-                    .await
-                    .context("NIP-04 encryption failed")?;
-                let builder = EventBuilder::new(Kind::EncryptedDirectMessage, encrypted)
-                    .tag(Tag::public_key(recipient));
-                self.client
-                    .send_event_builder(builder)
-                    .await
-                    .context("Failed to send NIP-04 message")?;
-                ::zeroclaw_log::record!(
-                    DEBUG,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                    &format!(
-                        "Sent NIP-04 message to {}",
-                        recipient.to_bech32().unwrap_or_default()
-                    )
-                );
-            }
+        let parts = split_reply(&message.content)?;
+        if parts.len() <= 1 {
+            return self
+                .send_part(recipient, protocol, &message.content, None)
+                .await;
         }
-
-        Ok(())
+        let now = Timestamp::now().as_secs();
+        send_parts_in_order(&parts, |index, part| {
+            let created_at = Timestamp::from_secs(part_created_at(now, index));
+            self.send_part(recipient, protocol, part, Some(created_at))
+        })
+        .await
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
@@ -538,6 +819,16 @@ impl Channel for NostrChannel {
         // notifications() call only sees later events, so a fresh receiver
         // per event would drop catch-up events that arrive in a burst.
         let mut notifications = self.client.notifications();
+        // Replaceable, so publishing on every start leaves one list per relay.
+        // The guard is held until listen returns or is dropped, so a stopped
+        // channel does not keep retrying.
+        let inbox_relays = self.advertised_inbox_relays();
+        let _publisher = (!inbox_relays.is_empty()).then(|| {
+            let client = self.client.clone();
+            AbortOnDrop(::zeroclaw_spawn::spawn!(async move {
+                publish_inbox_relays(&client, inbox_relays).await;
+            }))
+        });
         let subscribed = self
             .client
             .subscribe(filter, None)
@@ -1419,5 +1710,484 @@ mod tests {
         let ws = Path::new("/ws");
         assert_ne!(inbox_state_path(ws, "a.b"), inbox_state_path(ws, "a_b"));
         assert_ne!(inbox_state_path(ws, "a%2eb"), inbox_state_path(ws, "a.b"));
+    }
+
+    /// Serve one connection as a NIP-42 relay: refuse REQ and EVENT with
+    /// `auth-required:` until a valid kind 22242 event signs the challenge,
+    /// which is sent on the first refused REQ. Once authenticated, serve the
+    /// `stored` events that tag the authenticated key, then EOSE, and keep
+    /// accepted EVENTs in `published`.
+    async fn serve_auth_relay(
+        stream: tokio::net::TcpStream,
+        stored: Arc<Vec<Event>>,
+        published: Arc<std::sync::Mutex<Vec<Event>>>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        const CHALLENGE: &str = "test-challenge";
+        let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        let (mut sink, mut source) = ws.split();
+        let mut challenged = false;
+        let mut authed: Option<PublicKey> = None;
+        while let Some(Ok(frame)) = source.next().await {
+            let Message::Text(text) = frame else {
+                continue;
+            };
+            let msg: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+            let mut replies = Vec::new();
+            match msg[0].as_str() {
+                Some("AUTH") => {
+                    let event = Event::from_json(msg[1].to_string()).unwrap();
+                    let signs_challenge = event.kind == Kind::Authentication
+                        && event.verify().is_ok()
+                        && event
+                            .tags
+                            .iter()
+                            .any(|t| t.as_slice() == ["challenge", CHALLENGE].as_slice());
+                    if signs_challenge {
+                        authed = Some(event.pubkey);
+                    }
+                    replies.push(serde_json::json!(["OK", event.id, signs_challenge, ""]));
+                }
+                Some("REQ") => {
+                    let sub = &msg[1];
+                    match authed {
+                        None => {
+                            replies.push(serde_json::json!([
+                                "CLOSED",
+                                sub,
+                                "auth-required: sign in"
+                            ]));
+                            if !challenged {
+                                challenged = true;
+                                replies.push(serde_json::json!(["AUTH", CHALLENGE]));
+                            }
+                        }
+                        Some(pk) => {
+                            for event in stored.iter() {
+                                if event.tags.public_keys().any(|p| *p == pk) {
+                                    replies.push(serde_json::json!(["EVENT", sub, event]));
+                                }
+                            }
+                            replies.push(serde_json::json!(["EOSE", sub]));
+                        }
+                    }
+                }
+                Some("EVENT") => {
+                    let event = Event::from_json(msg[1].to_string()).unwrap();
+                    let accepted = authed.is_some();
+                    let reason = if accepted {
+                        ""
+                    } else {
+                        "auth-required: sign in"
+                    };
+                    if accepted {
+                        published.lock().unwrap().push(event.clone());
+                    }
+                    replies.push(serde_json::json!(["OK", event.id, accepted, reason]));
+                }
+                _ => {}
+            }
+            for reply in replies {
+                if sink.send(Message::text(reply.to_string())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Start a NIP-42 relay on localhost; returns its URL and the events it
+    /// accepted.
+    async fn spawn_auth_relay(stored: Vec<Event>) -> (String, Arc<std::sync::Mutex<Vec<Event>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap()); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+        let stored = Arc::new(stored);
+        let published = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepted = Arc::clone(&published);
+        ::zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let connection =
+                    serve_auth_relay(stream, Arc::clone(&stored), Arc::clone(&accepted));
+                ::zeroclaw_spawn::spawn!(connection);
+            }
+        });
+        (url, published)
+    }
+
+    #[test]
+    fn inbox_relay_list_tags_each_relay_with_empty_content() {
+        let keys = Keys::generate();
+        let a = RelayUrl::parse("wss://a.example").unwrap();
+        let b = RelayUrl::parse("wss://b.example").unwrap();
+        let event = inbox_relays_event([a.clone(), b.clone()])
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert_eq!(event.kind.as_u16(), 10050);
+        assert!(event.content.is_empty());
+        let listed: Vec<&RelayUrl> = nip17::extract_relay_list(&event).collect();
+        assert_eq!(listed, vec![&a, &b]);
+    }
+
+    #[tokio::test]
+    async fn auth_relay_delivers_dm_and_takes_relay_list_after_auth() {
+        let bot = Keys::generate();
+        let sender = Keys::generate();
+        // Dated after listen start, which a first start does not skip.
+        let sent_at = Timestamp::from_secs(Timestamp::now().as_secs() + 60);
+        let rumor = EventBuilder::private_msg_rumor(bot.public_key(), "hello")
+            .custom_created_at(sent_at)
+            .build(sender.public_key());
+        let wrap = EventBuilder::gift_wrap(&sender, &bot.public_key(), rumor, [])
+            .await
+            .unwrap();
+        let (url, published) = spawn_auth_relay(vec![wrap]).await;
+
+        let ch = Arc::new(
+            NostrChannel::new(
+                &bot.secret_key().to_secret_hex(),
+                vec![url.clone()],
+                "nostr_test_alias",
+                Arc::new(|| vec!["*".to_string()]),
+            )
+            .await
+            .unwrap()
+            .with_inbox_relays({
+                let url = url.clone();
+                Arc::new(move || vec![url.clone()])
+            }),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listener = ::zeroclaw_spawn::spawn!({
+            let ch = Arc::clone(&ch);
+            async move { ch.listen(tx).await }
+        });
+
+        let msg = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .expect("no DM within 15 s")
+            .expect("listener stopped");
+        assert_eq!(msg.content, "hello");
+        assert_eq!(msg.sender, sender.public_key().to_hex());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let list = loop {
+            if let Some(event) = published.lock().unwrap().first().cloned() {
+                break event;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no relay list within 15 s"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(list.kind, Kind::InboxRelays);
+        assert_eq!(list.pubkey, bot.public_key());
+        let listed: Vec<&RelayUrl> = nip17::extract_relay_list(&list).collect();
+        assert_eq!(listed, vec![&RelayUrl::parse(&url).unwrap()]);
+        listener.abort();
+    }
+
+    /// Listen on two relays with `inbox_relays` until `done` holds for the
+    /// events each has accepted or `limit` passes, then return those events.
+    async fn published_while_listening(
+        relays: [(String, Arc<std::sync::Mutex<Vec<Event>>>); 2],
+        inbox_relays: Option<Vec<String>>,
+        limit: Duration,
+        done: impl Fn(&[Vec<Event>; 2]) -> bool,
+    ) -> [Vec<Event>; 2] {
+        let mut ch = NostrChannel::new(
+            &Keys::generate().secret_key().to_secret_hex(),
+            relays.iter().map(|(url, _)| url.clone()).collect(),
+            "nostr_test_alias",
+            Arc::new(|| vec!["*".to_string()]),
+        )
+        .await
+        .unwrap();
+        if let Some(inbox_relays) = inbox_relays {
+            ch = ch.with_inbox_relays(Arc::new(move || inbox_relays.clone()));
+        }
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let accepted = || [0, 1].map(|i: usize| relays[i].1.lock().unwrap().clone());
+        tokio::select! {
+            result = ch.listen(tx) => panic!("listener returned: {result:?}"),
+            () = async {
+                while !done(&accepted()) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+            () = tokio::time::sleep(limit) => {}
+        }
+        accepted()
+    }
+
+    #[tokio::test]
+    async fn relay_list_names_only_the_advertised_relays() {
+        let private = spawn_auth_relay(vec![]).await;
+        let public = spawn_auth_relay(vec![]).await;
+        let public_url = public.0.clone();
+        let accepted = published_while_listening(
+            [private, public],
+            Some(vec![public_url.clone()]),
+            Duration::from_secs(15),
+            |accepted| accepted.iter().all(|events| !events.is_empty()),
+        )
+        .await;
+        for events in accepted {
+            let event = events.first().expect("no relay list within 15 s");
+            assert_eq!(event.kind, Kind::InboxRelays);
+            assert!(event.content.is_empty());
+            let tags: Vec<&[String]> = event.tags.iter().map(|t| t.as_slice()).collect();
+            let url = RelayUrl::parse(&public_url).unwrap().to_string();
+            assert_eq!(tags, vec![["relay".to_string(), url].as_slice()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_relay_list_is_published_without_valid_inbox_relays() {
+        for inbox_relays in [
+            None,
+            Some(vec!["wss://a.example".into(), "not a url".into()]),
+        ] {
+            let relays = [
+                spawn_auth_relay(vec![]).await,
+                spawn_auth_relay(vec![]).await,
+            ];
+            let accepted =
+                published_while_listening(relays, inbox_relays, Duration::from_secs(2), |_| false)
+                    .await;
+            assert_eq!(accepted, [vec![], vec![]]);
+        }
+    }
+
+    /// Start a relay on localhost that refuses every EVENT; returns its URL
+    /// and the number of EVENTs it received.
+    async fn spawn_refusing_relay() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap()); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+        let received = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&received);
+        ::zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let count = Arc::clone(&count);
+                ::zeroclaw_spawn::spawn!(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(frame)) = ws.next().await {
+                        let Message::Text(text) = frame else {
+                            continue;
+                        };
+                        let msg: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                        if msg[0] != "EVENT" {
+                            continue;
+                        }
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let reply =
+                            serde_json::json!(["OK", msg[1]["id"], false, "blocked: refused"]);
+                        if ws.send(Message::text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (url, received)
+    }
+
+    #[tokio::test]
+    async fn dropped_listener_stops_relay_list_retries() {
+        use std::sync::atomic::Ordering;
+
+        let (url, received) = spawn_refusing_relay().await;
+        // Kept alive past the listener, so its client could still publish.
+        let ch = NostrChannel::new(
+            &Keys::generate().secret_key().to_secret_hex(),
+            vec![url.clone()],
+            "nostr_test_alias",
+            Arc::new(|| vec!["*".to_string()]),
+        )
+        .await
+        .unwrap()
+        .with_inbox_relays(Arc::new(move || vec![url.clone()]));
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+
+        // Drop the listen future after the first refusal, as the channel
+        // supervisor does on cancellation.
+        tokio::select! {
+            result = ch.listen(tx) => panic!("listener returned: {result:?}"),
+            () = async {
+                while received.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+            () = tokio::time::sleep(Duration::from_secs(15)) => panic!("no publish within 15 s"),
+        }
+
+        // Skip past several retry intervals, leaving real time after each for
+        // a retry to reach the relay.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::pause();
+            tokio::time::advance(INBOX_RELAYS_RETRY_INTERVAL).await;
+            tokio::time::resume();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(received.load(Ordering::SeqCst), 1);
+    }
+
+    fn escaped_len(s: &str) -> usize {
+        s.chars().map(json_escaped_len).sum()
+    }
+
+    /// Gift-wrap `content` as a NIP-17 rumor dated `created_at` and return
+    /// what the receiver unwraps with the wrap's serialized size, or the
+    /// wrap error.
+    async fn wrap_and_unwrap(content: &str, created_at: u64) -> Result<(UnsignedEvent, usize)> {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let rumor = EventBuilder::private_msg_rumor(receiver.public_key(), content)
+            .custom_created_at(Timestamp::from_secs(created_at))
+            .build(sender.public_key());
+        let wrap = EventBuilder::gift_wrap(&sender, &receiver.public_key(), rumor, []).await?;
+        let rumor = UnwrappedGift::from_gift_wrap(&receiver, &wrap).await?.rumor;
+        Ok((rumor, wrap.as_json().len()))
+    }
+
+    #[test]
+    fn json_escaped_len_matches_serde_json() {
+        let s = "a\"b\\c\nd\te\r\u{8}\u{c}\u{1}\u{1f}\u{7f}é中😀";
+        let serialized = serde_json::to_string(s).unwrap();
+        assert_eq!(escaped_len(s), serialized.len() - 2);
+    }
+
+    #[tokio::test]
+    async fn maximal_part_gift_wraps_for_every_kind_of_char() {
+        let now = Timestamp::now().as_secs();
+        // Plain ASCII, two-byte escapes, six-byte escapes, four-byte chars.
+        for unit in ["a", "\"", "\u{1}", "😀", "é中\n"] {
+            let text = unit.repeat(3 * MAX_DM_PART_JSON_BYTES / escaped_len(unit));
+            let parts = split_for_dm(&text, MAX_DM_PART_JSON_BYTES);
+            assert!(parts.len() > 1, "{unit:?}");
+            assert!(
+                escaped_len(parts[0]) > MAX_DM_PART_JSON_BYTES - 6,
+                "{unit:?}"
+            );
+            for part in parts {
+                assert!(escaped_len(part) <= MAX_DM_PART_JSON_BYTES);
+                let (rumor, wrap_len) = wrap_and_unwrap(part, now).await.unwrap();
+                assert_eq!(rumor.content, part);
+                assert!(wrap_len < 65_536, "{unit:?}: wrap is {wrap_len} bytes");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn content_past_the_next_padding_step_is_too_big() {
+        let now = Timestamp::now().as_secs();
+        // Unsplit, a long reply fails NIP-44 encryption of the seal.
+        assert!(wrap_and_unwrap(&"a".repeat(65_000), now).await.is_err());
+        assert!(wrap_and_unwrap(&"a".repeat(41_000), now).await.is_err());
+        // Past the rumor's next padding step the wrap exceeds 64 KiB.
+        let (_, wrap_len) = wrap_and_unwrap(&"a".repeat(28_500), now).await.unwrap();
+        assert!(wrap_len > 65_536, "wrap is {wrap_len} bytes");
+    }
+
+    #[test]
+    fn short_message_is_one_unchanged_part() {
+        let text = "Hello\n\nthere";
+        assert_eq!(split_for_dm(text, MAX_DM_PART_JSON_BYTES), vec![text]);
+        let exact = "a".repeat(MAX_DM_PART_JSON_BYTES);
+        assert_eq!(split_for_dm(&exact, MAX_DM_PART_JSON_BYTES).len(), 1);
+        assert!(split_for_dm("", MAX_DM_PART_JSON_BYTES).is_empty());
+    }
+
+    #[test]
+    fn split_prefers_paragraph_then_line_then_word() {
+        assert_eq!(
+            split_for_dm("aaaa bbbb\ncccc\n\ndddd", 19),
+            vec!["aaaa bbbb\ncccc\n\n", "dddd"]
+        );
+        assert_eq!(
+            split_for_dm("aaaa bbbb\ncccc dddd", 17),
+            vec!["aaaa bbbb\n", "cccc dddd"]
+        );
+        assert_eq!(
+            split_for_dm("aaaa bbbb cccc", 12),
+            vec!["aaaa bbbb ", "cccc"]
+        );
+        // A break in the first half is skipped for a fuller part.
+        assert_eq!(
+            split_for_dm("a\n\nbbbbbbbbb", 8),
+            vec!["a\n\nbbb", "bbbbbb"]
+        );
+    }
+
+    #[test]
+    fn split_never_cuts_inside_a_char() {
+        for text in ["é".repeat(11), "中".repeat(11), "😀".repeat(11)] {
+            let parts = split_for_dm(&text, 7);
+            assert!(parts.len() > 1);
+            assert_eq!(parts.concat(), text);
+            for part in &parts {
+                assert!(escaped_len(part) <= 7);
+                assert!(!part.is_empty());
+            }
+        }
+        // A budget below one char still makes progress.
+        assert_eq!(split_for_dm("😀😀", 2), vec!["😀", "😀"]);
+    }
+
+    #[test]
+    fn part_timestamps_start_now_and_rise_by_a_second() {
+        let stamps: Vec<u64> = (0..4).map(|i| part_created_at(T, i)).collect();
+        assert_eq!(stamps, vec![T, T + 1, T + 2, T + 3]);
+        // The last allowed part stays far inside a 900 s future window.
+        assert!(part_created_at(T, MAX_DM_PARTS - 1) - T < 900);
+    }
+
+    #[test]
+    fn reply_over_the_part_cap_is_refused_before_sending() {
+        let fits = "a".repeat(MAX_DM_PARTS * MAX_DM_PART_JSON_BYTES);
+        assert_eq!(split_reply(&fits).unwrap().len(), MAX_DM_PARTS);
+        let too_long = "a".repeat(MAX_DM_PARTS * MAX_DM_PART_JSON_BYTES + 1);
+        assert!(split_reply(&too_long).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_part_stops_the_send_without_resending_earlier_parts() {
+        let mut attempts = Vec::new();
+        let err = send_parts_in_order(&["one", "two", "three"], |index, part| {
+            attempts.push(part);
+            async move {
+                if index == 1 {
+                    anyhow::bail!("relay rejected");
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, vec!["one", "two"]);
+        assert!(format!("{err:#}").contains("part 2 of 3"));
+    }
+
+    #[test]
+    fn part_rejected_by_every_relay_is_an_error() {
+        let relay = RelayUrl::parse("wss://a.example.com").unwrap();
+        let mut output = Output {
+            val: (),
+            success: HashSet::new(),
+            failed: HashMap::from([(relay.clone(), "too large".to_string())]),
+        };
+        assert!(require_accepted(&output).is_err());
+        output.success.insert(relay);
+        assert!(require_accepted(&output).is_ok());
     }
 }

@@ -318,6 +318,7 @@ impl UnrestrictedToolWithholding {
 struct OwnedParentTools {
     tools: Arc<RwLock<Vec<Arc<dyn Tool>>>>,
     origins: crate::tools::NativeMemoryOrigins,
+    mcp_registry: Arc<std::sync::OnceLock<Arc<zeroclaw_tools::mcp_client::McpRegistry>>>,
     memory_policies: Option<Arc<BoundedMemoryPolicyChain>>,
     /// Sticky isolation choice from an ACP / `exclude_memory` ancestor.
     /// Once set, nested bounded hops keep withholding `MEMORY.md` even when
@@ -443,6 +444,7 @@ impl Default for OwnedParentTools {
         Self {
             tools: Arc::new(RwLock::new(Vec::new())),
             origins: Default::default(),
+            mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
             exclude_memory: false,
         }
@@ -811,6 +813,7 @@ impl DelegateTool {
         self.parent_tools = OwnedParentTools {
             tools: parent_tools,
             origins: Default::default(),
+            mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
             exclude_memory,
         };
@@ -826,10 +829,19 @@ impl DelegateTool {
         self.parent_tools = OwnedParentTools {
             tools,
             origins,
+            mcp_registry: Arc::new(std::sync::OnceLock::new()),
             memory_policies: None,
             exclude_memory,
         };
         self
+    }
+
+    /// Bind the connected MCP registry that owns entries in this delegate's
+    /// parent-tool list. The same binding is carried by bounded and same-hop
+    /// child views, so late inheritance checks use dispatch ownership rather
+    /// than re-parsing overlapping server-name prefixes.
+    pub(crate) fn bind_mcp_registry(&self, registry: Arc<zeroclaw_tools::mcp_client::McpRegistry>) {
+        let _ = self.parent_tools.mcp_registry.set(registry);
     }
 
     /// Attach the runtime adapter used to build target-owned tools for
@@ -1723,6 +1735,7 @@ impl DelegateTool {
         OwnedParentTools {
             tools,
             origins: self.parent_tools.origins.clone(),
+            mcp_registry: Arc::clone(&self.parent_tools.mcp_registry),
             memory_policies: Some(self.memory_policies_for_target(target)),
             // Sticky: a memory-excluded ancestor stays excluded across hops
             // even when this hop's inherited list is empty.
@@ -1924,6 +1937,10 @@ impl DelegateTool {
         agent_name: &str,
         target_policy: Arc<SecurityPolicy>,
     ) -> anyhow::Result<IndependentTargetTools> {
+        // Share one filtered snapshot across memory lookup and tool assembly.
+        // A full Config held across the await also inflates nested delegate futures.
+        let tool_config = Arc::new(crate::tools::config_for_delegated_agent(config));
+        let config = tool_config.as_ref();
         let runtime =
             self.runtime.as_ref().cloned().ok_or_else(|| {
                 anyhow::Error::msg("independent delegation requires runtime adapter")
@@ -1942,7 +1959,6 @@ impl DelegateTool {
                 ))
             })?;
         let binding = self.target_binding();
-        let tool_config = Arc::new(config.clone());
         let tool_request = crate::composition::ToolRequest {
             config: &tool_config,
             agent_alias: agent_name,
@@ -1956,7 +1972,7 @@ impl DelegateTool {
         } else {
             crate::composition::RegistryConstruction::SuppliedOnly
         };
-        let built = match selected_recipe {
+        let mut built = match selected_recipe {
             Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
                 request: &tool_request,
                 workspace_dir: &target_policy.workspace_dir,
@@ -1971,6 +1987,11 @@ impl DelegateTool {
             })?,
             None => crate::tools::supplied_registry_base()?,
         };
+        // Delegates use a fixed route. Remove the switch from the indirect
+        // tool list before pipelines and elevated skill tools capture it.
+        built
+            .unfiltered_tool_arcs
+            .retain(|tool| tool.name() != super::ModelSwitchTool::NAME);
         let crate::composition::PreparedRegistry {
             built: all_tools_result,
             construction,
@@ -2024,10 +2045,9 @@ impl DelegateTool {
             activated_handle,
             ..
         } = assembled;
-        // Strip the delegate tool from the ALREADY-sealed registry via the
-        // `retain` mutator - no unseal/reseal round-trip through a raw `Vec`.
-        // Same set removed as before (`tool.name() != Self::NAME`).
-        registry.retain(|tool| tool.name() != Self::NAME);
+        // Narrow the sealed registry so tools added by a ToolSource obey the
+        // same fixed-route restriction as native tools.
+        registry.retain(|tool| !matches!(tool.name(), Self::NAME | super::ModelSwitchTool::NAME));
         if self.withholds_unrestricted_tools() {
             // Tools that cannot carry the caller's principal, and the skill
             // aliases and builders that would restore them, must not be
@@ -2472,6 +2492,39 @@ impl DelegateTool {
             Some(list) if list.is_empty() => false,
             Some(list) => list.iter().any(|t| t == name) || name.contains("__"),
         }
+    }
+
+    fn config_withholds_delegate_tool(
+        config: Option<&Config>,
+        registry: Option<&zeroclaw_tools::mcp_client::McpRegistry>,
+        name: &str,
+    ) -> bool {
+        let Some(config) = config else {
+            return false;
+        };
+        let any_withheld = config
+            .mcp
+            .servers
+            .iter()
+            .any(|server| server.deny_delegate_inheritance);
+        if any_withheld && name == "tool_search" {
+            return true;
+        }
+        if any_withheld && matches!(name, "mcp_resources" | "mcp_prompts") {
+            // These tools share the parent's connected registry. Check server
+            // names directly because a resource-only server may have no tools.
+            let Some(registry) = registry else {
+                return true;
+            };
+            let connected = registry.server_names();
+            return config.mcp.servers.iter().any(|server| {
+                server.deny_delegate_inheritance && connected.contains(&server.name)
+            });
+        }
+        config.mcp.servers.iter().any(|configured| {
+            configured.deny_delegate_inheritance
+                && crate::tools::mcp_tool_name_belongs_to_server(name, &configured.name, registry)
+        })
     }
 
     /// Resolve every configured skill bundle alias to its directory.
@@ -3619,20 +3672,25 @@ impl DelegateTool {
 
         // Keep legacy single-call dispatch intact while binding the target's
         // policy independently of auxiliary calls inside an enclosing turn.
-        let native_level = match target_mode {
+        // An independent target's effort is `None` when its config does not
+        // override the level, so its provider keeps the configured effort.
+        let (native_level, reasoning_effort) = match target_mode {
             DelegateExecutionMode::Independent => {
                 let runtime = self.resolve_loop_runtime_from_config(
                     authoritative_config,
                     agent_name,
                     agent_config,
                 );
-                crate::agent::thinking::apply_thinking_level_with_config(
+                let params = crate::agent::thinking::apply_thinking_level_with_config(
                     runtime.thinking.default_level,
                     &runtime.thinking,
-                )
-                .native_level
+                );
+                (params.native_level, params.reasoning_effort)
             }
-            DelegateExecutionMode::Bounded => zeroclaw_api::current_native_thinking_level(),
+            DelegateExecutionMode::Bounded => (
+                zeroclaw_api::current_native_thinking_level(),
+                zeroclaw_api::reasoning_effort_override(),
+            ),
         };
 
         // Wrap the model_provider call in a timeout to prevent indefinite blocking
@@ -3655,9 +3713,17 @@ impl DelegateTool {
         }
         let result = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
-            zeroclaw_api::ONE_SHOT_NATIVE_THINKING_LEVEL.scope(
-                native_level,
-                dispatcher.chat_with_system(system_prompt_ref, &full_prompt, &model, temperature),
+            zeroclaw_api::REASONING_EFFORT_OVERRIDE.scope(
+                reasoning_effort,
+                zeroclaw_api::ONE_SHOT_NATIVE_THINKING_LEVEL.scope(
+                    native_level,
+                    dispatcher.chat_with_system(
+                        system_prompt_ref,
+                        &full_prompt,
+                        &model,
+                        temperature,
+                    ),
+                ),
             ),
         )
         .await;
@@ -4070,6 +4136,7 @@ impl DelegateTool {
         let parent_session_key = current_tool_loop_session_key();
         let parent_session_id = current_tool_loop_session_id();
         let parent_native_level = zeroclaw_api::current_native_thinking_level();
+        let parent_reasoning_effort = zeroclaw_api::reasoning_effort_override();
         // Receipt continuity for detached work: capture the launching turn's
         // generator so the background sub-loop signs with the same key. The
         // wrapper below pairs it with a fresh collector, never the parent's
@@ -4191,8 +4258,10 @@ impl DelegateTool {
                     DelegateAdmission::Prevalidated,
                     target_execution_admission.clone(),
                 ));
-                let worker = zeroclaw_api::NATIVE_THINKING_LEVEL
-                    .scope(parent_native_level, worker);
+                let worker = zeroclaw_api::REASONING_EFFORT_OVERRIDE.scope(
+                    parent_reasoning_effort,
+                    zeroclaw_api::NATIVE_THINKING_LEVEL.scope(parent_native_level, worker),
+                );
 
                 // Race the delegation against cancellation
                 let outcome = tokio::select! {
@@ -4434,6 +4503,7 @@ impl DelegateTool {
         let parent_session_key = current_tool_loop_session_key();
         let parent_session_id = current_tool_loop_session_id();
         let parent_native_level = zeroclaw_api::current_native_thinking_level();
+        let parent_reasoning_effort = zeroclaw_api::reasoning_effort_override();
         let parent_budget = ExecutionTreeBudget::current();
         // Captured once here and restored inside every worker: each fan-out
         // target runs on its own spawned task, which does not inherit the SOP
@@ -4587,8 +4657,12 @@ impl DelegateTool {
                                 DelegateAdmission::Required,
                                 target_execution_admission,
                             ));
-                            zeroclaw_api::NATIVE_THINKING_LEVEL
-                                .scope(parent_native_level, zeroclaw_tools::task_ssh::scope_inherited(ssh_task, worker))
+                            let worker = zeroclaw_tools::task_ssh::scope_inherited(ssh_task, worker);
+                            zeroclaw_api::REASONING_EFFORT_OVERRIDE
+                                .scope(
+                                    parent_reasoning_effort,
+                                    zeroclaw_api::NATIVE_THINKING_LEVEL.scope(parent_native_level, worker),
+                                )
                                 .await
                         },
                     );
@@ -5613,13 +5687,14 @@ impl DelegateTool {
                         ),
                     });
                 };
-                match self
-                    .independent_agentic_tools_for_target_from_config(
-                        config,
-                        agent_name,
-                        Arc::clone(&target_policy),
-                    )
-                    .await
+                // The bounded branch shares this future's layout at every hop.
+                // Keep independent tool assembly off that recursive stack.
+                match Box::pin(self.independent_agentic_tools_for_target_from_config(
+                    config,
+                    agent_name,
+                    Arc::clone(&target_policy),
+                ))
+                .await
                 {
                     Ok(independent) => {
                         sub_deferred_section = independent.deferred_section;
@@ -5653,6 +5728,7 @@ impl DelegateTool {
                 // `parent_tools` is the parent's build list, not its narrowed
                 // registry, so a withholding session filters it here too.
                 let withhold_unrestricted = self.withholds_unrestricted_tools();
+                let mcp_registry = self.parent_tools.mcp_registry.get().map(Arc::as_ref);
                 // Snapshot actual objects once, with parent -> origin lock order.
                 // Neither guard survives a source call or an await.
                 let snapshot = {
@@ -5661,7 +5737,16 @@ impl DelegateTool {
                 };
                 let inherited = snapshot
                     .into_iter()
-                    .filter(|(tool, _)| tool.name() != Self::NAME)
+                    .filter(|(tool, _)| {
+                        !matches!(tool.name(), Self::NAME | super::ModelSwitchTool::NAME)
+                    })
+                    .filter(|(tool, _)| {
+                        !Self::config_withholds_delegate_tool(
+                            target_config.or(self.root_config.as_deref()),
+                            mcp_registry,
+                            tool.name(),
+                        )
+                    })
                     .filter(|(tool, _)| {
                         !withhold_unrestricted || !tool.requires_unrestricted_principal()
                     })
@@ -11820,11 +11905,19 @@ mod tests {
     #[tokio::test]
     async fn execute_agentic_runs_tool_call_loop_with_filtered_tools() {
         let config = agentic_agent_config();
+        let model_switch = super::super::ModelSwitchTool::NAME;
         let tool = DelegateTool::new(HashMap::new(), None, test_security())
             .with_runtime_profiles(agentic_runtime_profiles(10))
-            .with_risk_profiles(agentic_risk_profiles(vec!["echo_tool".to_string()]))
+            .with_risk_profiles(agentic_risk_profiles(vec![
+                "echo_tool".to_string(),
+                model_switch.to_string(),
+            ]))
             .with_parent_tools(Arc::new(RwLock::new(vec![
                 Arc::new(EchoTool),
+                Arc::new(super::super::ModelSwitchTool::new(
+                    test_security(),
+                    Arc::new(Config::default()),
+                )),
                 Arc::new(DelegateTool::new(HashMap::new(), None, test_security())),
             ])));
 
@@ -16056,6 +16149,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_call_delegate_scopes_its_own_reasoning_effort() {
+        for (mode, native, parent_effort, expected) in [
+            (
+                DelegateExecutionMode::Independent,
+                false,
+                Some("xhigh"),
+                "low",
+            ),
+            (
+                DelegateExecutionMode::Independent,
+                true,
+                Some("xhigh"),
+                "low",
+            ),
+            (
+                DelegateExecutionMode::Bounded,
+                false,
+                Some("xhigh"),
+                "xhigh",
+            ),
+        ] {
+            let (server, captured) = start_scripted_chat_server(&[json!({
+                "choices": [{"message": {"role": "assistant", "content": "delegate complete"}}]
+            })])
+            .await;
+            struct StopServer(tokio::task::AbortHandle);
+            impl Drop for StopServer {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _server_guard = StopServer(server._task.abort_handle());
+            let temp = TempDir::new().unwrap();
+            let (mut tool, _) = thinking_delegate_fixture(
+                mode,
+                ThinkingConfig {
+                    default_level: ThinkingLevel::Low,
+                    native_thinking: native,
+                    ..Default::default()
+                },
+            );
+            let mut config = tool.root_config.as_deref().unwrap().clone();
+            config.data_dir = temp.path().join("data");
+            config.config_path = temp.path().join("config.toml");
+            config.reliability.provider_retries = 0;
+            config.runtime.reasoning_effort = Some("low".into());
+            config.providers.models.custom.insert(
+                "local".into(),
+                CustomModelProviderConfig {
+                    base: ModelProviderConfig {
+                        uri: Some(server.uri.clone()),
+                        api_key: Some("fixture-key".into()),
+                        model: Some("gpt-5.2".into()),
+                        timeout_secs: Some(2),
+                        ..Default::default()
+                    },
+                },
+            );
+            config
+                .runtime_profiles
+                .get_mut("target-runtime")
+                .unwrap()
+                .agentic = false;
+            for agent in config.agents.values_mut() {
+                agent.model_provider = "custom.local".into();
+                agent.memory.backend = zeroclaw_config::multi_agent::MemoryBackendKind::None;
+            }
+            tool.agents = Arc::new(config.agents.clone());
+            tool.runtime_profiles = Arc::new(config.runtime_profiles.clone());
+            tool = tool
+                .with_root_config(Arc::new(config))
+                .with_workspace_dir(temp.path().join("workspace"));
+            let result = zeroclaw_api::REASONING_EFFORT_OVERRIDE
+                .scope(
+                    parent_effort,
+                    tool.execute(json!({"agent": "target", "prompt": "inspect"})),
+                )
+                .await
+                .unwrap();
+            assert!(result.success, "{result:?}");
+            let requests = captured.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                1,
+                "delegate must preserve its single-call behavior"
+            );
+            let body = http_request_json(requests[0].as_bytes());
+            assert_eq!(
+                body["reasoning_effort"].as_str(),
+                Some(expected),
+                "{mode:?} native={native}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn native_thinking_delegate_workers_capture_context_before_spawn() {
         for agentic in [false, true] {
             for transport in ["background", "parallel"] {
@@ -16467,6 +16656,101 @@ mod tests {
             DelegateTool::delegate_admits_with_mcp(&policy, "memory_recall"),
             "non-excluded entry must be admitted"
         );
+    }
+
+    #[test]
+    fn bounded_delegation_withholds_a_server_opted_out_of_inheritance() {
+        let mut config = Config::default();
+        config.mcp.servers = vec![
+            zeroclaw_config::schema::McpServerConfig {
+                name: "authority".into(),
+                deny_delegate_inheritance: true,
+                ..Default::default()
+            },
+            zeroclaw_config::schema::McpServerConfig {
+                name: "ordinary".into(),
+                ..Default::default()
+            },
+        ];
+
+        for name in [
+            "authority__read",
+            "tool_search",
+            "mcp_resources",
+            "mcp_prompts",
+        ] {
+            assert!(
+                DelegateTool::config_withholds_delegate_tool(Some(&config), None, name),
+                "`{name}` must not reach a bounded delegate"
+            );
+        }
+        for name in ["ordinary__read", "read_file"] {
+            assert!(
+                !DelegateTool::config_withholds_delegate_tool(Some(&config), None, name),
+                "`{name}` is unrelated to the withheld server"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_delegation_checks_the_parent_registry_for_aggregate_mcp_tools() {
+        use zeroclaw_tools::mcp_client::McpRegistry;
+
+        let mut config = Config::default();
+        config.mcp.servers = vec![
+            zeroclaw_config::schema::McpServerConfig {
+                name: "stub_0".into(),
+                ..Default::default()
+            },
+            zeroclaw_config::schema::McpServerConfig {
+                name: "stub_1".into(),
+                deny_delegate_inheritance: true,
+                ..Default::default()
+            },
+        ];
+        let ordinary = McpRegistry::for_test_with_server_count(1);
+        let mixed = McpRegistry::for_test_with_server_count(2);
+        for name in ["mcp_resources", "mcp_prompts"] {
+            let withheld = |registry| {
+                DelegateTool::config_withholds_delegate_tool(Some(&config), registry, name)
+            };
+            assert!(!withheld(Some(&ordinary)), "{name} only reaches stub_0");
+            assert!(withheld(Some(&mixed)), "{name} also reaches stub_1");
+            assert!(withheld(None), "unknown registry must withhold {name}");
+        }
+        assert!(DelegateTool::config_withholds_delegate_tool(
+            Some(&config),
+            Some(&ordinary),
+            "tool_search",
+        ));
+    }
+
+    #[test]
+    fn bounded_delegation_withholds_tools_from_separator_server_names() {
+        let mut config = Config::default();
+        config.mcp.servers = vec![
+            zeroclaw_config::schema::McpServerConfig {
+                name: "team__authority".into(),
+                deny_delegate_inheritance: true,
+                ..Default::default()
+            },
+            zeroclaw_config::schema::McpServerConfig {
+                name: "team__ordinary".into(),
+                ..Default::default()
+            },
+        ];
+
+        for (name, withheld) in [
+            ("team__authority__read", true),
+            ("team__ordinary__read", false),
+            ("team__authority_extra__read", false),
+        ] {
+            assert_eq!(
+                DelegateTool::config_withholds_delegate_tool(Some(&config), None, name),
+                withheld,
+                "unexpected bounded-delegation decision for `{name}`"
+            );
+        }
     }
 
     #[tokio::test]
@@ -20098,18 +20382,18 @@ mod tests {
         let provider = DelegateCallThenFinalModelProvider::new("leaf");
         let middle_config = bounded_agent_config(&config, "middle");
         let outer_context = ToolExecutionContext::default().with_agent_alias(Some("caller"));
-        let result = outer_context
-            .run(tool.execute_agentic(
-                "middle",
-                &middle_config,
-                "custom.local",
-                "test-model",
-                &provider,
-                "descend",
-                None,
-            ))
-            .await
-            .unwrap();
+        // Production tool dispatch scopes a boxed future. Keep the large direct
+        // test future off the scope's inline state, too.
+        let execution = Box::pin(tool.execute_agentic(
+            "middle",
+            &middle_config,
+            "custom.local",
+            "test-model",
+            &provider,
+            "descend",
+            None,
+        ));
+        let result = outer_context.run(execution).await.unwrap();
         assert!(result.success, "got: {:?}", result.error);
         let bodies = captured.lock().unwrap();
         assert_eq!(bodies.len(), 2, "leaf requests: {bodies:?}");
@@ -21046,22 +21330,22 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn independent_agentic_tools_use_target_registry_not_parent_registry() {
-        // Parent registry intentionally contains only EchoTool. Independent
-        // agentic delegation must ignore that parent ceiling and build the
-        // child loop from the target agent's own allowed tool registry.
+    fn independent_agentic_registry_fixture(tmp: &TempDir) -> DelegateTool {
         use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
         use zeroclaw_config::schema::{
             AliasedAgentConfig, Config, RiskProfileConfig, RuntimeProfileConfig,
         };
 
-        let tmp = TempDir::new().unwrap();
         let mut config = Config {
             data_dir: tmp.path().join("data"),
             config_path: tmp.path().join("config.toml"),
             ..Config::default()
         };
+        let pipeline = super::super::PipelineTool::NAME;
+        let model_switch = super::super::ModelSwitchTool::NAME;
+        config.tools.optional.push(pipeline.into());
+        config.pipeline.enabled = true;
+        config.pipeline.allowed_tools = vec![model_switch.into()];
         config.risk_profiles.insert(
             "caller".to_string(),
             RiskProfileConfig {
@@ -21075,7 +21359,12 @@ mod tests {
         config.risk_profiles.insert(
             "target".to_string(),
             RiskProfileConfig {
-                allowed_tools: vec!["shell".to_string()],
+                allowed_tools: vec![
+                    "shell".into(),
+                    "echo_tool".into(),
+                    pipeline.into(),
+                    model_switch.into(),
+                ],
                 ..RiskProfileConfig::default()
             },
         );
@@ -21110,11 +21399,17 @@ mod tests {
         let config = Arc::new(config);
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
-        let tool = DelegateTool::new(config.agents.clone(), None, Arc::clone(&caller_policy))
+        DelegateTool::new(config.agents.clone(), None, caller_policy)
             .with_root_config(Arc::clone(&config))
             .with_caller_alias("caller")
             .with_runtime(Arc::new(DelegateTestRuntime))
-            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])));
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])))
+    }
+
+    #[tokio::test]
+    async fn independent_agentic_tools_use_target_registry_not_parent_registry() {
+        let tmp = TempDir::new().unwrap();
+        let tool = independent_agentic_registry_fixture(&tmp);
         let target_policy = tool
             .policy_for_target("target")
             .expect("independent target policy resolves");
@@ -21135,9 +21430,65 @@ mod tests {
             "independent agentic delegates must still strip delegate recursion"
         );
         assert!(
+            !tool_names.contains(&super::super::ModelSwitchTool::NAME),
+            "independent agentic delegates cannot apply a runtime model switch"
+        );
+        assert!(
             !tool_names.contains(&"echo_tool"),
             "independent target must not inherit parent-only tools"
         );
+
+        let model_switch = super::super::ModelSwitchTool::NAME;
+        let pipeline = tools
+            .iter()
+            .find(|tool| tool.name() == super::super::PipelineTool::NAME)
+            .expect("the target permits the pipeline");
+        let result = pipeline
+            .execute(json!({"steps": [{"tool": model_switch, "args": {"action": "get"}}]}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.error,
+            Some(format!(
+                "Unknown tool '{model_switch}' is not on the allowed list"
+            )),
+            "the pipeline must reject the switch before invoking it"
+        );
+    }
+
+    struct SuppliedModelSwitchTools;
+
+    impl crate::composition::ToolSource for SuppliedModelSwitchTools {
+        fn tools(
+            &self,
+            request: &crate::composition::ToolRequest<'_>,
+        ) -> anyhow::Result<Vec<Box<dyn Tool>>> {
+            Ok(vec![
+                Box::new(super::super::ModelSwitchTool::new(
+                    Arc::clone(request.security),
+                    Arc::clone(request.config),
+                )),
+                Box::new(EchoTool),
+            ])
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_agentic_tools_reject_source_supplied_model_switch() {
+        let tmp = TempDir::new().unwrap();
+        let mut capabilities = crate::composition::RuntimeCapabilities::config_backed_unobserved();
+        capabilities.tools = Arc::new(SuppliedModelSwitchTools);
+        let tool = independent_agentic_registry_fixture(&tmp).with_capabilities(capabilities, None);
+        let target_policy = tool.policy_for_target("target").unwrap();
+
+        let tools = tool
+            .independent_agentic_tools_for_target("target", target_policy)
+            .await
+            .unwrap()
+            .tools;
+        let tool_names: Vec<_> = tools.iter().map(|tool| tool.name()).collect();
+        assert_eq!(tool_names, ["echo_tool"]);
     }
 
     /// A parent build-list entry. With `nested` it stands in for a tool that
@@ -21991,7 +22342,10 @@ command = "rm independent-delegate-marker"
                 level: AutonomyLevel::Supervised,
                 allowed_commands: vec!["rm".to_string()],
                 allowed_tools: vec!["shell".to_string()],
-                block_high_risk_commands: true,
+                // The hard block is off so the skill command reaches the
+                // approval gate this test exercises; with it on the command
+                // would fail at the high-risk block instead of the prompt.
+                block_high_risk_commands: false,
                 require_approval_for_medium_risk: true,
                 ..RiskProfileConfig::default()
             }),
@@ -22097,6 +22451,10 @@ command = "rm independent-delegate-marker"
             level: AutonomyLevel::Supervised,
             allowed_commands: vec!["rm".into()],
             allowed_tools: vec!["shell".into()],
+            // The hard block is off so the allowlisted command reaches the
+            // approval route this fixture exercises; with it on the command
+            // stops at the high-risk block instead of the prompt.
+            block_high_risk_commands: false,
             always_ask: if always_ask {
                 vec!["shell".into()]
             } else {
@@ -24580,6 +24938,7 @@ command = "rm independent-delegate-marker"
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
             output_tokens: Some(200),
+            ..Default::default()
         };
 
         let parent_ctx =
@@ -25963,6 +26322,7 @@ command = "rm independent-delegate-marker"
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
                     output_tokens: Some(200),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -26082,6 +26442,7 @@ command = "rm independent-delegate-marker"
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
                     output_tokens: Some(200),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })

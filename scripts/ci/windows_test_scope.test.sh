@@ -403,7 +403,10 @@ run(["apps/zerocode/Cargo.toml"], (False, False, False, False))
 run(["apps/zerocode/build.rs"], (False, False, False, False))
 run(["docs/README.md"], (False, False, False, False))
 run(["src/main.rs"], (True, False, False, False))
-run(["scripts/install_windows_prebuilt.ps1"], (True, False, False, False))
+run(["scripts/install_windows_prebuilt.ps1"], (True, False, False, True))
+run(["docs/book/src/setup/windows.md"], (False, False, False, True))
+run(["setup.bat"], (True, True, True, True))
+run(["scripts/ci/windows_prebuilt.test.ps1"], (True, True, True, True))
 run(["crates/zeroclaw-runtime/src/sop/engine.rs", "src/main.rs"], (True, False, False, False))
 run(["crates/zeroclaw-gateway/Cargo.toml"], (True, False, False, False))
 run(["crates/zeroclaw-gateway/build.rs"], (True, False, False, False))
@@ -478,7 +481,7 @@ assert "\n  windows-test:" not in workflow
 assert "save-if: false" in advisory
 assert "persist-credentials: false" in advisory
 assert "ref: ${{ github.sha }}" in advisory
-assert "toolchain: 1.98.0\n          components: rustfmt" in advisory
+assert "toolchain: 1.100.1\n          components: rustfmt" in advisory
 plugin_backend_job = workflow.split("\n  check-plugin-backends:\n", 1)[1].split(
     "\n  msrv:\n", 1
 )[0]

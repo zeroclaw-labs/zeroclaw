@@ -197,6 +197,41 @@ pub type PerToolChannelHandle =
 /// additions. It is not a continuously filtered view or a native-origin proof.
 pub type DelegateParentToolsHandle = Arc<RwLock<Vec<Arc<dyn Tool>>>>;
 
+/// Clone the authoritative config for a delegated agent, removing MCP servers
+/// that opted out of delegate inheritance before any tool assembly occurs.
+pub(crate) fn config_for_delegated_agent(config: &Config) -> Config {
+    let mut delegated = config.clone();
+    delegated
+        .mcp
+        .servers
+        .retain(|server| !server.deny_delegate_inheritance);
+    delegated
+}
+
+/// Whether `tool_name` is an MCP callable owned by `server_name`.
+///
+/// The connected registry is authoritative when it knows the callable. Its
+/// owner index distinguishes a `read` tool on `team__ordinary` from an
+/// `ordinary__read` tool on `team`, even though both produce the same callable
+/// spelling. Prefix matching is a fail-closed fallback for names absent from
+/// the registry, such as a same-name source tool that a delegated registry has
+/// not admitted.
+pub(crate) fn mcp_tool_name_belongs_to_server(
+    tool_name: &str,
+    server_name: &str,
+    registry: Option<&McpRegistry>,
+) -> bool {
+    if let Some(is_from_server) =
+        registry.and_then(|registry| registry.tool_is_from_server(tool_name, server_name))
+    {
+        return is_from_server;
+    }
+    tool_name
+        .strip_prefix(server_name)
+        .and_then(|suffix| suffix.strip_prefix(zeroclaw_tools::mcp_client::MCP_TOOL_NAME_SEPARATOR))
+        .is_some()
+}
+
 /// Thin wrapper that makes an `Arc<dyn Tool>` usable as `Box<dyn Tool>`.
 pub struct ArcToolRef(pub Arc<dyn Tool>);
 // ArcToolRef is the public constructor name for ArcToolWrapper
@@ -2755,10 +2790,9 @@ fn all_tools_with_runtime_on_thread(
         // blocked.
         register_tool!(
             "web_search_tool",
-            Arc::new(RateLimitedTool::new(
-                WebSearchTool::from_config(root_config),
-                security.clone(),
-            ))
+            WebSearchTool::from_config(root_config)
+                .with_codex_config(&root_config.web_search, live_config.clone())
+                .rate_limited(security.clone())
         );
     }
 
@@ -3993,7 +4027,42 @@ mod tests {
 
     use super::*;
     use tempfile::TempDir;
-    use zeroclaw_config::schema::{BrowserConfig, Config, FileDownloadConfig, MemoryConfig};
+    use zeroclaw_config::schema::{
+        BrowserConfig, Config, FileDownloadConfig, McpServerConfig, MemoryConfig,
+    };
+
+    #[test]
+    fn delegated_config_removes_only_withheld_mcp_servers() {
+        let mut config = Config::default();
+        config.mcp.servers = vec![
+            McpServerConfig {
+                name: "authority".into(),
+                deny_delegate_inheritance: true,
+                ..McpServerConfig::default()
+            },
+            McpServerConfig {
+                name: "ordinary".into(),
+                ..McpServerConfig::default()
+            },
+        ];
+
+        let delegated = config_for_delegated_agent(&config);
+
+        assert_eq!(
+            config.mcp.servers.len(),
+            2,
+            "the source config is unchanged"
+        );
+        assert_eq!(
+            delegated
+                .mcp
+                .servers
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ordinary"]
+        );
+    }
 
     #[test]
     fn git_write_boundary_rejects_docker_runtime_writes() {
@@ -5032,12 +5101,12 @@ x-secret = true
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["test-ca".into()]).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = params.self_signed(&ca_key).unwrap();
+        let ca = rcgen::CertifiedIssuer::self_signed(params, &ca_key).unwrap();
         let client = |name: &str| {
             let key = rcgen::KeyPair::generate().unwrap();
             let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
             params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-            let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+            let cert = params.signed_by(&key, &ca).unwrap();
             (cert, key)
         };
         let (cert_a, key_a) = client("identity-a");
@@ -5046,7 +5115,7 @@ x-secret = true
         let server_cert =
             rcgen::CertificateParams::new(vec!["a.example".into(), "b.example".into()])
                 .unwrap()
-                .signed_by(&server_key, &ca, &ca_key)
+                .signed_by(&server_key, &ca)
                 .unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = rustls::RootCertStore::empty();

@@ -1209,7 +1209,14 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
             // Native Ollama services are credential-optional by declaration.
             // Keep this narrow: other local-family diagnostics retain their
             // established API-key warning behavior.
-            if !matches!(family, "ollama" | "hailo_ollama") {
+            let azure_identity = family == "azure"
+                && config
+                    .providers
+                    .models
+                    .azure
+                    .get(alias)
+                    .is_some_and(|azure| !azure.auth_method.is_api_key());
+            if !azure_identity && !matches!(family, "ollama" | "hailo_ollama") {
                 if entry.api_key.as_deref().is_some() {
                     items.push(DiagItem::ok(cat, format!("{label}: API key configured")));
                 } else {
@@ -1541,6 +1548,12 @@ fn localized_validation_warning_message(
         zeroclaw_config::validation_warnings::DEAD_DELEGATE_GRANTS => {
             crate::i18n::get_required_cli_string_with_args(
                 "cli-doctor-dead-delegate-grants",
+                &[("path", warning.path.as_str())],
+            )
+        }
+        zeroclaw_config::validation_warnings::OPENAI_TTS_MODEL_MISSING => {
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-doctor-openai-tts-model-missing",
                 &[("path", warning.path.as_str())],
             )
         }
@@ -2309,6 +2322,7 @@ mod tests {
             zeroclaw_config::schema::OpenAITtsProviderConfig {
                 base: zeroclaw_config::schema::TtsProviderConfig {
                     api_key: Some("sk-test".to_string()),
+                    model: Some("tts-1".to_string()),
                     ..Default::default()
                 },
             },
@@ -3771,6 +3785,27 @@ mod tests {
         );
         assert!(
             localized.contains("agents.projects_assistant.delegates"),
+            "the localized line must name the config path: {localized}"
+        );
+    }
+
+    #[test]
+    fn openai_tts_model_missing_warning_uses_fluent() {
+        let structured_message = "structured API fallback";
+        let warning = zeroclaw_config::validation_warnings::ValidationWarning::new(
+            zeroclaw_config::validation_warnings::OPENAI_TTS_MODEL_MISSING,
+            structured_message,
+            "providers.tts.openai.work.model",
+        );
+
+        let localized = localized_validation_warning_message(&warning);
+        assert_ne!(localized, structured_message);
+        assert!(
+            !localized.starts_with("{cli-doctor-openai-tts-model-missing"),
+            "the Fluent key must resolve: {localized}"
+        );
+        assert!(
+            localized.contains("providers.tts.openai.work.model"),
             "the localized line must name the config path: {localized}"
         );
     }

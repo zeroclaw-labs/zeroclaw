@@ -54,11 +54,11 @@ impl Fixture {
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = params.self_signed(&ca_key).unwrap();
+        let ca = rcgen::CertifiedIssuer::self_signed(params, ca_key).unwrap();
         let server_key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let server = params.signed_by(&server_key, &ca, &ca_key).unwrap();
+        let server = params.signed_by(&server_key, &ca).unwrap();
         let client_key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
@@ -66,7 +66,7 @@ impl Fixture {
             params.not_before = rcgen::date_time_ymd(2000, 1, 1);
             params.not_after = rcgen::date_time_ymd(2001, 1, 1);
         }
-        let client = params.signed_by(&client_key, &ca, &ca_key).unwrap();
+        let client = params.signed_by(&client_key, &ca).unwrap();
         for (file, pem) in [
             ("ca.pem", ca.pem()),
             ("client.pem", client.pem()),
@@ -201,7 +201,7 @@ impl Fixture {
                 assert!(body.get("pairing_code").is_none());
                 let mut csr = rcgen::CertificateSigningRequestParams::from_pem(body["csr_pem"].as_str().unwrap()).unwrap();
                 csr.params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-                let cert = csr.signed_by(&ca, &ca_key).unwrap();
+                let cert = csr.signed_by(&ca).unwrap();
                 ResponseTemplate::new(200).set_body_json(json!({
                     "cert_pem": cert.pem(), "ca_chain_pem": ca.pem(),
                     "device_id": "first-contact-device", "not_after": chrono::Utc::now().timestamp()+2592000
@@ -643,14 +643,14 @@ async fn refused_rotated_ca_preserves_the_saved_trust_anchor() {
     let key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let foreign_ca = params.self_signed(&key).unwrap();
+    let foreign_ca = rcgen::CertifiedIssuer::self_signed(params, key).unwrap();
     Mock::given(method("POST")).and(path("/api/oidc/corp/certificate"))
         .respond_with(move |request:&wiremock::Request| {
             let body:Value=serde_json::from_slice(&request.body).unwrap();
             let mut csr=rcgen::CertificateSigningRequestParams::from_pem(body["csr_pem"].as_str().unwrap()).unwrap();
             csr.params.extended_key_usages=vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
             ResponseTemplate::new(200).set_body_json(json!({
-                "cert_pem":csr.signed_by(&foreign_ca,&key).unwrap().pem(), "ca_chain_pem":foreign_ca.pem(),
+                "cert_pem":csr.signed_by(&foreign_ca).unwrap().pem(), "ca_chain_pem":foreign_ca.pem(),
                 "device_id":"synthetic-foreign-device","not_after":chrono::Utc::now().timestamp()+2592000
             }))
         }).with_priority(1).mount(&f.gateway).await;

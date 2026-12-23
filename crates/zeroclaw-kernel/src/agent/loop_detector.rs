@@ -12,12 +12,17 @@ use std::hash::{Hash, Hasher};
 pub struct LoopDetectorConfig {
     /// Master switch. When `false`, `record` always returns `Ok`.
     pub enabled: bool,
-    /// Number of recent calls retained for pattern analysis.
+    /// Recent-call lookback for exact-repeat and no-progress analysis.
+    /// Ping-pong analysis may retain more calls to reach its Break threshold.
     pub window_size: usize,
     /// How many consecutive exact-repeat calls before escalation starts.
     pub max_repeats: usize,
     /// How many same-tool/same-result calls before no-progress escalation starts.
     pub no_progress_min_calls: usize,
+    /// Full A↔B cycles before the first ping-pong Warning. Block at
+    /// `min_cycles + 1`, Break at `min_cycles + 2`. Defaults to 8 so a
+    /// normal multi-file read/write workflow is not aborted at six cycles.
+    pub ping_pong_min_cycles: usize,
 }
 
 impl Default for LoopDetectorConfig {
@@ -27,6 +32,7 @@ impl Default for LoopDetectorConfig {
             window_size: 20,
             max_repeats: 3,
             no_progress_min_calls: 5,
+            ping_pong_min_cycles: 8,
         }
     }
 }
@@ -159,14 +165,37 @@ fn hash_str(s: &str) -> u64 {
 pub struct LoopDetector {
     config: LoopDetectorConfig,
     window: VecDeque<ToolCallRecord>,
+    retained_window_size: usize,
+}
+
+/// Calls that must remain in the sliding window for ping-pong Break.
+/// Break fires at `min_cycles + 2` full A↔B cycles ⇒ `2 * (min_cycles + 2)`.
+fn ping_pong_break_window_calls(min_cycles: usize) -> usize {
+    2usize.saturating_mul(min_cycles.max(1).saturating_add(2))
 }
 
 impl LoopDetector {
     pub fn new(config: LoopDetectorConfig) -> Self {
+        // Retain enough ping-pong history without widening the configured
+        // lookback used by the other detectors.
+        let min_window = ping_pong_break_window_calls(config.ping_pong_min_cycles);
+        let retained_window_size = config.window_size.max(min_window).max(1);
         Self {
-            window: VecDeque::with_capacity(config.window_size),
+            // Grow with recorded calls; a large configured threshold must not
+            // allocate its full history before the turn has recorded anything.
+            window: VecDeque::new(),
+            retained_window_size,
             config,
         }
+    }
+
+    /// The configured recent-call window, newest first, shared by the
+    /// exact-repeat preflight, exact-repeat detection, and no-progress detection.
+    fn configured_lookback(&self) -> impl Iterator<Item = &ToolCallRecord> {
+        self.window
+            .iter()
+            .rev()
+            .take(self.config.window_size.max(1))
     }
 
     /// Check exact-repeat arguments before dispatch, including a batch preview.
@@ -176,9 +205,7 @@ impl LoopDetector {
         }
         let hash = hash_value(args);
         let repeats = self
-            .window
-            .iter()
-            .rev()
+            .configured_lookback()
             .take_while(|call| call.name == name && call.args_hash == hash)
             .count();
         if repeats >= self.config.max_repeats {
@@ -208,7 +235,7 @@ impl LoopDetector {
         };
 
         // Maintain sliding window.
-        if self.window.len() >= self.config.window_size {
+        if self.window.len() >= self.retained_window_size {
             self.window.pop_front();
         }
         self.window.push_back(record);
@@ -235,9 +262,7 @@ impl LoopDetector {
 
         let last = self.window.back()?;
         let consecutive = self
-            .window
-            .iter()
-            .rev()
+            .configured_lookback()
             .take_while(|r| r.name == last.name && r.args_hash == last.args_hash)
             .count();
 
@@ -262,11 +287,12 @@ impl LoopDetector {
         }
     }
 
-    /// Pattern 2: Two tools alternating (A->B->A->B) for 4+ full cycles
-    /// (i.e. 8 consecutive entries following the pattern).
+    /// Pattern 2: Two tools alternating (A->B->A->B) for
+    /// [`LoopDetectorConfig::ping_pong_min_cycles`]+ full cycles.
     fn detect_ping_pong(&self) -> Option<LoopDetectionResult> {
-        const MIN_CYCLES: usize = 4;
-        let needed = MIN_CYCLES * 2; // each cycle = 2 calls
+        let min_cycles = self.config.ping_pong_min_cycles.max(1);
+        // An unrepresentable number of calls cannot occur in this history.
+        let needed = min_cycles.checked_mul(2)?;
 
         if self.window.len() < needed {
             return None;
@@ -294,9 +320,9 @@ impl LoopDetector {
         }
 
         // Count total alternating length for escalation.
-        let mut cycles = MIN_CYCLES;
+        let mut cycles = min_cycles;
         let extended: Vec<&ToolCallRecord> = self.window.iter().rev().collect();
-        for extra_pair in extended.chunks(2).skip(MIN_CYCLES) {
+        for extra_pair in extended.chunks(2).skip(min_cycles) {
             if extra_pair.len() == 2
                 && &extra_pair[0].name == a_name
                 && &extra_pair[1].name == b_name
@@ -307,12 +333,12 @@ impl LoopDetector {
             }
         }
 
-        if cycles >= MIN_CYCLES + 2 {
+        if cycles >= min_cycles + 2 {
             Some(LoopDetectionResult::Break(format!(
                 "Circuit breaker: tools '{}' and '{}' have been alternating for {} cycles",
                 a_name, b_name, cycles
             )))
-        } else if cycles > MIN_CYCLES {
+        } else if cycles > min_cycles {
             Some(LoopDetectionResult::Block(format!(
                 "Blocked: tools '{}' and '{}' have been alternating for {} cycles",
                 a_name, b_name, cycles
@@ -328,8 +354,8 @@ impl LoopDetector {
 
     /// Pattern 3: Same tool called `no_progress_min_calls`+ times (with
     /// different args each time) but producing the exact same result hash every
-    /// time, counted across the whole window so interleaved unrelated calls do
-    /// not reset the streak.
+    /// time, counted across the configured lookback so interleaved unrelated
+    /// calls do not reset the streak.
     ///
     /// Unlike exact-repeat and ping-pong this pattern caps at `Block`: identical
     /// bytes from *different* arguments is ambiguous (empty search results,
@@ -349,8 +375,7 @@ impl LoopDetector {
         // byte-identical output, interleaved with other tools; filter (not a
         // consecutive take_while) is what lets that non-adjacent run be counted.
         let same_tool_same_result: Vec<&ToolCallRecord> = self
-            .window
-            .iter()
+            .configured_lookback()
             .filter(|r| r.name == last.name && r.result_hash == last.result_hash)
             .collect();
 
@@ -477,9 +502,16 @@ mod tests {
 
     // ── Ping-pong tests ──────────────────────────────────────────
 
+    fn config_with_ping_pong_min_cycles(ping_pong_min_cycles: usize) -> LoopDetectorConfig {
+        LoopDetectorConfig {
+            ping_pong_min_cycles,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn ping_pong_warning_at_four_cycles() {
-        let mut det = LoopDetector::new(default_config());
+    fn ping_pong_warning_at_configured_min_cycles() {
+        let mut det = LoopDetector::new(config_with_ping_pong_min_cycles(4));
         let args = json!({});
 
         // 4 full cycles = 8 calls: A B A B A B A B
@@ -502,8 +534,70 @@ mod tests {
     }
 
     #[test]
-    fn ping_pong_escalates_with_more_cycles() {
+    fn ping_pong_default_allows_six_cycles_without_break() {
+        // Ordinary multi-file workflows must tolerate six A↔B cycles.
         let mut det = LoopDetector::new(default_config());
+        let args = json!({});
+        for i in 0..(6 * 2) {
+            let name = if i % 2 == 0 { "file_write" } else { "shell" };
+            let result = det.record(name, &args, &format!("r{i}"));
+            assert_eq!(
+                result,
+                LoopDetectionResult::Ok,
+                "default min cycles must tolerate 6 ping-pong cycles (call {i})"
+            );
+        }
+    }
+
+    #[test]
+    fn ping_pong_extreme_thresholds_do_not_allocate_or_overflow() {
+        let args = json!({});
+        for min_cycles in [usize::MAX / 2, usize::MAX / 2 + 1, usize::MAX] {
+            for enabled in [true, false] {
+                let mut det = LoopDetector::new(LoopDetectorConfig {
+                    enabled,
+                    ping_pong_min_cycles: min_cycles,
+                    ..Default::default()
+                });
+                assert_eq!(det.window.capacity(), 0);
+                for i in 0..4 {
+                    let name = if i % 2 == 0 { "read" } else { "write" };
+                    assert_eq!(
+                        det.record(name, &args, &format!("r{i}")),
+                        LoopDetectionResult::Ok,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ping_pong_raises_undersized_window_so_break_stays_reachable() {
+        // A 12-entry window cannot hold Break for min_cycles=8 (needs 20).
+        let mut det = LoopDetector::new(LoopDetectorConfig {
+            window_size: 12,
+            ping_pong_min_cycles: 8,
+            ..Default::default()
+        });
+        let args = json!({});
+        // Warning at 8 cycles (16 calls), Block at 9 (18), Break at 10 (20).
+        let mut last = LoopDetectionResult::Ok;
+        for i in 0..20 {
+            let name = if i % 2 == 0 { "read" } else { "write" };
+            last = det.record(name, &args, &format!("r{i}"));
+        }
+        match last {
+            LoopDetectionResult::Break(msg) => {
+                assert!(msg.contains("read") && msg.contains("write"));
+                assert!(msg.contains("10 cycles"));
+            }
+            other => panic!("expected Break after raised window retained 20 calls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ping_pong_escalates_with_more_cycles() {
+        let mut det = LoopDetector::new(config_with_ping_pong_min_cycles(4));
         let args = json!({});
 
         // 5 cycles = 10 calls.  The 10th call (completing cycle 5) triggers Block.
@@ -718,31 +812,82 @@ mod tests {
     }
 
     #[test]
-    fn window_size_limits_memory() {
-        let config = LoopDetectorConfig {
-            window_size: 5,
-            ..Default::default()
-        };
-        let mut det = LoopDetector::new(config);
-        let args = json!({"x": 1});
+    fn window_size_limits_memory_at_effective_ping_pong_capacity() {
+        for (requested, effective) in [(5, 20), (30, 30)] {
+            let mut det = LoopDetector::new(LoopDetectorConfig {
+                window_size: requested,
+                ..Default::default()
+            });
+            let args = json!({"x": 1});
+            for i in 0..effective {
+                det.record(&format!("tool_{i}"), &args, "result");
+            }
+            assert_eq!(det.config.window_size, requested);
+            assert_eq!(det.window.len(), effective);
 
-        // Fill window with 5 different tools.
-        for i in 0..5 {
-            det.record(&format!("tool_{i}"), &args, "result");
+            det.record("one_more", &args, "result");
+            assert_eq!(det.window.len(), effective);
+            assert_eq!(det.window.front().unwrap().name, "tool_1");
         }
-        assert_eq!(det.window.len(), 5);
+    }
 
-        // Adding one more evicts the oldest.
-        det.record("tool_5", &args, "result");
-        assert_eq!(det.window.len(), 5);
-        assert_eq!(det.window.front().unwrap().name, "tool_1");
+    #[test]
+    fn ping_pong_retention_does_not_widen_exact_repeat_lookback() {
+        let mut det = LoopDetector::new(LoopDetectorConfig {
+            window_size: 3,
+            max_repeats: 3,
+            ..Default::default()
+        });
+        for i in 0..8 {
+            let result = det.record("read", &json!({"path": "notes.txt"}), "same");
+            if i < 2 {
+                assert_eq!(result, LoopDetectionResult::Ok);
+            } else {
+                assert!(
+                    matches!(result, LoopDetectionResult::Warning(_)),
+                    "{result:?}"
+                );
+            }
+        }
+        assert_eq!(det.window.len(), 8);
+    }
+
+    #[test]
+    fn ping_pong_retention_does_not_widen_no_progress_lookback() {
+        let mut det = LoopDetector::new(LoopDetectorConfig {
+            window_size: 5,
+            no_progress_min_calls: 5,
+            ..Default::default()
+        });
+        for i in 0..5 {
+            if i != 0 {
+                assert_eq!(
+                    det.record(&format!("other_{i}"), &json!({}), "different"),
+                    LoopDetectionResult::Ok
+                );
+            }
+            assert_eq!(
+                det.record("search", &json!({"query": i}), "no matches"),
+                LoopDetectionResult::Ok
+            );
+        }
+        assert_eq!(det.window.len(), 9);
+
+        // Matching results inside the configured tail still escalate normally.
+        det.record("search", &json!({"query": 5}), "no matches");
+        det.record("search", &json!({"query": 6}), "no matches");
+        det.record("search", &json!({"query": 7}), "no matches");
+        assert!(matches!(
+            det.record("search", &json!({"query": 8}), "no matches"),
+            LoopDetectionResult::Warning(_)
+        ));
     }
 
     // ── Ping-pong with varying args ─────────────────────────────
 
     #[test]
     fn ping_pong_detects_alternation_with_varying_args() {
-        let mut det = LoopDetector::new(default_config());
+        let mut det = LoopDetector::new(config_with_ping_pong_min_cycles(4));
 
         // A->B->A->B with different args each time — ping-pong cares only
         // about tool names, not argument equality.
@@ -780,11 +925,13 @@ mod tests {
         det.record("tool_a", &args, "r");
         det.record("tool_a", &args, "r");
 
-        // Fill the rest of the window with different tools (evicting the
-        // first "tool_a" calls as the window is only 6).
-        for i in 0..5 {
+        // Fill the effective retained history to evict both old records.
+        for i in 0..20 {
             det.record(&format!("other_{i}"), &json!({}), "ok");
         }
+        assert_eq!(det.window.len(), 20);
+        assert!(det.window.iter().all(|record| record.name != "tool_a"));
+        assert_eq!(det.window.front().unwrap().name, "other_0");
 
         // Now "tool_a" again — only 1 consecutive, not 3.
         let r = det.record("tool_a", &args, "r");
@@ -793,6 +940,7 @@ mod tests {
             LoopDetectionResult::Ok,
             "stale entries should be evicted"
         );
+        assert_eq!(det.window.front().unwrap().name, "other_1");
     }
 
     // ── hash_value key-order independence ────────────────────────
@@ -1098,6 +1246,34 @@ mod preflight_tests {
             LoopDetectionResult::Ok
         );
     }
+    #[test]
+    fn ping_pong_retention_does_not_widen_preflight_repeat_lookback() {
+        let args = serde_json::json!({"path": "notes.txt"});
+        let mut detector = LoopDetector::new(LoopDetectorConfig {
+            window_size: 3,
+            max_repeats: 4,
+            ..Default::default()
+        });
+
+        // The ping-pong detector can keep four or more records, but the
+        // configured three-call lookback could never reach this repeat cap.
+        for _ in 0..8 {
+            assert_eq!(
+                detector.check_before_call("read", &args),
+                LoopDetectionResult::Ok
+            );
+            assert_eq!(
+                detector.record("read", &args, "same"),
+                LoopDetectionResult::Ok
+            );
+        }
+        assert_eq!(detector.window.len(), 8);
+        assert_eq!(
+            detector.check_before_call("read", &args),
+            LoopDetectionResult::Ok
+        );
+    }
+
     #[test]
     fn disabled_detector_does_not_refuse_calls() {
         let mut detector = LoopDetector::new(LoopDetectorConfig {

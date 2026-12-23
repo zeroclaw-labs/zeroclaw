@@ -379,8 +379,19 @@ pub(crate) async fn read_response_body_truncated(
 #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
 pub(crate) async fn read_response_body_limited(
     response: reqwest::Response,
-    max_bytes: u64,
+    mut max_bytes: u64,
 ) -> anyhow::Result<Vec<u8>> {
+    read_response_body_with_budget(response, &mut max_bytes).await
+}
+
+/// A declared oversize costs nothing. Once streaming starts, reserve the
+/// remaining budget and refund unused bytes only after a complete read.
+#[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
+pub(crate) async fn read_response_body_with_budget(
+    response: reqwest::Response,
+    budget: &mut u64,
+) -> anyhow::Result<Vec<u8>> {
+    let max_bytes = *budget;
     if let Some(content_length) = response.content_length()
         && content_length > max_bytes
     {
@@ -389,11 +400,13 @@ pub(crate) async fn read_response_body_limited(
         );
     }
 
+    *budget = 0;
     let (body, truncated) = read_response_body_capped(response, max_bytes).await?;
     if truncated {
         anyhow::bail!("response body exceeds {max_bytes}-byte limit");
     }
 
+    *budget = max_bytes - body.len() as u64;
     Ok(body)
 }
 
@@ -1209,9 +1222,10 @@ mod tests {
         )
         .await;
 
+        let mut budget = 5;
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            read_response_body_limited(response, 5),
+            read_response_body_with_budget(response, &mut budget),
         )
         .await
         .expect("chunked oversize must be rejected before the response ends")
@@ -1219,6 +1233,7 @@ mod tests {
         server.abort();
 
         assert!(error.to_string().contains("exceeds 5-byte limit"));
+        assert_eq!(budget, 0, "a second file cannot reuse the streamed bytes");
     }
 
     #[cfg(any(feature = "channel-slack", feature = "channel-telegram"))]
@@ -1924,6 +1939,7 @@ mod tests {
             arguments_summary: "action: deactivate".to_string(),
             raw_arguments: None,
             position: Some(ApprovalPosition { index: 2, total: 3 }),
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -1939,6 +1955,7 @@ mod tests {
             arguments_summary: "ls -la".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 

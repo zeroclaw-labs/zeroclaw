@@ -897,7 +897,7 @@ mod tests {
 
         let log = mgr.audit_log();
         assert_eq!(log.len(), 1);
-        assert!(!log[0].timestamp.is_empty());
+        assert_ne!(log[0].timestamp, "");
         assert_eq!(log[0].channel, "telegram");
     }
 
@@ -1460,6 +1460,7 @@ mod tests {
             arguments_summary: "command: ls -la".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -1479,6 +1480,7 @@ mod tests {
             // The marker, not this unrelated field's shape, owns the policy.
             raw_arguments: Some(serde_json::json!({"id": "task"})),
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: true,
         };
         let ordinary = ChannelApprovalRequest {
@@ -1486,6 +1488,7 @@ mod tests {
             arguments_summary: "id=task".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 

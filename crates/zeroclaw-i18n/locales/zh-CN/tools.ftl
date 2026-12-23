@@ -28,10 +28,11 @@ tool-cloud-ops = 云转型咨询工具。分析 IaC 计划、评估迁移路径�
 tool-cloud-patterns = 云模式库。根据工作负载描述，建议适用的云原生架构模式（容器化、无服务器、数据库现代化等）。
 tool-composio = 通过 Composio 在 1000 多个应用上执行操作（Gmail、Notion、GitHub、Slack 等）。使用 action='list' 查看可用操作（包含参数名称）。使用 action='execute' 并提供 action_name/tool_slug 和 params 来运行操作。如果不确定确切的参数，请改为传入 'text' 并附上你想要执行内容的自然语言描述（Composio 将通过 NLP 解析出正确的参数）。使用 action='list_accounts' 或 action='connected_accounts' 列出 OAuth 已连接的账户。使用 action='connect' 并提供 app/auth_config_id 获取 OAuth URL。省略时会自动解析 connected_account_id。
 tool-content-search = 在工作区内按正则表达式模式搜索文件内容。支持 ripgrep (rg)，并以 grep 或内部搜索作为后备。输出模式：'content'（带上下文的匹配行）、'files_with_matches'（仅文件路径）、'count'（每个文件的匹配数量）。示例：pattern='fn main'，include='*.rs'，output_mode='content'。
-tool-cron-add = 创建一个定时 cron 任务（shell 或 agent），支持 cron/at/every 调度。使用 job_type='agent' 并提供提示词以按计划运行 AI agent。要将输出投递到频道（Discord、Telegram、Slack、Mattermost、Matrix），请设置 delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}。这是通过频道向用户发送定时/延迟消息的首选工具。
-tool-cron-list = 列出所有定时 cron 任务
+tool-cron-add = 创建一个定时 cron 任务（shell 或 agent），支持 cron/at/after/every 调度。使用 job_type='agent' 并提供提示词以按计划运行 AI agent。对于“10 分钟后”或“2 小时后”这类相对一次性提醒，请使用 schedule={"{"}"kind":"after","after_seconds":...{"}"}；运行时会在工具执行时根据实时时钟解析。要将输出投递到已配置的频道，请设置 delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}。对于必须通过原始会话进行线程关联的 webhook 投递，还请设置 delivery.thread_id="<reply_target>"。如果省略 delivery，只有在具有回复目标的受支持频道轮次中，当前对话才会成为默认投递目标；否则保持 mode 'none'。delivery.mode 为 'none' 时，输出会记录到运行历史，并且不会尝试任何频道投递。除非创建任务的输出包含 delivery_configured=true，否则不要说提醒具有投递目标。这是通过频道向用户发送定时/延迟消息的首选工具。
+tool-cron-add-param-delivery = 可选投递配置，用于在每次运行后将任务输出发送到频道。从具有回复目标的受支持频道轮次创建时，省略的字段默认以 announce 投递回该对话。否则，省略 delivery 会保持 mode 'none'：输出会记录到运行历史，但不会尝试任何频道投递。
+tool-cron-list = 列出此 agent 拥有的定时 cron 任务，包括投递配置。delivery_configured=false 表示任务输出只会被记录，但没有配置投递频道目标。
 tool-cron-remove = 按 id 移除一个 cron 任务
-tool-cron-run = 立即强制运行一个 cron 任务并记录运行历史
+tool-cron-run = 立即强制运行一个 cron 任务并记录运行历史。output 字段是执行输出，不是投递证明；不要把其中的提醒文本当作用户已经收到或将收到消息的证据。使用 delivery、output_delivered 和 delivery_configured 准确描述投递情况。
 tool-cron-runs = 列出某个 cron 任务的近期运行历史
 tool-cron-update = 修补现有的 cron 任务（schedule、command、prompt、enabled、delivery、model 等）
 tool-data-management = 共享数据目录保留预览和存储统计

@@ -51,6 +51,10 @@ pub const DEAD_DELEGATE_GRANTS: &str = "dead_delegate_grants";
 /// stays inbound-only even though the operator configured sending.
 pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configured";
 
+/// Stable code for an OpenAI TTS provider entry with no model configured. The
+/// entry is skipped at startup because no fallback model is chosen.
+pub const OPENAI_TTS_MODEL_MISSING: &str = "openai_tts_model_missing";
+
 /// Stable code for configured knowledge bundles with no runtime consumer.
 pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 
@@ -89,6 +93,9 @@ pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
 ///   `from_address` is set on an enabled email channel. SMTP needs both, so
 ///   the channel loads and reads mail but refuses every outbound send until
 ///   the missing half is set, or both are cleared for an inbound-only mailbox.
+/// - `openai_tts_model_missing`: an OpenAI TTS provider entry has no `model`.
+///   OpenAI's legacy speech models retire on 2027-01-06, so the provider no
+///   longer chooses a fallback and skips the entry until `model` is set.
 /// - `memory_config_knob_inert`: a `[memory]` knob is set to a non-default
 ///   value but has no runtime consumer yet, so it currently has no effect
 ///   (see `validate_memory_semantics` in `schema.rs` for the current list).

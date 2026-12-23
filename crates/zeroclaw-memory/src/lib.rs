@@ -19,6 +19,7 @@ pub mod consolidation;
 pub mod decay;
 pub mod dedup;
 use zeroclaw_providers::embedding as embeddings;
+pub mod failed;
 pub mod hygiene;
 pub mod importance;
 pub mod knowledge_graph;
@@ -55,6 +56,7 @@ pub use backend::{
     MemoryBackendKind, MemoryBackendProfile, classify_memory_backend, default_memory_backend_key,
     memory_backend_profile, selectable_memory_backends,
 };
+pub use failed::FailedMemory;
 pub use markdown::MarkdownMemory;
 pub use none::NoneMemory;
 pub use policy::PolicyEnforcer;
@@ -141,9 +143,8 @@ fn wrap_scanned_and_audit<M: Memory + 'static>(
     )
 }
 
-/// Refuse a backend reference that selects a removed backend, before it is
-/// classified: an unknown kind falls back to Markdown, which would hide the
-/// operator's memories behind an empty store. Load replaces such a value in
+/// Refuse a removed backend before classification so the operator receives
+/// its specific migration guidance. Load replaces such a value in
 /// the file, so one seen here arrived afterwards (an environment override, a
 /// config edit applied without validation).
 fn refuse_retired_backend(backend: &str) -> anyhow::Result<()> {
@@ -198,13 +199,15 @@ where
             audit_enabled,
         ),
         MemoryBackendKind::Unknown => {
-            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"backend_name": backend_name, "unknown_context": unknown_context})), "Unknown memory backend '', falling back to markdown");
-            wrap_scanned_and_audit(
-                MarkdownMemory::new("markdown", workspace_dir),
-                policy,
-                workspace_dir,
-                audit_enabled,
-            )
+            let valid = selectable_memory_backends()
+                .iter()
+                .map(|profile| profile.key)
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "unknown memory backend {backend_name:?}{unknown_context}; set memory.backend to \
+                 one of: {valid}"
+            );
         }
     }
 }
@@ -240,6 +243,35 @@ pub fn backend_kind_from_dotted(memory_backend: &str) -> String {
         .split_once('.')
         .map_or(memory_backend.trim(), |(kind, _)| kind)
         .to_ascii_lowercase()
+}
+
+/// Reject a `memory.backend` reference that names no backend: a blank value
+/// (only the explicit `none` disables memory), or a dotted reference whose
+/// kind is empty (`.default`, `.`, `..sqlite`), which would otherwise
+/// classify as disabled and silently drop persistence.
+pub fn validate_memory_backend_reference(backend: &str) -> anyhow::Result<()> {
+    let valid = || {
+        selectable_memory_backends()
+            .iter()
+            .map(|profile| profile.key)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if backend.trim().is_empty() {
+        anyhow::bail!(
+            "memory backend is blank ({backend:?}); set memory.backend to one of: {}, \
+             or \"none\" to disable memory explicitly",
+            valid()
+        );
+    }
+    if backend_kind_from_dotted(backend).is_empty() {
+        anyhow::bail!(
+            "malformed memory backend reference {backend:?}: no backend name before '.'; \
+             set memory.backend to one of: {}",
+            valid()
+        );
+    }
+    Ok(())
 }
 
 /// Legacy auto-save key used for model-authored assistant summaries.
@@ -580,6 +612,7 @@ pub fn create_memory_with_storage_and_routes(
     refuse_retired_backend(&config.backend)?;
     let backend_name = backend_kind_from_dotted(&config.backend);
     let backend_kind = classify_memory_backend(&backend_name);
+    validate_memory_backend_reference(&config.backend)?;
     let resolved_embedding = resolve_embedding_config(config, embedding_routes, api_key, providers);
 
     // Best-effort memory hygiene/retention pass (throttled by state file).
@@ -647,6 +680,7 @@ pub fn create_memory_with_storage_and_routes(
         active_storage,
         workspace_dir,
         Some(&resolved_embedding),
+        "",
     )
 }
 
@@ -659,7 +693,9 @@ fn build_memory_with_storage(
     active_storage: ActiveStorage<'_>,
     workspace_dir: &Path,
     resolved_embedding: Option<&ResolvedEmbeddingConfig>,
+    unknown_context: &str,
 ) -> anyhow::Result<Box<dyn Memory>> {
+    validate_memory_backend_reference(&config.backend)?;
     let backend_name = backend_kind_from_dotted(&config.backend);
     let backend_kind = classify_memory_backend(&backend_name);
 
@@ -789,7 +825,7 @@ fn build_memory_with_storage(
                 resolved_embedding,
             )
         },
-        "",
+        unknown_context,
         &config.policy,
         config.audit_enabled,
     )
@@ -925,6 +961,9 @@ fn spawn_auto_reindex(mem: &SqliteMemory) {
 
 pub fn create_memory_for_migration(config: &Config) -> anyhow::Result<Box<dyn Memory>> {
     refuse_retired_backend(&config.memory.backend)?;
+    // Validate before the None-classification below: a malformed reference
+    // (`.default`) must be reported as malformed, not as a 'none' disable.
+    validate_memory_backend_reference(&config.memory.backend)?;
     let backend = backend_kind_from_dotted(&config.memory.backend);
     if matches!(classify_memory_backend(&backend), MemoryBackendKind::None) {
         anyhow::bail!(
@@ -971,6 +1010,7 @@ pub fn create_memory_for_migration(config: &Config) -> anyhow::Result<Box<dyn Me
         config.resolve_active_storage(),
         &config.data_dir,
         qdrant_embedding.as_ref(),
+        " during migration",
     )
 }
 
@@ -1013,26 +1053,26 @@ impl AgentMemorySource {
 
 /// Describe the backend selected for an agent without opening its store or running maintenance.
 pub fn configured_memory_backend(config: &Config, agent_alias: Option<&str>) -> String {
+    reportable_memory_backend(config, agent_alias).unwrap_or_else(|| "invalid".into())
+}
+
+/// Resolve the selected agent before checking the shared backend. A missing
+/// kind lets localized status surfaces explain an invalid selection.
+pub fn reportable_memory_backend(config: &Config, agent_alias: Option<&str>) -> Option<String> {
     let source = agent_alias
         .and_then(|alias| config.agents.get(alias))
         .map_or(AgentMemorySource::InstallWide, |agent| {
             AgentMemorySource::for_backend(agent.memory.backend)
         });
     match source {
-        AgentMemorySource::WorkspaceMarkdown => "markdown".into(),
-        AgentMemorySource::Disabled => "none".into(),
+        AgentMemorySource::WorkspaceMarkdown => Some("markdown".into()),
+        AgentMemorySource::Disabled => Some("none".into()),
         AgentMemorySource::InstallWide => {
             let key = backend_kind_from_dotted(&config.memory.backend);
-            // A removed backend is refused by the factory rather than falling
-            // back to Markdown, so report the name the operator selected
-            // instead of a store that never opens.
-            if zeroclaw_config::migration::is_retired_memory_backend(&key) {
-                key
-            } else if classify_memory_backend(&key) == MemoryBackendKind::Unknown {
-                "markdown".into()
-            } else {
-                key
-            }
+            // Preserve the retired name so operators can identify the migration.
+            (zeroclaw_config::migration::is_retired_memory_backend(&key)
+                || classify_memory_backend(&key) != MemoryBackendKind::Unknown)
+                .then_some(key)
         }
     }
 }
@@ -2238,21 +2278,233 @@ url = "http://localhost:6333"
     }
 
     #[test]
-    fn factory_unknown_falls_back_to_markdown() {
+    fn factory_unknown_backend_fails_closed() {
         let tmp = TempDir::new().unwrap();
         let cfg = MemoryConfig {
             backend: "redis".into(),
+            ..MemoryConfig::default()
+        };
+        let msg = match create_memory(&cfg, tmp.path(), None) {
+            Ok(_) => panic!("an unrecognised backend must not silently select another store"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            msg.contains("redis"),
+            "error must name the rejected backend: {msg}"
+        );
+        assert!(
+            selectable_memory_backends()
+                .iter()
+                .all(|p| p.key != "redis"),
+            "test is only meaningful while redis is not a selectable backend"
+        );
+        for profile in selectable_memory_backends() {
+            assert!(
+                msg.contains(profile.key),
+                "error must list every selectable backend, missing {:?}: {msg}",
+                profile.key
+            );
+        }
+    }
+
+    #[test]
+    fn factory_malformed_dotted_reference_fails_closed() {
+        let tmp = TempDir::new().unwrap();
+        for raw in [".default", ".", "..", ".sqlite"] {
+            let cfg = zeroclaw_config::schema::Config {
+                memory: MemoryConfig {
+                    backend: raw.into(),
+                    ..MemoryConfig::default()
+                },
+                data_dir: tmp.path().to_path_buf(),
+                ..zeroclaw_config::schema::Config::default()
+            };
+            let msg = match create_memory_from_config(&cfg, None) {
+                Ok(_) => panic!("malformed reference {raw:?} must not silently disable memory"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                msg.contains(raw) && msg.contains("malformed"),
+                "error must name the malformed reference {raw:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_factory_malformed_reference_names_the_value_not_none() {
+        // The migration path fails closed on `.default` via the None
+        // classification, but that error claims the value was 'none' —
+        // the malformed-reference validation must fire first.
+        let tmp = TempDir::new().unwrap();
+        let cfg = zeroclaw_config::schema::Config {
+            memory: MemoryConfig {
+                backend: ".default".into(),
+                ..MemoryConfig::default()
+            },
+            data_dir: tmp.path().to_path_buf(),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        let msg = match create_memory_for_migration(&cfg) {
+            Ok(_) => panic!("malformed reference must not be reported as 'none'"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            msg.contains(".default") && msg.contains("malformed"),
+            "error must name the malformed reference, not claim 'none': {msg}"
+        );
+    }
+
+    #[test]
+    fn reportable_backend_reports_invalid_not_none() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_for = |raw: &str| zeroclaw_config::schema::Config {
+            memory: MemoryConfig {
+                backend: raw.into(),
+                ..MemoryConfig::default()
+            },
+            data_dir: tmp.path().to_path_buf(),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        // Values memory construction rejects must never read as "none".
+        for raw in ["", "   ", ".default", "sqilte"] {
+            assert_eq!(
+                reportable_memory_backend(&cfg_for(raw), None),
+                None,
+                "{raw:?}"
+            );
+        }
+        // Explicit none is a real, reportable choice.
+        assert_eq!(
+            reportable_memory_backend(&cfg_for("none"), None).as_deref(),
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn migration_factory_rejects_blank_backend() {
+        let tmp = TempDir::new().unwrap();
+        for raw in ["", "   "] {
+            let cfg = zeroclaw_config::schema::Config {
+                memory: MemoryConfig {
+                    backend: raw.into(),
+                    ..MemoryConfig::default()
+                },
+                data_dir: tmp.path().to_path_buf(),
+                ..zeroclaw_config::schema::Config::default()
+            };
+            let msg = match create_memory_for_migration(&cfg) {
+                Ok(_) => panic!("blank backend {raw:?} must not construct for migration"),
+                Err(err) => err.to_string(),
+            };
+            assert!(msg.contains("blank"), "{raw:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn factory_blank_backend_fails_closed() {
+        // Blank is not an explicit choice: it must fail construction, never
+        // silently provision NoneMemory.
+        let tmp = TempDir::new().unwrap();
+        for raw in ["", "   "] {
+            let cfg = zeroclaw_config::schema::Config {
+                memory: MemoryConfig {
+                    backend: raw.into(),
+                    ..MemoryConfig::default()
+                },
+                data_dir: tmp.path().to_path_buf(),
+                ..zeroclaw_config::schema::Config::default()
+            };
+            let Err(err) = create_memory_from_config(&cfg, None) else {
+                panic!("blank backend {raw:?} must not construct");
+            };
+            let msg = format!("{err:#}");
+            assert!(msg.contains("blank"), "{raw:?}: {msg}");
+            assert!(msg.contains("none"), "{raw:?}: {msg}");
+
+            let bare = MemoryConfig {
+                backend: raw.into(),
+                ..MemoryConfig::default()
+            };
+            assert!(
+                create_memory(&bare, tmp.path(), None).is_err(),
+                "bare factory: blank backend {raw:?} must not construct"
+            );
+        }
+    }
+
+    #[test]
+    fn factory_explicit_none_still_disables_memory() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = zeroclaw_config::schema::Config {
+            memory: MemoryConfig {
+                backend: "none".into(),
+                ..MemoryConfig::default()
+            },
+            data_dir: tmp.path().to_path_buf(),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        let mem = create_memory_from_config(&cfg, None).expect("explicit none must construct");
+        assert_eq!(mem.name(), "none");
+    }
+
+    #[test]
+    fn factory_markdown_remains_selectable() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = MemoryConfig {
+            backend: "markdown".into(),
             ..MemoryConfig::default()
         };
         let mem = create_memory(&cfg, tmp.path(), None).unwrap();
         assert_eq!(mem.name(), "markdown");
     }
 
+    #[test]
+    fn factory_bare_qdrant_reports_its_own_storage_defect() {
+        // Quickstart offers Qdrant although it is deliberately outside
+        // `selectable_memory_backends()`; a bare `qdrant` value must report its missing
+        // storage entry rather than the unknown-backend hint, which names no Qdrant form.
+        let tmp = TempDir::new().unwrap();
+        let cfg = MemoryConfig {
+            backend: "qdrant".into(),
+            ..MemoryConfig::default()
+        };
+        let err = create_memory(&cfg, tmp.path(), None)
+            .err()
+            .expect("qdrant without storage config must not construct a store");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("requires a `[storage.qdrant."),
+            "must name the missing storage table: {msg}"
+        );
+        assert!(
+            !msg.contains("set memory.backend to one of"),
+            "the selectable-backend hint must not be attached to a deliberately \
+             non-selectable backend: {msg}"
+        );
+    }
+
+    #[test]
+    fn migration_factory_unknown_backend_names_its_context() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            ..Config::default()
+        };
+        config.memory.backend = "redis".into();
+        let msg = match create_memory_for_migration(&config) {
+            Ok(_) => panic!("migration must not import into a store the config did not name"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            msg.contains("during migration"),
+            "error must carry the call-site context: {msg}"
+        );
+    }
+
     /// A Lucid backend that reaches the factory came after load, which
     /// replaces it in the file: an environment override or an edit applied
     /// without validation. Every entry point refuses it with an error naming
-    /// `sqlite`, instead of the Markdown fallback an unknown backend gets,
-    /// which would hide the operator's memories behind an empty store.
+    /// `sqlite`, instead of the generic unknown-backend error.
     #[tokio::test]
     async fn every_factory_refuses_a_lucid_backend_instead_of_falling_back() {
         for backend in ["lucid", "Lucid", " lucid ", "lucid.selected", "LUCID.x"] {

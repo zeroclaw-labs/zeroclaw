@@ -10557,7 +10557,17 @@ fn markdown_with_fences(
                 }
             }
             MdEvent::Code(t) => {
-                current_spans.push(Span::styled(t.to_string(), theme::code_inline_style()));
+                let mut style = theme::code_inline_style();
+                if in_bold {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                if in_italic {
+                    style = style.add_modifier(Modifier::ITALIC);
+                }
+                if in_strike {
+                    style = style.add_modifier(Modifier::CROSSED_OUT);
+                }
+                current_spans.push(Span::styled(t.to_string(), style));
             }
             MdEvent::SoftBreak => {
                 current_spans.push(Span::raw(" "));
@@ -37579,6 +37589,44 @@ mod tests {
     }
 
     #[test]
+    fn md_bold_code_span_carries_bold_modifier() {
+        // **`foo`** should render as bold-fixed-width: the code span must
+        // inherit the enclosing Strong modifier, not just code_inline_style.
+        let lines = markdown_to_lines("**`foo`**\n", 80);
+        let span = &lines[0].spans[0];
+        assert_eq!(span.content.as_ref(), "foo");
+        assert!(
+            span.style.add_modifier.contains(Modifier::BOLD),
+            "bold code span must carry BOLD modifier: {:?}",
+            span.style
+        );
+    }
+
+    #[test]
+    fn md_italic_code_span_carries_italic_modifier() {
+        let lines = markdown_to_lines("*``bar``*\n", 80);
+        let span = &lines[0].spans[0];
+        assert_eq!(span.content.as_ref(), "bar");
+        assert!(
+            span.style.add_modifier.contains(Modifier::ITALIC),
+            "italic code span must carry ITALIC modifier: {:?}",
+            span.style
+        );
+    }
+
+    #[test]
+    fn md_strike_code_span_carries_strike_modifier() {
+        let lines = markdown_to_lines("~~`baz`~~\n", 80);
+        let span = &lines[0].spans[0];
+        assert_eq!(span.content.as_ref(), "baz");
+        assert!(
+            span.style.add_modifier.contains(Modifier::CROSSED_OUT),
+            "strikethrough code span must carry CROSSED_OUT modifier: {:?}",
+            span.style
+        );
+    }
+
+    #[test]
     fn md_task_list_renders_checkbox_glyphs() {
         let out = rendered("- [x] done\n- [ ] todo\n", 80);
         assert!(out.contains('\u{2611}'), "expected checked glyph: {out}");
@@ -40359,7 +40407,9 @@ mod tests {
                             "tool_result" => params["raw_output"].as_str().unwrap(),
                             _ => unreachable!(),
                         };
-                        if !token.contains(notice) {
+                        // Whitespace-only chunks are separator boundaries; the
+                        // rendered whitespace collapse cannot retain them.
+                        if !token.contains(notice) && !token.trim().is_empty() {
                             ordered.push(token);
                         }
                         let rendered = overlay_text(&terminal, area);
