@@ -15367,6 +15367,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "chrono",
+ "data-encoding",
  "directories",
  "fantoccini",
  "flate2",

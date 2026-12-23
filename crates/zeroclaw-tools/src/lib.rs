@@ -2,6 +2,8 @@
 
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
+mod scoped_credentials;
+
 pub mod attribution;
 mod config_file;
 pub mod helpers;
@@ -72,6 +74,7 @@ pub mod linkedin;
 #[cfg(feature = "tool-linkedin")]
 pub mod linkedin_client;
 pub mod llm_task;
+pub mod managed_browser;
 pub mod mcp_client;
 pub mod mcp_context;
 pub mod mcp_deferred;
