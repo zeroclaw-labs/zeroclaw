@@ -2338,9 +2338,6 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let thinking_level = request.thinking_level;
         let model = model.to_string();
         let count_tokens = options.count_tokens;
-        // Capture both task-local values before the stream crosses the spawn.
-        let _turn_effort = zeroclaw_api::reasoning_effort_override();
-        let _prompt_cache_key = provider.prompt_cache_key();
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
         let parser = async move {
