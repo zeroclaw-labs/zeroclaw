@@ -28,6 +28,13 @@ use crate::sop::external_content::SopContentSafetyExt;
 use serde_json::Value;
 use zeroclaw_config::schema::SopConfig;
 
+/// Only handing out an executable action or taking the task lease establishes
+/// local ownership. Restoring a Running row does neither.
+enum LocalDriver {
+    Inline,
+    Headless,
+}
+
 /// Central SOP orchestrator: loads SOPs, matches triggers, manages run lifecycle.
 pub struct SopEngine {
     sops: Vec<Sop>,
@@ -111,12 +118,9 @@ pub struct SopEngine {
     /// Authority capability used to capture target admissions on executable
     /// actions. Unmanaged standalone engines leave this unset.
     execution_capability: Option<AgentExecutionCapability>,
-    /// Run IDs currently owned by a headless driver task. A resumed action can
-    /// be scheduled from several surfaces (HTTP approve, WS, channel, RPC), and
-    /// two drivers over one run execute the same step twice and hand the engine
-    /// two results for it. The lease is process-local like the driver itself;
-    /// the durable run state is unaffected by it.
-    headless_drivers: std::collections::HashSet<String>,
+    /// An inline action can be handed off to one exclusive headless task.
+    /// Neither kind of driver ownership survives a restart.
+    local_drivers: HashMap<String, LocalDriver>,
     /// Restoring or requesting a pause does not make us its driver. Observe
     /// the existing lease without renewing it until the driver parks or expires.
     observed_pauses: std::collections::HashSet<String>,
@@ -511,7 +515,7 @@ impl SopEngine {
             cancellation_finalization_ready: std::collections::HashSet::new(),
             step_budget_finalization_ready: std::collections::HashSet::new(),
             execution_capability: None,
-            headless_drivers: std::collections::HashSet::new(),
+            local_drivers: HashMap::new(),
             observed_pauses: std::collections::HashSet::new(),
             pending_orphan_settlements: OrphanedRunSettlementQueue::default(),
             decision_models: HashMap::new(),
@@ -1009,7 +1013,8 @@ impl SopEngine {
             .insert(run_id.to_string(), revision);
     }
 
-    fn forget_run_revision(&self, run_id: &str) {
+    fn forget_run_revision(&mut self, run_id: &str) {
+        self.clear_inline_driver(run_id);
         self.run_revisions.lock().remove(run_id);
     }
 
@@ -1114,6 +1119,7 @@ impl SopEngine {
             self.claims_retained_after_terminal_rollback.remove(run_id);
             self.cancellation_finalization_ready.remove(run_id);
             self.step_budget_finalization_ready.remove(run_id);
+            self.clear_inline_driver(run_id);
             self.note_run_revision(run_id, stored.revision);
             self.active_runs.insert(run_id.to_string(), stored.run);
         }
@@ -1288,6 +1294,7 @@ impl SopEngine {
         ) {
             return Err(self.drop_and_refuse(run_id));
         }
+        self.note_step_dispatch(run_id);
         Ok(())
     }
 
@@ -1470,6 +1477,7 @@ impl SopEngine {
     /// the "freed" slot). The slot is held until a later persist succeeds,
     /// trading a little concurrency for no lost park.
     fn persist_parked_snapshot_then_release_claim(&mut self, run_id: &str) -> ParkPersistOutcome {
+        self.clear_inline_driver(run_id);
         let max_pending = self.pending_capacity_limit_for_run(run_id);
         match self.persist_active_checked_with_capacity(run_id, max_pending) {
             ActivePersistOutcome::Saved => {
@@ -1951,7 +1959,7 @@ impl SopEngine {
     }
 
     /// Persist a run that has reached a terminal state and release its claim atomically.
-    fn persist_terminal(&self, run: &SopRun) -> Result<()> {
+    fn persist_terminal(&mut self, run: &SopRun) -> Result<()> {
         // The terminal write is the run's final revision; advance past the last
         // active snapshot so the store's revision guard accepts it.
         let pr = self.persisted_run(run);
@@ -1978,7 +1986,11 @@ impl SopEngine {
     /// Terminal counterpart to `persist_active_with_gate_event`: persist the
     /// terminal run, release its claim, and append the gate-resolution ledger row
     /// in one store transaction.
-    fn persist_terminal_with_gate_event(&self, run: &SopRun, event: &SopEventRecord) -> Result<()> {
+    fn persist_terminal_with_gate_event(
+        &mut self,
+        run: &SopRun,
+        event: &SopEventRecord,
+    ) -> Result<()> {
         let pr = self.persisted_run(run);
         self.store
             .finish_run_with_event(&run.run_id, &pr, event)
@@ -3586,6 +3598,7 @@ impl SopEngine {
         reason: String,
         persist: bool,
     ) -> SopRunAction {
+        self.clear_inline_driver(run_id);
         let now = now_iso8601();
         if let Some(run) = self.active_runs.get_mut(run_id) {
             run.current_step = step_number;
@@ -3776,7 +3789,7 @@ impl SopEngine {
         }
         // Mark the observer before the request write, which otherwise
         // renews the very lease maintenance must be able to see expire.
-        let observing = !self.headless_drivers.contains(run_id)
+        let observing = !self.local_drivers.contains_key(run_id)
             && self.observed_pauses.insert(run_id.to_owned());
         let saved = self.persist_operator_transition(
             run_id,
@@ -3958,6 +3971,7 @@ impl SopEngine {
             self.release_claim_on_park(run_id);
             return Err(error);
         }
+        self.note_step_dispatch(run_id);
         Ok(action)
     }
 
@@ -7024,6 +7038,9 @@ impl SopEngine {
                     if let Some(follow_up) = follow_up {
                         self.record_gate_resolution_follow_up(run_id, follow_up);
                     }
+                    if matches!(*action, SopRunAction::ExecuteStep { .. }) {
+                        self.note_step_dispatch(run_id);
+                    }
                     *action
                 }
                 GateClearTransition::Terminal {
@@ -7133,21 +7150,39 @@ impl SopEngine {
         }
     }
 
+    fn note_step_dispatch(&mut self, run_id: &str) {
+        self.observed_pauses.remove(run_id);
+        self.local_drivers
+            .entry(run_id.to_owned())
+            .or_insert(LocalDriver::Inline);
+    }
+
+    fn clear_inline_driver(&mut self, run_id: &str) {
+        // Only the task's lease guard may release a headless driver.
+        if matches!(self.local_drivers.get(run_id), Some(LocalDriver::Inline)) {
+            self.local_drivers.remove(run_id);
+        }
+    }
+
     /// Take the headless-driver lease for `run_id`. Returns `false` when another
     /// driver already owns the run, in which case the caller must not execute
     /// its steps: the owning driver will reach the same next action itself.
     pub(crate) fn try_lease_headless_driver(&mut self, run_id: &str) -> bool {
-        let acquired = self.headless_drivers.insert(run_id.to_string());
-        if acquired {
-            self.observed_pauses.remove(run_id);
+        if matches!(self.local_drivers.get(run_id), Some(LocalDriver::Headless)) {
+            return false;
         }
-        acquired
+        self.local_drivers
+            .insert(run_id.to_owned(), LocalDriver::Headless);
+        self.observed_pauses.remove(run_id);
+        true
     }
 
     /// Release the headless-driver lease taken by `try_lease_headless_driver`.
     /// Idempotent; releasing a lease that is not held is a no-op.
     pub(crate) fn release_headless_driver(&mut self, run_id: &str) {
-        self.headless_drivers.remove(run_id);
+        if matches!(self.local_drivers.get(run_id), Some(LocalDriver::Headless)) {
+            self.local_drivers.remove(run_id);
+        }
     }
 
     /// Ordered event/ledger history for a run (from the durable store).
@@ -11341,6 +11376,94 @@ mod tests {
             1
         );
         requester.start_run("remote", manual_event()).unwrap();
+    }
+
+    #[test]
+    fn operator_pause_inline_step_keeps_its_slot_across_lease_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("inline.db");
+        let open = || {
+            let sop = test_sop("inline", SopExecutionMode::Auto, SopPriority::Normal);
+            engine_with_sops(vec![sop])
+                .with_store(Arc::new(crate::sop::SqliteRunStore::open(&db).unwrap()))
+        };
+        let mut driver = open();
+        let first = driver.start_run("inline", manual_event()).unwrap();
+        assert!(matches!(first, SopRunAction::ExecuteStep { .. }));
+        let id = extract_run_id(&first);
+        driver.request_pause(id, None).unwrap();
+        let mut observer = open();
+        observer.restore_runs();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+
+        let expire = || {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE sop_claims SET lease_expires='2000-01-01T00:00:00Z' WHERE run_id=?1",
+                    [id],
+                )
+                .unwrap(),
+                1
+            );
+        };
+
+        // Hold the inline result across lease intervals without sleeping.
+        for _ in 0..2 {
+            expire();
+            driver.run_maintenance_tick();
+            observer.run_maintenance_tick();
+            assert_eq!(
+                driver.store.load_run(id).unwrap().unwrap().run.status,
+                SopRunStatus::PauseRequested
+            );
+            assert_eq!(observer.store.claim_counts("inline").unwrap(), (1, 1));
+            assert!(observer.start_run("inline", manual_event()).is_err());
+        }
+        driver.advance_step(id, completed(1, "once")).unwrap();
+        let stored = driver.store.load_run(id).unwrap().unwrap();
+        assert_eq!(stored.run.status, SopRunStatus::PausedByOperator);
+        assert_eq!(stored.run.step_results.len(), 1);
+        assert_eq!(stored.run.step_results[0].output, "once");
+        assert_eq!(observer.store.claim_counts("inline").unwrap(), (0, 0));
+        let competing = observer.start_run("inline", manual_event()).unwrap();
+        observer.cancel_run(extract_run_id(&competing)).unwrap();
+
+        // A different engine can own the next inline action after resume.
+        observer.run_maintenance_tick();
+        observer.resume_operator_pause(id, None).unwrap();
+        observer.request_pause(id, None).unwrap();
+        expire();
+        observer.run_maintenance_tick();
+        assert_eq!(observer.store.claim_counts("inline").unwrap(), (1, 1));
+        assert!(matches!(
+            observer.advance_step(id, completed(2, "last")).unwrap(),
+            SopRunAction::Completed { .. }
+        ));
+        assert_eq!(observer.store.claim_counts("inline").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn operator_pause_headless_handoff_does_not_leave_an_inline_driver() {
+        let store = Arc::new(FailingSaveLeasedStore::healthy());
+        let sop = test_sop("handoff", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut engine = engine_with_sops(vec![sop]).with_store(store.clone());
+        let first = engine.start_run("handoff", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        assert!(engine.try_lease_headless_driver(id));
+        engine.advance_step(id, completed(1, "done")).unwrap();
+        assert!(!engine.try_lease_headless_driver(id));
+        engine.release_headless_driver(id);
+
+        // The task exited without driving step two. Its former inline caller
+        // must not keep renewing the abandoned claim.
+        engine.request_pause(id, None).unwrap();
+        store.expire_claim_now(id);
+        engine.run_maintenance_tick();
+        assert_eq!(
+            store.load_run(id).unwrap().unwrap().run.status,
+            SopRunStatus::Failed
+        );
+        assert_eq!(store.claim_counts("handoff").unwrap(), (0, 0));
     }
 
     #[test]
