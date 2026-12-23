@@ -1753,6 +1753,33 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         temperature: Option<f64>,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> anyhow::Result<ProviderChatResponse> {
+        self.chat_with_tool_round_policy_inner(request, model, temperature, policy, None)
+            .await
+    }
+
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        self.chat_with_tool_round_policy_inner(request, model, temperature, policy, Some(budget))
+            .await
+    }
+
+    async fn chat_with_tool_round_policy_inner(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: Option<&zeroclaw_api::model_provider::GenerationAttemptBudget>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        if let Some(budget) = budget {
+            budget.ensure_available()?;
+        }
         let credential = self.credential.as_ref().ok_or_else(|| {
             anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
         })?;
@@ -1785,15 +1812,14 @@ impl ModelProvider for OpenAiResponsesModelProvider {
                 "openai responses provider request prepared"
             );
         }
-        let response = self
+        let request = self
             .apply_opencode_session_header(
                 self.http_client()
                     .post(&self.responses_url)
                     .header("Authorization", format!("Bearer {credential}")),
             )
-            .json(&req)
-            .send()
-            .await?;
+            .json(&req);
+        let response = crate::bounded::send(request, budget, None).await?;
         if !response.status().is_success() {
             return Err(super::api_error("OpenAI", response).await);
         }
