@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::channel::ChannelApprovalResponse;
 use zeroclaw_channels::orchestrator::consolidation::build_consolidation_model as ws_consolidation_model;
+use zeroclaw_infra::session_backend::{TranscriptCursor, ViewWrite};
 #[cfg(test)]
 use zeroclaw_providers::turn_accounting::resolve_done_context_limits;
 pub(crate) use zeroclaw_providers::turn_accounting::{
@@ -510,7 +511,6 @@ fn gate_ws_session_claim(
 /// Data a WS handshake carries past identity resolution into the turn loop.
 struct WsStarted {
     session_key: String,
-    stored_messages: Vec<zeroclaw_api::model_provider::ChatMessage>,
     /// The alias generation the handshake's ownership claim ran under. The
     /// socket refuses to build or run if that alias is replaced first.
     handshake_generation: u64,
@@ -562,7 +562,6 @@ where
     let handshake_generation = state.agent_lifecycle.alias_generation(agent_alias);
     let mut resumed = false;
     let mut message_count = 0usize;
-    let mut stored_messages = Vec::new();
     let mut effective_name: Option<String> = None;
     if let Some(ref backend) = state.session_backend {
         if handshake_guard.is_some() {
@@ -607,7 +606,6 @@ where
         };
         if !messages.is_empty() {
             message_count = messages.len();
-            stored_messages = messages;
             resumed = true;
         }
         if let Some(ref name) = session_name
@@ -643,7 +641,6 @@ where
         .await;
     Ok(WsStarted {
         session_key,
-        stored_messages,
         handshake_generation,
     })
 }
@@ -1434,7 +1431,6 @@ async fn handle_socket(
         let _ = sender.send(Message::Text(ack.to_string().into())).await;
     }
     let session_key = hs.session_key;
-    let stored_messages = hs.stored_messages;
     let handshake_generation = hs.handshake_generation;
     let memory_session_id = zeroclaw_api::session_keys::canonical_memory_id(&session_id);
 
@@ -1588,14 +1584,23 @@ async fn handle_socket(
     // up as a changed generation on the next turn, which is the safe direction.
     let connect_generation = state.session_queue.transcript_generation(&session_key);
     let session_prompts_enabled = state.config.read().channels.session_prompts_enabled;
-    let restored = match restore_agent_history(
-        state.session_backend.as_deref(),
-        &mut agent,
-        &session_key,
-        &stored_messages,
-        session_prompts_enabled,
-    ) {
-        Ok(restored) => restored,
+    let mut persisted_watermark = PersistedWatermark {
+        generation: connect_generation,
+        cursor: None,
+    };
+    let restored = match state.session_backend.as_deref() {
+        Some(backend) => restore_agent_history(
+            backend,
+            &state.session_queue,
+            &mut agent,
+            &session_key,
+            &mut persisted_watermark,
+            session_prompts_enabled,
+        ),
+        None => Ok(None),
+    };
+    let restore_trim_event = match restored {
+        Ok(trim_event) => trim_event,
         Err(()) => {
             let err = serde_json::json!({
                 "type": "error",
@@ -1604,15 +1609,6 @@ async fn handle_socket(
             });
             let _ = sender.send(Message::Text(err.to_string().into())).await;
             return;
-        }
-    };
-    let restore_trim_event = restored.trim_event;
-    let mut persisted_watermark = if restored.persisted {
-        note_own_transcript_write(&state.session_queue, &session_key, &agent)
-    } else {
-        PersistedWatermark {
-            generation: connect_generation,
-            len: stored_messages.len(),
         }
     };
     let mut title_settled = false;
@@ -2233,29 +2229,26 @@ fn session_queue_ws_error_code(error: &crate::session_queue::SessionQueueError) 
     }
 }
 
-/// Replace the session's durable transcript and breadcrumb flag with
-/// `durable`/`breadcrumb_present`, unless the session was deleted between the
-/// turn starting and this post-turn persistence — in which case the
-/// `aborted` / `done` / `error` frames are still sent to the client, but the
-/// row `DELETE /api/sessions/{id}` just wiped is not re-created.
+/// Replace what this connection has seen of the session's durable transcript,
+/// and the breadcrumb flag, with `durable`/`breadcrumb_present`. Rows appended
+/// past `seen` are kept behind it, and nothing is written if the viewed rows
+/// were reset, or if the session was deleted between the turn starting and
+/// this post-turn persistence: the `aborted` / `done` / `error` frames are
+/// still sent to the client, but the row `DELETE /api/sessions/{id}` just
+/// wiped is not re-created. The backend decides all of that and writes under
+/// one guard.
 ///
-/// The existence probe and the replacement run inside the backend's guarded
-/// `replace_conversation_state_if_exists`, not as two separate operations: a
-/// bare `session_exists` check followed by a replace is a check-then-act
-/// race, and a delete committing between the two would be silently undone by
-/// the replace recreating the session row/files.
-///
-/// Returns `false` when the durable write itself failed (logged with session
+/// Returns `None` when the durable write itself failed (logged with session
 /// context), so the caller does not report the turn as durably persisted
-/// when the store disagrees. A skipped write (session already gone) returns
-/// `true`: there is nothing left to persist.
+/// when the store disagrees.
 fn replace_conversation_state_unless_deleted(
     backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
     session_key: &str,
+    seen: &TranscriptCursor,
     durable: &[zeroclaw_providers::ChatMessage],
     breadcrumb_present: bool,
     session_prompts_enabled: bool,
-) -> bool {
+) -> Option<ViewWrite> {
     // The canonical in-memory history remains provider-visible, but durable
     // transcripts always honor host-marked sensitivity, even after a live
     // disable. Only unmarked invocation inference is feature-gated, preserving
@@ -2264,8 +2257,8 @@ fn replace_conversation_state_unless_deleted(
         durable,
         session_prompts_enabled,
     );
-    match backend.replace_conversation_state_if_exists(session_key, &redacted, breadcrumb_present) {
-        Ok(_) => true,
+    match backend.write_conversation_view(session_key, seen, &redacted, breadcrumb_present) {
+        Ok(outcome) => Some(outcome),
         Err(e) => {
             ::zeroclaw_log::record!(
                 WARN,
@@ -2277,8 +2270,60 @@ fn replace_conversation_state_unless_deleted(
                     })),
                 "Failed to persist authoritative post-turn conversation state"
             );
+            None
+        }
+    }
+}
+
+/// Write `durable` over what this connection has seen and move its watermark.
+/// Without a view of the transcript nothing is written.
+fn persist_ws_transcript(
+    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    queue: &crate::session_queue::SessionActorQueue,
+    session_key: &str,
+    durable: &[zeroclaw_providers::ChatMessage],
+    breadcrumb_present: bool,
+    watermark: &mut PersistedWatermark,
+    session_prompts_enabled: bool,
+) -> bool {
+    let Some(seen) = watermark.cursor else {
+        return false;
+    };
+    match replace_conversation_state_unless_deleted(
+        backend,
+        session_key,
+        &seen,
+        durable,
+        breadcrumb_present,
+        session_prompts_enabled,
+    ) {
+        Some(ViewWrite::Written { cursor, .. }) => {
+            // The cursor ends before any row that was kept, so the next turn
+            // rebuilds and sees it.
+            *watermark = PersistedWatermark {
+                generation: queue.advance_generation(session_key),
+                cursor: Some(cursor),
+            };
+            true
+        }
+        // Nothing left to persist, and the next turn must not reuse a history
+        // whose session is gone.
+        Some(ViewWrite::Missing) => {
+            watermark.cursor = None;
+            true
+        }
+        Some(ViewWrite::Stale) => {
+            watermark.cursor = None;
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"session_key": session_key})),
+                "Session transcript was reset during the turn; not writing the old history back"
+            );
             false
         }
+        None => false,
     }
 }
 
@@ -2290,64 +2335,63 @@ fn replace_conversation_state_unless_deleted(
 /// retains.
 fn persist_agent_conversation_state(
     backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    queue: &crate::session_queue::SessionActorQueue,
     session_key: &str,
     agent: &zeroclaw_runtime::agent::Agent,
+    watermark: &mut PersistedWatermark,
     session_prompts_enabled: bool,
 ) -> bool {
     let durable = zeroclaw_providers::durable_chat_messages(agent.history());
-    replace_conversation_state_unless_deleted(
+    persist_ws_transcript(
         backend,
+        queue,
         session_key,
         &durable,
         agent.history_has_trim_breadcrumb(),
+        watermark,
         session_prompts_enabled,
     )
 }
 
 /// What a connection's execution history reflects: the session's transcript
-/// generation when it last synced, and how many persisted messages it covers.
+/// generation when it last synced, and where its view of the transcript ended.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PersistedWatermark {
     generation: u64,
-    len: usize,
+    cursor: Option<TranscriptCursor>,
 }
 
-/// Record that this connection just wrote `agent`'s history as the session's
-/// transcript, and return the watermark that write leaves behind.
-fn note_own_transcript_write(
-    queue: &crate::session_queue::SessionActorQueue,
-    session_key: &str,
-    agent: &zeroclaw_runtime::agent::Agent,
-) -> PersistedWatermark {
-    PersistedWatermark {
-        generation: queue.advance_generation(session_key),
-        len: zeroclaw_providers::durable_chat_messages(agent.history()).len(),
-    }
-}
-
-/// Outcome of seeding an agent from a persisted transcript.
-struct RestoredHistory {
-    /// Trim notice produced by seeding, to forward to the client.
-    trim_event: Option<zeroclaw_api::agent::TurnEvent>,
-    /// Whether seeding trimmed and the retained projection was written back.
-    persisted: bool,
-}
-
-/// Seed `agent` from a persisted transcript the way a fresh connection does.
-/// `Err` means the history cannot be trusted and the caller must not run on
-/// it; the reason has already been logged.
+/// Seed `agent` from the persisted transcript the way a fresh connection does,
+/// reading rows, flag and cursor together. Returns the trim notice seeding
+/// produced. `Err` means the history cannot be trusted and the caller must not
+/// run on it; the reason has already been logged.
 fn restore_agent_history(
-    backend: Option<&dyn zeroclaw_infra::session_backend::SessionBackend>,
+    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    queue: &crate::session_queue::SessionActorQueue,
     agent: &mut zeroclaw_runtime::agent::Agent,
     session_key: &str,
-    messages: &[zeroclaw_providers::ChatMessage],
+    watermark: &mut PersistedWatermark,
     session_prompts_enabled: bool,
-) -> Result<RestoredHistory, ()> {
-    if messages.is_empty() {
-        return Ok(RestoredHistory {
-            trim_event: None,
-            persisted: false,
-        });
+) -> Result<Option<zeroclaw_api::agent::TurnEvent>, ()> {
+    let view = match backend.read_conversation(session_key) {
+        Ok(view) => view,
+        Err(e) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "session_key": session_key,
+                        "error": format!("{}", e),
+                    })),
+                "Failed to read the transcript for WS restore; refusing to run on unverified history"
+            );
+            return Err(());
+        }
+    };
+    watermark.cursor = Some(view.cursor);
+    if view.messages.is_empty() {
+        return Ok(None);
     }
     // Breadcrumb provenance is the backend's own canonical record alongside
     // the transcript, never inferred from message text: a genuine first user
@@ -2359,58 +2403,35 @@ fn restore_agent_history(
     // immediately if the restored transcript is over the structured cap, and
     // that seed-time trim reads the agent's current breadcrumb flag to decide
     // whether a leading synthetic marker counts as a real turn.
-    let trim_event = match backend.map(|backend| backend.get_session_trim_breadcrumb(session_key)) {
-        Some(Err(e)) => {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({
-                        "session_key": session_key,
-                        "error": format!("{}", e),
-                    })),
-                "Failed to read trim breadcrumb provenance for WS restore; refusing to open with unverified history"
-            );
-            return Err(());
-        }
-        Some(Ok(opt)) => {
-            agent.set_history_has_trim_breadcrumb(opt.unwrap_or(false));
-            agent.seed_history_with_event(messages)
-        }
-        None => {
-            agent.set_history_has_trim_breadcrumb(false);
-            agent.seed_history_with_event(messages)
-        }
-    };
+    agent.set_history_has_trim_breadcrumb(view.breadcrumb_present.unwrap_or(false));
+    let trim_event = agent.seed_history_with_event(&view.messages);
     // Seed-time trim only fires when the restored history exceeded the
     // structured cap, so it dropped rows, not just relabeled them. Mirror the
     // ACP restore contract: persist the retained projection and corrected
     // breadcrumb before the session goes live, or a reconnect/restart before
     // the next prompt reloads the untrimmed durable prefix and repeats the
     // trim, leaving the live agent and the durable session disagreeing.
-    let mut persisted = false;
     if trim_event.is_some()
-        && let Some(backend) = backend
         && backend.session_exists(session_key)
+        && !persist_agent_conversation_state(
+            backend,
+            queue,
+            session_key,
+            agent,
+            watermark,
+            session_prompts_enabled,
+        )
     {
-        if !persist_agent_conversation_state(backend, session_key, agent, session_prompts_enabled) {
-            return Err(());
-        }
-        persisted = true;
+        return Err(());
     }
-    Ok(RestoredHistory {
-        trim_event,
-        persisted,
-    })
+    Ok(trim_event)
 }
 
 /// Rebuild a connection's execution history from the persisted transcript
-/// when another writer advanced it since this connection last synced:
-/// typically the detached turn a reconnecting socket queued behind, or a
-/// delete and recreation under the same key. Runs while holding the session
-/// permit, which every gateway transcript writer takes, so the transcript
-/// cannot move again before the turn that follows. Clears before re-seeding
-/// so nothing is duplicated; returns the trim notice re-seeding may produce.
+/// when another writer moved it since this connection last synced: an append,
+/// the detached turn a reconnecting socket queued behind, or a delete and
+/// recreation under the same key. Clears before re-seeding so nothing is
+/// duplicated; returns the trim notice re-seeding may produce.
 fn refresh_history_if_advanced(
     backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
     queue: &crate::session_queue::SessionActorQueue,
@@ -2420,12 +2441,10 @@ fn refresh_history_if_advanced(
     session_prompts_enabled: bool,
 ) -> Result<Option<zeroclaw_api::agent::TurnEvent>, ()> {
     let generation = queue.transcript_generation(session_key);
-    let persisted = backend.load(session_key);
-    let current = PersistedWatermark {
-        generation,
-        len: persisted.len(),
-    };
-    if current == *persisted_watermark {
+    if generation == persisted_watermark.generation
+        && let Some(cursor) = persisted_watermark.cursor
+        && matches!(backend.advance_cursor(session_key, &cursor, 0), Ok(Some(_)))
+    {
         return Ok(None);
     }
     ::zeroclaw_log::record!(
@@ -2434,27 +2453,22 @@ fn refresh_history_if_advanced(
             ::serde_json::json!({
                 "session_key": session_key,
                 "known_generation": persisted_watermark.generation,
-                "known_messages": persisted_watermark.len,
-                "current_generation": current.generation,
-                "persisted_messages": current.len,
+                "current_generation": generation,
             })
         ),
         "session transcript moved since this connection synced; rebuilding execution history"
     );
     agent.clear_history();
-    let restored = restore_agent_history(
-        Some(backend),
+    persisted_watermark.generation = generation;
+    persisted_watermark.cursor = None;
+    restore_agent_history(
+        backend,
+        queue,
         agent,
         session_key,
-        &persisted,
+        persisted_watermark,
         session_prompts_enabled,
-    )?;
-    *persisted_watermark = if restored.persisted {
-        note_own_transcript_write(queue, session_key, agent)
-    } else {
-        current
-    };
-    Ok(restored.trim_event)
+    )
 }
 
 /// The `history_trimmed` frame for a trim notice, or `None` for any other event.
@@ -2906,7 +2920,7 @@ async fn process_chat_message(
     use zeroclaw_runtime::agent::TurnEvent;
 
     // The caller holds the session permit, which every gateway transcript
-    // writer takes. A socket that connected while a detached turn was still
+    // writer takes; tools such as `sessions_send` do not. A socket that connected while a detached turn was still
     // running, or whose session was deleted and recreated since, seeded its
     // history from a transcript that has since moved; rebuild from the
     // persisted transcript before running on the stale snapshot.
@@ -3439,17 +3453,15 @@ async fn process_chat_message(
                 zeroclaw_providers::durable_chat_messages(agent.history())
             };
             let crumb = agent.history_has_trim_breadcrumb();
-            replace_conversation_state_unless_deleted(
+            persist_ws_transcript(
                 backend.as_ref(),
+                &state.session_queue,
                 session_key,
                 &durable,
                 crumb,
+                persisted_watermark,
                 session_prompts_enabled,
             );
-            *persisted_watermark = PersistedWatermark {
-                generation: state.session_queue.advance_generation(session_key),
-                len: durable.len(),
-            };
         }
 
         // Inform the client the turn was aborted
@@ -3501,12 +3513,12 @@ async fn process_chat_message(
             if let Some(ref backend) = state.session_backend {
                 persist_agent_conversation_state(
                     backend.as_ref(),
+                    &state.session_queue,
                     session_key,
                     agent,
+                    persisted_watermark,
                     session_prompts_enabled,
                 );
-                *persisted_watermark =
-                    note_own_transcript_write(&state.session_queue, session_key, agent);
             }
 
             // Fire-and-forget memory consolidation so facts from WS sessions
@@ -3694,12 +3706,12 @@ async fn process_chat_message(
             if let Some(ref backend) = state.session_backend {
                 persist_agent_conversation_state(
                     backend.as_ref(),
+                    &state.session_queue,
                     session_key,
                     agent,
+                    persisted_watermark,
                     session_prompts_enabled,
                 );
-                *persisted_watermark =
-                    note_own_transcript_write(&state.session_queue, session_key, agent);
             }
 
             // Set session state to error
@@ -9948,6 +9960,102 @@ data: {\"type\":\"message_stop\"}\n\n",
         }
     }
 
+    /// The view a connection would hold of `key` right now.
+    fn view_of(
+        backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+        key: &str,
+    ) -> TranscriptCursor {
+        backend.read_conversation(key).expect("read view").cursor
+    }
+
+    /// A connection picks up what another writer appended, both between its
+    /// turns and while one was running, and never writes it away or twice.
+    #[test]
+    fn a_connection_keeps_rows_another_writer_appended() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_providers::ChatMessage;
+
+        let temp = tempfile::tempdir().expect("isolated session storage");
+        let backend = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(temp.path())
+            .expect("SQLite backend");
+        let queue = crate::session_queue::SessionActorQueue::new(4, 1, 60);
+        let mut agent = zeroclaw_runtime::agent::Agent::builder()
+            .agent_alias("web".into())
+            .model_provider(Box::new(
+                zeroclaw_providers::ollama::OllamaModelProvider::builder("installed").build(),
+            ))
+            .model_provider_name("ollama.installed".into())
+            .model_name("fixture-local".into())
+            .tools(zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]))
+            .exclude_memory(true)
+            .observer(Arc::new(zeroclaw_runtime::observability::NoopObserver))
+            .tool_dispatcher(Box::new(
+                zeroclaw_runtime::agent::dispatcher::NativeToolDispatcher,
+            ))
+            .build()
+            .expect("fixture agent");
+        let key = "gw_kept";
+        let stored = || -> Vec<String> {
+            backend
+                .load(key)
+                .into_iter()
+                .map(|message| message.content)
+                .collect()
+        };
+        let in_agent = |agent: &zeroclaw_runtime::agent::Agent| -> Vec<String> {
+            zeroclaw_providers::durable_chat_messages(agent.history())
+                .into_iter()
+                .map(|message| message.content)
+                .collect()
+        };
+        backend.append(key, &ChatMessage::user("asked")).unwrap();
+        backend
+            .append(key, &ChatMessage::assistant("answered"))
+            .unwrap();
+        let mut watermark = PersistedWatermark::default();
+        restore_agent_history(&backend, &queue, &mut agent, key, &mut watermark, false)
+            .expect("restore");
+
+        // Arrives while a turn is running.
+        backend.append(key, &ChatMessage::user("sent")).unwrap();
+        assert!(persist_agent_conversation_state(
+            &backend,
+            &queue,
+            key,
+            &agent,
+            &mut watermark,
+            false,
+        ));
+        assert_eq!(stored(), ["asked", "answered", "sent"]);
+
+        for _ in 0..2 {
+            refresh_history_if_advanced(&backend, &queue, &mut agent, key, &mut watermark, false)
+                .expect("refresh");
+            assert!(persist_agent_conversation_state(
+                &backend,
+                &queue,
+                key,
+                &agent,
+                &mut watermark,
+                false,
+            ));
+        }
+        assert_eq!(in_agent(&agent), stored());
+        assert_eq!(stored(), ["asked", "answered", "sent"]);
+
+        // A reset during a turn is not undone by that turn's write.
+        backend.clear_messages(key).unwrap();
+        assert!(!persist_agent_conversation_state(
+            &backend,
+            &queue,
+            key,
+            &agent,
+            &mut watermark,
+            false,
+        ));
+        assert!(stored().is_empty());
+    }
+
     #[test]
     fn replace_conversation_state_skips_deleted_session() {
         let backend = DeletedSessionBackend {
@@ -9959,7 +10067,14 @@ data: {\"type\":\"message_stop\"}\n\n",
             zeroclaw_providers::ChatMessage::assistant("[interrupted by user]"),
         ];
 
-        replace_conversation_state_unless_deleted(&backend, "gw_deleted", &durable, false, false);
+        replace_conversation_state_unless_deleted(
+            &backend,
+            "gw_deleted",
+            &view_of(&backend, "gw_deleted"),
+            &durable,
+            false,
+            false,
+        );
 
         assert!(
             backend.rewrite_calls.lock().unwrap().is_empty(),
@@ -10017,6 +10132,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         replace_conversation_state_unless_deleted(
             &backend,
             "gw_append_only",
+            &view_of(&backend, "gw_append_only"),
             &authoritative,
             true,
             false,
@@ -10084,13 +10200,15 @@ data: {\"type\":\"message_stop\"}\n\n",
         let durable = vec![zeroclaw_providers::ChatMessage::user("hi")];
 
         assert!(
-            !replace_conversation_state_unless_deleted(
+            replace_conversation_state_unless_deleted(
                 &backend,
                 "gw_failing",
+                &view_of(&backend, "gw_failing"),
                 &durable,
                 false,
                 false,
-            ),
+            )
+            .is_none(),
             "a failed durable replacement must be reported to the caller, not swallowed"
         );
     }
@@ -10150,13 +10268,17 @@ data: {\"type\":\"message_stop\"}\n\n",
             ChatMessage::assistant("done"),
         ];
 
-        assert!(replace_conversation_state_unless_deleted(
-            &backend,
-            "gw_prompt",
-            &messages,
-            false,
-            true,
-        ));
+        assert!(
+            replace_conversation_state_unless_deleted(
+                &backend,
+                "gw_prompt",
+                &view_of(&backend, "gw_prompt"),
+                &messages,
+                false,
+                true,
+            )
+            .is_some()
+        );
 
         let appended = backend.appended.lock().unwrap();
         assert_eq!(appended.len(), 4);
@@ -10209,9 +10331,17 @@ data: {\"type\":\"message_stop\"}\n\n",
         backend
             .set_session_prompt(key, "task", secret)
             .expect("attachment");
-        assert!(replace_conversation_state_unless_deleted(
-            &backend, key, &history, false, true,
-        ));
+        assert!(
+            replace_conversation_state_unless_deleted(
+                &backend,
+                key,
+                &view_of(&backend, key),
+                &history,
+                false,
+                true,
+            )
+            .is_some()
+        );
         assert!(
             backend
                 .load(key)
@@ -10222,9 +10352,17 @@ data: {\"type\":\"message_stop\"}\n\n",
         // The provider retains its private working copy across the live toggle.
         history.push(ChatMessage::user(ordinary));
         history.push(ChatMessage::assistant("next turn complete"));
-        assert!(replace_conversation_state_unless_deleted(
-            &backend, key, &history, false, false,
-        ));
+        assert!(
+            replace_conversation_state_unless_deleted(
+                &backend,
+                key,
+                &view_of(&backend, key),
+                &history,
+                false,
+                false,
+            )
+            .is_some()
+        );
         drop(backend);
 
         let reopened = SqliteSessionBackend::new(temp.path()).expect("reopen session storage");
@@ -10280,13 +10418,17 @@ data: {\"type\":\"message_stop\"}\n\n",
             "<tool_call>{{\"name\":\"session_prompt_set\",\"arguments\":{{\"content\":\"{marker}\"}}}}</tool_call>"
         ))];
 
-        assert!(replace_conversation_state_unless_deleted(
-            &backend,
-            "gw_prompt_disabled",
-            &messages,
-            false,
-            false,
-        ));
+        assert!(
+            replace_conversation_state_unless_deleted(
+                &backend,
+                "gw_prompt_disabled",
+                &view_of(&backend, "gw_prompt_disabled"),
+                &messages,
+                false,
+                false,
+            )
+            .is_some()
+        );
 
         let appended = backend.appended.lock().unwrap();
         assert_eq!(appended.len(), messages.len());

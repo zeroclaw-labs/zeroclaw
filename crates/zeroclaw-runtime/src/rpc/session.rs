@@ -129,6 +129,9 @@ impl Drop for SessionOwnerBinding {
     }
 }
 
+pub(crate) type TranscriptCursorSlot =
+    Arc<std::sync::Mutex<Option<zeroclaw_infra::session_backend::TranscriptCursor>>>;
+
 pub struct RpcSession {
     pub agent: Arc<Mutex<Agent>>,
     lifecycle_lease: Option<crate::live_config_authority::AgentSessionLease>,
@@ -140,6 +143,9 @@ pub struct RpcSession {
     reaction_channels: crate::tools::PerToolChannelHandle,
     /// Orders provider refreshes and configuration within this session.
     model_provider_update: Arc<Mutex<()>>,
+    /// Where the Agent's view of its durable Chat transcript ends. Shared so
+    /// a turn can update it without the session map.
+    pub(crate) transcript_cursor: TranscriptCursorSlot,
     pub created_at: Instant,
     pub last_active: Instant,
     pub agent_alias: String,
@@ -258,6 +264,7 @@ impl RpcSession {
             agent: Arc::new(Mutex::new(agent)),
             lifecycle_lease: None,
             model_provider_update: Arc::new(Mutex::new(())),
+            transcript_cursor: Default::default(),
             created_at: Instant::now(),
             last_active: Instant::now(),
             agent_alias: alias.to_string(),
@@ -900,6 +907,14 @@ impl SessionStore {
             workspace_dir: session.workspace_dir.clone(),
             message_count,
         })))
+    }
+
+    pub(crate) async fn transcript_cursor(&self, id: &str) -> Option<TranscriptCursorSlot> {
+        self.sessions
+            .lock()
+            .await
+            .get(id)
+            .map(|s| Arc::clone(&s.transcript_cursor))
     }
 
     pub async fn get_agent(&self, id: &str) -> Option<Arc<Mutex<Agent>>> {
