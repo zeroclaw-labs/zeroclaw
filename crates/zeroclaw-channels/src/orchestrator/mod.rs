@@ -72233,7 +72233,6 @@ Done."#;
                             .filter(|(index, m)| {
                                 if role == "tool" {
                                     m.role == "tool"
-                                        && m.content.contains("65000")
                                         && history[..*index]
                                             .iter()
                                             .rev()
