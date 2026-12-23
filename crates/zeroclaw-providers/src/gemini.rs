@@ -3474,7 +3474,10 @@ impl ModelProvider for GeminiModelProvider {
                         | StreamEvent::ToolCall(_)
                         | StreamEvent::PreExecutedToolCall { .. }
                         | StreamEvent::PreExecutedToolResult { .. }
-                        | StreamEvent::Usage(_),
+                        | StreamEvent::Usage(_)
+                        | StreamEvent::ContentPosition(_)
+                        | StreamEvent::OutputBlock(_)
+                        | StreamEvent::ProtocolMetadata(_),
                     ) => None,
                     Err(err) => Some(Err(err)),
                 }

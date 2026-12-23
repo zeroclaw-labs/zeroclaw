@@ -454,7 +454,9 @@ impl AzureOpenAiModelProvider {
                 && super::rejects_tools_with_reasoning_effort(status, &body)
             {
                 previous_error = Some(match &self.auth {
-                    Auth::ApiKey(_) => super::api_error_from_parts("Azure OpenAI", status, &body),
+                    Auth::ApiKey(_) => {
+                        super::api_error_from_parts("Azure OpenAI", status, &body).into()
+                    }
                     Auth::Identity(_) => Self::identity_http_error(status, http_error, &body),
                 });
                 request.reasoning_effort = Some("none".to_string());
@@ -477,7 +479,9 @@ impl AzureOpenAiModelProvider {
             }
 
             return Err(match &self.auth {
-                Auth::ApiKey(_) => super::api_error_from_parts("Azure OpenAI", status, &body),
+                Auth::ApiKey(_) => {
+                    super::api_error_from_parts("Azure OpenAI", status, &body).into()
+                }
                 Auth::Identity(_) => Self::identity_http_error(status, http_error, &body),
             });
         }
