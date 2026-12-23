@@ -57397,6 +57397,70 @@ api_key = "op://zeroclaw/provider/openai-api-key"
         );
     }
 
+    /// A header name can contain dots. Losing its reference at load would make
+    /// every direct model edit look like drift, and a full save write the
+    /// resolved value.
+    #[cfg(unix)]
+    #[test]
+    async fn onepassword_reference_under_a_dotted_header_survives_loading() {
+        let _env_guard = env_override_lock().await;
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        write_fake_op(&bin_dir, "#!/bin/sh\nprintf '%s\\n' 'resolved-header'\n");
+        let path = match std::env::var_os("PATH") {
+            Some(existing) if !existing.is_empty() => {
+                format!("{}:{}", bin_dir.display(), existing.to_string_lossy())
+            }
+            _ => bin_dir.display().to_string(),
+        };
+        let _path_guard = EnvValueGuard::set("PATH", path);
+        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+schema_version = 4
+
+[risk_profiles.default]
+
+[agents.research]
+model_provider = "custom.old"
+risk_profile = "default"
+
+[providers.models.custom.old]
+model = "test-model"
+uri = "http://127.0.0.1:9001"
+
+[providers.models.custom.new]
+model = "test-model"
+uri = "http://127.0.0.1:9002"
+
+[providers.models.custom.new.extra_headers]
+"X-Foo.bar" = "op://test/header/key"
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load_or_init().await.unwrap();
+        let (_, _, profile) = config.providers.models.find_by_name("custom.new").unwrap();
+        assert_eq!(profile.extra_headers["X-Foo.bar"], "resolved-header");
+        config
+            .check_model_edit_base("research", "custom.new")
+            .await
+            .expect("nothing changed on disk");
+
+        config.save().await.unwrap();
+        let saved: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            saved["providers"]["models"]["custom"]["new"]["extra_headers"]["X-Foo.bar"].as_str(),
+            Some("op://test/header/key")
+        );
+    }
+
     #[cfg(unix)]
     #[expect(
         clippy::disallowed_methods,
