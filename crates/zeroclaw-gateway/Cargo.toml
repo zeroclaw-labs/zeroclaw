@@ -102,7 +102,7 @@ zeroclaw-providers = { workspace = true, features = ["test-helpers"] }
 # A plain HTTP/2 (h2c) client for the connection-drain tests.
 h2 = "0.4"
 zeroclaw-config = { workspace = true, features = ["test-helpers"] }
-rcgen = "0.13"
+rcgen = "0.14"
 tempfile = "3.26"
 # Enables deterministic clock and shared-authority helpers for gateway fixtures;
 # this feature is dev-only and is not part of the shipped gateway.
