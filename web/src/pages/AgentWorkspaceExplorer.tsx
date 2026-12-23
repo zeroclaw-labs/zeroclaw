@@ -3,7 +3,9 @@ import { Link, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
   ArrowUp,
+  Download,
   Edit2,
+  ExternalLink,
   FileText,
   FolderOpen,
   FolderPlus,
@@ -21,8 +23,10 @@ import {
   type AgentWorkspaceFileRead,
   type BrowseEntry,
 } from '@/lib/api';
+import { workspaceDownload } from './workspaceDownload';
 import { Button, Card, ConfirmDialog } from '@/components/ui';
 import { t } from '@/lib/i18n';
+import { workspaceBytes } from './workspaceBytes';
 
 /**
  * Minimal in-app prompt modal — a token-themed, focus-trapped replacement for
@@ -168,6 +172,7 @@ export default function AgentWorkspaceExplorer() {
   const [reloadTick, setReloadTick] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [viewer, setViewer] = useState<AgentWorkspaceFileRead | null>(null);
+  const bytes = useMemo(() => viewer && workspaceBytes(viewer), [viewer]);
   const [viewerLoading, setViewerLoading] = useState(false);
   const [viewerError, setViewerError] = useState<string | null>(null);
   const previewRequest = useRef(0);
@@ -178,6 +183,11 @@ export default function AgentWorkspaceExplorer() {
   const [creatingDir, setCreatingDir] = useState(false);
   // Entry name queued for rename (opens the rename prompt).
   const [renaming, setRenaming] = useState<string | null>(null);
+
+  const download = useMemo(
+    () => selected && bytes ? workspaceDownload(selected, bytes) : null,
+    [selected, bytes],
+  );
 
   useEffect(() => {
     if (!alias) return;
@@ -200,6 +210,16 @@ export default function AgentWorkspaceExplorer() {
     };
   }, [alias, cwd, reloadTick]);
 
+  // Reset only if the deletion actually cleared the selection. A later
+  // click while the delete was pending may already own a different read.
+  useEffect(() => {
+    if (selected !== null) return;
+    previewRequest.current++;
+    setViewer(null);
+    setViewerLoading(false);
+    setViewerError(null);
+  }, [selected]);
+
   const parent = useMemo(() => {
     if (!cwd) return null;
     const idx = cwd.lastIndexOf('/');
@@ -215,7 +235,9 @@ export default function AgentWorkspaceExplorer() {
     setViewerError(null);
     try {
       const r = await readAgentWorkspaceFile(alias, full);
-      if (request === previewRequest.current) setViewer(r);
+      if (request !== previewRequest.current) return;
+      if (r?.path !== full) setViewerError(t('workspace.invalid_file'));
+      else setViewer(r);
     } catch (e) {
       if (request === previewRequest.current) setViewerError(describeError(e));
     } finally {
@@ -230,7 +252,7 @@ export default function AgentWorkspaceExplorer() {
     setError(null);
     try {
       await deleteAgentWorkspacePath(alias, full);
-      setSelected((current) => (current === full ? null : current));
+      setSelected((current) => (current === full || current?.startsWith(`${full}/`) ? null : current));
       setReloadTick((n) => n + 1);
     } catch (e) {
       setError(describeError(e));
@@ -281,7 +303,10 @@ export default function AgentWorkspaceExplorer() {
     setError(null);
     try {
       await moveAgentWorkspacePath(alias, from, to);
-      setSelected((current) => (current === from ? to : current));
+      setSelected((current) => {
+        if (current === from) return to;
+        return current?.startsWith(`${from}/`) ? to + current.slice(from.length) : current;
+      });
       setReloadTick((n) => n + 1);
     } catch (e) {
       setError(describeError(e));
@@ -436,18 +461,21 @@ export default function AgentWorkspaceExplorer() {
                 <code className="flex-1 min-w-0 truncate font-mono text-pc-text">
                   {selected}
                 </code>
-                {viewer && (
+                {viewer && bytes && (
                   <span className="text-pc-text-faint">
                     {formatBytes(viewer.size)} · {viewer.encoding}
                   </span>
                 )}
               </div>
+              {download && <FileActions download={download} />}
               <div className="flex-1 overflow-auto p-4">
-                {viewerLoading ? (
+                {download?.pdf ? (
+                  <p className="text-sm text-pc-text-muted">{t('workspace.pdf_hint')}</p>
+                ) : viewerLoading ? (
                   <div className="h-5 w-5 border-2 rounded-full animate-spin border-pc-border border-t-pc-accent" />
-                ) : viewerError ? (
-                  <p className="text-sm text-status-error">
-                    {viewerError}
+                ) : viewerError || (viewer && !bytes) ? (
+                  <p role="alert" className="text-sm text-status-error">
+                    {viewerError || t('workspace.invalid_file')}
                   </p>
                 ) : viewer ? (
                   viewer.is_text ? (
@@ -524,6 +552,34 @@ export default function AgentWorkspaceExplorer() {
         }}
         onClose={() => setRenaming(null)}
       />
+    </div>
+  );
+}
+
+function FileActions({ download }: { download: ReturnType<typeof workspaceDownload> }) {
+  const [link, setLink] = useState<{ file: typeof download; url: string }>();
+  useEffect(() => {
+    const url = URL.createObjectURL(download.blob);
+    setLink({ file: download, url });
+    return () => URL.revokeObjectURL(url);
+  }, [download]);
+
+  if (link?.file !== download) return null;
+  const action = 'inline-flex min-h-11 min-w-0 items-center gap-2 rounded-[var(--radius-md)] ' +
+    'border border-pc-border px-3 py-2 text-sm font-medium text-pc-text break-words ' +
+    'hover:bg-[var(--pc-hover)] focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]';
+  return (
+    <div className="flex flex-wrap gap-2 px-4 pt-3">
+      {download.pdf && (
+        <a className={action} href={link.url} target="_blank" rel="noopener noreferrer">
+          <ExternalLink aria-hidden="true" className="size-4 shrink-0" />
+          {t('workspace.open_pdf')}
+        </a>
+      )}
+      <a className={action} href={link.url} download={download.name} rel="noopener noreferrer">
+        <Download aria-hidden="true" className="size-4 shrink-0" />
+        {t('workspace.download')}
+      </a>
     </div>
   );
 }
