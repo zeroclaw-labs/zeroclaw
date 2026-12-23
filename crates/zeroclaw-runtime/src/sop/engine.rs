@@ -117,6 +117,9 @@ pub struct SopEngine {
     /// two results for it. The lease is process-local like the driver itself;
     /// the durable run state is unaffected by it.
     headless_drivers: std::collections::HashSet<String>,
+    /// Restoring a pause request does not make us its driver. Observe the
+    /// existing lease without renewing it until the driver parks or expires.
+    observed_pauses: std::collections::HashSet<String>,
     /// Process-local retry ownership for runs no driver will ever advance
     /// whose first terminal write failed. Without it a transient store error
     /// leaves the run `Running` and claimed with nobody to write the terminal
@@ -506,6 +509,7 @@ impl SopEngine {
             step_budget_finalization_ready: std::collections::HashSet::new(),
             execution_capability: None,
             headless_drivers: std::collections::HashSet::new(),
+            observed_pauses: std::collections::HashSet::new(),
             pending_orphan_settlements: OrphanedRunSettlementQueue::default(),
             decision_models: HashMap::new(),
             run_revisions: parking_lot::Mutex::new(HashMap::new()),
@@ -714,7 +718,6 @@ impl SopEngine {
                 // reference, allowing adapters to de-duplicate it if needed.
                 let mut replay_parked_requests = Vec::new();
                 let mut finalize_cancel_requests = Vec::new();
-                let mut lost_pause_requests = Vec::new();
                 for pr in runs {
                     // A run this engine already holds is live state; the stored
                     // snapshot is at best equal to it and usually older. Keep
@@ -809,9 +812,10 @@ impl SopEngine {
                             // genuinely claim-less and does not block admission.
                             self.release_claim_best_effort(&Self::claim_handle_for_run(&pr.run));
                         }
-                    } else if let Err(e) = self
-                        .store
-                        .renew_claim_for_restore(&pr.run.run_id, &pr.run.sop_name)
+                    } else if pr.run.status != SopRunStatus::PauseRequested
+                        && let Err(e) = self
+                            .store
+                            .renew_claim_for_restore(&pr.run.run_id, &pr.run.sop_name)
                     {
                         let span = ::zeroclaw_log::attribution_span!(&pr.run);
                         let _guard = span.enter();
@@ -842,33 +846,17 @@ impl SopEngine {
                                 replay_parked_requests.push(run_id)
                             }
                             SopRunStatus::CancelRequested => finalize_cancel_requests.push(run_id),
-                            SopRunStatus::PauseRequested => lost_pause_requests.push(run_id),
+                            SopRunStatus::PauseRequested => {
+                                self.observed_pauses.insert(run_id);
+                            }
                             _ => {}
                         }
                     }
                 }
+                self.check_restored_pauses();
                 // A restored cancellation request has no process-local work
                 // left in flight, so startup itself is a safe execution
                 // boundary. Finalize before any restored work can resume.
-                // No driver survived to confirm that this step finished.
-                // Settlement retains failed terminal writes for maintenance.
-                for run_id in lost_pause_requests {
-                    if let Err(error) =
-                        self.settle_orphaned_run(&run_id, OrphanedRunSettlement::DriverAborted)
-                    {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Fail
-                            )
-                            .with_attrs(
-                                serde_json::json!({"run_id": run_id, "error": error.to_string()})
-                            ),
-                            "SOP engine: lost pause request awaiting settlement"
-                        );
-                    }
-                }
                 for run_id in finalize_cancel_requests {
                     if let Err(e) = self.finish_requested_cancellation(&run_id) {
                         ::zeroclaw_log::record!(
@@ -1075,16 +1063,29 @@ impl SopEngine {
             ),
             "SOP engine: this engine's copy of the run is out of date; adopting the stored record"
         );
-        // Only the immediately following control request can be tied to
-        // this attempt: after another revision the same step number may be a
-        // retry or a loop visit. Keep the stored history as the prefix, and
-        // carry only the result for the step it was executing.
-        let finished_step = if matches!(
-            stored.run.status,
-            SopRunStatus::CancelRequested | SopRunStatus::PauseRequested
-        ) && seen
-            .is_some_and(|revision| revision.checked_add(1) == Some(stored.revision))
-        {
+        // A second revision is safe only when cancellation atomically
+        // recorded that it superseded the intervening pause. A retry or
+        // loop can revisit the same step number in two writes as well.
+        let control_only = seen.is_some_and(|revision| {
+            revision.checked_add(1) == Some(stored.revision)
+                || (stored.run.status == SopRunStatus::CancelRequested
+                    && revision.checked_add(2) == Some(stored.revision)
+                    && self.store.list_events(run_id).is_ok_and(|events| {
+                        events
+                            .iter()
+                            .rev()
+                            .find(|e| e.kind == "run_cancel_requested")
+                            .is_some_and(|e| {
+                                e.payload["superseded_pause_revision"].as_u64()
+                                    == revision.checked_add(1)
+                            })
+                    }))
+        });
+        let finished_step = if control_only
+            && matches!(
+                stored.run.status,
+                SopRunStatus::CancelRequested | SopRunStatus::PauseRequested
+            ) {
             self.active_runs.get_mut(run_id).and_then(|local| {
                 let index = stored.run.step_results.len();
                 let candidate = local.step_results.get(index)?;
@@ -1709,6 +1710,52 @@ impl SopEngine {
         }
     }
 
+    fn check_restored_pauses(&mut self) {
+        for id in std::mem::take(&mut self.observed_pauses) {
+            if let Err(error) = self.check_restored_pause(&id) {
+                if !self.has_pending_orphan_settlement(&id) {
+                    self.observed_pauses.insert(id.clone());
+                }
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_attrs(serde_json::json!({"run_id": id, "error": error.to_string()})),
+                    "SOP engine: could not check restored pause lease"
+                );
+            }
+        }
+    }
+
+    fn check_restored_pause(&mut self, id: &str) -> Result<()> {
+        let _ = self.adopt_if_stale(id)?;
+        let Some(run) = self.active_runs.get(id) else {
+            return Ok(());
+        };
+        if !matches!(
+            run.status,
+            SopRunStatus::PauseRequested | SopRunStatus::CancelRequested
+        ) {
+            return Ok(());
+        }
+        let revision = self
+            .run_revisions
+            .lock()
+            .get(id)
+            .copied()
+            .ok_or_else(|| anyhow::Error::msg("missing restored revision"))?;
+        if !self
+            .store
+            .try_claim_abandoned_pause(id, &run.sop_name, revision)?
+        {
+            self.observed_pauses.insert(id.to_owned());
+        } else {
+            // Only an expired or missing lease at this exact revision permits
+            // recovery. The ordinary orphan queue owns terminal-write retries.
+            self.settle_orphaned_run(id, OrphanedRunSettlement::DriverAborted)?;
+        }
+        Ok(())
+    }
+
     fn heartbeat_active_claims(&self) {
         // Only EXECUTING runs hold a claim; a parked run released its claim on park,
         // so heartbeating it would (on a durable store carrying a stale row from the
@@ -1718,7 +1765,7 @@ impl SopEngine {
         // called just before this each tick - so its kept claim's lease never goes
         // un-renewed even while parked.
         for run in self.active_runs.values() {
-            if holds_exec_claim(run.status) {
+            if holds_exec_claim(run.status) && !self.observed_pauses.contains(&run.run_id) {
                 self.heartbeat_claim_for_run(run);
             }
         }
@@ -3939,6 +3986,11 @@ impl SopEngine {
             .cloned()
             .ok_or_else(|| anyhow::Error::msg(format!("Active run not found: {run_id}")))?;
         let current_step = prior_run.current_step;
+        let mut payload = serde_json::json!({ "step": current_step });
+        if prior_run.status == SopRunStatus::PauseRequested {
+            payload["superseded_pause_revision"] =
+                serde_json::json!(self.run_revisions.lock().get(run_id).copied());
+        }
         let event = SopEventRecord {
             run_id: run_id.to_string(),
             seq: 0,
@@ -3946,7 +3998,7 @@ impl SopEngine {
             kind: "run_cancel_requested".to_string(),
             actor,
             reason,
-            payload: ::serde_json::json!({ "step": current_step }),
+            payload,
         };
         if let Some(run) = self.active_runs.get_mut(run_id) {
             run.status = SopRunStatus::CancelRequested;
@@ -6515,6 +6567,7 @@ impl SopEngine {
         // Before the heartbeat, so a run that settles this pass releases its
         // claim instead of having it renewed once more.
         let settled_orphaned_runs = self.retry_pending_orphan_settlements();
+        self.check_restored_pauses();
         self.heartbeat_active_claims();
         let reaped_claims = self.reap_expired_claims();
         let pruned_runs = self.prune_terminal_runs();
@@ -6657,6 +6710,9 @@ impl SopEngine {
         };
         let mut reclaimed = 0;
         for token in &expired {
+            if self.observed_pauses.contains(&token.run_id) {
+                continue;
+            }
             match self.store.release_claim(token) {
                 Ok(()) => reclaimed += 1,
                 Err(e) => ::zeroclaw_log::record!(
@@ -10649,10 +10705,6 @@ mod tests {
         assert_eq!(owner.active_runs()[&run_id].current_step, 3);
     }
 
-    /// A cancel requested through another engine lands while the driver's
-    /// step is in flight. At the step boundary the driver records the step's
-    /// result and finishes the cancellation instead of stalling on its stale
-    /// copy with the claim still held.
     #[test]
     fn operator_pause_does_not_bypass_a_fresh_approval() {
         let sop = test_sop(
@@ -10702,6 +10754,107 @@ mod tests {
         ));
         assert!(matches!(engine.resume_operator_pause(id,None).unwrap(),
             SopRunAction::DeterministicStep {step, input: actual,..} if step.number == 2 && actual == input));
+    }
+
+    #[test]
+    fn operator_pause_restore_observes_a_live_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("live.db");
+        let open = || {
+            let sop = test_sop("live", SopExecutionMode::Auto, SopPriority::Normal);
+            engine_with_sops(vec![sop])
+                .with_store(Arc::new(crate::sop::SqliteRunStore::open(&db).unwrap()))
+        };
+        let mut driver = open();
+        let first = driver.start_run("live", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        driver.request_pause(id, None).unwrap();
+        let mut observer = open();
+        observer.restore_runs();
+        observer.run_maintenance_tick();
+        assert_eq!(
+            observer.get_run(id).unwrap().status,
+            SopRunStatus::PauseRequested
+        );
+        assert_eq!(driver.store.claim_counts("live").unwrap(), (1, 1));
+        assert!(matches!(
+            driver.advance_step(id, completed(1, "once")).unwrap(),
+            SopRunAction::Pending { step: 2, .. }
+        ));
+        observer.run_maintenance_tick();
+        let run = driver.store.load_run(id).unwrap().unwrap().run;
+        assert_eq!(run.status, SopRunStatus::PausedByOperator);
+        assert_eq!(run.step_results.len(), 1);
+        assert_eq!(driver.store.claim_counts("live").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn operator_pause_sqlite_restore_waits_for_lease_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("restore.db");
+        let store = Arc::new(crate::sop::SqliteRunStore::open(&db).unwrap());
+        let sop = test_sop("lost", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(store.clone());
+        let first = driver.start_run("lost", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        driver.request_pause(id, None).unwrap();
+        drop(driver);
+        let mut observer = engine_with_sops(vec![sop]).with_store(store.clone());
+        observer.restore_runs();
+        assert_eq!(store.claim_counts("lost").unwrap(), (1, 1));
+        let revision = store.load_run(id).unwrap().unwrap().revision;
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE sop_claims SET lease_expires='2000-01-01T00:00:00Z' WHERE run_id=?1",
+                [id],
+            )
+            .unwrap();
+        assert!(
+            !store
+                .try_claim_abandoned_pause(id, "lost", revision + 1)
+                .unwrap()
+        );
+        observer.run_maintenance_tick();
+        observer.run_maintenance_tick();
+        assert_eq!(
+            store.load_run(id).unwrap().unwrap().run.status,
+            SopRunStatus::Failed
+        );
+        assert_eq!(store.claim_counts("lost").unwrap(), (0, 0));
+        assert_eq!(
+            store
+                .list_events(id)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "run_pause_request_lost")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn operator_pause_then_cancel_during_dispatch_keeps_the_result() {
+        let inner = Arc::new(crate::sop::SqliteRunStore::open_in_memory().unwrap());
+        let lagging = Arc::new(LaggingLoadStore {
+            inner: inner.clone(),
+            lagged: parking_lot::Mutex::new(None),
+        });
+        let sop = test_sop("race", SopExecutionMode::Auto, SopPriority::Normal);
+        let mut driver = engine_with_sops(vec![sop.clone()]).with_store(lagging.clone());
+        let first = driver.start_run("race", manual_event()).unwrap();
+        let id = extract_run_id(&first);
+        let mut other = engine_with_sops(vec![sop]).with_store(inner.clone());
+        other.restore_runs();
+        *lagging.lagged.lock() = inner.load_run(id).unwrap();
+        other.request_pause(id, None).unwrap();
+        other.cancel_run_idempotent(id, None, None).unwrap();
+        driver.advance_step(id, completed(1, "once")).unwrap();
+        let stored = inner.load_run(id).unwrap().unwrap().run;
+        assert_eq!(stored.status, SopRunStatus::Cancelled);
+        assert_eq!(stored.step_results.len(), 1);
+        assert_eq!(stored.step_results[0].output, "once");
+        assert_eq!(inner.claim_counts("race").unwrap(), (0, 0));
     }
 
     #[test]
@@ -10825,10 +10978,13 @@ mod tests {
         owner.request_pause(id, None).unwrap();
         drop(owner);
         let mut restarted = engine_with_sops(vec![sop]).with_store(store.clone());
+        restarted.restore_runs();
+        assert!(!restarted.has_pending_orphan_settlement(id));
+        store.expire_claim_now(id);
         store
             .fail_finish
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        restarted.restore_runs();
+        restarted.run_maintenance_tick();
         assert!(restarted.has_pending_orphan_settlement(id));
         assert!(restarted.resume_operator_pause(id, None).is_err());
         store
@@ -11012,6 +11168,10 @@ mod tests {
         assert_eq!(store.claim_counts("remote").unwrap(), (1, 1));
     }
 
+    /// A cancel requested through another engine lands while the driver's
+    /// step is in flight. At the step boundary the driver records the step's
+    /// result and finishes the cancellation instead of stalling on its stale
+    /// copy with the claim still held.
     #[test]
     fn cancel_requested_through_another_engine_finishes_at_the_driver_boundary() {
         let store: Arc<dyn SopRunStore> =
@@ -16192,6 +16352,23 @@ mod tests {
             };
             claims.insert(run_id.to_string(), token.clone());
             Ok(Some(token))
+        }
+        fn try_claim_abandoned_pause(
+            &self,
+            id: &str,
+            sop: &str,
+            revision: u64,
+        ) -> Result<bool, StoreError> {
+            if self.load_run(id)?.is_some_and(|r| r.revision == revision)
+                && self
+                    .expired_claims(&now_iso8601())?
+                    .iter()
+                    .any(|t| t.run_id == id)
+            {
+                self.renew_claim_for_restore(id, sop)?;
+                return Ok(true);
+            }
+            Ok(false)
         }
         fn renew_claim_for_restore(
             &self,
