@@ -408,14 +408,30 @@ impl BrowserTool {
         Ok(parsed)
     }
 
-    fn agent_browser_probe_timeout_message() -> String {
-        crate::i18n::get_required_tool_string_with_args(
-            "tool-browser-error-probe-timeout",
-            &[(
-                "seconds",
-                &AGENT_BROWSER_PROBE_TIMEOUT.as_secs().to_string(),
-            )],
-        )
+    /// Backend selection error for an `agent-browser` that is installed but did
+    /// not answer the availability probe. `computer_use_error` is the reason the
+    /// `auto` fallback was rejected, when there is one.
+    fn probe_timeout_message(
+        configured: BrowserBackendKind,
+        computer_use_error: Option<&str>,
+    ) -> String {
+        let seconds = AGENT_BROWSER_PROBE_TIMEOUT.as_secs().to_string();
+        match (configured, computer_use_error) {
+            (BrowserBackendKind::Auto, Some(error)) => {
+                crate::i18n::get_required_tool_string_with_args(
+                    "tool-browser-error-auto-probe-timeout-computer-use",
+                    &[("seconds", &seconds), ("error", error)],
+                )
+            }
+            (BrowserBackendKind::Auto, None) => crate::i18n::get_required_tool_string_with_args(
+                "tool-browser-error-auto-probe-timeout",
+                &[("seconds", &seconds)],
+            ),
+            _ => crate::i18n::get_required_tool_string_with_args(
+                "tool-browser-error-probe-timeout",
+                &[("backend", configured.as_str()), ("seconds", &seconds)],
+            ),
+        }
     }
 
     fn computer_use_available(&self) -> anyhow::Result<bool> {
@@ -429,11 +445,9 @@ impl BrowserTool {
         match configured {
             BrowserBackendKind::AgentBrowser => match Self::probe_installed_agent_browser().await {
                 AgentBrowserProbe::Available => Ok(ResolvedBackend::AgentBrowser),
-                AgentBrowserProbe::TimedOut => anyhow::bail!(
-                    "browser.backend='{}': {}",
-                    configured.as_str(),
-                    Self::agent_browser_probe_timeout_message()
-                ),
+                AgentBrowserProbe::TimedOut => {
+                    anyhow::bail!(Self::probe_timeout_message(configured, None))
+                }
                 AgentBrowserProbe::Unusable => {
                     #[cfg(target_os = "windows")]
                     let install_hint = "Install with: npm install -g agent-browser (ensure npm global bin is in PATH)";
@@ -483,19 +497,10 @@ impl BrowserTool {
                 };
 
                 if agent_browser == AgentBrowserProbe::TimedOut {
-                    let rust_native = if Self::rust_native_compiled() {
-                        "unavailable"
-                    } else {
-                        "not compiled"
-                    };
-                    let computer_use = computer_use_err.map_or_else(
-                        || "sidecar unreachable".to_string(),
-                        |err| format!("invalid: {err}"),
-                    );
-                    anyhow::bail!(
-                        "browser.backend='auto' found no usable backend: {} (rust-native {rust_native}, computer-use {computer_use})",
-                        Self::agent_browser_probe_timeout_message()
-                    );
+                    anyhow::bail!(Self::probe_timeout_message(
+                        configured,
+                        computer_use_err.as_deref()
+                    ));
                 }
 
                 if Self::rust_native_compiled() {
@@ -3580,6 +3585,11 @@ mod tests {
             // A zero timeout is rejected before any connection attempt, so no
             // local sidecar can satisfy the `auto` fallback.
             tool.computer_use.timeout_ms = 0;
+            // Likewise, a WebDriver on this host must not be selected.
+            #[cfg(feature = "browser-native")]
+            {
+                tool.native_webdriver_url = "invalid".into();
+            }
             async move {
                 let result = tool.execute(json!({"action": "snapshot"})).await.unwrap();
                 assert!(!result.success);
@@ -3593,7 +3603,7 @@ mod tests {
             assert!(direct.contains(timeout), "{direct}");
             assert!(!direct.contains("npm install"), "{direct}");
             assert!(auto.contains(timeout), "{auto}");
-            assert!(auto.contains("computer-use invalid"), "{auto}");
+            assert!(auto.contains("computer-use is invalid"), "{auto}");
         } else {
             assert!(direct.contains("npm install -g agent-browser"), "{direct}");
             assert!(!direct.contains(timeout), "{direct}");
