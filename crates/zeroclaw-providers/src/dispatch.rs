@@ -16,6 +16,21 @@ use zeroclaw_api::model_provider::{
 pub(crate) mod accounting;
 pub(crate) mod capture;
 
+tokio::task_local! {
+    static PROFILE_EFFORT_ENABLED: bool;
+}
+
+/// Scope provider-native effort selection to one logical provider call.
+pub fn scope_profile_effort<F: Future>(enabled: bool, call: F) -> impl Future<Output = F::Output> {
+    PROFILE_EFFORT_ENABLED.scope(enabled, call)
+}
+
+pub(crate) fn profile_effort_enabled() -> bool {
+    PROFILE_EFFORT_ENABLED
+        .try_with(|enabled| *enabled)
+        .unwrap_or(false)
+}
+
 /// Classified HTTP failure with the same sanitized display text as `api_error`.
 /// Only selected response metadata is retained; request/authentication headers
 /// are outside this value.

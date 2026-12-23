@@ -19,6 +19,8 @@ use zeroclaw_api::tool::ToolSpec;
 use zeroclaw_config::schema::CacheTtl;
 use zeroclaw_tool_call_parser::strip_trailing_terminal_markers;
 
+pub(crate) const SIGNED_REPLAY_REPRESENTATION: &str = "anthropic.signed_replay";
+
 fn supports_bridge_profile_effort(model: &str) -> bool {
     matches!(
         claude_model_family_version(model),
@@ -2731,6 +2733,7 @@ impl AnthropicModelProvider {
             tool_calls,
             usage,
             reasoning_content,
+            output_blocks: Vec::new(),
         };
 
         if parsed.is_semantically_empty_terminal() {
@@ -13866,6 +13869,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     #[tokio::test]
     async fn streaming_http_client_reuses_keepalive_connection_across_requests() {
         use std::sync::Arc;
+
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
