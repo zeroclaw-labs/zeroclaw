@@ -3580,9 +3580,15 @@ impl OpenAiCompatibleModelProvider {
                     if message.role == "tool" {
                         if message.tool_result.is_some() {
                             let mut sanitized = message.clone();
-                            if !sanitized.attachments.is_empty() {
+                            let had_images = sanitized
+                                .attachments
+                                .iter()
+                                .any(|attachment| attachment.kind == AttachmentKind::Image);
+                            sanitized
+                                .attachments
+                                .retain(|attachment| attachment.kind != AttachmentKind::Image);
+                            if had_images {
                                 sanitized.append_note(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
-                                sanitized.attachments.clear();
                             }
                             return sanitized;
                         }
@@ -3957,15 +3963,21 @@ impl OpenAiCompatibleModelProvider {
                         value.get("attachments"),
                     )
                         .unwrap_or_default();
-                    let content = value
-                        .get("content")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|body| {
-                            self.tool_carrier_content(body, &attachments, allow_user_image_parts)
-                        })
-                        .or_else(|| {
-                            Some(self.message_content_for_role(message, allow_user_image_parts))
-                        });
+                    let content = prepared.or_else(|| {
+                        value
+                            .get("content")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|body| {
+                                self.tool_carrier_content(
+                                    body,
+                                    &attachments,
+                                    allow_user_image_parts,
+                                )
+                            })
+                            .or_else(|| {
+                                Some(self.message_content_for_role(message, allow_user_image_parts))
+                            })
+                    });
 
                     // Groq native tool calling requires the tool `name` on
                     // every role-tool message; look it up from the paired
