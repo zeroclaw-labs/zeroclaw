@@ -5400,7 +5400,6 @@ data: {\"type\":\"message_stop\"}\n\n";
                 content: "hello".to_string(),
             }],
             temperature: Some(0.7),
-            thinking_level: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -5422,7 +5421,6 @@ data: {\"type\":\"message_stop\"}\n\n";
                 content: "hello".to_string(),
             }],
             temperature: Some(0.7),
-            thinking_level: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"system\":\"You are ZeroClaw\""));
@@ -5463,7 +5461,6 @@ data: {\"type\":\"message_stop\"}\n\n";
                 system: None,
                 messages: vec![],
                 temperature: Some(temp),
-                thinking_level: None,
             };
             let json = serde_json::to_string(&req).unwrap();
             assert!(json.contains(&format!("{temp}")));

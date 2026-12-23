@@ -628,7 +628,6 @@ impl ModelProvider for AzureOpenAiModelProvider {
             reasoning_effort: self
                 .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             completion_limit: self.completion_limit(),
-            thinking_level: None,
         };
 
         let response = self
@@ -1435,7 +1434,6 @@ pub(crate) mod tests {
             temperature: Some(0.7),
             reasoning_effort: None,
             completion_limit: None,
-            thinking_level: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"role\":\"system\""));
@@ -1454,7 +1452,6 @@ pub(crate) mod tests {
             temperature: Some(0.0),
             reasoning_effort: None,
             completion_limit: None,
-            thinking_level: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("system"));

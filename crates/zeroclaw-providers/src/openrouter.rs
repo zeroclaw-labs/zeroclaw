@@ -591,7 +591,6 @@ impl OpenRouterModelProvider {
             top_k: None,
             min_p: None,
             max_tokens,
-            thinking_level: None,
         }
     }
 
@@ -2600,7 +2599,6 @@ data: [DONE]
             top_k: None,
             min_p: None,
             max_tokens: None,
-            thinking_level: None,
         };
 
         let base = serde_json::to_value(&request).unwrap();
@@ -2622,7 +2620,6 @@ data: [DONE]
             top_k: None,
             min_p: None,
             max_tokens: None,
-            thinking_level: None,
         };
 
         let base = serde_json::to_value(&request).unwrap();
@@ -2644,7 +2641,6 @@ data: [DONE]
             top_k: None,
             min_p: None,
             max_tokens: None,
-            thinking_level: None,
         };
 
         let merged = model_provider.merge_extra_body(&request).unwrap();
@@ -2671,7 +2667,6 @@ data: [DONE]
             top_k: None,
             min_p: None,
             max_tokens: None,
-            thinking_level: None,
         };
 
         let merged = model_provider.merge_extra_body(&request).unwrap();
@@ -2696,7 +2691,6 @@ data: [DONE]
             top_k: model_provider.top_k,
             min_p: model_provider.min_p,
             max_tokens: None,
-            thinking_level: None,
         };
 
         let merged = model_provider.merge_extra_body(&request).unwrap();
@@ -2719,7 +2713,6 @@ data: [DONE]
             top_k: None,
             min_p: None,
             max_tokens: None,
-            thinking_level: None,
         };
 
         let merged = model_provider.merge_extra_body(&request).unwrap();

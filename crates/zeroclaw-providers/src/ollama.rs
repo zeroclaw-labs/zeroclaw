@@ -377,7 +377,6 @@ impl OllamaModelProvider {
             },
             think,
             tools: tools.map(|t| t.to_vec()),
-            thinking_level: None,
         }
     }
 
