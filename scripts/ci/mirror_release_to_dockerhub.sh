@@ -16,6 +16,10 @@
 #     the first copy, so two --push runs must not overlap: docker-hub-mirror.yml
 #     runs them one at a time.
 #
+# An image with no tag for the release is skipped with a warning: it can be newer
+# than an old release, or its own workflow can still be building it. The run fails
+# only when no image has one.
+#
 # Usage:
 #   mirror_release_to_dockerhub.sh vX.Y.Z           print the copies it would make
 #   mirror_release_to_dockerhub.sh vX.Y.Z --push    make them (after `docker login docker.io`)
@@ -127,7 +131,10 @@ mirror_image() {
     printf '%s %s\n' "$tag" "$digest" >>"${work}/digests"
   done <"${work}/candidates"
   classify select "$release" <"${work}/digests" >"${work}/plan"
-  [ -s "${work}/plan" ] || die "${source_registry}/${source} has no tag for ${release}"
+  if [ ! -s "${work}/plan" ]; then
+    echo "::warning title=Image not copied to Docker Hub::${source_registry}/${source} has no tag for ${release}"
+    return
+  fi
 
   while read -r tag digest; do
     echo "${source_registry}/${source}@${digest} -> ${dest_registry}/${dest}:${tag}"
@@ -154,7 +161,7 @@ main() {
   fi
 
   [ $# -eq 1 ] || [ $# -eq 2 ] || usage
-  local release="$1" push=false work pair source dest
+  local release="$1" push=false found=false work pair source dest
   if [ $# -eq 2 ]; then
     [ "$2" = "--push" ] || usage
     push=true
@@ -167,7 +174,9 @@ main() {
   for pair in "${images[@]}"; do
     read -r source dest <<<"$pair"
     mirror_image "$release" "$push" "$source" "$dest" "$work"
+    if [ -s "${work}/plan" ]; then found=true; fi
   done
+  [ "$found" = true ] || die "no image has a tag for ${release}"
 }
 
 main "$@"

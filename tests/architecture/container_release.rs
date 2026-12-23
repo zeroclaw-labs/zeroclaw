@@ -256,12 +256,9 @@ fn docker_hub_receives_copies_of_published_images_not_rebuilds() {
     let publisher = workflow("docker-publish.yml");
     let copy_call = top_level_job(&publisher, "docker-hub");
     for required in [
-        "needs: [publish, publish-relay]",
-        "!cancelled()",
-        "(inputs.push || github.event_name == 'push')",
-        "startsWith(inputs.release_ref || github.ref_name, 'v')",
+        "\n    needs: [publish, publish-relay]\n",
         // The copy script refuses a prerelease tag, which Docker Publish builds.
-        "!contains(inputs.release_ref || github.ref_name, '-')",
+        "\n    if: ${{ !cancelled() && github.repository == 'zeroclaw-labs/zeroclaw' && (inputs.push || github.event_name == 'push') && startsWith(inputs.release_ref || github.ref_name, 'v') && !contains(inputs.release_ref || github.ref_name, '-') }}\n",
         "uses: ./.github/workflows/docker-hub-mirror.yml",
         "release_ref: ${{ inputs.release_ref || github.ref_name }}",
         "\n    permissions:\n      contents: read\n    secrets:\n      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}",
@@ -289,8 +286,8 @@ fn docker_hub_receives_copies_of_published_images_not_rebuilds() {
     // miss the default and Debian images. The release copies once they exist.
     let tag_push_copy = top_level_job(&release, "docker-hub");
     for required in [
-        "needs: [validate, docker]",
-        "if: ${{ !cancelled() && github.event_name == 'push' && needs.docker.result == 'success' }}",
+        "\n    needs: [validate, docker]\n",
+        "\n    if: ${{ !cancelled() && github.event_name == 'push' && needs.docker.result == 'success' }}\n",
         "uses: ./.github/workflows/docker-hub-mirror.yml",
         "release_ref: ${{ needs.validate.outputs.tag }}",
         "\n    permissions:\n      contents: read\n    secrets:\n      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}",
@@ -298,6 +295,17 @@ fn docker_hub_receives_copies_of_published_images_not_rebuilds() {
         assert!(
             tag_push_copy.contains(required),
             "the tag-push release's Docker Hub call is missing invariant: {required}"
+        );
+    }
+
+    for (caller, job) in [
+        ("Docker Publish", &copy_call),
+        ("the release", &tag_push_copy),
+    ] {
+        assert_eq!(
+            job.matches("secrets.").count(),
+            1,
+            "{caller} must pass the Docker Hub copy no secret but its token"
         );
     }
 
