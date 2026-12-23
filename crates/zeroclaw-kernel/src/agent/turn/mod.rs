@@ -3523,9 +3523,10 @@ async fn run_tool_call_loop_scoped<'a>(
                     );
                     return Err(match release {
                         Ok(()) => error,
-                        Err(release_error) => {
-                            crate::agent::cost::with_settlement_failure(error, release_error)
-                        }
+                        Err(release_error) => crate::agent::cost::with_goal_budget_release_failure(
+                            error,
+                            release_error,
+                        ),
                     });
                 }
             }
@@ -13170,6 +13171,12 @@ mod tool_lifecycle_abandonment_tests {
         assert!(!accounting.sequence.lock().unwrap().contains(&"provider"));
         assert_eq!(accounting.releases.load(Ordering::SeqCst), 1);
         assert!(error.to_string().contains("fixture release failed"));
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
+                .is_some(),
+            "an uncertain release must not be classified as a resumable budget refusal"
+        );
         assert!(
             error
                 .chain()

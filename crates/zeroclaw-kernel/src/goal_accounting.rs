@@ -1344,6 +1344,7 @@ pub(crate) mod tests {
         FenceBeforeStart,
         QueueFenceAfterStart,
         LowerBudgetBeforeStart,
+        LowerBudgetReleaseFailed,
     }
 
     pub(crate) struct DispatchProbe {
@@ -1401,7 +1402,11 @@ pub(crate) mod tests {
         }
 
         async fn begin_dispatch(&self) -> Result<GoalDispatchStart> {
-            if matches!(self.mode, DispatchProbeMode::LowerBudgetBeforeStart) {
+            if matches!(
+                self.mode,
+                DispatchProbeMode::LowerBudgetBeforeStart
+                    | DispatchProbeMode::LowerBudgetReleaseFailed
+            ) {
                 assert_eq!(
                     self.store
                         .update_session_goal_limits(
@@ -1463,7 +1468,11 @@ pub(crate) mod tests {
         async fn release_unstarted(&self) -> Result<()> {
             self.releases
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.release_unstarted().await
+            self.inner.release_unstarted().await?;
+            if matches!(self.mode, DispatchProbeMode::LowerBudgetReleaseFailed) {
+                bail!("fixture release outcome uncertain after commit");
+            }
+            Ok(())
         }
 
         async fn pricing_complete(&self) -> Result<bool> {

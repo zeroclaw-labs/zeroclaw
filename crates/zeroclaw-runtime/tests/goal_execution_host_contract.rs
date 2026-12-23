@@ -1668,6 +1668,7 @@ enum ScriptedFault {
     ParentOwnBudgetCheckpointFails,
     ParentOwnBudgetUnknown,
     ParentOwnBudgetBeforeWork,
+    ParentBudgetReleaseFailed,
     PauseDuringOwnBudgetCheckpoint,
     CancelDuringOwnBudgetCheckpoint,
     ReplaceDuringOwnBudgetCheckpoint,
@@ -2429,6 +2430,18 @@ impl GoalSessionExecutionLease for ScriptedLease {
             ) => return self.run_real_budget_tool_loop(real_history).await,
             Some(ScriptedFault::ParentSpendRefusal) => {
                 return Err(Self::ordinary_spend_refusal(true));
+            }
+            Some(ScriptedFault::ParentBudgetReleaseFailed) => {
+                let refusal = zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(
+                    zeroclaw_goal::accounting::GoalBudgetExhausted::default().into(),
+                    true,
+                );
+                return Err(
+                    zeroclaw_runtime::agent::cost::test_with_goal_budget_release_failure(
+                        refusal.into(),
+                        anyhow::Error::msg("fixture release outcome uncertain"),
+                    ),
+                );
             }
             Some(ScriptedFault::ParentOwnBudgetBeforeWork) => {
                 let accountant = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
@@ -4152,6 +4165,22 @@ async fn engine_unknown_outcome_does_not_overwrite_winning_pause() {
         1
     );
     assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+}
+
+#[tokio::test]
+async fn engine_failed_release_is_not_a_resumable_budget_pause() {
+    let mut fixture =
+        EngineFixture::new(&[], &[], Some(ScriptedFault::ParentBudgetReleaseFailed)).await;
+    let result = fixture.run().await;
+    assert!(
+        result.is_err(),
+        "a release error must not become a resumable pause"
+    );
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+    assert_eq!(
+        fixture.reason().await.as_deref(),
+        Some("accounting_missing_or_invalid")
+    );
 }
 
 #[tokio::test]

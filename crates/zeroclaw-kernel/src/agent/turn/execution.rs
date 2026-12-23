@@ -298,9 +298,10 @@ impl ResolvedModelAccess<'_> {
                     let release = release_unstarted_goal_operation_if_scoped().await;
                     return Err(match release {
                         Ok(()) => error,
-                        Err(release_error) => {
-                            crate::agent::cost::with_settlement_failure(error, release_error)
-                        }
+                        Err(release_error) => crate::agent::cost::with_goal_budget_release_failure(
+                            error,
+                            release_error,
+                        ),
                     });
                 }
             };
@@ -769,78 +770,97 @@ mod run_model_query_tests {
             GoalUsageEvent, GoalUsagePricing,
         };
 
-        let (store, factory, _tracker, scope, _directory) =
-            crate::goal_accounting::tests::fixture().await;
-        let accountant = factory.for_scope(scope.clone());
-        accountant
-            .admit(GoalOperationRequest::new("fallback", "model"))
-            .await
-            .unwrap();
-        accountant
-            .settle(GoalOperationSettlement {
-                accounting_state: GoalAccountingState::Complete,
-                events: vec![GoalUsageEvent {
-                    provider_ref: "fallback".into(),
-                    model: "model".into(),
-                    usage: TokenUsage {
-                        input_tokens: Some(2),
-                        output_tokens: Some(1),
-                        cached_input_tokens: Some(0),
-                        cache_creation_input_tokens: Some(0),
-                        ..Default::default()
-                    },
-                    pricing: GoalUsagePricing::RateSheet,
-                }],
-            })
-            .await
-            .unwrap();
-        let probe = Arc::new(DispatchProbe::new(
-            accountant,
-            Arc::clone(&store),
-            scope.clone(),
-            DispatchProbeMode::LowerBudgetBeforeStart,
-        ));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let provider = OneShotFenceProvider {
-            store,
-            scope,
-            calls: Arc::clone(&calls),
-        };
-        let messages = [ChatMessage::user("hi")];
-        let mut summaries = Vec::new();
-        let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
-            .scope(Some(probe.clone()), async {
-                ResolvedModelAccess {
-                    model_provider: &provider,
-                    provider_name: "fallback",
-                    model: "model",
-                    dispatch_model: "model",
-                    temperature: None,
-                }
-                .run_model_query_controlled(
-                    ChatRequest {
-                        messages: &messages,
-                        tools: None,
-                        thinking_level: None,
-                        thinking: None,
-                    },
-                    &mut summaries,
-                    super::ModelQueryControl {
-                        deadline: None,
-                        cancellation_token: None,
-                    },
-                )
+        for release_fails in [false, true] {
+            let (store, factory, _tracker, scope, _directory) =
+                crate::goal_accounting::tests::fixture().await;
+            let accountant = factory.for_scope(scope.clone());
+            accountant
+                .admit(GoalOperationRequest::new("fallback", "model"))
                 .await
-            })
-            .await;
-        let error = result.expect_err("lowered budget must prevent one-shot dispatch");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(probe.releases.load(Ordering::SeqCst), 1);
-        assert!(
-            error
-                .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
-                .is_some_and(|marker| marker.clean_tool_phase())
-        );
+                .unwrap();
+            accountant
+                .settle(GoalOperationSettlement {
+                    accounting_state: GoalAccountingState::Complete,
+                    events: vec![GoalUsageEvent {
+                        provider_ref: "fallback".into(),
+                        model: "model".into(),
+                        usage: TokenUsage {
+                            input_tokens: Some(2),
+                            output_tokens: Some(1),
+                            cached_input_tokens: Some(0),
+                            cache_creation_input_tokens: Some(0),
+                            ..Default::default()
+                        },
+                        pricing: GoalUsagePricing::RateSheet,
+                    }],
+                })
+                .await
+                .unwrap();
+            let probe = Arc::new(DispatchProbe::new(
+                accountant,
+                Arc::clone(&store),
+                scope.clone(),
+                if release_fails {
+                    DispatchProbeMode::LowerBudgetReleaseFailed
+                } else {
+                    DispatchProbeMode::LowerBudgetBeforeStart
+                },
+            ));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let provider = OneShotFenceProvider {
+                store,
+                scope,
+                calls: Arc::clone(&calls),
+            };
+            let messages = [ChatMessage::user("hi")];
+            let mut summaries = Vec::new();
+            let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .scope(Some(probe.clone()), async {
+                    ResolvedModelAccess {
+                        model_provider: &provider,
+                        provider_name: "fallback",
+                        model: "model",
+                        dispatch_model: "model",
+                        temperature: None,
+                    }
+                    .run_model_query_controlled(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking_level: None,
+                            thinking: None,
+                        },
+                        &mut summaries,
+                        super::ModelQueryControl {
+                            deadline: None,
+                            cancellation_token: None,
+                        },
+                    )
+                    .await
+                })
+                .await;
+            let error = result.expect_err("lowered budget must prevent one-shot dispatch");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(probe.releases.load(Ordering::SeqCst), 1);
+            if release_fails {
+                assert!(
+                    error
+                        .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
+                        .is_some()
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("fixture release outcome uncertain after commit")
+                );
+            } else {
+                assert!(
+                    error
+                        .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                        .is_some_and(|marker| marker.clean_tool_phase())
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

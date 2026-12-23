@@ -951,6 +951,39 @@ pub(crate) fn with_settlement_failure(
     })
 }
 
+/// A failed unstarted release must not turn a budget refusal into a pause:
+/// the durable release may be uncertain even if a subsequent read sees no slot.
+pub(crate) fn with_goal_budget_release_failure(
+    operation_error: anyhow::Error,
+    release_error: anyhow::Error,
+) -> anyhow::Error {
+    use zeroclaw_goal::accounting::{
+        GoalAccountingFailure, GoalBudgetExhausted, GoalUnsettledOperation,
+    };
+    let is_budget = operation_error
+        .chain()
+        .any(|cause| cause.is::<GoalBudgetExhausted>());
+    let detail = format!("{release_error:#}");
+    let combined = with_settlement_failure(operation_error, release_error);
+    if is_budget {
+        combined.context(GoalAccountingFailure::unsettled(
+            GoalUnsettledOperation::NeverDispatched,
+            &detail,
+        ))
+    } else {
+        combined
+    }
+}
+
+/// Exercise release-failure classification across host boundary tests.
+#[cfg(feature = "test-util")]
+pub fn test_with_goal_budget_release_failure(
+    operation_error: anyhow::Error,
+    release_error: anyhow::Error,
+) -> anyhow::Error {
+    with_goal_budget_release_failure(operation_error, release_error)
+}
+
 /// Create a combined operation and settlement failure for host boundary tests.
 #[cfg(feature = "test-util")]
 pub fn test_with_settlement_failure(
