@@ -16,7 +16,7 @@ const TOOLS: &[&str] = &[
 struct SessionToolsAfterSteering {
     first: RecordingTurnProvider,
     calls: std::sync::atomic::AtomicUsize,
-    results: Arc<std::sync::Mutex<Vec<String>>>,
+    results: Arc<std::sync::Mutex<Vec<(String, String)>>>,
 }
 
 impl zeroclaw_api::attribution::Attributable for SessionToolsAfterSteering {
@@ -62,8 +62,12 @@ impl zeroclaw_api::model_provider::ModelProvider for SessionToolsAfterSteering {
             *self.results.lock().unwrap() = request
                 .messages
                 .iter()
-                .filter(|m| m.role == "tool")
-                .map(|m| m.content.clone())
+                .filter_map(|message| {
+                    message
+                        .tool_result
+                        .as_ref()
+                        .map(|result| (result.tool_call_id.clone(), message.content.clone()))
+                })
                 .collect();
         }
         Ok(zeroclaw_providers::ChatResponse {
@@ -218,19 +222,18 @@ async fn session_tools_after_steering(demotion: Demotion, wildcard: bool) {
     let denied = !matches!(demotion, Demotion::Never);
     assert_eq!(output.len(), 6, "{demotion:?}/{wildcard}: {output:?}");
     assert_eq!(
-        output.iter().any(|text| text.contains(FOREIGN)),
+        output.iter().any(|(_, text)| text.contains(FOREIGN)),
         !denied,
         "{demotion:?}/{wildcard}: foreign history must follow current authority: {output:?}"
     );
     assert!(
-        output.iter().any(|text| {
-            let result: Value = serde_json::from_str(text).unwrap();
-            result["tool_call_id"] == "steering-4" && result["content"] == "4"
-        }),
+        output
+            .iter()
+            .any(|(id, text)| { id == "steering-4" && text == "4" }),
         "ordinary calculator must still execute: {output:?}"
     );
     assert!(
-        output.iter().any(|text| text.contains("actor")),
+        output.iter().any(|(_, text)| text.contains("actor")),
         "sessions_current remains: {output:?}"
     );
     if denied {
@@ -241,10 +244,8 @@ async fn session_tools_after_steering(demotion: Demotion, wildcard: bool) {
         );
         for id in 0..4 {
             assert!(
-                output.iter().any(|text| {
-                    let result: Value = serde_json::from_str(text).unwrap();
-                    result["tool_call_id"] == format!("steering-{id}")
-                        && text.contains("Unknown tool")
+                output.iter().any(|(result_id, text)| {
+                    result_id == &format!("steering-{id}") && text.contains("Unknown tool")
                 }),
                 "canonical and alias calls must be refused: {output:?}"
             );

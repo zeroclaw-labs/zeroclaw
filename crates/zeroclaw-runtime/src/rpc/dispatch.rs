@@ -25887,11 +25887,7 @@ mod tests {
             .unwrap()
             .clone()
             .expect("the prompt executed shell env");
-        let shell_environment: serde_json::Value =
-            serde_json::from_str(&tool_result).expect("shell result must be valid JSON");
-        let shell_environment = shell_environment["content"]
-            .as_str()
-            .expect("shell result must contain its output");
+        let shell_environment = tool_result.as_str();
         assert!(
             shell_environment
                 .lines()
@@ -38971,7 +38967,7 @@ mod tests {
 
     struct PrincipalHistoryProbe {
         calls: std::sync::atomic::AtomicUsize,
-        results: Arc<std::sync::Mutex<Vec<String>>>,
+        results: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     }
 
     impl zeroclaw_api::attribution::Attributable for PrincipalHistoryProbe {
@@ -39013,9 +39009,13 @@ mod tests {
                     .messages
                     .iter()
                     .rev()
-                    .filter(|message| message.role == "tool")
+                    .filter_map(|message| {
+                        message
+                            .tool_result
+                            .as_ref()
+                            .map(|result| (result.tool_call_id.clone(), message.content.clone()))
+                    })
                     .take(4)
-                    .map(|message| message.content.clone())
                     .collect();
             }
             Ok(zeroclaw_providers::ChatResponse {
@@ -39166,20 +39166,19 @@ mod tests {
                 assert_eq!(
                     output
                         .iter()
-                        .filter(|text| text.contains("foreign-history-marker"))
+                        .filter(|(_, text)| text.contains("foreign-history-marker"))
                         .count(),
                     if demote { 0 } else { 2 },
                     "{boundary}: {output:?}"
                 );
                 assert!(
-                    output.iter().any(|text| {
-                        let result: serde_json::Value = serde_json::from_str(text).unwrap();
-                        result["tool_call_id"] == "probe-2" && result["content"] == "4"
-                    }),
+                    output
+                        .iter()
+                        .any(|(id, text)| { id == "probe-2" && text == "4" }),
                     "calculator remains executable: {output:?}"
                 );
                 assert!(
-                    output.iter().any(|text| text.contains("actor")),
+                    output.iter().any(|(_, text)| text.contains("actor")),
                     "sessions_current remains executable: {output:?}"
                 );
                 assert_eq!(

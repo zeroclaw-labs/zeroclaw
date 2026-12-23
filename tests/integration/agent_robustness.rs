@@ -23,18 +23,22 @@ async fn check_tool_recovery(
     );
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    let results: Vec<serde_json::Value> = requests[1]
+    let results: Vec<(String, String)> = requests[1]
         .iter()
-        .filter(|message| message.role == "tool")
-        .map(|message| serde_json::from_str(&message.content).expect("native tool result"))
+        .filter_map(|message| {
+            message
+                .tool_result
+                .as_ref()
+                .map(|result| (result.tool_call_id.clone(), message.content.clone()))
+        })
         .collect();
     assert_eq!(results.len(), expected_results.len());
     for &(id, content) in expected_results {
         let result = results
             .iter()
-            .find(|result| result["tool_call_id"] == id)
+            .find(|(result_id, _)| result_id == id)
             .unwrap_or_else(|| panic!("missing result for {id} in {results:?}"));
-        assert_eq!(result["content"], content, "tool result for {id}");
+        assert_eq!(result.1, content, "tool result for {id}");
     }
 }
 
