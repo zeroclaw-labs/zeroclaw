@@ -1,7 +1,94 @@
 //! Trait abstraction for session persistence backends.
 
+use crate::session_prompts::{SessionPrompt, SessionPromptSetOutcome};
 use chrono::{DateTime, Utc};
+use std::sync::Arc;
 use zeroclaw_api::model_provider::ChatMessage;
+
+/// Opaque identity of the durable owner admitted for one primary turn.
+///
+/// The SQLite metadata row creates this fact. A reset rotates it, and deletion
+/// removes it; a later session using the same key cannot inherit this handle.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionPromptOwner {
+    pub(crate) session_key: String,
+    pub(crate) incarnation: String,
+}
+
+impl SessionPromptOwner {
+    /// Whether this owner was admitted for the caller's canonical session key.
+    pub fn belongs_to(&self, session_key: &str) -> bool {
+        self.session_key == session_key
+    }
+}
+
+/// Ephemeral prompt-budget snapshot for the active primary turn.
+///
+/// The runtime/channel owner derives this immediately before the tool loop
+/// from its complete host-authored prompt, before session attachments are
+/// appended. It is advisory admission evidence only: final prompt assembly
+/// remains the authoritative fail-closed guard because later turn state can
+/// still change the host prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionPromptBudget {
+    host_prompt_chars: usize,
+    max_system_prompt_chars: usize,
+}
+
+impl SessionPromptBudget {
+    pub fn new(host_prompt_chars: usize, max_system_prompt_chars: usize) -> Self {
+        Self {
+            host_prompt_chars,
+            max_system_prompt_chars,
+        }
+    }
+
+    /// Whether one completely rendered attachment section fits the current
+    /// primary-turn prompt. A zero limit is the existing unlimited setting.
+    pub fn permits(&self, rendered_attachments: &str) -> bool {
+        self.max_system_prompt_chars == 0
+            || self
+                .host_prompt_chars
+                .saturating_add(if rendered_attachments.is_empty() {
+                    0
+                } else {
+                    rendered_attachments.chars().count().saturating_add(2)
+                })
+                <= self.max_system_prompt_chars
+    }
+}
+
+/// Durable storage and admission evidence for one primary turn.
+pub struct SessionPromptTurn {
+    /// The host's canonical backend. Tools reuse it instead of opening their own store.
+    pub backend: Arc<dyn SessionBackend>,
+    /// The durable owner captured at admission. Tools never reconstruct it.
+    pub owner: Option<SessionPromptOwner>,
+    /// Best-effort admission budget derived from the host prompt.
+    pub budget: Option<SessionPromptBudget>,
+}
+
+tokio::task_local! {
+    /// Auxiliary futures can inherit this context. Tool consumers must check
+    /// `TOOL_LOOP_SESSION_PROMPTS_ALLOWED` before reading it.
+    pub static TOOL_LOOP_SESSION_PROMPT_TURN: Option<SessionPromptTurn>;
+}
+
+impl SessionPromptTurn {
+    /// Install the turn's context and the independent host capability gate.
+    pub async fn scope<T>(
+        allowed: bool,
+        context: Option<Self>,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        TOOL_LOOP_SESSION_PROMPT_TURN
+            .scope(
+                context,
+                zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(allowed, future),
+            )
+            .await
+    }
+}
 
 /// Metadata about a persisted session.
 #[derive(Debug, Clone)]
@@ -78,12 +165,129 @@ pub struct TimestampedMessage {
     pub created_at: Option<DateTime<Utc>>,
 }
 
+/// Outcome of an atomic ownership claim (`claim_session_agent_alias`).
+///
+/// The claim is a compare-and-set performed inside the backend's own lock so
+/// that concurrent callers cannot both believe they own the session. This is
+/// the fail-closed invariant used before any history load across persistent
+/// RPC Chat and the gateway WebSocket handshake — replacing the previous
+/// "get then set" pattern where a caller could overwrite the owner between
+/// the read and the write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    /// The session had no recorded owner and this alias is now recorded as
+    /// the owner (or the session already belonged to this alias).
+    Claimed,
+    /// The session is owned by a different alias; the caller must not load
+    /// history. Carries the existing owner for the error message.
+    Conflict(String),
+    /// The session has no recorded owner but already carries transcript
+    /// history. Ordinary `claim` must not adopt an existing ownerless
+    /// transcript across agents — the first claimant would silently read
+    /// another agent's history. Refusal is mandatory. The only path that
+    /// may adopt such a session is the trusted migration CLI
+    /// (`migrate session-ownership`), which uses the atomic
+    /// `adopt_session_agent_alias` after operator preflight.
+    NeedsMigration,
+}
+
+/// Outcome of an atomic migration adoption (`adopt_session_agent_alias`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptOutcome {
+    /// The ownerless session was adopted by `alias` (atomically — only if the
+    /// session had no owner; the WHERE-guarded write makes a lost update
+    /// impossible even among concurrent adopters).
+    Adopted,
+    /// The session is owned by a different alias; adoption MUST NOT proceed —
+    /// a concurrent transport claim was made after the session was collected
+    /// as unowned. Carries the existing owner for the error message.
+    Conflict(String),
+    /// The session no longer exists (no metadata row and no message rows). The
+    /// CLI must fail rather than insert a ghost row for a key that holds nothing.
+    Missing,
+}
+
 /// A caller-owned, synchronous authority hold. Storage knows no runtime policy.
 pub trait SessionEffectGuard {}
 impl<T> SessionEffectGuard for T {}
 
 pub type SessionEffectAuthorization<'a> =
     dyn Fn(Option<&str>) -> std::io::Result<Box<dyn SessionEffectGuard + 'a>> + 'a;
+
+/// One currently present deletion candidate. A missing owner is distinct from
+/// the absence of every candidate and must be authorized as a legacy row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionDeletionCandidate {
+    pub key: String,
+    pub principal: Option<String>,
+}
+
+/// Authorize the complete observation under one current authority lease.
+/// An empty slice means no durable candidate was observed.
+pub type SessionDeletionAuthorization<'a> =
+    dyn Fn(&[SessionDeletionCandidate]) -> std::io::Result<Box<dyn SessionEffectGuard + 'a>> + 'a;
+
+/// An exact, non-creating observation of a possible durable deletion target.
+/// Implementations retain their own opaque incarnation proof and compare the
+/// complete candidate set before any authorized effect and before deletion.
+pub trait SessionDeletionAdmission: Send + Sync {
+    fn selected_key(&self) -> Option<&str>;
+    fn principal(&self) -> Option<&str>;
+    /// Whether the exact stored key identifies its live queue without
+    /// a lossy storage normalization. Unknown backends must fail closed.
+    fn queue_identity_is_exact(&self) -> bool {
+        false
+    }
+    fn with_current(
+        &self,
+        authorize: &SessionDeletionAuthorization<'_>,
+        effect: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<()>;
+    /// Attempt the same observation without waiting for the store's mutation
+    /// boundary. A caller composing two stores must release its first
+    /// reservation on `WouldBlock` before retrying.
+    fn try_with_current(
+        &self,
+        _authorize: &SessionDeletionAuthorization<'_>,
+        _effect: &mut dyn FnMut() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "nonblocking session deletion reservation unsupported",
+        ))
+    }
+    fn delete(&self, authorize: &SessionDeletionAuthorization<'_>) -> std::io::Result<bool>;
+    /// Attempt deletion without waiting for the mutation boundary.
+    fn try_delete(&self, _authorize: &SessionDeletionAuthorization<'_>) -> std::io::Result<bool> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "nonblocking session deletion unsupported",
+        ))
+    }
+}
+
+/// Whether a candidate must match a stored name literally or may use the
+/// backend's normal path lookup semantics.
+#[derive(Clone, Copy)]
+pub enum AppendKeyLookup {
+    Listed,
+    Addressed,
+}
+
+/// An existing transcript selected before a caller waits for its turn.
+pub trait ExistingSessionAppend: Send + Sync {
+    fn key(&self) -> &str;
+
+    /// Append only to the original transcript, checking current ownership at
+    /// commit. A missing or replaced transcript must never be created here.
+    fn append(
+        &self,
+        message: &ChatMessage,
+        authorize: &SessionEffectAuthorization<'_>,
+        include_count: bool,
+        committed: &mut dyn FnMut(),
+    ) -> std::io::Result<Option<usize>>;
+}
 
 /// Outcome of a conditional stale-state settlement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +302,168 @@ pub enum StaleSettlement {
 
 /// Trait for session persistence backends shared across async tasks.
 pub trait SessionBackend: Send + Sync {
+    /// Select the first existing candidate and capture its identity together.
+    fn admit_existing_append(
+        self: Arc<Self>,
+        _keys: &[&str],
+        _lookup: AppendKeyLookup,
+    ) -> std::io::Result<Option<Box<dyn ExistingSessionAppend>>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "existing session append admission unsupported",
+        ))
+    }
+
+    /// Capture deletion identity without creating a missing session. Backends
+    /// without a reliable conditional-deletion primitive fail closed.
+    fn admit_session_deletion(
+        self: Arc<Self>,
+        _candidate_keys: &[&str],
+        _authorize: &SessionDeletionAuthorization<'_>,
+    ) -> std::io::Result<Box<dyn SessionDeletionAdmission>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "identity-bound session deletion unsupported",
+        ))
+    }
+    /// Admit prompt access, creating an empty owner before its first message
+    /// when necessary. Only a primary-turn/session admission may call this.
+    fn admit_session_prompt_owner(
+        &self,
+        _session_key: &str,
+    ) -> std::io::Result<SessionPromptOwner> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session prompt ownership requires SQLite persistence",
+        ))
+    }
+
+    /// Admit an attachment owner after acquiring the storage mutation boundary.
+    /// Hold the caller's current authority through creation and commit. The
+    /// callback must not re-enter this backend; unsupported stores fail closed.
+    fn admit_session_prompt_owner_authorized(
+        &self,
+        _session_key: &str,
+        _authorize: &SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<SessionPromptOwner> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "guarded session prompt admission unsupported",
+        ))
+    }
+
+    /// Persist an inbound message and capture its prompt owner atomically.
+    fn append_with_session_prompt_owner(
+        &self,
+        _session_key: &str,
+        _message: &ChatMessage,
+    ) -> std::io::Result<SessionPromptOwner> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session prompt ownership requires SQLite persistence",
+        ))
+    }
+
+    /// Read only while the originally admitted owner is still current.
+    fn list_session_prompts_for_owner(
+        &self,
+        _owner: &SessionPromptOwner,
+    ) -> std::io::Result<Vec<SessionPrompt>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session prompt ownership requires SQLite persistence",
+        ))
+    }
+
+    /// Validate the admitted owner in the same transaction as the write.
+    fn set_session_prompt_for_owner(
+        &self,
+        _owner: &SessionPromptOwner,
+        _id: &str,
+        _content: &str,
+        _budget: Option<SessionPromptBudget>,
+    ) -> std::io::Result<SessionPromptSetOutcome> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session prompt ownership requires SQLite persistence",
+        ))
+    }
+
+    /// Delete only from the originally admitted owner, never its successor.
+    fn delete_session_prompt_for_owner(
+        &self,
+        _owner: &SessionPromptOwner,
+        _id: &str,
+    ) -> std::io::Result<bool> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session prompt ownership requires SQLite persistence",
+        ))
+    }
+
+    /// Inspect only the key's current incarnation for quiescent setup and tests.
+    /// Turn callers must use `list_session_prompts_for_owner` to fence
+    /// same-key successors against their originally admitted owner.
+    fn list_session_prompts(&self, _session_key: &str) -> std::io::Result<Vec<SessionPrompt>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session prompts require SQLite persistence",
+        ))
+    }
+
+    /// Set on the key's current incarnation; may create a missing owner for
+    /// setup. Turn callers must use `set_session_prompt_for_owner`, never this
+    /// unbound operation.
+    fn set_session_prompt(
+        &self,
+        _session_key: &str,
+        _id: &str,
+        _content: &str,
+    ) -> std::io::Result<SessionPromptSetOutcome> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session prompts require SQLite persistence",
+        ))
+    }
+
+    /// Atomically validate a proposed attachment collection against the
+    /// primary turn's best-effort budget before persisting it.
+    ///
+    /// SQLite is the only supported durable prompt backend. Backends that do
+    /// not implement this operation must not silently skip budget admission.
+    /// This setup operation uses the key's current incarnation: turn callers
+    /// must use `set_session_prompt_for_owner` for incarnation fencing as well
+    /// as budget.
+    fn set_session_prompt_with_budget(
+        &self,
+        session_key: &str,
+        id: &str,
+        content: &str,
+        budget: Option<SessionPromptBudget>,
+    ) -> std::io::Result<SessionPromptSetOutcome> {
+        if budget.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "session prompt budget admission requires SQLite persistence",
+            ));
+        }
+        self.set_session_prompt(session_key, id, content)
+    }
+
+    /// Delete only from the key's current incarnation for quiescent setup and
+    /// tests. Turn callers must use `delete_session_prompt_for_owner` so a
+    /// successor remains untouched.
+    fn delete_session_prompt(&self, _session_key: &str, _id: &str) -> std::io::Result<bool> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session prompts require SQLite persistence",
+        ))
+    }
+
+    /// Reset history and session prompt attachments while retaining the session identity.
+    fn reset_session(&self, session_key: &str) -> std::io::Result<usize> {
+        self.clear_messages(session_key)
+    }
     /// Load all messages for a session. Returns empty vec if session doesn't exist.
     fn load(&self, session_key: &str) -> Vec<ChatMessage>;
 
@@ -127,6 +493,35 @@ pub trait SessionBackend: Send + Sync {
 
     /// Append a single message to a session.
     fn append(&self, session_key: &str, message: &ChatMessage) -> std::io::Result<()>;
+
+    /// Append `messages` as one exchange that is meant to land whole or not
+    /// at all. The default appends one by one and, when one fails, takes the
+    /// ones already written back with `remove_last`; it is best effort, and a
+    /// backend whose own write can fail after changing the store should
+    /// override this with a transaction. On `Err` the caller must not assume
+    /// what the store holds: it reads the transcript back (`try_load`) to
+    /// find out.
+    fn append_exchange(&self, session_key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
+        let mut written = 0;
+        for message in messages {
+            if let Err(error) = self.append(session_key, message) {
+                while written > 0 && matches!(self.remove_last(session_key), Ok(true)) {
+                    written -= 1;
+                }
+                return Err(error);
+            }
+            written += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether `append_exchange` lands an exchange whole or not at all.
+    /// Returning `true` is a promise: when `append_exchange` returns `Err`,
+    /// nothing of the exchange was written, so a caller may skip reading the
+    /// transcript back to find out what stayed. The default is `false`.
+    fn append_exchange_is_atomic(&self) -> bool {
+        false
+    }
 
     /// Append under the storage mutation boundary, resolving its current owner
     /// there. Retain authorization through commit and the synchronous live-cache
@@ -242,6 +637,40 @@ pub trait SessionBackend: Send + Sync {
         Ok(false)
     }
 
+    /// Delete every durable spelling owned by one logical session.
+    ///
+    /// Backends with transactional storage should override this operation so a
+    /// failure leaves the whole key set intact. The default preserves the
+    /// established behavior of non-transactional backends, which can only
+    /// delete the individual files in order. Transactional backend decorators
+    /// must forward this operation as well as `delete_session`; forwarding
+    /// only the single-key method would silently weaken the atomic guarantee.
+    fn delete_session_key_set(&self, session_keys: &[&str]) -> std::io::Result<bool> {
+        let mut deleted = false;
+        for session_key in session_keys {
+            deleted |= self.delete_session(session_key)?;
+        }
+        Ok(deleted)
+    }
+
+    /// Delete a complete alias set, checking every existing owner's equality
+    /// and current authority under the storage serialization boundary.
+    /// Transactional stores retain the returned guard through one atomic
+    /// commit, never a sequence of single-key commits. Non-transactional stores
+    /// retain it through their established sequential cleanup, which may fail
+    /// after partial deletion. Unsupported stores fail closed.
+    fn delete_session_key_set_authorized(
+        &self,
+        _session_keys: &[&str],
+        _expected_owner: Option<&str>,
+        _authorize: &SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "guarded session key-set deletion unsupported",
+        ))
+    }
+
     fn clear_agent_attribution(&self, _agent_alias: &str) -> std::io::Result<usize> {
         Ok(0)
     }
@@ -274,33 +703,200 @@ pub trait SessionBackend: Send + Sync {
         false
     }
 
+    /// Identifies the session's current transcript: it changes only when the
+    /// transcript is cleared, not when a turn appends to or rewrites it, so a
+    /// caller can tell later that the conversation it read is gone. `None`
+    /// for a missing session and for backends that don't track one.
+    fn transcript_token(&self, _session_key: &str) -> Option<i64> {
+        None
+    }
+
     /// Record a generated topic title for an existing session that has
-    /// neither a name nor a title yet, in one conditional write so a rename
-    /// or delete that lands first wins. Returns whether the title was stored.
-    /// Never creates a session row. Backends without title storage store
-    /// nothing and return `Ok(false)`.
+    /// neither a name nor a title yet, in one conditional write so a rename,
+    /// delete or transcript reset that lands first wins. `transcript` is the
+    /// [`Self::transcript_token`] read when the title was requested; a title
+    /// written for another transcript is discarded. Returns whether the title
+    /// was stored. Never creates a session row. Backends without title
+    /// storage store nothing and return `Ok(false)`.
     fn set_generated_session_title(
         &self,
         _session_key: &str,
         _title: &str,
+        _transcript: Option<i64>,
     ) -> std::io::Result<bool> {
         Ok(false)
     }
 
-    /// Record the agent alias that owns a session. Called on WebSocket
-    /// handshake when the alias is known. No-op for backends that don't
-    /// track per-agent attribution.
+    /// Record the agent alias that owns a session.
+    ///
+    /// This is the unconditional setter. Persistent RPC Chat and gateway
+    /// WebSocket admission do not call it: they go through
+    /// `claim_session_agent_alias`, which records an owner only when none
+    /// exists and refuses a session that another alias owns. The setter stays
+    /// on the trait for trusted callers that must overwrite a recorded owner.
+    ///
+    /// # Compatibility note for custom backends
+    ///
+    /// The default implementation returns `Unsupported`. No admission path
+    /// depends on this method, so a backend that leaves it unimplemented still
+    /// admits sessions correctly as long as it implements
+    /// `claim_session_agent_alias`; ownership is enforced by the claim, not by
+    /// this setter.
+    ///
+    /// # Data model contract
+    ///
+    /// `agent_alias` is a string that identifies the owning agent. It
+    /// corresponds to the key in `config.agents` (the `[agents.<alias>]`
+    /// TOML section name). Admission records it once, on the claim that first
+    /// attaches an owner; later changes go through
+    /// `clear_agent_attribution` / `rename_agent_attribution`.
+    ///
+    /// # Migration path for existing backends
+    ///
+    /// Backends with session data from before these methods were introduced
+    /// must backfill `agent_alias` metadata. That is what
+    /// `adopt_session_agent_alias` (reached through
+    /// `zeroclaw migrate session-ownership`) does; admission never adopts an
+    /// ownerless history implicitly.
     fn set_session_agent_alias(
         &self,
         _session_key: &str,
         _agent_alias: &str,
     ) -> std::io::Result<()> {
-        Ok(())
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session agent alias tracking not supported by this backend; cross-agent session isolation is unavailable",
+        ))
+    }
+
+    /// Atomically claim ownership of a session for `agent_alias`.
+    ///
+    /// Unlike `set_session_agent_alias` (an idempotent setter that
+    /// unconditionally overwrites), this is a compare-and-set: it records the
+    /// alias only if the session has no owner, and reports a conflict if a
+    /// *different* alias already owns it. Backends must perform the read and
+    /// the conditional write under the same lock so two concurrent callers
+    /// cannot both observe "no owner" and both write.
+    ///
+    /// Callers use this before loading history so a caller-controlled session
+    /// key cannot reassign ownership and then expose another agent's
+    /// transcript.
+    ///
+    /// # Return values
+    /// - `Ok(ClaimOutcome::Claimed)` — no prior owner (now `agent_alias`) or
+    ///   the session already belonged to `agent_alias`.
+    /// - `Ok(ClaimOutcome::Conflict(existing))` — owned by a different alias.
+    /// - `Ok(ClaimOutcome::NeedsMigration)` — no prior owner but the session
+    ///   already carries transcript history. The handler MUST refuse to load
+    ///   history; the only path allowed to attach ownership in this state is
+    ///   the trusted migration CLI, via `adopt_session_agent_alias`.
+    /// - `Err(Unsupported)` — backend does not track ownership. Persistent RPC
+    ///   Chat and gateway WebSocket admission fail closed: empty and non-empty
+    ///   sessions are both rejected, since an unowned identity cannot be safely
+    ///   resumed.
+    ///
+    /// Returns `Err(Unsupported)` by default. Third-party backends that want
+    /// cross-agent session isolation **must** override this method with a
+    /// compare-and-set that reads and writes under one lock (SQLite does this
+    /// with `INSERT … ON CONFLICT DO UPDATE … WHERE agent_alias IS NULL`). The
+    /// trait default is not a usable implementation: the repository's JSONL
+    /// session store does not override it, so admission over that backend
+    /// refuses rather than claiming ownership it cannot enforce.
+    ///
+    /// Returning `Unsupported` tells the caller the backend cannot enforce
+    /// ownership. Persistent RPC Chat and gateway WebSocket admission fail
+    /// closed on such a backend: even an empty session is rejected, because
+    /// resuming an unowned identity — persistent or request-scoped — would
+    /// reintroduce the same cross-agent isolation gap the ownership model
+    /// exists to close. The migration CLI refuses to enter the claim path on
+    /// an unsupported backend entirely (see
+    /// `cli-migrate-session-ownership-err-backend-unsupported`).
+    fn claim_session_agent_alias(
+        &self,
+        _session_key: &str,
+        _agent_alias: &str,
+    ) -> std::io::Result<ClaimOutcome> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "claim_session_agent_alias not supported by this backend; \
+             implement atomic compare-and-set for cross-agent session isolation",
+        ))
+    }
+
+    /// Cheap capability probe for callers that need to know whether
+    /// atomic ownership claim is supported *before* they decide to
+    /// enter a code path that depends on it (e.g. the
+    /// `migrate session-ownership` CLI refusing unsupported
+    /// backends rather than silently degrading to a non-atomic
+    /// read-then-overwrite fallback). Returns `true` when
+    /// `claim_session_agent_alias` is implemented; the default
+    /// reflects the trait's `Err(Unsupported)` default and returns
+    /// `false`. Backends that override `claim_session_agent_alias`
+    /// should override this as well.
+    fn supports_atomic_claim(&self) -> bool {
+        false
+    }
+
+    /// Atomically adopt an ownerless session for `agent_alias`, as the trusted
+    /// migration CLI (`migrate session-ownership`) does for sessions that
+    /// `claim_session_agent_alias` refused with `NeedsMigration`.
+    ///
+    /// Unlike `set_session_agent_alias` (which unconditionally overwrites any
+    /// recorded owner), this is a compare-and-set *and* presence check:
+    ///
+    /// - `AdoptOutcome::Adopted` — the session had no owner and now belongs to
+    ///   `agent_alias` (empty or non-empty alike), or already belonged to it.
+    ///   The read + conditional write must be performed under one lock so two
+    ///   concurrent adopters (or a claim racing an adoption) never both win.
+    /// - `AdoptOutcome::Conflict(existing)` — the session is owned by a
+    ///   different alias; adoption MUST NOT overwrite a concurrent owner.
+    /// - `AdoptOutcome::Missing` — the session no longer exists (no metadata
+    ///   row and no message rows); the CLI fails instead of inserting a ghost
+    ///   row for a key that holds nothing.
+    ///
+    /// Returns `Err(Unsupported)` by default. Backends that override
+    /// `claim_session_agent_alias` should override this as well.
+    fn adopt_session_agent_alias(
+        &self,
+        _session_key: &str,
+        _agent_alias: &str,
+    ) -> std::io::Result<AdoptOutcome> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "adopt_session_agent_alias not supported by this backend; \
+             implement atomic compare-and-set plus presence check",
+        ))
     }
 
     /// Get the agent alias associated with a session, if recorded.
+    ///
+    /// A read-only accessor for inspection and tooling. Ownership admission is
+    /// decided by `claim_session_agent_alias`, not by this method; the
+    /// migration CLI uses it to report recorded owners.
+    ///
+    /// # Compatibility note for custom backends
+    ///
+    /// The default implementation returns `Unsupported`. No admission path
+    /// consults this method, so leaving it unimplemented does not change
+    /// whether sessions are admitted; implement it when tooling must report
+    /// the recorded owner.
+    ///
+    /// # Data model contract
+    ///
+    /// Returns `Ok(Some(alias))` if the session has a recorded owner,
+    /// `Ok(None)` if the session exists but has no recorded owner, or
+    /// `Err(Unsupported)` if the backend lacks ownership tracking.
+    ///
+    /// # Migration path for existing backends
+    ///
+    /// Backends with pre-existing session data must backfill `agent_alias`
+    /// metadata through `adopt_session_agent_alias`; admission never adopts an
+    /// ownerless history implicitly.
     fn get_session_agent_alias(&self, _session_key: &str) -> std::io::Result<Option<String>> {
-        Ok(None)
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "session agent alias tracking not supported by this backend; cross-agent session isolation is unavailable",
+        ))
     }
 
     /// Record whether this session's persisted transcript currently starts
@@ -386,6 +982,19 @@ pub trait SessionBackend: Send + Sync {
         }
         self.replace_conversation_state(session_key, messages, breadcrumb_present)?;
         Ok(true)
+    }
+
+    /// Delete the recorded owner of `session_key` if it is still owned by
+    /// `agent_alias`, still empty, and carries no transcript — rolls back an
+    /// owner-only ghost row left when a caller claims a session but then fails
+    /// to install the live one. Returns whether a row was removed. Defaults to
+    /// `Ok(false)`; only claim-capable backends need to implement it.
+    fn unclaim_if_ownerless_and_empty(
+        &self,
+        _session_key: &str,
+        _agent_alias: &str,
+    ) -> std::io::Result<bool> {
+        Ok(false)
     }
 
     fn set_session_context(
@@ -479,6 +1088,19 @@ pub trait SessionBackend: Send + Sync {
     fn delete_session_owned(
         &self,
         _session_key: &str,
+        _owner_principal_id: &str,
+    ) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Delete a logical session's complete key set only when every existing
+    /// key belongs to `owner_principal_id`. Transactional backends must
+    /// override this so an ownership mismatch or a later failure cannot
+    /// remove only part of the session and its owned metadata. Backends
+    /// without owner-predicated key-set deletion fail closed.
+    fn delete_session_key_set_owned(
+        &self,
+        _session_keys: &[&str],
         _owner_principal_id: &str,
     ) -> std::io::Result<bool> {
         Ok(false)
@@ -594,6 +1216,45 @@ pub struct SessionState {
 mod tests {
     use super::*;
 
+    /// The default exchange append is best effort: when a message fails
+    /// after earlier ones were written, those are taken back, so the store
+    /// ends as it started.
+    #[test]
+    fn default_append_exchange_takes_back_what_a_failure_leaves_behind() {
+        struct SecondAppendFails {
+            messages: std::sync::Mutex<Vec<ChatMessage>>,
+        }
+        impl SessionBackend for SecondAppendFails {
+            fn load(&self, _key: &str) -> Vec<ChatMessage> {
+                self.messages.lock().unwrap().clone()
+            }
+            fn append(&self, _key: &str, message: &ChatMessage) -> std::io::Result<()> {
+                let mut messages = self.messages.lock().unwrap();
+                if messages.len() == 1 {
+                    return Err(std::io::Error::other("simulated write failure"));
+                }
+                messages.push(message.clone());
+                Ok(())
+            }
+            fn remove_last(&self, _key: &str) -> std::io::Result<bool> {
+                Ok(self.messages.lock().unwrap().pop().is_some())
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                Vec::new()
+            }
+        }
+
+        let backend = SecondAppendFails {
+            messages: std::sync::Mutex::new(Vec::new()),
+        };
+        let result = backend.append_exchange(
+            "s1",
+            &[ChatMessage::user("first"), ChatMessage::assistant("second")],
+        );
+        assert!(result.is_err());
+        assert!(backend.load("s1").is_empty());
+    }
+
     #[test]
     fn session_metadata_is_constructible() {
         let meta = SessionMetadata {
@@ -618,6 +1279,62 @@ mod tests {
         let q = SessionQuery::default();
         assert!(q.keyword.is_none());
         assert!(q.limit.is_none());
+    }
+
+    /// The default `claim_session_agent_alias` implementation returns
+    /// `Err(Unsupported)` so handlers can detect backends that do not
+    /// implement atomic ownership tracking.
+    #[test]
+    fn default_claim_returns_unsupported() {
+        struct MinimalBackend;
+        impl SessionBackend for MinimalBackend {
+            fn load(&self, _session_key: &str) -> Vec<ChatMessage> {
+                Vec::new()
+            }
+            fn append(&self, _session_key: &str, _message: &ChatMessage) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn remove_last(&self, _session_key: &str) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                Vec::new()
+            }
+        }
+
+        let result = MinimalBackend.claim_session_agent_alias("test", "alice");
+        let err = result.expect_err("default claim_session_agent_alias must return Err");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::Unsupported,
+            "error kind must be Unsupported"
+        );
+        assert!(
+            err.to_string().contains("not supported"),
+            "error message must contain 'not supported': {}",
+            err
+        );
+    }
+
+    #[test]
+    fn session_prompt_budget_counts_the_attachment_separator() {
+        let budget = SessionPromptBudget::new(10, 16);
+        assert!(budget.permits("tail"));
+        assert!(
+            !budget.permits("tail!"),
+            "the two newlines separating a non-empty attachment tail must count"
+        );
+    }
+
+    #[test]
+    fn unlimited_session_prompt_budget_permits_any_rendered_tail() {
+        assert!(SessionPromptBudget::new(usize::MAX, 0).permits("tail"));
+    }
+
+    #[test]
+    fn session_prompt_budget_uses_characters_not_bytes() {
+        let budget = SessionPromptBudget::new("Зберегти".chars().count(), 13);
+        assert!(budget.permits("继续"));
     }
 
     /// A backend whose state writes fail a fixed number of times before one

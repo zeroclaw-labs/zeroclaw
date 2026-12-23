@@ -1105,6 +1105,18 @@ const fn is_thread_channel_type(channel_type: u64) -> bool {
     matches!(channel_type, 10..=12)
 }
 
+/// Heartbeat period, in milliseconds, announced by a gateway Hello (opcode
+/// 10). A missing, malformed or zero value falls back to 41250; the
+/// heartbeat timer cannot run on a zero period.
+fn hello_heartbeat_interval_ms(hello: &serde_json::Value) -> u64 {
+    hello
+        .get("d")
+        .and_then(|d| d.get("heartbeat_interval"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&interval_ms| interval_ms > 0)
+        .unwrap_or(41250)
+}
+
 /// Hard cap on `GET /channels/{id}` while resolving whether an inbound
 /// channel is a thread. Discord normally responds in under 200 ms; this
 /// is a safety bound so a hung request cannot stall the listener.
@@ -2119,11 +2131,7 @@ impl Channel for DiscordChannel {
             anyhow::Error::msg("No hello")
         })??;
         let hello_data: serde_json::Value = serde_json::from_str(&hello.to_string())?;
-        let heartbeat_interval = hello_data
-            .get("d")
-            .and_then(|d| d.get("heartbeat_interval"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(41250);
+        let heartbeat_interval = hello_heartbeat_interval_ms(&hello_data);
 
         let mut sequence = session_snapshot.sequence.unwrap_or(-1);
 
@@ -4063,7 +4071,7 @@ impl Channel for DiscordChannel {
         if message_id.starts_with(INTERACTION_MESSAGE_ID_PREFIX) {
             return Ok(());
         }
-        let url = discord_reaction_url(channel_id, message_id, emoji);
+        let url = discord_reaction_url(channel_id, message_id, emoji)?;
 
         let resp = self
             .http_client()
@@ -4100,7 +4108,7 @@ impl Channel for DiscordChannel {
         if message_id.starts_with(INTERACTION_MESSAGE_ID_PREFIX) {
             return Ok(());
         }
-        let url = discord_reaction_url(channel_id, message_id, emoji);
+        let url = discord_reaction_url(channel_id, message_id, emoji)?;
 
         let resp = self
             .http_client()
@@ -4146,12 +4154,17 @@ impl Channel for DiscordChannel {
         if parse_discord_interaction_target(recipient).is_some() {
             anyhow::bail!("approval prompts are not supported over interaction replies");
         }
+        // Discord cannot disable interpretation of Markdown in this preview.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         let token = crate::util::new_approval_token();
 
         let (tx, rx) = oneshot::channel();
         self.pending_approvals.lock().await.insert(
             token.clone(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: Self::canonical_approval_destination(recipient),
                 tool_name: request.tool_name.clone(),
@@ -4355,6 +4368,49 @@ impl Channel for DiscordChannel {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let channel = Arc::new(DiscordChannel::new(
+            "test-token".into(),
+            vec![],
+            "strict-test",
+            Arc::new(Vec::new),
+            false,
+            false,
+        ));
+        let request = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("123", &request)
+                .await
+                .expect("strict denial")
+                .is_none()
+        );
+        assert!(channel.pending_approvals.lock().await.is_empty());
+        let paced = crate::paced_channel::PacedChannel::wrap(
+            channel.clone(),
+            &zeroclaw_config::schema::DiscordConfig {
+                reply_min_interval_secs: 1,
+                ..Default::default()
+            },
+        );
+        assert!(
+            paced
+                .request_approval_attributed("123", &request)
+                .await
+                .expect("paced strict denial")
+                .is_none()
+        );
+        assert!(channel.pending_approvals.lock().await.is_empty());
+    }
+
     #[test]
     fn effective_recipient_prefers_per_message_target() {
         let ids = vec!["fallback_channel".to_string()];
@@ -4373,6 +4429,27 @@ mod tests {
     #[test]
     fn effective_recipient_is_none_when_empty_and_no_channel_ids() {
         assert_eq!(effective_discord_recipient("", &[]), None);
+    }
+
+    #[test]
+    fn hello_heartbeat_interval_uses_the_announced_period() {
+        let hello = json!({"op": 10, "d": {"heartbeat_interval": 45000}});
+        assert_eq!(hello_heartbeat_interval_ms(&hello), 45000);
+    }
+
+    #[tokio::test]
+    async fn hello_with_zero_or_missing_heartbeat_interval_uses_the_default() {
+        for hello in [
+            json!({"op": 10, "d": {"heartbeat_interval": 0}}),
+            json!({"op": 10, "d": {}}),
+            json!({"op": 10, "d": {"heartbeat_interval": "soon"}}),
+        ] {
+            let interval_ms = hello_heartbeat_interval_ms(&hello);
+            assert_eq!(interval_ms, 41250, "{hello}");
+            // The heartbeat task feeds this straight to tokio, which panics
+            // on a zero period.
+            let _ = tokio::time::interval(Duration::from_millis(interval_ms));
+        }
     }
     use std::fmt::Write as _;
 
@@ -5032,9 +5109,12 @@ mod tests {
             cancellation_token: None,
             attachments: Vec::new(),
             in_reply_to: None,
+            merged_in_reply_to: Vec::new(),
             references: Vec::new(),
             force_voice: false,
+            error_notice: false,
             suppress_voice: false,
+            unfurl: Default::default(),
         };
         let err = ch.send(&msg).await.unwrap_err();
         assert!(err.to_string().contains("unknown or expired"));
@@ -7275,6 +7355,24 @@ mod tests {
     }
 
     #[test]
+    fn encode_emoji_custom_guild_emoji_with_markup() {
+        let encoded = encode_emoji_for_discord("<:custom_emoji:123456789>");
+        assert_eq!(encoded, "custom_emoji:123456789");
+        let animated = encode_emoji_for_discord("<a:party_blob:987654321>");
+        assert_eq!(animated, "party_blob:987654321");
+    }
+
+    #[test]
+    fn encode_emoji_rejects_path_traversal_and_percent_encodes() {
+        let malicious = ":x/../../#";
+        let encoded = encode_emoji_for_discord(malicious);
+        assert_eq!(encoded, "%3A%78%2F%2E%2E%2F%2E%2E%2F%23");
+        assert!(!encoded.contains('/'));
+        assert!(!encoded.contains('#'));
+        assert!(!encoded.contains('?'));
+    }
+
+    #[test]
     fn encode_emoji_simple_ascii_char() {
         let encoded = encode_emoji_for_discord("A");
         assert_eq!(encoded, "%41");
@@ -7290,11 +7388,64 @@ mod tests {
 
     #[test]
     fn discord_reaction_url_encodes_emoji_and_strips_prefix() {
-        let url = discord_reaction_url("123", "discord_456", "👀");
+        let url = discord_reaction_url("123", "discord_456", "👀").unwrap();
         assert_eq!(
             url,
             "https://discord.com/api/v10/channels/123/messages/456/reactions/%F0%9F%91%80/@me"
         );
+    }
+
+    #[test]
+    fn discord_reaction_url_rejects_non_snowflake_ids() {
+        for bad in ["123/../x", "123#", "123?x", "", "discord_", "../456"] {
+            assert!(
+                discord_reaction_url(bad, "456", "👀").is_err(),
+                "channel id {bad:?} must be rejected"
+            );
+            assert!(
+                discord_reaction_url("123", bad, "👀").is_err(),
+                "message id {bad:?} must be rejected"
+            );
+            let prefixed = format!("discord_{bad}");
+            assert!(
+                discord_reaction_url("123", &prefixed, "👀").is_err(),
+                "message id {prefixed:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn discord_reaction_url_rejects_dot_segment_and_empty_emoji() {
+        for bad in ["", " ", ".", "..", " .. "] {
+            assert!(
+                discord_reaction_url("123", "456", bad).is_err(),
+                "emoji {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn discord_reaction_url_keeps_malicious_emoji_in_one_segment() {
+        let url = discord_reaction_url("123", "456", ":x/../../#").unwrap();
+        assert_eq!(
+            url,
+            "https://discord.com/api/v10/channels/123/messages/456/reactions/%3A%78%2F%2E%2E%2F%2E%2E%2F%23/@me"
+        );
+    }
+
+    #[test]
+    fn encode_emoji_bare_animated_form_normalizes() {
+        assert_eq!(
+            encode_emoji_for_discord("a:party_blob:987654321"),
+            "party_blob:987654321"
+        );
+        // A plain custom emoji literally named `a` still works.
+        assert_eq!(encode_emoji_for_discord("a:123"), "a:123");
+    }
+
+    #[test]
+    fn encode_emoji_trims_before_encoding_unicode() {
+        assert_eq!(encode_emoji_for_discord(" 👀 "), "%F0%9F%91%80");
     }
 
     // ── Message ID edge cases ─────────────────────────────────────
@@ -8340,6 +8491,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8415,6 +8567,7 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8449,6 +8602,7 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8496,6 +8650,7 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "tok123".to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8603,6 +8758,7 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
@@ -8649,6 +8805,7 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),

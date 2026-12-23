@@ -110,6 +110,7 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 
 ### Plugins
 
+- **Tool caller identity** — WASM tools can request `caller_identity` to receive the executing agent's alias in the host-reserved `__agent` field. Wake attribution uses the same call identity, rather than an inherited tool object's owner.
 - **`dispatch.wake`** — An operator-authorized tool plugin can start an asynchronous turn on a target agent, with rate limits, a target allowlist and at most two hops. Experimental, behind `@unstable` in `wit/v0` (#12440).
 - **The turn-completion WIT interface** is available for review. Delivery of these events remains pending (#12823).
 - **`plugin info` and `plugin list --verify`** report packages that strict signature mode refused (#13102, closes #11817).
@@ -215,6 +216,7 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 | Providers | Azure OpenAI honours output caps (#12861) and receives user images (#12874) |
 | Providers | MiniMax M4 receives the configured reasoning effort (#13189) |
 | Providers | Anthropic requests with thinking no longer fail after history is shortened (#12479) or after a reply cut off mid-thought (#12509) |
+| Providers | Native Anthropic replies cut short by the output token limit are reported as incomplete. To allow longer replies, raise `max_tokens` on the provider profile (#9447) |
 | Providers | Tool-result images reach the model on OpenAI Responses (#12105, closes #12104) and OpenRouter (#12780, closes #12774) |
 | Providers | Replayed history pairs damaged tool results with the right call and name (#12781, #12704, closes #12665) |
 | Providers | The model is told when a follow-up carries no new image (#11875, closes #11554) |
