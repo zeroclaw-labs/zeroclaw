@@ -460,7 +460,15 @@ mod tests {
             )
         };
         let before = authority.published_revision();
-        assert!(edit().await.is_err());
+        let refusal = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+            "gateway-port-unavailable",
+            &[("port", &port.to_string())],
+        );
+        assert!(refusal.contains(&port.to_string()), "{refusal}");
+        match edit().await.unwrap_err() {
+            local::LocalRpcCallError::Remote { message, .. } => assert_eq!(message, refusal),
+            other => panic!("the daemon must refuse the edit itself: {other}"),
+        }
         assert_eq!(authority.published_revision(), before);
         assert_eq!(authority.bound_gateway_port(), Some(config.gateway.port));
         assert!(!config.config_path.exists());

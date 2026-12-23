@@ -765,7 +765,7 @@ async fn persist_and_swap_prepared(
     let port = commit.prepare_gateway_port(&new_config).map_err(|error| {
         error_response(ConfigApiError::new(
             ConfigApiCode::ValidationFailed,
-            format!("Gateway port unavailable; nothing saved: {error}"),
+            error.to_string(),
         ))
     })?;
 

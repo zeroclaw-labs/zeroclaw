@@ -17,12 +17,34 @@ use crate::config_application::{
 pub trait GatewayPortOwner: Send + Sync {
     fn bound_port(&self) -> Option<u16>;
     /// Bind the candidate while the current socket still serves. Returning
-    /// None means the existing explicit reload path is required. Activation
-    /// is synchronous and must return false if its listener was retired.
+    /// None means the existing explicit reload path is required. An error
+    /// refuses the edit, and its text goes to the log, not to the client.
+    /// Activation is synchronous and must return false if its listener was
+    /// retired.
     fn prepare(self: Arc<Self>, config: &Config) -> Result<Option<GatewayPortActivation>>;
 }
 
 pub type GatewayPortActivation = Box<dyn FnOnce() -> bool + Send>;
+
+/// The running gateway could not take over the requested port, so the edit was
+/// refused before saving. Every config writer returns this localized text to
+/// its client. The cause goes only to the log.
+#[derive(Debug)]
+pub struct GatewayPortUnavailable {
+    port: u16,
+}
+
+impl std::fmt::Display for GatewayPortUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::i18n::get_required_cli_string_with_args(
+            "gateway-port-unavailable",
+            &[("port", &self.port.to_string())],
+        ))
+    }
+}
+
+impl std::error::Error for GatewayPortUnavailable {}
+
 type GatewayOwnerSlot = Arc<parking_lot::Mutex<Option<std::sync::Weak<dyn GatewayPortOwner>>>>;
 
 #[cfg(unix)]
@@ -1539,7 +1561,7 @@ impl ConfigCommit {
     pub fn prepare_gateway_port(
         &self,
         candidate: &Config,
-    ) -> Result<Option<GatewayPortActivation>> {
+    ) -> Result<Option<GatewayPortActivation>, GatewayPortUnavailable> {
         let handle = self.live.handle();
         let current = handle.read();
         if current.gateway.port == candidate.gateway.port {
@@ -1562,7 +1584,20 @@ impl ConfigCommit {
         let Some(owner) = owner.upgrade() else {
             return Ok(None);
         };
-        owner.prepare(candidate)
+        owner.prepare(candidate).map_err(|error| {
+            let port = candidate.gateway.port;
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "port": port,
+                        "error": format!("{error:#}"),
+                    })),
+                "gateway port change refused; the saved config and the listener are unchanged"
+            );
+            GatewayPortUnavailable { port }
+        })
     }
 
     #[doc(hidden)]
@@ -1695,6 +1730,91 @@ impl From<zeroclaw_config::live::LiveConfigError> for ConfigCommitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gateway_port_refusal_keeps_its_cause_in_the_log() {
+        struct Busy;
+        impl GatewayPortOwner for Busy {
+            fn bound_port(&self) -> Option<u16> {
+                Some(41000)
+            }
+            fn prepare(self: Arc<Self>, _: &Config) -> Result<Option<GatewayPortActivation>> {
+                Err(anyhow::Error::msg("port is taken").context("cannot bind"))
+            }
+        }
+        let authority = LiveConfigAuthority::new(Config::default());
+        let owner = Arc::new(Busy);
+        authority.register_gateway_port(&owner).unwrap();
+        let commit = authority.begin_config_commit().await.unwrap();
+        let mut candidate = commit.current_config();
+        candidate.gateway.port = 41001;
+
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let refusal = commit
+            .prepare_gateway_port(&candidate)
+            .err()
+            .unwrap()
+            .to_string();
+
+        // The writers return this text as it is, so it must not hold the cause.
+        assert_eq!(
+            refusal,
+            crate::i18n::get_required_cli_string_with_args(
+                "gateway-port-unavailable",
+                &[("port", "41001")],
+            )
+        );
+        assert!(refusal.contains("41001"), "{refusal}");
+        assert!(!refusal.contains("cannot bind"), "{refusal}");
+        let logged = loop {
+            let event = events.try_recv().expect("the refusal must be logged");
+            if event["attributes"]["port"] == 41001 {
+                break event;
+            }
+        };
+        assert_eq!(logged["attributes"]["error"], "cannot bind: port is taken");
+    }
+
+    #[test]
+    fn gateway_port_refusal_follows_the_active_locale() {
+        const CHILD_ENV: &str = "ZEROCLAW_GATEWAY_PORT_LOCALE_TEST_CHILD";
+        const TEST_NAME: &str =
+            "live_config_authority::tests::gateway_port_refusal_follows_the_active_locale";
+
+        // The first lookup fixes the locale for the whole process. Choose one
+        // in a test subprocess: English can't tell a key from a literal.
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("test executable must be available"),
+            )
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn locale test subprocess");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "locale test subprocess failed with status {}:\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        crate::i18n::init("fr");
+        let args = [("port", "41001")];
+        let refusal = GatewayPortUnavailable { port: 41001 }.to_string();
+        assert_eq!(
+            refusal,
+            crate::i18n::get_required_cli_string_with_args("gateway-port-unavailable", &args)
+        );
+        assert_ne!(
+            refusal,
+            crate::i18n::get_english_cli_string_with_args("gateway-port-unavailable", &args)
+        );
+    }
 
     #[test]
     fn cloned_authority_preserves_storage_epoch_and_write_lock_identity() {

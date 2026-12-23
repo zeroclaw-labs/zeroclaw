@@ -1361,6 +1361,7 @@ cli-daemon-started-gateway = Passerelle : {$url}
 cli-daemon-started-socket = Socket :     {$path}
 cli-daemon-started-pairing = Appairage : activé (voir ci-dessus l'état actuel de la passerelle)
 cli-daemon-started-stop = Ctrl+C ou SIGTERM pour arrêter
+gateway-port-unavailable = La passerelle n'a pas pu passer au port {$port}. Rien n'a été enregistré. La cause figure dans les journaux du démon.
 cli-approval-prompt-yesno = { "   " }[Y] Oui / [N] Non :{ " " }
 channel-runtime-session-prompt-budget-exceeded = ⚠️ Le contexte persistant de la session dépasse le budget du prompt système ; cette requête n’a donc pas été envoyée au modèle.
 channel-runtime-session-prompt-load-failed = ⚠️ Je n’ai pas pu charger le contexte persistant de la session ; cette requête n’a donc pas été envoyée au modèle.

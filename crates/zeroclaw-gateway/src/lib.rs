@@ -18137,6 +18137,15 @@ mod accept_error_tests {
             !blocked.status().is_success(),
             "occupied port must fail before persistence"
         );
+        // HTTP clients read the same words as RPC clients.
+        let refusal: serde_json::Value = blocked.json().await.unwrap();
+        assert_eq!(
+            refusal["message"],
+            zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+                "gateway-port-unavailable",
+                &[("port", &destination.port().to_string())],
+            )
+        );
         assert_eq!(before, live.revision());
         assert!(!tmp.path().join("config.toml").exists());
         assert!(
