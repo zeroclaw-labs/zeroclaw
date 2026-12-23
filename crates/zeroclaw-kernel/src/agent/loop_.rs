@@ -9800,7 +9800,11 @@ mod tests {
         for (id, value) in [("call_a", "A"), ("call_b", "B"), ("call_c", "C")] {
             let msg = tool_messages
                 .iter()
-                .find(|m| m.content.contains(id))
+                .find(|m| {
+                    m.tool_result
+                        .as_ref()
+                        .is_some_and(|result| result.tool_call_id == id)
+                })
                 .unwrap_or_else(|| panic!("missing tool message for {id}: {tool_messages:?}"));
             assert!(
                 msg.content.contains(&format!("ok:{value}")),
@@ -11702,7 +11706,11 @@ mod tests {
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
         assert!(
             history.iter().any(|msg| {
-                msg.role == "tool" && msg.content.contains("\"tool_call_id\":\"call_abc\"")
+                msg.role == "tool"
+                    && msg
+                        .tool_result
+                        .as_ref()
+                        .is_some_and(|result| result.tool_call_id == "call_abc")
             }),
             "tool result should preserve parsed fallback tool_call_id in native mode"
         );
