@@ -20,7 +20,7 @@ For the build order, tracked-output rules, and drift checks that turn the typed 
 | Generated reference | `cargo mdbook refs` / `markdown-schema` | `docs/book/src/reference/config.md` at build time | Documentation only |
 | Bootstrap location | `ZEROCLAW_CONFIG_DIR`, `ZEROCLAW_DATA_DIR`, deprecated `ZEROCLAW_WORKSPACE` | Environment only | Before `Config` exists |
 | Schema-mirror overrides | `ZEROCLAW_<lowercase_path>` with `__` for dots | In-memory only | Each `Config::load_or_init()` |
-| Disk-only CLI config writes | Config and alias writes outside daemon-routed agent-alias paths, including authorization sections | `save_dirty()` to `config.toml` | Next load/reload unless the current command uses the new in-memory value |
+| Disk-only CLI config writes | Config and alias writes outside daemon-routed agent-alias paths | `save_dirty()` to `config.toml` | Next load/reload unless the current command uses the new in-memory value. A running daemon may commit authorization edits at save time; see [Saved vs applied](#saved-vs-applied) |
 | Daemon-routed CLI agent mutations | With `agent-runtime`, agent-targeting `config set` / `config init` and agent-alias create, rename, and delete | Daemon RPC (`config/*` and `agents/delete*`) while running; guarded disk writes when offline | The daemon coordinates the mutation; agent-targeting `config patch` refuses while the daemon owns config |
 | RPC and TUI config writes | `config/*` RPC methods used by zerocode | Admitted config commit: `save_dirty()` then publish | Published config pair and accepted authorization policy update before success; daemon-owned subsystems that need rebuilding still need reload |
 | Quickstart apply | Shared web, CLI, and zerocode apply path | Staged apply completed as a config commit (supervised surfaces) | Web and RPC can signal daemon reload; standalone CLI applies on next load/reload |
@@ -151,11 +151,18 @@ for connection revalidation and the separate pairing-token revocation boundary.
 The reload banner still tells the operator that channels, providers, scheduler,
 or other daemon-owned components may be running from the previous subsystem
 instance. Direct file edits, and CLI writes outside daemon-routed agent-alias
-paths (including authorization sections), do not use that in-process publication
+paths, do not use that in-process publication
 path: they take effect at the next load, reload, or restart. These disk-only CLI
 writes do not trigger a daemon reload after saving. With `agent-runtime`, supported
 agent-alias mutations use the running daemon's RPC; agent-targeting
 `config patch` refuses while the daemon owns config.
+
+Authorization sections (`[users]`, `[permission_profiles]`, `[oidc]`,
+`security.trust_daemon_uid`) are the exception: this configuration's running
+daemon commits a `zeroclaw config set` or `config patch` edit to them and
+publishes it at save time; when it does not, the CLI saves the file and
+reports the edit pending reload, or fails without saving. See
+[When authorization edits take effect](../security/authentication.md#when-authorization-edits-take-effect).
 
 Standalone `zeroclaw gateway start` has no daemon supervisor. Its reload
 endpoint returns a restart-required response because there is no outer daemon
@@ -174,13 +181,13 @@ Other boundaries worth naming:
 - A committed publication is not rolled back when a later side effect fails. Quickstart publishes the committed config even when installing personality files subsequently fails. The CLI reports the saved alias and directs workspace-file recovery instead of rerunning Quickstart. Web and RPC still return the same error outcome used for refusal, without a distinct committed outcome, even though they signal reload after this partial success.
 - The config migrate endpoint prepares a fully hydrated candidate (secrets decrypted, env overrides applied, strict validation) *before* replacing the file, so a candidate that cannot hydrate or validate is refused with the original file untouched.
 - The `model_routing_config` and `proxy_config` tools still save independently loaded disk snapshots without config-commit admission or publication. `model_routing_config upsert_agent` uses dirty-path persistence so unrelated values and comments survive, but its other actions and `proxy_config` still write full typed snapshots. These non-participating writers can lose same-path concurrent edits or leave published readers stale. Migrating them into the participating writer contract remains separate work.
-- Publication does not itself apply config to running subsystems. The application ledger records acknowledgements from existing RPC model-provider refreshes; other daemon-owned components still require `/admin/reload`. New security overlays and channel handover behavior remain gated by [ADR-012](./decisions/ADR-012-generation-scoped-live-config-apply.md).
+- Publication does not itself apply config to running subsystems. The application ledger records acknowledgements from existing RPC model-provider refreshes and from RPC sessions that rebuild their `knowledge` tool between turns; other daemon-owned components still require `/admin/reload`. New security overlays and channel handover behavior remain gated by [ADR-012](./decisions/ADR-012-generation-scoped-live-config-apply.md).
 
 ## Application status
 
 `GET /api/config/reload-status` preserves `pending_reload` and adds an `application` view from the live config authority. RPC `config/status` preserves onboarding readiness and adds the same view. The published revision contains an opaque epoch and sequence. Each record identifies the revision actually processed, a semantic path as field/key components, and the target instance. A dotted map key remains one component.
 
-The daemon target reports `queued_for_reload` with `daemon_reload_required`. Only an existing, selected RPC model-provider refresh can report `applied_live` for its captured session incarnation. Its record is `pending` until the owning consumer acknowledges, and a refused instance update is `rejected`. Schema application metadata identifies potential existing refresh capability, not evidence that a running instance adopted a value. Unknown paths require reload. If changed-path extraction is unavailable, an empty path denotes a whole-config reload requirement with `change_scope_unavailable`.
+The daemon target reports `queued_for_reload` with `daemon_reload_required`. A session record can report `applied_live` for its captured session incarnation in two cases: an existing, selected RPC model-provider refresh, and an RPC session that rebuilt its `knowledge` tool for `knowledge.enabled` before its next turn. The record is `pending` until the owning consumer acknowledges. A refused model-provider update is `rejected`; a session that cannot rebuild its tools is `queued_for_reload`. A save outside RPC cannot name live sessions, so its session record appears only once a session adopts the change. Schema application metadata identifies potential existing refresh capability, not evidence that a running instance adopted a value. Unknown paths require reload. If changed-path extraction is unavailable, an empty path denotes a whole-config reload requirement with `change_scope_unavailable`.
 
 The HTTP view contains daemon records only. RPC session records additionally require current session-read grants, the agent selector, authenticated principal ownership, connection ownership and the current live incarnation. Administrators and the shared operator retain the existing principal-ownership bypass. No config values, credentials, transcripts or provider error text enter these records. Removing or replacing a session retires its record at the guarded status-read boundary; an old callback cannot recreate it or acknowledge its successor.
 
