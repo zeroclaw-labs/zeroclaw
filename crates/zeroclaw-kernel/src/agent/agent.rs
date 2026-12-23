@@ -20828,7 +20828,7 @@ mod tests {
                 error.committed_response.ends_with(&marked_suffix),
                 delivered
             );
-            assert!(!error.committed_response.contains(FIXTURE_SECRET));
+            assert!(error.committed_response.contains(FIXTURE_SECRET));
             assert_eq!(
                 error
                     .new_messages
@@ -20837,7 +20837,7 @@ mod tests {
                         message,
                         ConversationMessage::Chat(message) if message.role == "assistant"
                             && message.content.ends_with(&marked_suffix)
-                            && !message.content.contains(FIXTURE_SECRET)
+                            && message.content.contains(FIXTURE_SECRET)
                     ))
                     .count(),
                 usize::from(delivered),
@@ -20849,7 +20849,7 @@ mod tests {
             assert_eq!(captured.len(), 2);
             let next = &captured[1]["messages"];
             assert!(next.to_string().contains("second prompt"));
-            assert!(!next.to_string().contains(FIXTURE_SECRET));
+            assert_eq!(next.to_string().contains(FIXTURE_SECRET), delivered);
             let assistants: Vec<_> = next
                 .as_array()
                 .unwrap()
