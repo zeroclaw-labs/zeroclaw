@@ -12,6 +12,7 @@ use zeroclaw_api::{
 use crate::{
     accounting::{
         GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure, GoalOperationAccountingFactory,
+        GoalOrdinarySpendRefusal,
     },
     task::{
         GoalAccountingState, GoalBlocker, GoalBlockerKind, GoalPauseReason, GoalPauseState,
@@ -38,6 +39,10 @@ pub(super) const MAX_VERIFIER_BLOCKER_PAYLOAD_BYTES: usize = 4_096;
 pub enum GoalExecutionOutcome {
     Completed,
     VerifierBlocked,
+    /// A fully accounted ordinary spend limit refused further work.
+    BudgetPaused,
+    /// A competing lifecycle transition ended this execution epoch.
+    Fenced,
 }
 
 /// Executes a Goal through the already validated session driver. Accounting
@@ -55,6 +60,27 @@ fn is_accounting_failure(error: &anyhow::Error) -> bool {
         || error
             .chain()
             .any(|cause| cause.is::<GoalAccountingFailure>())
+}
+
+fn is_clean_spend_refusal(error: &anyhow::Error) -> bool {
+    use zeroclaw_api::turn_stop::{TurnStopCode, turn_stop};
+
+    if !matches!(turn_stop(error), Some(stop) if stop.code == TurnStopCode::BudgetExhausted)
+        || is_accounting_failure(error)
+    {
+        return false;
+    }
+    let mut found = false;
+    for marker in error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<GoalOrdinarySpendRefusal>())
+    {
+        found = true;
+        if !marker.clean_tool_phase() {
+            return false;
+        }
+    }
+    found
 }
 
 #[derive(Debug)]
@@ -99,9 +125,10 @@ impl GoalExecutionEngine {
     /// acquisition or its config refusal, resume-response append, and history
     /// access—make no durable lifecycle change. The owning caller must settle
     /// the exact execution epoch when such an error follows a transition.
-    /// After the first parent operation, errors either record a guarded Failed
-    /// disposition or leave a competing transition intact. The original error
-    /// is retained; restart reconciliation owns an epoch the store cannot write.
+    /// After the first parent operation, a clean ordinary spend refusal pauses
+    /// the exact Goal; a competing transition returns `Fenced`. Other errors
+    /// record a guarded Failed disposition or leave a competing transition
+    /// intact. Restart reconciliation owns an epoch the store cannot write.
     pub async fn run(
         &self,
         settings: &GoalHostSettings<'_>,
@@ -179,6 +206,11 @@ impl GoalExecutionEngine {
                     }
                 }
                 Err(error) => {
+                    if is_clean_spend_refusal(&error) {
+                        return self
+                            .pause_ordinary_spend_refusal(scope, accountant.as_ref(), error)
+                            .await;
+                    }
                     let (reason, error) = self
                         .classify_operation_failure(
                             scope,
@@ -221,6 +253,11 @@ impl GoalExecutionEngine {
                     response
                 }
                 Err(error) => {
+                    if is_clean_spend_refusal(&error) {
+                        return self
+                            .pause_ordinary_spend_refusal(scope, accountant.as_ref(), error)
+                            .await;
+                    }
                     let (reason, error) = self
                         .classify_operation_failure(
                             scope,
@@ -255,6 +292,114 @@ impl GoalExecutionEngine {
                         .await);
                 }
             }
+        }
+    }
+
+    async fn pause_ordinary_spend_refusal(
+        &self,
+        scope: &GoalExecutionScope,
+        accountant: &dyn crate::accounting::GoalOperationAccounting,
+        error: anyhow::Error,
+    ) -> Result<GoalExecutionOutcome> {
+        if let Err(accounting_error) = self.require_complete_accounting(scope, accountant).await {
+            return Err(with_visible_context(
+                accounting_error,
+                &format!("while handling {error:#}"),
+            ));
+        }
+        let running = match self
+            .registry
+            .current_goal_for_session(scope.session_id())
+            .await
+        {
+            Ok(task) => task.is_some_and(|task| {
+                task.id == scope.task_id()
+                    && task.status == TaskStatus::Running
+                    && task.execution_epoch == scope.execution_epoch()
+            }),
+            Err(read_error) => {
+                return Err(self
+                    .fail_with(
+                        scope,
+                        LIFECYCLE_PERSISTENCE_FAILED,
+                        with_visible_context(
+                            error,
+                            &format!("failed to read Goal lifecycle: {read_error:#}"),
+                        ),
+                    )
+                    .await);
+            }
+        };
+        if !running {
+            return Ok(GoalExecutionOutcome::Fenced);
+        }
+        let pause = GoalPauseState {
+            reason: GoalPauseReason::BudgetExhausted,
+            description: None,
+            blockers: vec![GoalBlocker {
+                kind: GoalBlockerKind::Budget,
+                message: error.to_string(),
+                payload: None,
+            }],
+        };
+        match self
+            .registry
+            .pause_session_goal(
+                scope.task_id(),
+                scope.session_id(),
+                scope.execution_epoch(),
+                pause,
+            )
+            .await
+        {
+            Ok(GoalTransitionResult::Applied) => Ok(GoalExecutionOutcome::BudgetPaused),
+            Ok(GoalTransitionResult::Stale | GoalTransitionResult::Missing) => {
+                match self
+                    .registry
+                    .current_goal_for_session(scope.session_id())
+                    .await
+                {
+                    Ok(task)
+                        if !task.as_ref().is_some_and(|task| {
+                            task.id == scope.task_id()
+                                && task.status == TaskStatus::Running
+                                && task.execution_epoch == scope.execution_epoch()
+                        }) =>
+                    {
+                        Ok(GoalExecutionOutcome::Fenced)
+                    }
+                    Ok(_) => Err(self
+                        .fail_with(
+                            scope,
+                            LIFECYCLE_PERSISTENCE_FAILED,
+                            with_visible_context(
+                                error,
+                                "Goal budget pause lost its execution fence",
+                            ),
+                        )
+                        .await),
+                    Err(read_error) => Err(self
+                        .fail_with(
+                            scope,
+                            LIFECYCLE_PERSISTENCE_FAILED,
+                            with_visible_context(
+                                error,
+                                &format!("failed to recheck Goal lifecycle: {read_error:#}"),
+                            ),
+                        )
+                        .await),
+                }
+            }
+            Err(write_error) => Err(self
+                .fail_with(
+                    scope,
+                    LIFECYCLE_PERSISTENCE_FAILED,
+                    with_visible_context(
+                        error,
+                        &format!("failed to record Goal budget pause: {write_error:#}"),
+                    ),
+                )
+                .await),
         }
     }
 
@@ -672,6 +817,29 @@ mod quiescence_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumable_spend_refusal_requires_a_clean_marker_and_outer_budget_stop() {
+        use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag};
+
+        let budget = || anyhow::Error::new(TurnStop::fatal(TurnStopCode::BudgetExhausted, "spent"));
+        assert!(!is_clean_spend_refusal(&budget()));
+        assert!(is_clean_spend_refusal(&anyhow::Error::new(
+            GoalOrdinarySpendRefusal::new(budget(), true)
+        )));
+        assert!(!is_clean_spend_refusal(&anyhow::Error::new(
+            GoalOrdinarySpendRefusal::new(budget(), false)
+        )));
+        let mixed = anyhow::Error::new(GoalOrdinarySpendRefusal::new(budget(), false));
+        let mixed = anyhow::Error::new(GoalOrdinarySpendRefusal::new(mixed, true));
+        assert!(!is_clean_spend_refusal(&mixed));
+        let clean = anyhow::Error::new(GoalOrdinarySpendRefusal::new(budget(), true));
+        let capped = tag(
+            clean,
+            TurnStop::close_out(TurnStopCode::MaxIterations, "limit"),
+        );
+        assert!(!is_clean_spend_refusal(&capped));
+    }
 
     #[test]
     fn accounting_failures_are_classified_by_type_through_context_layers() {

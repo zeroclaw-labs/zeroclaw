@@ -239,7 +239,14 @@ impl ResolvedModelAccess<'_> {
         }
         // Fail closed before spending a provider call when the enclosing turn's
         // cost budget is already exhausted. No-op when unscoped.
-        crate::agent::turn::provider_call::enforce_tool_loop_budget()?;
+        if let Err(error) = crate::agent::turn::provider_call::enforce_tool_loop_budget() {
+            if crate::agent::cost::goal_operation_accounting_is_scoped() {
+                return Err(
+                    zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(error, true).into(),
+                );
+            }
+            return Err(error);
+        }
         // This one-shot seam does not run the full multimodal preparation
         // (`prepare_messages_for_provider`): callers that want images in the
         // request normalize before calling, and the max-iteration graceful

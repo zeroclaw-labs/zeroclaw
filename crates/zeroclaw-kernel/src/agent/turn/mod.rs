@@ -2134,6 +2134,7 @@ async fn run_tool_call_loop_scoped<'a>(
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
     bridge_profile_effort: bool,
 ) -> Result<String> {
+    let mut goal_tool_batch_started = false;
     let model_switch_state = p
         .exec
         .model_switch_callback
@@ -3362,7 +3363,16 @@ async fn run_tool_call_loop_scoped<'a>(
         // called. The warning goes first so a turn that is about to be
         // stopped by the hard limit is never the first sign of trouble.
         announce_budget_warning(event_tx.as_ref(), &mut budget_warning_sent);
-        enforce_tool_loop_budget()?;
+        if let Err(error) = enforce_tool_loop_budget() {
+            if crate::agent::cost::goal_operation_accounting_is_scoped() {
+                return Err(zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(
+                    error,
+                    !goal_tool_batch_started,
+                )
+                .into());
+            }
+            return Err(error);
+        }
 
         if single_tool_rounds_requested
             && !tool_specs.is_empty()
@@ -4315,6 +4325,9 @@ async fn run_tool_call_loop_scoped<'a>(
             refused: false,
         };
         let live_sop_queue = crate::ports::sop::new_live_action_queue();
+        if !cancelled_in_preparation && !executable_calls.is_empty() {
+            goal_tool_batch_started = true;
+        }
         let execution = crate::ports::sop::scope_live_action_queue(live_sop_queue.clone(), async {
             if allow_parallel_execution && executable_calls.len() > 1 {
                 let meta = ctx.meta();
@@ -12670,6 +12683,12 @@ mod tool_lifecycle_abandonment_tests {
         assert_eq!(
             zeroclaw_api::turn_stop::turn_stop(&error).unwrap().code,
             zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
+        );
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>()
+                .unwrap()
+                .clean_tool_phase()
         );
         assert!(accounting.sequence.lock().unwrap().is_empty());
         assert!(accounting.settlements.lock().unwrap().is_empty());

@@ -1644,6 +1644,11 @@ enum ScriptedStep {
 #[derive(Clone, Copy)]
 enum ScriptedFault {
     FailAppend,
+    ParentSpendRefusal,
+    VerifierSpendRefusal,
+    ParentUncleanSpendRefusal,
+    ParentSpendRefusalWithUnknownUsage,
+    PauseThenSpendRefusal,
     PauseDuringAppend,
     PauseDuringVerifier,
     ParentError,
@@ -1713,6 +1718,17 @@ struct ScriptedLease {
 }
 
 impl ScriptedLease {
+    fn ordinary_spend_refusal(clean_tool_phase: bool) -> anyhow::Error {
+        use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
+        use zeroclaw_goal::accounting::GoalOrdinarySpendRefusal;
+
+        let cause = anyhow::Error::new(TurnStop::fatal(
+            TurnStopCode::BudgetExhausted,
+            "fixture ordinary spend limit reached",
+        ));
+        anyhow::Error::new(GoalOrdinarySpendRefusal::new(cause, clean_tool_phase))
+    }
+
     async fn run_anthropic(&self, case: AnthropicCase) -> anyhow::Result<String> {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
         use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
@@ -2086,6 +2102,20 @@ impl GoalSessionExecutionLease for ScriptedLease {
             script.fault
         };
         match fault {
+            Some(ScriptedFault::ParentSpendRefusal) => {
+                return Err(Self::ordinary_spend_refusal(true));
+            }
+            Some(ScriptedFault::ParentUncleanSpendRefusal) => {
+                return Err(Self::ordinary_spend_refusal(false));
+            }
+            Some(ScriptedFault::ParentSpendRefusalWithUnknownUsage) => {
+                self.settle_unknown(scope).await?;
+                return Err(Self::ordinary_spend_refusal(true));
+            }
+            Some(ScriptedFault::PauseThenSpendRefusal) => {
+                self.pause(scope).await;
+                return Err(Self::ordinary_spend_refusal(true));
+            }
             Some(ScriptedFault::ParentError) => anyhow::bail!("fixture provider failed"),
             Some(ScriptedFault::PauseThenParentError) => {
                 self.pause(scope).await;
@@ -2265,6 +2295,9 @@ impl GoalSessionExecutionLease for ScriptedLease {
             script.fault
         };
         match fault {
+            Some(ScriptedFault::VerifierSpendRefusal) => {
+                return Err(Self::ordinary_spend_refusal(true));
+            }
             Some(ScriptedFault::PauseDuringVerifier) => self.pause(scope).await,
             Some(ScriptedFault::ParentAnthropic(
                 AnthropicCase::CompleteHandoffStreamed
@@ -3497,6 +3530,140 @@ async fn engine_unknown_outcome_does_not_overwrite_winning_pause() {
         1
     );
     assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+}
+
+#[tokio::test]
+async fn engine_clean_parent_spend_refusal_pauses_resumably() {
+    let mut fixture = EngineFixture::new(&[], &[], Some(ScriptedFault::ParentSpendRefusal)).await;
+    fixture.run().await.unwrap();
+    let task = fixture.task().await;
+    assert_eq!(task.status, TaskStatus::Paused);
+    assert_eq!(task.execution_epoch, fixture.scope.execution_epoch() + 1);
+    let goal = fixture
+        .store
+        .get_goal_task(fixture.scope.task_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.pause_reason, Some(GoalPauseReason::BudgetExhausted));
+    assert!(
+        goal.blockers
+            .iter()
+            .any(|blocker| { blocker.kind == zeroclaw_goal::task::GoalBlockerKind::Budget })
+    );
+}
+
+#[tokio::test]
+async fn engine_clean_verifier_spend_refusal_preserves_candidate_and_pauses() {
+    let mut fixture =
+        EngineFixture::new(&["answer"], &[], Some(ScriptedFault::VerifierSpendRefusal)).await;
+    fixture.run().await.unwrap();
+    assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+    assert_eq!(
+        fixture.history(),
+        vec![("assistant".into(), "answer".into())]
+    );
+    let goal = fixture
+        .store
+        .get_goal_task(fixture.scope.task_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.pause_reason, Some(GoalPauseReason::BudgetExhausted));
+}
+
+#[tokio::test]
+async fn engine_spend_refusal_is_rechecked_on_resume() {
+    let mut fixture = EngineFixture::new(
+        &["done"],
+        &[SCRIPTED_COMPLETE],
+        Some(ScriptedFault::ParentSpendRefusal),
+    )
+    .await;
+    fixture.run().await.unwrap();
+    let initial_epoch = fixture.task().await.execution_epoch;
+    for clear_limit in [false, true] {
+        if clear_limit {
+            fixture.driver.script.lock().unwrap().fault = None;
+        }
+        let (_, request) = fixture
+            .runtime
+            .submit(
+                &host_settings(&fixture.config),
+                matrix_ingress(),
+                fixture.driver.clone(),
+                GoalCommand::Resume { response: None },
+            )
+            .await
+            .unwrap()
+            .into_parts();
+        let request = request.unwrap();
+        fixture.scope = request.scope().clone();
+        fixture.request = Some(request);
+        fixture.run().await.unwrap();
+        if !clear_limit {
+            assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+            assert!(fixture.history().is_empty());
+            assert!(fixture.task().await.execution_epoch > initial_epoch);
+        }
+    }
+    assert_eq!(fixture.task().await.status, TaskStatus::Completed);
+    assert_eq!(fixture.history(), vec![("assistant".into(), "done".into())]);
+}
+
+#[tokio::test]
+async fn engine_unclean_spend_refusal_remains_terminal() {
+    let mut fixture =
+        EngineFixture::new(&[], &[], Some(ScriptedFault::ParentUncleanSpendRefusal)).await;
+    let error = fixture.run().await.unwrap_err();
+    assert!(format!("{error:#}").contains("fixture ordinary spend limit reached"));
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+}
+
+#[tokio::test]
+async fn engine_spend_refusal_with_unknown_usage_remains_terminal() {
+    let mut fixture = EngineFixture::new(
+        &[],
+        &[],
+        Some(ScriptedFault::ParentSpendRefusalWithUnknownUsage),
+    )
+    .await;
+    let error = fixture.run().await.unwrap_err();
+    assert!(format!("{error:#}").contains("fixture ordinary spend limit reached"));
+    assert!(format!("{error:#}").contains("outcome of an earlier Goal model call is unknown"));
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+    assert_eq!(
+        fixture.reason().await.as_deref(),
+        Some("accounting_missing_or_invalid")
+    );
+}
+
+#[tokio::test]
+async fn engine_spend_refusal_does_not_replace_operator_pause() {
+    let mut fixture =
+        EngineFixture::new(&[], &[], Some(ScriptedFault::PauseThenSpendRefusal)).await;
+    fixture.run().await.unwrap();
+    assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+    let goal = fixture
+        .store
+        .get_goal_task(fixture.scope.task_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.pause_reason, Some(GoalPauseReason::OperatorPaused));
+}
+
+#[tokio::test]
+async fn engine_spend_pause_write_failure_keeps_the_original_refusal() {
+    let mut fixture = EngineFixture::new(&[], &[], Some(ScriptedFault::ParentSpendRefusal)).await;
+    fixture.reject_status_write("paused");
+    let error = fixture.run().await.unwrap_err();
+    assert!(format!("{error:#}").contains("fixture ordinary spend limit reached"));
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+    assert_eq!(
+        fixture.reason().await.as_deref(),
+        Some("lifecycle_persistence_failed")
+    );
 }
 
 #[tokio::test]

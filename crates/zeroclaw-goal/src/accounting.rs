@@ -58,6 +58,42 @@ impl std::fmt::Display for GoalOperationFenced {
 
 impl std::error::Error for GoalOperationFenced {}
 
+/// Evidence that the ordinary spend gate refused a Goal operation before
+/// dispatch. A clean tool phase means no tool batch has started in this turn.
+#[derive(Debug)]
+pub struct GoalOrdinarySpendRefusal {
+    source: anyhow::Error,
+    clean_tool_phase: bool,
+}
+
+impl GoalOrdinarySpendRefusal {
+    /// Retain the original refusal and whether this turn's tool phase is clean.
+    pub fn new(source: anyhow::Error, clean_tool_phase: bool) -> Self {
+        Self {
+            source,
+            clean_tool_phase,
+        }
+    }
+
+    /// Whether no tool batch had started before this refusal.
+    #[must_use]
+    pub fn clean_tool_phase(&self) -> bool {
+        self.clean_tool_phase
+    }
+}
+
+impl std::fmt::Display for GoalOrdinarySpendRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, formatter)
+    }
+}
+
+impl std::error::Error for GoalOrdinarySpendRefusal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 /// Goal accounting made incomplete by an observed condition, closing admission
 /// to every further Goal-owned model call. Delivered errors retain their original
 /// detail; failures retained by an accounting owner are scrubbed before reuse.
