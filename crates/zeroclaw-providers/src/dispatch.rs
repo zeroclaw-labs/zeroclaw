@@ -690,13 +690,7 @@ where
             }
         };
         let result = match attempt.lease() {
-            Some(lease) => {
-                if structured {
-                    lease.poll_structured(poll)
-                } else {
-                    lease.poll_scope(poll)
-                }
-            }
+            Some(lease) => lease.poll_scope(poll),
             None => poll(),
         };
         if let Poll::Ready(result) = &result
