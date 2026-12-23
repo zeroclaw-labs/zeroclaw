@@ -5101,6 +5101,18 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         Ok(legacy_history_text(&message))
     }
 
+    async fn chat_with_attempt_budget(
+        &self,
+        request: crate::traits::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        _policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<crate::traits::ChatResponse> {
+        self.chat_inner(request, model, temperature, Some(budget))
+            .await
+    }
+
     async fn chat_with_history(
         &self,
         messages: &[ChatMessage],
