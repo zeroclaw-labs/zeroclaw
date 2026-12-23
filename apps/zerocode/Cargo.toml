@@ -46,7 +46,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"
 # Inspect the existing X.509 validity before reusing an OIDC device certificate.
-x509-parser = "0.16"
+x509-parser = "0.18"
 sha2 = "0.10"
 base64 = "0.22"
 hex = "0.4"
@@ -57,7 +57,7 @@ webpki-roots = "0.26"
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["logging", "tls12", "ring"] }
 # Client-side enrollment uses local P-256 CSR generation and relay wire helpers
 # so zerocode remains an RPC-only surface and does not link zeroclaw-* crates.
-rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "x509-parser"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
 # Wipe the in-memory client private key on drop (it is generated locally, written
 # 0600, and never transmitted).
 zeroize = "1.8"
@@ -83,3 +83,7 @@ wiremock = "0.6"
 # (e.g. the enrollment read timeout) assert instantly instead of sleeping out
 # the real timeout. Test-only: it does not reach the shipped binary.
 tokio = { version = "1.50", default-features = false, features = ["test-util"] }
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

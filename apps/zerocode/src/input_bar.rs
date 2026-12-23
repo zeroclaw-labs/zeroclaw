@@ -50,6 +50,7 @@ enum SlashCommandId {
     LoadSession,
     Model,
     ModelProvider,
+    ReloadContext,
     RestartSession,
     ToggleThinking,
 }
@@ -103,6 +104,11 @@ const LOCAL_COMMANDS: &[LocalCommandDescriptor] = &[
     LocalCommandDescriptor {
         id: SlashCommandId::ModelProvider,
         name: "model-provider",
+        aliases: &[],
+    },
+    LocalCommandDescriptor {
+        id: SlashCommandId::ReloadContext,
+        name: "reload-context",
         aliases: &[],
     },
     LocalCommandDescriptor {
@@ -195,6 +201,7 @@ impl SlashCommandRegistry {
             // non-command instead of silently ignoring the text the user typed.
             (SlashCommandId::ChangeDirectory, Some(_)) => SlashCommand::NotACommand,
             (SlashCommandId::RestartSession, None) => SlashCommand::RestartSession,
+            (SlashCommandId::ReloadContext, None) => SlashCommand::ReloadContext,
             (SlashCommandId::ToggleThinking, None) => SlashCommand::ToggleThinking,
             (SlashCommandId::Browse, None) => SlashCommand::EnterBrowseMode,
             (SlashCommandId::Help, None) => SlashCommand::OpenHelp,
@@ -249,6 +256,11 @@ pub(crate) enum InputBarAction {
     /// User typed `/restart-session`, `/new-session`, or `/new` — parent should close
     /// the current session and open a fresh one for the same agent/workspace.
     RestartSession,
+    /// User typed `/reload-context` — parent asks the daemon to re-read the
+    /// agent's personality files (`AGENTS.md`, `SOUL.md`, ...) for this
+    /// session. Sessions otherwise keep the text from their first turn so an
+    /// edit doesn't invalidate the prompt cache.
+    ReloadContext,
     /// User typed `/change-directory` — parent should open a directory picker
     /// and start a new session in the selected directory. Takes no argument:
     /// the root is always chosen interactively.
@@ -305,6 +317,8 @@ enum SlashCommand<'a> {
     /// `/model-provider` (no arg) — open the two-stage model_provider picker.
     ModelProviderPicker,
     RestartSession,
+    /// `/reload-context` — re-read the agent's personality files.
+    ReloadContext,
     /// `/change-directory` — open the directory picker for a new session.
     ChangeDirectory,
     EnterBrowseMode,
@@ -347,7 +361,7 @@ fn push_hard_wrapped(
 
     // Advance by grapheme so presentation sequences (e.g. ⚠️) stay one unit.
     for (offset, grapheme, g_width_usize) in
-        crate::display_width::grapheme_widths(&text[start..end])
+        crate::display_width::grapheme_widths(text.get(start..end).unwrap_or_default())
     {
         let byte_idx = start + offset;
         let g_width = u16::try_from(g_width_usize).unwrap_or(u16::MAX);
@@ -402,8 +416,11 @@ fn push_wrapped_physical_line(
     let mut idx = start;
 
     while idx < end {
-        let Some((_, first_grapheme, _)) =
-            crate::display_width::grapheme_widths(&text[idx..end]).next()
+        // `idx` and `end` sit on grapheme boundaries this loop produced.
+        let Some(rest) = text.get(idx..end) else {
+            break;
+        };
+        let Some((_, first_grapheme, _)) = crate::display_width::grapheme_widths(rest).next()
         else {
             break;
         };
@@ -412,7 +429,7 @@ fn push_wrapped_physical_line(
             let ws_start = idx;
             let mut ws_end = idx;
             let mut ws_width = 0u16;
-            for (off, g, w) in crate::display_width::grapheme_widths(&text[idx..end]) {
+            for (off, g, w) in crate::display_width::grapheme_widths(rest) {
                 if !grapheme_is_whitespace(g) {
                     break;
                 }
@@ -429,7 +446,7 @@ fn push_wrapped_physical_line(
         let word_start = idx;
         let mut word_end = idx;
         let mut word_width = 0u16;
-        for (off, g, w) in crate::display_width::grapheme_widths(&text[idx..end]) {
+        for (off, g, w) in crate::display_width::grapheme_widths(rest) {
             if grapheme_is_whitespace(g) {
                 break;
             }
@@ -577,7 +594,7 @@ fn cursor_to_visual(text: &str, cursor: usize, width: u16) -> (u16, u16) {
             let col = if cursor == line.end {
                 line.width
             } else {
-                str_cell_width(&text[line.start..cursor])
+                text.get(line.start..cursor).map_or(0, str_cell_width)
             };
             return (row.try_into().unwrap_or(u16::MAX), col.min(width));
         }
@@ -603,7 +620,7 @@ fn visual_to_cursor(text: &str, target_row: u16, target_col: u16, width: u16) ->
 
     let mut col = 0u16;
     for (offset, _grapheme, g_width_usize) in
-        crate::display_width::grapheme_widths(&text[line.start..line.end])
+        crate::display_width::grapheme_widths(text.get(line.start..line.end).unwrap_or_default())
     {
         if col >= target_col {
             return line.start + offset;
@@ -911,7 +928,7 @@ impl InputBarState {
     /// Purely local clipboard output; safe without a daemon connection.
     pub(crate) fn copy_selection(&self) -> Option<std::io::Result<clipboard::CopyOutcome>> {
         let (start, end) = self.selection.filter(|(start, end)| start < end)?;
-        Some(clipboard::copy_text(&self.input[start..end]))
+        Some(clipboard::copy_text(self.input.get(start..end)?))
     }
 
     /// Resolve ownership through the same configured action table as dispatch.
@@ -978,8 +995,9 @@ impl InputBarState {
     /// Delete the selected range and return the deleted text.
     /// Moves cursor to the start of the selection.
     fn delete_selection(&mut self) -> Option<String> {
-        if let Some((start, end)) = self.selection.take() {
-            let deleted = self.input[start..end].to_string();
+        if let Some((start, end)) = self.selection.take()
+            && let Some(deleted) = self.input.get(start..end).map(str::to_string)
+        {
             self.input.replace_range(start..end, "");
             self.cursor = start;
             self.selection_anchor = None;
@@ -1157,16 +1175,17 @@ impl InputBarState {
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                // Row 0 and the last row are the borders.
-                let inner_top = area.y + 1;
-                let inner_bottom = area.y + area.height.saturating_sub(1);
-                if mouse.row >= inner_top && mouse.row < inner_bottom {
-                    let index = self.autocomplete_scroll + usize::from(mouse.row - inner_top);
-                    if let Some(choice) = self.autocomplete_matches.get(index).cloned() {
-                        self.autocomplete_index = Some(index);
-                        self.apply_autocomplete_choice(&choice);
-                        self.dismiss_autocomplete();
-                    }
+                if let Some(index) = mouse::panel_list_click_index(
+                    mouse.column,
+                    mouse.row,
+                    area,
+                    self.autocomplete_scroll,
+                    self.autocomplete_matches.len(),
+                ) && let Some(choice) = self.autocomplete_matches.get(index).cloned()
+                {
+                    self.autocomplete_index = Some(index);
+                    self.apply_autocomplete_choice(&choice);
+                    self.dismiss_autocomplete();
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -2060,6 +2079,7 @@ impl InputBarState {
                 }
                 SlashCommand::ClearQueue(idx) => InputBarAction::ClearQueue(idx),
                 SlashCommand::RestartSession => InputBarAction::RestartSession,
+                SlashCommand::ReloadContext => InputBarAction::ReloadContext,
                 SlashCommand::ChangeDirectory => InputBarAction::ChangeDirectory,
                 SlashCommand::LoadSession(query) => InputBarAction::LoadSession(query.to_string()),
                 SlashCommand::LoadSessionPicker => InputBarAction::OpenSessionPicker,
@@ -2229,6 +2249,11 @@ impl InputBarState {
 
         let mut lines: Vec<Line<'_>> = Vec::with_capacity(visual.len());
 
+        // Row bounds come from the wrapper and the selection from cursor moves;
+        // both sit on grapheme boundaries of the current input.
+        let input = self.input.as_str();
+        let segment = move |start: usize, end: usize| input.get(start..end).unwrap_or_default();
+
         for vl in &visual {
             let seg_start = vl.start;
             let seg_end = vl.end;
@@ -2241,23 +2266,17 @@ impl InputBarState {
 
                 if overlap_start < overlap_end {
                     if overlap_start > seg_start {
-                        spans.push(Span::styled(
-                            &self.input[seg_start..overlap_start],
-                            input_style,
-                        ));
+                        spans.push(Span::styled(segment(seg_start, overlap_start), input_style));
                     }
-                    spans.push(Span::styled(
-                        &self.input[overlap_start..overlap_end],
-                        sel_style,
-                    ));
+                    spans.push(Span::styled(segment(overlap_start, overlap_end), sel_style));
                     if overlap_end < seg_end {
-                        spans.push(Span::styled(&self.input[overlap_end..seg_end], input_style));
+                        spans.push(Span::styled(segment(overlap_end, seg_end), input_style));
                     }
                 } else {
-                    spans.push(Span::styled(&self.input[seg_start..seg_end], input_style));
+                    spans.push(Span::styled(segment(seg_start, seg_end), input_style));
                 }
             } else {
-                spans.push(Span::styled(&self.input[seg_start..seg_end], input_style));
+                spans.push(Span::styled(segment(seg_start, seg_end), input_style));
             }
 
             lines.push(Line::from(spans));
@@ -2354,11 +2373,23 @@ impl InputBarState {
 
         let label_owned = turn_status.label(turn_started_at);
         let label: &str = &label_owned;
+        // The composer is the place you act, so its border carries the theme's
+        // title colour while it accepts input. During a turn it recedes to the
+        // quiet border; the turn label still reports the live state.
+        let border_style = if turn_in_flight {
+            theme::dim_style()
+        } else {
+            theme::input_border_style()
+        };
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(theme::dim_style())
+            .border_style(border_style)
             .title(Span::styled(label, theme::title_style()))
             .title_bottom(Span::styled("?=help", theme::dim_style()));
+        f.render_widget(
+            ratatui::widgets::Block::default().style(theme::fill_style()),
+            input_area,
+        );
 
         if self.input.is_empty() && !turn_in_flight {
             // A paused queue takes the empty input line as ghost text in the
@@ -2515,32 +2546,18 @@ impl InputBarState {
             })
             .collect::<Vec<_>>();
 
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(theme::overlay_border_style())
-            .style(theme::fill_style())
-            .title(Span::styled(format!(" {title} "), theme::heading_style()))
+        let block = theme::outlined_popup_block(&title)
             .title_bottom(Span::styled(format!(" {hint} "), theme::dim_style()));
+        let inner = block.inner(modal);
         f.render_widget(Clear, modal);
         f.render_widget(List::new(items).block(block), modal);
-        self.last_attachment_manager_area = Some(Rect::new(
-            modal.x + 1,
-            modal.y + 1,
-            inner_width,
-            visible_rows as u16,
-        ));
-
-        let buf = f.buffer_mut();
-        if manager.scroll > 0 {
-            buf[(modal.x + modal.width - 1, modal.y)]
-                .set_char('▲')
-                .set_style(theme::accent_style());
-        }
-        if manager.scroll + visible_rows < self.pending_attachments.len() {
-            buf[(modal.x + modal.width - 1, modal.y + modal.height - 1)]
-                .set_char('▼')
-                .set_style(theme::accent_style());
-        }
+        self.last_attachment_manager_area = Some(inner);
+        crate::widgets::render_scroll_track(
+            f,
+            inner,
+            self.pending_attachments.len(),
+            manager.scroll,
+        );
     }
 
     /// Render the auto-complete popup above the input bar if active.
@@ -2605,15 +2622,16 @@ impl InputBarState {
             })
             .collect();
 
-        let fill = theme::fill_style();
-        let list = List::new(items).style(fill).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(theme::dim_style())
-                .style(fill)
-                .title(Span::styled(" Commands ", theme::heading_style())),
-        );
+        let block = theme::drawer_block("Commands");
+        let inner = block.inner(popup_rect);
+        let list = List::new(items).block(block);
         f.render_widget(list, popup_rect);
+        crate::widgets::render_scroll_track(
+            f,
+            inner,
+            self.autocomplete_matches.len(),
+            self.autocomplete_scroll,
+        );
     }
 
     /// Render the file explorer overlay on top of everything.
@@ -3962,6 +3980,14 @@ mod tests {
             SlashCommand::RestartSession
         ));
         assert!(matches!(
+            parse_slash_command("/reload-context"),
+            SlashCommand::ReloadContext
+        ));
+        assert!(matches!(
+            parse_slash_command("/reload-context now"),
+            SlashCommand::NotACommand
+        ));
+        assert!(matches!(
             parse_slash_command("/new-session"),
             SlashCommand::RestartSession
         ));
@@ -4039,6 +4065,7 @@ mod tests {
             "/model-provider",
             "/new",
             "/new-session",
+            "/reload-context",
             "/restart-session",
             "/toggle-thinking",
         ];
@@ -4834,6 +4861,88 @@ mod tests {
         let first_visible = bar.autocomplete_matches[1].clone();
         assert!(bar.handle_mouse(left_click(area.x + 2, area.y + 1)));
         assert_eq!(bar.input(), first_visible);
+    }
+
+    #[test]
+    fn utility_overlays_render_borderless_tinted_surfaces_with_scroll_tracks() {
+        let _guard = theme::set_active_for_test(theme::theme_by_name("operator_light").unwrap());
+        let expected_bg = theme::panel_surface_style().bg;
+
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("/");
+        let popup_buf = render_short_popup(&mut bar);
+        let popup_area = bar.last_autocomplete_area.expect("popup rendered");
+        assert_eq!(
+            Some(popup_buf[(popup_area.x, popup_area.y)].bg),
+            expected_bg
+        );
+        for y in popup_area.y..popup_area.bottom() {
+            for x in popup_area.x..popup_area.right() {
+                assert!(
+                    !popup_buf[(x, y)]
+                        .symbol()
+                        .contains(['┌', '┐', '└', '┘', '│', '─']),
+                    "autocomplete popup should be borderless at ({x}, {y})"
+                );
+            }
+        }
+        assert!(
+            (popup_area.y + 1..popup_area.bottom() - 1)
+                .any(|y| matches!(popup_buf[(popup_area.right() - 1, y)].symbol(), "░" | "█")),
+            "overflowing autocomplete popup should render a hatched scroll track"
+        );
+        // Clicking the right scrollbar track or left inset must be consumed
+        // by the popup without applying a completion or dismissing it.
+        assert!(bar.handle_mouse(left_click(popup_area.right() - 1, popup_area.y + 1)));
+        assert!(bar.autocomplete_active);
+        assert_eq!(bar.input(), "/");
+        assert!(bar.handle_mouse(left_click(popup_area.x, popup_area.y + 1)));
+        assert!(bar.autocomplete_active);
+        assert_eq!(bar.input(), "/");
+
+        let mut manager_bar = input_bar_with_shared_commands();
+        for index in 0..10 {
+            manager_bar.add_attachment(test_attachment(&format!("item-{index}.png")));
+        }
+        manager_bar.open_attachment_manager();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                manager_bar.render(
+                    frame,
+                    area,
+                    false,
+                    false,
+                    &TurnStatus::Idle,
+                    Instant::now(),
+                    None,
+                );
+                manager_bar.render_attachment_manager(frame, area);
+            })
+            .expect("draw attachment manager");
+        let mgr_buf = terminal.backend().buffer();
+        let inner = manager_bar
+            .last_attachment_manager_area
+            .expect("attachment manager rendered");
+        let corner = &mgr_buf[(inner.x - 1, inner.y - 1)];
+        assert_eq!(corner.symbol(), "┌");
+        assert_eq!(corner.style().fg, theme::input_border_style().fg);
+        // The first row is selected; the next row retains the canvas fill.
+        assert_eq!(
+            Some(mgr_buf[(inner.x, inner.y)].bg),
+            theme::selected_style().bg
+        );
+        assert_eq!(
+            Some(mgr_buf[(inner.x, inner.y + 1)].bg),
+            theme::fill_style().bg
+        );
+        assert!(
+            (inner.y..inner.bottom())
+                .any(|y| matches!(mgr_buf[(inner.right(), y)].symbol(), "░" | "█")),
+            "overflowing attachment manager should render a hatched scroll track"
+        );
     }
 
     #[test]

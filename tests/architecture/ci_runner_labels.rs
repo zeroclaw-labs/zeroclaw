@@ -30,9 +30,7 @@ const RUNNER_LABEL: &str = "blacksmith-8vcpu-ubuntu-2404";
 /// from the required gate's critical path entirely.
 const HOUSEKEEPING_LABEL: &str = "blacksmith-4vcpu-ubuntu-2404";
 
-/// Only task-owner recovery uses the measured Blacksmith Windows runner.
-/// Compilation and service smoke keep their GitHub-hosted images.
-const WINDOWS_RECOVERY_LABEL: &str = "blacksmith-8vcpu-windows-2025";
+const WINDOWS_LABEL: &str = "blacksmith-8vcpu-windows-2025";
 
 /// Every housekeeping job in the two workflows on the Blacksmith 4-vCPU class.
 /// Workflow-qualified IDs keep same-named jobs in different workflows distinct.
@@ -58,7 +56,7 @@ const HOUSEKEEPING_JOBS: [&str; 19] = [
     "windows-tests.yml/windows-test-scope",
 ];
 
-/// Jobs that stay on GitHub-hosted `ubuntu-latest` because they depend on the
+/// Jobs that stay on a pinned GitHub-hosted Ubuntu image because they depend on the
 /// hosted image itself. `test-landlock` exercises the Landlock LSM, which the
 /// GitHub kernel enables; a different runner class could silently skip that
 /// security coverage. Adding a job here requires a reason of that kind, not
@@ -232,7 +230,7 @@ fn rust_cache_callers_pass_a_reviewed_provider_input() {
 }
 
 #[test]
-fn windows_recovery_pins_its_runner_and_trusted_cache_writer() {
+fn windows_jobs_pin_their_runners_and_recovery_pins_its_trusted_cache_writer() {
     let blocks = runner_workflow_jobs();
     let windows_label =
         Regex::new(r"blacksmith-[a-z0-9-]*windows-[a-z0-9-]+").expect("valid runner-label pattern");
@@ -241,17 +239,33 @@ fn windows_recovery_pins_its_runner_and_trusted_cache_writer() {
         .filter(|(_, block)| windows_label.is_match(block))
         .map(|(name, _)| name.as_str())
         .collect();
-    assert_eq!(
-        claiming,
-        BTreeSet::from(["ci.yml/windows-task-owner-recovery"]),
-        "only task-owner recovery may use a Blacksmith Windows runner"
+    let expected = BTreeSet::from([
+        "ci.yml/windows-build",
+        "ci.yml/windows-clippy-tools",
+        "ci.yml/windows-task-owner-recovery",
+    ]);
+    assert_eq!(claiming, expected);
+    for name in expected {
+        assert!(
+            blocks[name].contains(&format!("    runs-on: {WINDOWS_LABEL}\n")),
+            "{name} must run on {WINDOWS_LABEL}"
+        );
+    }
+    let service = &blocks["ci.yml/windows-service-smoke"];
+    assert!(
+        service.contains("    runs-on: windows-latest\n"),
+        "service smoke and user PATH tests require the GitHub-hosted Windows runner"
     );
+    for shell in ["powershell", "pwsh"] {
+        assert!(
+            service.contains(&format!(
+                "        shell: {shell}\n        run: ./scripts/ci/windows_prebuilt.test.ps1\n"
+            )),
+            "installer PATH tests must run under {shell} on the hosted Windows runner"
+        );
+    }
 
     let recovery = &blocks["ci.yml/windows-task-owner-recovery"];
-    assert!(
-        recovery.contains(&format!("    runs-on: {WINDOWS_RECOVERY_LABEL}\n")),
-        "recovery must pin the measured Windows runner"
-    );
     assert!(
         recovery.contains("uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6")
             && !recovery.contains("uses: ./.github/actions/rust-cache"),
@@ -259,7 +273,7 @@ fn windows_recovery_pins_its_runner_and_trusted_cache_writer() {
     );
     assert!(
         recovery.contains("          shared-key: windows-recovery-blacksmith\n"),
-        "recovery needs its own stable cache rather than the GitHub compilation cache"
+        "recovery needs its own stable cache rather than the Windows compilation cache"
     );
     assert!(
         recovery.contains("          cache-on-failure: 'false'\n")
@@ -309,9 +323,17 @@ fn hosted_linux_stays_an_explicit_allowlist() {
 
     let hosted: BTreeSet<String> = blocks
         .iter()
-        .filter(|(_, block)| block.contains("    runs-on: ubuntu-latest\n"))
+        .filter(|(_, block)| {
+            block
+                .lines()
+                .any(|line| line.starts_with("    runs-on: ubuntu-"))
+        })
         .map(|(name, _)| name.clone())
         .collect();
+    assert!(
+        blocks["ci.yml/test-landlock"].contains("    runs-on: ubuntu-24.04\n"),
+        "Landlock requires the reviewed Ubuntu 24.04 kernel/package image"
+    );
     let declared: BTreeSet<String> = HOSTED_LINUX_JOBS
         .into_iter()
         .map(|name| format!("ci.yml/{name}"))
@@ -319,7 +341,7 @@ fn hosted_linux_stays_an_explicit_allowlist() {
 
     assert_eq!(
         hosted, declared,
-        "a Linux job may use GitHub-hosted ubuntu-latest only when it depends \
+        "a Linux job may use GitHub-hosted Ubuntu only when it depends \
          on the hosted image itself (see HOSTED_LINUX_JOBS): every job here is \
          one these workflows cannot run during a hosted-runner outage"
     );
