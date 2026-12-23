@@ -9,26 +9,13 @@ use zeroclaw_infra::session_backend::SessionBackend;
 const LOOKUP: &str = "LOOKUP";
 
 fn tool_call_id(row: &ChatMessage) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(&row.content)
-        .ok()?
-        .get("tool_call_id")?
-        .as_str()
-        .map(str::to_string)
+    row.tool_result
+        .as_ref()
+        .map(|result| result.tool_call_id.clone())
 }
 
 fn carrier_ids(row: &ChatMessage) -> Vec<String> {
-    serde_json::from_str::<serde_json::Value>(&row.content)
-        .ok()
-        .and_then(|value| value.get("tool_calls").cloned())
-        .and_then(|calls| calls.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|call| {
-            call.get("id")
-                .and_then(|id| id.as_str())
-                .map(str::to_string)
-        })
-        .collect()
+    row.tool_calls.iter().map(|call| call.id.clone()).collect()
 }
 
 /// The pairing rule strict OpenAI-compatible providers enforce: every `tool`

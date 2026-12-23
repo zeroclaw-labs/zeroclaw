@@ -72208,7 +72208,11 @@ Done."#;
             history
                 .iter()
                 .filter(|m| {
-                    m.role == if native { "tool" } else { "user" } && m.content.contains("65000")
+                    if native {
+                        m.tool_result.is_some() && m.content.contains("65000")
+                    } else {
+                        m.role == "user" && m.content.contains("65000")
+                    }
                 })
                 .count(),
             expected_results,
@@ -72225,7 +72229,15 @@ Done."#;
                     assert_eq!(
                         history
                             .iter()
-                            .filter(|m| m.role == role && m.content.contains(id))
+                            .filter(|m| {
+                                if role == "tool" {
+                                    m.tool_result
+                                        .as_ref()
+                                        .is_some_and(|result| result.tool_call_id == id)
+                                } else {
+                                    m.role == role && m.content.contains(id)
+                                }
+                            })
                             .count(),
                         1,
                         "{role} record {id} duplicated or missing: {history:?}"
@@ -72569,8 +72581,13 @@ Done."#;
         assert_eq!(
             history
                 .iter()
-                .filter(|m| m.role == if native { "tool" } else { "user" }
-                    && m.content.contains("65000"))
+                .filter(|m| {
+                    if native {
+                        m.tool_result.is_some() && m.content.contains("65000")
+                    } else {
+                        m.role == "user" && m.content.contains("65000")
+                    }
+                })
                 .count(),
             1,
             "results duplicated after SQLite reload: {history:?}"
@@ -72583,11 +72600,11 @@ Done."#;
             );
         }
         if native {
-            assert!(
-                history
-                    .iter()
-                    .any(|m| m.role == "tool" && m.content.contains("completed-operation"))
-            );
+            assert!(history.iter().any(|m| {
+                m.tool_result
+                    .as_ref()
+                    .is_some_and(|result| result.tool_call_id == "completed-operation")
+            }));
         } else {
             assert!(
                 history
