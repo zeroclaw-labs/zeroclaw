@@ -3515,6 +3515,7 @@ mod tests {
             output: collected.individual_results[0].output.clone(),
             success: false,
             attachments: Vec::new(),
+            sensitive_session_prompt: false,
         }];
         let mut prompt_history: Vec<ChatMessage> = Vec::new();
         append_tool_round_to_history(

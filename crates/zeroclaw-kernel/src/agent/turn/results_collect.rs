@@ -28,6 +28,10 @@ pub(crate) struct ToolRoundResult {
     pub(crate) output: String,
     pub(crate) success: bool,
     pub(crate) attachments: Vec<AttachmentReference>,
+    /// Provenance for the existing session-prompt privacy projection. This is
+    /// an execution identity flag, not content filtering or credential
+    /// rewriting.
+    pub(crate) sensitive_session_prompt: bool,
 }
 
 /// One round's collected tool results.
@@ -184,6 +188,8 @@ pub(crate) fn collect_tool_results(
             output: result_output.clone(),
             success: outcome.success,
             attachments,
+            sensitive_session_prompt:
+                crate::agent::tool_execution::is_sensitive_session_prompt_tool(&tool_name),
         });
         let _ = writeln!(
             tool_results,

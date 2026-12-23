@@ -8,10 +8,13 @@
 //! none) and a `[Tool attachments: N]` count line plus N marker lines in the
 //! prompt-mode carrier (N aggregated across the round's tools).
 
-use zeroclaw_api::tool_carrier::{render_native_attachments, render_prompt_tool_carrier};
+use zeroclaw_api::tool_carrier::{
+    marker_line, parse_marker_line, render_native_attachments, render_prompt_tool_carrier,
+};
 use zeroclaw_providers::{ChatMessage, ToolCall};
 
 use super::results_collect::ToolRoundResult;
+use crate::agent::prompt::{SESSION_PROMPT_HISTORY_RESULT_KEY, SESSION_PROMPT_TEXT_RESULT_MARKER};
 
 pub(crate) fn append_tool_round_to_history(
     history: &mut Vec<ChatMessage>,
@@ -36,12 +39,28 @@ pub(crate) fn append_tool_round_to_history(
                 ));
             }
         } else {
+            let sensitive = individual_results
+                .iter()
+                .any(|result| result.sensitive_session_prompt);
+            let marker = if sensitive {
+                SESSION_PROMPT_TEXT_RESULT_MARKER
+            } else {
+                ""
+            };
             let round_attachments: Vec<_> = individual_results
                 .iter()
                 .flat_map(|result| result.attachments.iter())
+                .filter(|attachment| {
+                    if !sensitive {
+                        return true;
+                    }
+                    let line = marker_line(attachment);
+                    !line.contains('\n') && parse_marker_line(&line).as_ref() == Some(*attachment)
+                })
                 .cloned()
                 .collect();
-            let content = render_prompt_tool_carrier(tool_results, &round_attachments);
+            let content =
+                render_prompt_tool_carrier(&format!("{marker}{tool_results}"), &round_attachments);
             history.push(ChatMessage::user(content));
         }
     } else {
@@ -66,6 +85,10 @@ fn native_result_message(result: &ToolRoundResult, tool_call_id: Option<&str>) -
         "success": result.success,
         "attachments": render_native_attachments(&result.attachments),
     });
+    let mut envelope = envelope;
+    if result.sensitive_session_prompt {
+        envelope[SESSION_PROMPT_HISTORY_RESULT_KEY] = serde_json::json!(true);
+    }
     ChatMessage::tool(envelope.to_string())
 }
 
@@ -94,6 +117,7 @@ mod tests {
             output: output.to_string(),
             success: true,
             attachments,
+            sensitive_session_prompt: false,
         }
     }
 

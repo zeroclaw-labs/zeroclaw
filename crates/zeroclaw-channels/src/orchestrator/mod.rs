@@ -28948,14 +28948,15 @@ api_key = "anthropic-key"
                 .iter()
                 .rev()
                 .find(|message| {
-                    message.role == "tool"
-                        && message
-                            .tool_result
-                            .as_ref()
-                            .is_some_and(|metadata| metadata.tool_name == "session_prompt_list")
+                    message.role == "user"
+                        && message.content.starts_with("[Tool results]")
+                        && message.content.contains("[Session-prompt tool result]")
                 })
                 .expect("the provider should receive the list result");
-            let result = result.content.as_str();
+            let (_, result) = result
+                .content
+                .rsplit_once("[Session-prompt tool result]")
+                .unwrap();
             if max_tool_result_chars == 0 {
                 assert!(result.contains(RETENTION_PRIVATE_MARKER));
             } else {
