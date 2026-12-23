@@ -519,6 +519,18 @@ impl AccountedChatScope {
         self.inner.take().with_attempts(attempts, successful_route)
     }
 
+    #[must_use]
+    pub fn take_abandoned_anthropic_incomplete(&self) -> Vec<AccountedAttempt> {
+        self.collector.close_native_incomplete()
+    }
+
+    pub fn prepare_anthropic_incomplete_recovery(
+        &self,
+        error: &zeroclaw_api::model_provider::AnthropicIncompleteError,
+    ) -> bool {
+        self.collector.prepare_cap(error)
+    }
+
     /// Preserve a semantic-empty stream cause across the exact-entry recovery walk.
     pub fn mark_stream_recovery_semantic_empty(&self) {
         crate::reliable::mark_stream_recovery_semantic_empty();
@@ -2231,6 +2243,7 @@ mod tests {
                     output_tokens: Some(2),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 "complete",
             ),
@@ -2240,6 +2253,7 @@ mod tests {
                     output_tokens: Some(0),
                     cached_input_tokens: Some(0),
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 "zero",
             ),
@@ -2249,6 +2263,7 @@ mod tests {
                     output_tokens: Some(2),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 "invalid",
             ),

@@ -2120,6 +2120,7 @@ pub(crate) mod tests {
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
         };
@@ -2823,6 +2824,7 @@ pub(crate) mod tests {
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
         };
@@ -2836,6 +2838,7 @@ pub(crate) mod tests {
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
         };
@@ -3189,6 +3192,7 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
         };
@@ -3202,6 +3206,7 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(Some(make_creds(Some(future)))),
             test_endpoint: None,
         };
@@ -3217,6 +3222,7 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(Some(make_creds(Some(past)))),
             test_endpoint: None,
         };
@@ -3230,6 +3236,7 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
         };

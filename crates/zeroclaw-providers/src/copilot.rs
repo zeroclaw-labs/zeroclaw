@@ -22,7 +22,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
 use zeroclaw_api::tool::ToolSpec;
 
 #[cfg(test)]
@@ -495,6 +494,8 @@ impl CopilotModelProvider {
         Self {
             alias: "fixture".into(),
             github_token: None,
+            max_tokens: None,
+            timeout_secs: 120,
             refresh_lock: Arc::new(Mutex::new(Some(CachedApiKey {
                 token: "fixture-credential".into(),
                 api_endpoint: endpoint.into(),
@@ -1224,6 +1225,8 @@ pub(crate) mod tests {
         CopilotModelProvider {
             alias: "test".to_string(),
             github_token: None,
+            max_tokens: None,
+            timeout_secs: 120,
             refresh_lock: Arc::new(Mutex::new(None)),
             token_dir: Some(dir),
         }
@@ -1593,7 +1596,7 @@ mod attempt_budget_tests {
         .await;
         let provider = CopilotModelProvider {
             max_tokens: None,
-            timeout_secs: BASELINE_TIMEOUT_SECS,
+            timeout_secs: zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS,
             alias: "fixture".into(),
             github_token: None,
             token_dir: None,

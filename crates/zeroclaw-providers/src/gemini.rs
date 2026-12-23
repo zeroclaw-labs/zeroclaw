@@ -578,6 +578,10 @@ impl GeminiBuilder {
         self.max_tokens = max_tokens.filter(|limit| *limit > 0);
         self
     }
+
+    pub fn extra_headers(self, _headers: std::collections::HashMap<String, String>) -> Self {
+        self
+    }
     /// Explicit API key (from `[providers.models.gemini.<alias>] api_key`).
     /// When set (and non-empty after trimming), takes precedence over every
     /// OAuth path.

@@ -287,6 +287,7 @@ mod tests {
         let model_provider = KiloCliModelProvider {
             alias: "test".to_string(),
             binary_path: PathBuf::from("/nonexistent/path/to/kilo"),
+            timeout: KILO_CLI_REQUEST_TIMEOUT,
         };
         let result = model_provider.invoke_cli("hello", "default").await;
         assert!(result.is_err());
