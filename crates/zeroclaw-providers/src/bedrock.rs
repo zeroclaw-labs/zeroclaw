@@ -884,6 +884,14 @@ impl BedrockModelProvider {
         format!("https://{ENDPOINT_PREFIX}.{region}.amazonaws.com/model/{model_id}/converse")
     }
 
+    fn converse_url(&self, region: &str, model_id: &str) -> String {
+        #[cfg(test)]
+        if let Some(base_url) = &self.test_endpoint {
+            return format!("{base_url}/model/{model_id}/converse");
+        }
+        Self::endpoint_url(region, model_id)
+    }
+
     /// Build the canonical URI for SigV4 signing. Must URI-encode the path
     /// per SigV4 spec: colons become `%3A`. AWS verifies the signature against
     /// the encoded form even though the wire request uses raw colons.
@@ -1653,9 +1661,7 @@ impl BedrockModelProvider {
         let response: reqwest::Response = match auth {
             BedrockAuth::BearerToken(token) => {
                 let region = Self::resolve_region();
-                let url = Self::endpoint_url(&region, model);
-                #[cfg(test)]
-                let url = self.test_endpoint.as_deref().unwrap_or(&url);
+                let url = self.converse_url(&region, model);
 
                 self.http_client()
                     .post(url)
@@ -1666,7 +1672,7 @@ impl BedrockModelProvider {
                     .await?
             }
             BedrockAuth::SigV4(credentials) => {
-                let url = Self::endpoint_url(&credentials.region, model);
+                let url = self.converse_url(&credentials.region, model);
                 let canonical_uri = Self::canonical_uri(model);
                 let now = chrono::Utc::now();
                 let host = credentials.host();
