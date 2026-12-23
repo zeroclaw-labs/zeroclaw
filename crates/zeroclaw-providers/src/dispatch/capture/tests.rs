@@ -1,6 +1,9 @@
 use super::*;
 use zeroclaw_api::attribution::{Attributable, Role};
-use zeroclaw_api::session_events::capture::scope_provider_capture;
+use zeroclaw_api::session_events::capture::{
+    ProviderAdmissionPort, ProviderDispatchIntent, ProviderObservationPort,
+    scope_provider_capture,
+};
 use zeroclaw_api::session_events::payloads::{StoredPayload, content_leaf, nested_refs};
 use zeroclaw_infra::session_events::open_event_store;
 
