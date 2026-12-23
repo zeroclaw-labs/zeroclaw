@@ -74,7 +74,7 @@ mod tests {
     use super::ToolRoundResult;
     use super::append_tool_round_to_history;
     use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
-    use zeroclaw_providers::{ChatMessage, ToolCall};
+    use zeroclaw_providers::ToolCall;
 
     fn image(target: &str) -> AttachmentReference {
         AttachmentReference {

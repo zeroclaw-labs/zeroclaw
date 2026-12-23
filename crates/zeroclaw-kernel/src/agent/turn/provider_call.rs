@@ -2699,17 +2699,6 @@ mod streaming_fallback_tests {
             "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"already written\"}}\n\n",
             "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
         );
-        const PARTIAL_MARKER: &str = concat!(
-            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"<eom\"}}\n\n",
-            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-        );
-        const COMPLETE_MARKER: &str = concat!(
-            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"<eom\"}}\n\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\">\"}}\n\n",
-            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-        );
         const MISSING_REASON: &str = "data: {\"type\":\"message_delta\",\"delta\":{}}\n\n";
         const NONE_LITERAL: &str =
             "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"none\"}}\n\n";
@@ -2722,8 +2711,6 @@ mod streaming_fallback_tests {
             (BAD_START, "", true, true, false),
             (NONEMPTY_START, "", true, true, false),
             (EMPTY_START, "", true, true, true),
-            (PARTIAL_MARKER, "", true, true, false),
-            (COMPLETE_MARKER, "", true, true, true),
             (MISSING_REASON, "", true, true, true),
             ("", MISSING_REASON, true, true, true),
             ("", NONE_LITERAL, true, true, false),

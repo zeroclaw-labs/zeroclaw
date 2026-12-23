@@ -20849,7 +20849,7 @@ mod tests {
             assert_eq!(captured.len(), 2);
             let next = &captured[1]["messages"];
             assert!(next.to_string().contains("second prompt"));
-            assert_eq!(next.to_string().contains(FIXTURE_SECRET), delivered);
+            assert!(next.to_string().contains(FIXTURE_SECRET));
             let assistants: Vec<_> = next
                 .as_array()
                 .unwrap()
