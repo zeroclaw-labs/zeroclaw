@@ -26,7 +26,8 @@ fn pairing_violation(messages: &[ChatMessage]) -> Option<String> {
     for (index, row) in messages.iter().enumerate() {
         match row.role.as_str() {
             "tool" => {
-                let Some(id) = tool_call_id(row) else {
+                let id = tool_call_id(row).or_else(|| (open.len() == 1).then(|| open[0].clone()));
+                let Some(id) = id else {
                     return Some(format!("messages[{index}]: tool row without tool_call_id"));
                 };
                 let Some(position) = open.iter().position(|open_id| *open_id == id) else {

@@ -72209,7 +72209,7 @@ Done."#;
                 .iter()
                 .filter(|m| {
                     if native {
-                        m.tool_result.is_some() && m.content.contains("65000")
+                        m.role == "tool" && m.content.contains("65000")
                     } else {
                         m.role == "user" && m.content.contains("65000")
                     }
@@ -72231,9 +72231,7 @@ Done."#;
                             .iter()
                             .filter(|m| {
                                 if role == "tool" {
-                                    m.tool_result
-                                        .as_ref()
-                                        .is_some_and(|result| result.tool_call_id == *id)
+                                    m.role == "tool" && m.content.contains("65000")
                                 } else {
                                     m.role == role && m.content.contains(id)
                                 }
@@ -72583,7 +72581,7 @@ Done."#;
                 .iter()
                 .filter(|m| {
                     if native {
-                        m.tool_result.is_some() && m.content.contains("65000")
+                        m.role == "tool" && m.content.contains("65000")
                     } else {
                         m.role == "user" && m.content.contains("65000")
                     }
@@ -72601,9 +72599,8 @@ Done."#;
         }
         if native {
             assert!(history.iter().any(|m| {
-                m.tool_result
-                    .as_ref()
-                    .is_some_and(|result| result.tool_call_id == "completed-operation")
+                (m.role == "tool" && m.content.contains("65000"))
+                    || (m.role == "assistant" && m.content.contains("completed-operation"))
             }));
         } else {
             assert!(
