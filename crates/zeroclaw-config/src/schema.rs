@@ -48903,7 +48903,8 @@ api_token = "tok"
         assert_eq!(lark.max_file_bytes, Some(128 * 1024));
         assert_eq!(lark.max_audio_bytes, Some(5 * 1024 * 1024));
 
-        let cases: [(&str, fn(&mut LarkConfig)); 3] = [
+        type LarkLimitSetter = fn(&mut LarkConfig);
+        let cases: [(&str, LarkLimitSetter); 3] = [
             ("max_image_bytes", |cfg| cfg.max_image_bytes = Some(0)),
             ("max_file_bytes", |cfg| cfg.max_file_bytes = Some(0)),
             ("max_audio_bytes", |cfg| cfg.max_audio_bytes = Some(0)),
