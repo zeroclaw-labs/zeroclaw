@@ -9,6 +9,7 @@ struct FixtureAdmission {
     stream: SessionStreamId,
     branch: BranchId,
     turn: TurnId,
+    context_event_id: EventId,
 }
 
 struct FixtureObservation {
@@ -48,7 +49,7 @@ impl ProviderAdmissionPort for FixtureAdmission {
         let mut prepared = SessionEvent::typed(
             self.stream,
             EventData::ProviderRequestPrepared {
-                context_event_id: EventId::new(),
+                context_event_id: self.context_event_id.clone(),
                 request_ref: StoredPayloadRef::from(&request),
                 route_attribution_ref: StoredPayloadRef::from(&route),
                 purpose: ProviderPurpose::Main,
@@ -96,6 +97,7 @@ impl Clone for FixtureAdmission {
             stream: self.stream,
             branch: self.branch.clone(),
             turn: self.turn.clone(),
+            context_event_id: self.context_event_id.clone(),
         }
     }
 }
@@ -2196,12 +2198,12 @@ impl Harness {
                 erasure_reference_commitment: None,
             })
             .expect("fixture commit");
-        let _ = context_id;
         let admission = Arc::new(FixtureAdmission {
             store: Arc::clone(&store),
             stream,
             branch,
             turn,
+            context_event_id: context_id,
         });
         Self {
             _dir: dir,
