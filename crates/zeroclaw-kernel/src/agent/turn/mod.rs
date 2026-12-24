@@ -3721,7 +3721,6 @@ async fn run_tool_call_loop_scoped<'a>(
             // before the retry or diagnostic, but leave a forwarded space alone.
             let prose = streamed_visible_text.trim_end();
             if !prose.is_empty()
-                && !streamed_visible_text.ends_with(['\n', '\r'])
                 && streamed_visible_text
                     .strip_prefix(prose)
                     .is_some_and(|tail| tail.contains(['\n', '\r']))
