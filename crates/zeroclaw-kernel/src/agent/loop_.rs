@@ -17765,10 +17765,10 @@ This is an example, not an invocation."#;
 
     #[tokio::test]
     async fn kimi_streamed_tool_call_replay_preserves_reasoning_content() {
-        // Current-master confirmation for #5600: a Kimi-shaped SSE tool-call
-        // turn must replay the assembled `reasoning_content` on the next
-        // Chat Completions request. The mock speaks the documented Kimi
-        // stream (`delta.reasoning_content`, then `delta.tool_calls`).
+        // A Kimi-shaped SSE tool-call turn must replay the assembled
+        // `reasoning_content` on the next Chat Completions request. The mock
+        // speaks the documented Kimi stream (`delta.reasoning_content`, then
+        // `delta.tool_calls`).
         use axum::response::IntoResponse;
         use axum::{Json, Router, routing::post};
         use tokio::net::TcpListener;
