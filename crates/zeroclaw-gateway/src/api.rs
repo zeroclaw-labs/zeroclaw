@@ -3493,6 +3493,9 @@ pub(crate) mod tests {
             config: state_authority.live_handle(),
             config_authority: state_authority.clone(),
             agent_lifecycle: state_authority.agent_lifecycle(),
+            acp_lifecycle: Arc::new(
+                zeroclaw_channels::orchestrator::acp_server::AcpLifecycleDomain::default(),
+            ),
             model_provider: Arc::new(MockModelProvider),
             model: "test-model".into(),
             temperature: None,
