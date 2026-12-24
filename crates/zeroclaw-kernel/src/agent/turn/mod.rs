@@ -12687,6 +12687,116 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
+    async fn goal_anthropic_fallback_with_missing_uncached_input_fences_successor() {
+        if super::run_anthropic_test_in_fresh_process(
+            "agent::turn::tool_lifecycle_abandonment_tests::goal_anthropic_fallback_with_missing_uncached_input_fences_successor",
+            "ZEROCLAW_GOAL_ANTHROPIC_MISSING_INPUT_TEST_CHILD",
+        ) {
+            return;
+        }
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
+        use zeroclaw_goal::{GoalAccountingState, GoalTaskRegistry};
+        use zeroclaw_providers::anthropic::AnthropicModelProvider;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "model-b", "stop_reason": "end_turn",
+                "content": [
+                    {"type": "fallback", "from": {"model": "scripted-model"},
+                     "to": {"model": "model-b"}, "trigger": {"type":"refusal", "category":"cyber"}},
+                    {"type": "text", "text": "done"}
+                ],
+                "usage": {"input_tokens": 50, "output_tokens": 5, "iterations": [
+                    {"type": "message", "model": "scripted-model",
+                     "cache_read_input_tokens": 4, "output_tokens": 2},
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+                ]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = AnthropicModelProvider::builder("scripted")
+            .credential(Some("test-key"))
+            .base_url(&server.uri())
+            .server_fallback_models(vec!["model-b".into()])
+            .build();
+        let (store, _, tracker, scope, directory) = crate::goal_accounting::tests::fixture().await;
+        let rates = std::collections::HashMap::from([
+            ("scripted-model.input".to_owned(), 1.0),
+            ("scripted-model.output".to_owned(), 2.0),
+            ("model-b.input".to_owned(), 1.0),
+            ("model-b.output".to_owned(), 2.0),
+        ]);
+        let pricing = Arc::new(std::collections::HashMap::from([(
+            "scripted".to_owned(),
+            rates,
+        )]));
+        let factory = crate::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
+            store.clone(),
+            Arc::clone(&tracker),
+            "main",
+            Arc::new(crate::goal_accounting::ModelProviderGoalUsagePricer::new(
+                Arc::clone(&pricing),
+            )),
+        )
+        .unwrap();
+        let accountant = factory.for_scope(scope.clone());
+        let context =
+            crate::agent::cost::ToolLoopCostTrackingContext::new(Arc::clone(&tracker), pricing);
+        let observer = GateObserver::default();
+        let registry = registry_with(Vec::new());
+        let mut history = vec![ChatMessage::user("hi")];
+        let _result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                Some(Arc::clone(&accountant)),
+                crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                    Some(context),
+                    run_scripted_loop_with_events(
+                        &provider,
+                        &registry,
+                        &observer,
+                        None,
+                        &zeroclaw_config::schema::PacingConfig::default(),
+                        "fallback-missing-input",
+                        false,
+                        None,
+                        &mut history,
+                        100_000,
+                        None,
+                        None,
+                    ),
+                ),
+            )
+            .await;
+        let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert_eq!(goal.accounting_state, GoalAccountingState::OutcomeUnknown);
+        assert!(goal.pending_call_id.is_none());
+        assert!(
+            accountant
+                .admit(GoalOperationRequest::new("scripted", "scripted-model"))
+                .await
+                .is_err()
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        let rows = std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+        let records: Vec<zeroclaw_config::cost::types::CostRecord> = rows
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.usage.total_tokens)
+                .sum::<u64>(),
+            61
+        );
+    }
+
+    #[tokio::test]
     async fn fallback_without_failed_usage_fences_the_next_goal_call() {
         assert_fallback_usage_fences_next_goal_call(false, false).await;
     }
