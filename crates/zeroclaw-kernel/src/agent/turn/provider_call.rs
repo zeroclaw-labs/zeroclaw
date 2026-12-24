@@ -3008,7 +3008,7 @@ mod streaming_fallback_tests {
                                 if matches!(nonstream, LimitFixtureReply::JsonUsageExplicitZero) {
                                     usage["input_tokens"] = serde_json::json!(0);
                                 }
-                                axum::Json(serde_json::json!({"model":"requested-model", "content":[{"type":"text", "text":"done"}], "stop_reason":"end_turn", "usage":usage})).into_response()
+                                axum::Json(serde_json::json!({"model":"wire-model-version", "content":[{"type":"text", "text":"done"}], "stop_reason":"end_turn", "usage":usage})).into_response()
                             }
                             LimitFixtureReply::FallbackChain | LimitFixtureReply::FallbackChainUnattributed => {
                                 let mut prior = serde_json::json!({
@@ -4442,13 +4442,14 @@ mod streaming_fallback_tests {
                 native_limit_provider_from_sse(String::new(), reply).await;
             let (store, _, tracker, scope, _directory) =
                 crate::goal_accounting::tests::fixture().await;
-            let pricing = Arc::new(HashMap::from([(
-                "primary".to_owned(),
-                ["input", "output", "cached_input", "cache_write"]
-                    .into_iter()
-                    .map(|dimension| (format!("requested-model.{dimension}"), 1.0))
-                    .collect(),
-            )]));
+            let rates: HashMap<_, _> = ["input", "output", "cached_input", "cache_write"]
+                .into_iter()
+                .map(|dimension| (format!("requested-model.{dimension}"), 1.0))
+                .collect();
+            let pricing = Arc::new(HashMap::from([
+                ("primary".to_owned(), rates.clone()),
+                ("limit-fixture".to_owned(), rates),
+            ]));
             let factory = RuntimeGoalOperationAccountingFactory::new(
                 store.clone() as Arc<dyn GoalTaskRegistry>,
                 Arc::clone(&tracker),
@@ -4492,6 +4493,8 @@ mod streaming_fallback_tests {
                     .await
                     .unwrap();
                     assert_eq!(outcome.chat_result.unwrap().text.as_deref(), Some("done"));
+                    assert_eq!(outcome.attempts[0].model(), "requested-model");
+                    assert_eq!(outcome.attempts[0].provider_ref(), "limit-fixture");
                     crate::agent::cost::settle_provider_attempts(&outcome.attempts, Some(1))
                         .await
                         .unwrap();
@@ -4508,6 +4511,11 @@ mod streaming_fallback_tests {
                     .0,
                 6
             );
+            let (_, cost, priced) = tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap();
+            assert!(priced);
+            assert!(cost > 0.0);
             let next = accountant
                 .admit(GoalOperationRequest::new("primary", "requested-model"))
                 .await;

@@ -2852,15 +2852,48 @@ impl AnthropicModelProvider {
                     })
                     .is_none()
             });
+            let chargeability = if handoff && response.stop_reason.as_deref() == Some("refusal") {
+                let blocks = response.content.as_deref().unwrap_or_default();
+                let after_handoff = blocks.iter().rposition(|block| block.kind == "fallback");
+                let has_output = after_handoff
+                    .is_some_and(|index| blocks[index + 1..].iter().any(content_has_output));
+                match (
+                    response
+                        .usage
+                        .as_ref()
+                        .and_then(|usage| usage.output_tokens),
+                    has_output,
+                ) {
+                    (Some(output), _) if output > 0 => AttemptChargeability::Billable,
+                    (_, true) => AttemptChargeability::Billable,
+                    (None, false) => AttemptChargeability::Unknown,
+                    (Some(_), false) => {
+                        let category = response
+                            .stop_details
+                            .as_ref()
+                            .and_then(|details| details.category.as_ref())
+                            .map(|value| {
+                                value.as_ref().map_or(serde_json::Value::Null, |s| {
+                                    serde_json::Value::String(s.clone())
+                                })
+                            });
+                        refusal_chargeability(category.as_ref())
+                    }
+                }
+            } else {
+                AttemptChargeability::Billable
+            };
             return (handoff || incomplete_input).then(|| UsageChain {
                 prior: Vec::new(),
                 terminal: TerminalRecord {
-                    model: top_model
-                        .or((!handoff).then_some(requested_model))
-                        .map(str::to_string),
+                    model: if handoff {
+                        top_model.map(str::to_string)
+                    } else {
+                        Some(requested_model.to_owned())
+                    },
                     settled: false,
                     observation: top,
-                    chargeability: AttemptChargeability::Billable,
+                    chargeability,
                 },
             });
         };
@@ -3164,7 +3197,13 @@ impl AnthropicModelProvider {
                 .as_ref()
                 .and_then(|usage| usage.iterations.as_ref())
                 .is_none_or(Vec::is_empty);
-        let usage = Self::incomplete_usage(response.usage.as_ref());
+        let usage = response
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.iterations.as_ref())
+            .and_then(|_| Self::usage_chain(response, ""))
+            .and_then(|chain| chain.terminal.observation)
+            .or_else(|| Self::incomplete_usage(response.usage.as_ref()));
         Err(AnthropicIncompleteError::new(
             AnthropicIncompleteReason::OutputLimit,
             usage,
@@ -11305,6 +11344,41 @@ data: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[test]
+    fn handoff_without_iterations_uses_terminal_refusal_chargeability() {
+        let mut body = serde_json::json!({
+            "model":"model-b", "stop_reason":"refusal",
+            "content":[{"type":"fallback"}],
+            "usage":{"input_tokens":4,"output_tokens":0}
+        });
+        for (details, expected) in [
+            (
+                serde_json::json!({"category":null}),
+                AttemptChargeability::NotBilled,
+            ),
+            (
+                serde_json::json!({"category":"cyber"}),
+                AttemptChargeability::NotBilled,
+            ),
+            (
+                serde_json::json!({"category":"bio"}),
+                AttemptChargeability::Billable,
+            ),
+            (serde_json::json!({}), AttemptChargeability::Unknown),
+        ] {
+            body["stop_details"] = details;
+            let terminal = fixture_chain(body.clone(), "model-a").terminal;
+            assert!(!terminal.settled);
+            assert_eq!(terminal.chargeability, expected);
+        }
+        body["stop_details"] = serde_json::json!({"category":"cyber"});
+        body["usage"]["output_tokens"] = serde_json::json!(1);
+        assert_eq!(
+            fixture_chain(body, "model-a").terminal.chargeability,
+            AttemptChargeability::Billable
+        );
+    }
+
+    #[test]
     fn single_iteration_refusal_uses_terminal_chargeability() {
         for kind in ["message", "fallback_message"] {
             let mut body = serde_json::json!({
@@ -12016,7 +12090,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                         usage["input_tokens"] = serde_json::Value::Null;
                     }
                     let body = serde_json::json!({
-                        "model": "model-a", "content": [{"type":"text", "text":"done"}],
+                        "model": "wire-model-version", "content": [{"type":"text", "text":"done"}],
                         "stop_reason": if refusal {"refusal"} else {"end_turn"}, "usage": usage
                     });
                     let outcome = accounted_messages_response(body, false).await;
@@ -14384,6 +14458,48 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(usage.input_tokens, None);
         assert_eq!(usage.output_tokens, Some(0));
         assert_eq!(usage.cached_input_tokens, Some(1));
+    }
+
+    #[test]
+    fn native_output_limit_retains_terminal_iteration_lower_bound() {
+        let response: NativeChatResponse = serde_json::from_value(serde_json::json!({
+            "model":"model-b", "stop_reason":"max_tokens", "content":[],
+            "usage":{"iterations":[
+                {"type":"fallback_message", "model":"model-b", "input_tokens":12,
+                 "cache_read_input_tokens":4, "output_tokens":3}
+            ]}
+        }))
+        .unwrap();
+        let error = AnthropicModelProvider::check_output_limit(&response, false).unwrap_err();
+        let usage = error
+            .output_limit_usage()
+            .expect("known terminal lower bound");
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(16), Some(3))
+        );
+        assert_eq!(usage.cached_input_tokens, Some(4));
+    }
+
+    #[tokio::test]
+    async fn accounted_output_limit_retains_terminal_iteration_lower_bound() {
+        let body = serde_json::json!({
+            "model":"model-b", "stop_reason":"max_tokens", "content":[],
+            "usage":{"iterations":[
+                {"type":"fallback_message", "model":"model-b", "input_tokens":12,
+                 "cache_read_input_tokens":4, "output_tokens":3}
+            ]}
+        });
+        let outcome = accounted_messages_response(body, true).await;
+        assert!(outcome.result.is_err());
+        assert_accounted_attempt(
+            &outcome.accounting.attempts()[0],
+            "model-b",
+            true,
+            "unknown",
+            Some(16),
+            Some(3),
+        );
     }
 
     #[tokio::test]
