@@ -7423,10 +7423,11 @@ async fn run_draft_updater_with_leak_detection(
                 )
                 .await;
             }
-            StreamDelta::Status(text) => {
+            event @ (StreamDelta::NarrationBoundary | StreamDelta::Status(_)) => {
                 // Publish the completed narration turn through outbound policy
-                // before the progress edit, so the permanent send crosses the same
-                // hook + leak-detection boundary as the final reply.
+                // before any progress edit, so the permanent send crosses the same
+                // hook + leak-detection boundary as the final reply. A narration
+                // boundary owns this flush even when status text is suppressed.
                 if turn_flush_narration {
                     // Permanent narration crosses an external channel boundary,
                     // so it must get the same registered-tool-protocol
@@ -7448,17 +7449,22 @@ async fn run_draft_updater_with_leak_detection(
                     .await;
                 }
                 speech_phase_start = accumulated.len();
-                let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
-                if let Err(e) = channel
-                    .update_draft_progress(&reply_target, &draft_id, &visible)
-                    .await
-                {
-                    ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                if let StreamDelta::Status(text) = event {
+                    let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
+                    if let Err(e) = channel
+                        .update_draft_progress(&reply_target, &draft_id, &visible)
+                        .await
+                    {
+                        ::zeroclaw_log::record!(
+                            DEBUG,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
                             .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                        "Draft progress update failed"
-                    );
+                            "Draft progress update failed"
+                        );
+                    }
                 }
             }
             // Structured tool events remain visible to ordinary draft
@@ -10229,7 +10235,10 @@ fn matrix_progress_text(
         StreamDelta::Reasoning(text) => Some(DraftProgress::reasoning(matrix_scrub_progress_text(
             &format!("{REASONING_FULL_PREFIX}{text}"),
         ))),
-        StreamDelta::Text(_) | StreamDelta::Lifecycle(_) | StreamDelta::FlushBarrier(_) => None,
+        StreamDelta::Text(_)
+        | StreamDelta::Lifecycle(_)
+        | StreamDelta::NarrationBoundary
+        | StreamDelta::FlushBarrier(_) => None,
     }?;
 
     // Every dynamic component has its own presentation/structured redaction,
@@ -29942,6 +29951,9 @@ api_key = "anthropic-key"
         turn_flush_capable: bool,
         /// Text handed to `discard_draft_turn`, in order.
         discarded_turns: tokio::sync::Mutex<Vec<String>>,
+        /// Chronological `("flush", text)` / `("progress", text)` events for
+        /// asserting narration flush ordering against tool progress.
+        narration_boundary_events: tokio::sync::Mutex<Vec<(&'static str, String)>>,
     }
 
     struct ExpiringTypingChannel {
@@ -29979,6 +29991,7 @@ api_key = "anthropic-key"
                 flushed_turns: tokio::sync::Mutex::new(Vec::new()),
                 turn_flush_capable: false,
                 discarded_turns: tokio::sync::Mutex::new(Vec::new()),
+                narration_boundary_events: tokio::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -30645,6 +30658,10 @@ api_key = "anthropic-key"
             text: &str,
         ) -> anyhow::Result<()> {
             self.flushed_turns.lock().await.push(text.to_string());
+            self.narration_boundary_events
+                .lock()
+                .await
+                .push(("flush", text.to_string()));
             Ok(())
         }
 
@@ -30665,6 +30682,10 @@ api_key = "anthropic-key"
             text: &str,
         ) -> anyhow::Result<()> {
             self.progress_messages.lock().await.push(text.to_string());
+            self.narration_boundary_events
+                .lock()
+                .await
+                .push(("progress", text.to_string()));
             Ok(())
         }
 
@@ -32056,6 +32077,59 @@ runtime_profile = "hinted"
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_off_mode_flushes_narration_before_tool_progress() {
+        use zeroclaw_config::schema::ToolStatusMode;
+
+        let channel_impl = Arc::new(DraftRecordingChannel {
+            turn_flush_capable: true,
+            ..DraftRecordingChannel::new(false, false)
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.tool_status_mode = ToolStatusMode::Off;
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(NarratingNativeToolProvider {
+                calls: AtomicUsize::new(0),
+            }),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(MockPriceTool)],
+        );
+        let mut msg = message_sent_hook_test_message();
+        msg.content = "run the tool".to_string();
+
+        process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
+
+        let events = channel_impl.narration_boundary_events.lock().await.clone();
+        let narration_flush = events
+            .iter()
+            .position(|(kind, text)| {
+                *kind == "flush" && text.contains("Понял, запускаю инструмент")
+            })
+            .unwrap_or_else(|| {
+                panic!("off mode must still flush completed pre-tool narration: events={events:?}")
+            });
+        let tool_progress = events
+            .iter()
+            .position(|(kind, text)| *kind == "progress" && text.contains("mock_price"))
+            .unwrap_or_else(|| panic!("tool progress should still be emitted: events={events:?}"));
+        assert!(
+            narration_flush < tool_progress,
+            "narration flush ({narration_flush}) must occur before tool progress ({tool_progress}): events={events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(_, text)| text.contains("Got 1 tool call(s)")),
+            "off mode must suppress the tool-round status text: events={events:?}"
+        );
     }
 
     #[tokio::test]
@@ -33715,13 +33789,11 @@ runtime_profile = "hinted"
 
     /// Native-tools provider that narrates before requesting a tool call
     /// (first turn), then finishes with plain text (second turn). Drives the
-    /// multi_message approval-order regression test end to end.
-    #[cfg(feature = "channel-telegram")]
+    /// multi_message approval-order and narration-boundary regression tests.
     struct NarratingNativeToolProvider {
         calls: AtomicUsize,
     }
 
-    #[cfg(feature = "channel-telegram")]
     #[async_trait::async_trait]
     impl ModelProvider for NarratingNativeToolProvider {
         async fn chat_with_system(
@@ -33786,7 +33858,6 @@ runtime_profile = "hinted"
         }
     }
 
-    #[cfg(feature = "channel-telegram")]
     impl ::zeroclaw_api::attribution::Attributable for NarratingNativeToolProvider {
         fn role(&self) -> ::zeroclaw_api::attribution::Role {
             ::zeroclaw_api::attribution::Role::Provider(

@@ -3310,7 +3310,7 @@ async fn run_inner(
                     use std::io::Write;
                     while let Some(event) = delta_rx.recv().await {
                         match event {
-                            StreamDelta::Lifecycle(_) => {}
+                            StreamDelta::Lifecycle(_) | StreamDelta::NarrationBoundary => {}
                             StreamDelta::Status(text) => {
                                 if is_tty {
                                     let _ = write!(std::io::stderr(), "\x1b[2m{text}\x1b[0m");
@@ -14034,7 +14034,7 @@ This is an example, not an invocation."#;
                 StreamDelta::ToolStart { .. }
                 | StreamDelta::ToolComplete { .. }
                 | StreamDelta::Lifecycle(_) => true,
-                StreamDelta::FlushBarrier(_) => true,
+                StreamDelta::NarrationBoundary | StreamDelta::FlushBarrier(_) => true,
             }),
             "draft deltas must not expose inline think tags: {deltas:?}"
         );
@@ -14080,6 +14080,14 @@ This is an example, not an invocation."#;
                 ..LoopKnobs::default()
             };
             let (result, deltas, _, _) = run_native_count_tool_turn(model_provider, knobs).await;
+            assert_eq!(
+                deltas
+                    .iter()
+                    .filter(|delta| matches!(delta, StreamDelta::NarrationBoundary))
+                    .count(),
+                1,
+                "every tool round must emit one narration boundary independent of status mode"
+            );
             let statuses: Vec<String> = deltas
                 .into_iter()
                 .filter_map(|delta| match delta {
@@ -14118,6 +14126,69 @@ This is an example, not an invocation."#;
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_loop_off_mode_preserves_narration_boundary_before_tool_start() {
+        use zeroclaw_config::schema::{StreamReasoningMode, ToolStatusMode};
+
+        let model_provider = ScriptedModelProvider {
+            responses: Arc::new(Mutex::new(VecDeque::from(vec![
+                ChatResponse {
+                    text: Some("Searching the docs...".into()),
+                    tool_calls: vec![ToolCall {
+                        id: "call_1".into(),
+                        name: "count_tool".into(),
+                        arguments: r#"{"value":"A"}"#.into(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                },
+                ChatResponse {
+                    text: Some("Final answer".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                },
+            ]))),
+            capabilities: ProviderCapabilities {
+                native_tool_calling: true,
+                ..ProviderCapabilities::default()
+            },
+        };
+        let knobs = LoopKnobs {
+            draft_reasoning: StreamReasoningMode::Off,
+            tool_status_mode: ToolStatusMode::Off,
+            ..LoopKnobs::default()
+        };
+        let (result, deltas, _, _) = run_native_count_tool_turn(model_provider, knobs).await;
+
+        assert_eq!(result, "Final answer");
+        assert!(
+            !deltas
+                .iter()
+                .any(|delta| matches!(delta, StreamDelta::Status(_))),
+            "off mode must not emit tool-round status text: {deltas:?}"
+        );
+        let narration = deltas
+            .iter()
+            .position(|delta| {
+                matches!(delta, StreamDelta::Text(text) if text.contains("Searching the docs..."))
+            })
+            .expect("pre-tool narration should be relayed");
+        let boundary = deltas
+            .iter()
+            .position(|delta| matches!(delta, StreamDelta::NarrationBoundary))
+            .expect("narration boundary should be emitted even when status is off");
+        let tool_start = deltas
+            .iter()
+            .position(|delta| matches!(delta, StreamDelta::ToolStart { .. }))
+            .expect("tool start should be emitted");
+        assert!(
+            narration < boundary && boundary < tool_start,
+            "narration ({narration}) must precede its boundary ({boundary}) and tool start ({tool_start}): {deltas:?}"
+        );
     }
 
     #[tokio::test]
@@ -14200,6 +14271,7 @@ This is an example, not an invocation."#;
             match delta {
                 StreamDelta::Status(_)
                 | StreamDelta::Lifecycle(_)
+                | StreamDelta::NarrationBoundary
                 | StreamDelta::FlushBarrier(_) => {}
                 StreamDelta::Text(text) => {
                     visible_deltas.push_str(&text);
@@ -14305,6 +14377,7 @@ This is an example, not an invocation."#;
             match delta {
                 StreamDelta::Status(_)
                 | StreamDelta::Lifecycle(_)
+                | StreamDelta::NarrationBoundary
                 | StreamDelta::FlushBarrier(_) => {}
                 StreamDelta::Text(text) => {
                     visible_deltas.push_str(&text);
@@ -15344,6 +15417,7 @@ This is an example, not an invocation."#;
             match delta {
                 StreamDelta::Status(_)
                 | StreamDelta::Lifecycle(_)
+                | StreamDelta::NarrationBoundary
                 | StreamDelta::FlushBarrier(_) => {}
                 StreamDelta::Text(text) => {
                     visible_deltas.push_str(&text);
@@ -15863,6 +15937,7 @@ This is an example, not an invocation."#;
             match delta {
                 StreamDelta::Status(_)
                 | StreamDelta::Lifecycle(_)
+                | StreamDelta::NarrationBoundary
                 | StreamDelta::FlushBarrier(_) => {}
                 StreamDelta::Text(text) => {
                     visible_deltas.push_str(&text);
@@ -18428,7 +18503,7 @@ This is an example, not an invocation."#;
                 StreamDelta::ToolStart { .. } | StreamDelta::ToolComplete { .. } => {
                     d.legacy_status().unwrap_or_default()
                 }
-                StreamDelta::Lifecycle(_) => String::new(),
+                StreamDelta::Lifecycle(_) | StreamDelta::NarrationBoundary => String::new(),
                 StreamDelta::FlushBarrier(_) => String::new(),
             })
             .collect();
