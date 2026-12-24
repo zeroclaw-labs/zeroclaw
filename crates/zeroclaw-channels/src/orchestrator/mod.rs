@@ -5689,18 +5689,21 @@ fn rollback_orphan_user_turn(
     drop(histories);
 
     // Also remove the orphan turn from the persisted session store so it
-    // doesn't resurface after a daemon restart. It is found by content, not
-    // taken off the end: a row another writer appended after it must survive.
+    // doesn't resurface after a daemon restart. It is the oldest matching row
+    // with no reply behind it: another writer's copy can only come later, and
+    // an identical message already answered keeps its reply. Position holds
+    // across a rewrite, where a cursor would not.
     if let Some(ref store) = ctx.session_store {
         let was_current = matches!(persist_lock.seen(), Seen::At(cursor)
             if matches!(store.advance_cursor(sender_key, &cursor, 0), Ok(Some(_))));
         // Rows left, when the orphan was the last one.
         let mut left_after_tail = None;
         let removed = store.reconcile_conversation_state(sender_key, &mut |mut rows, crumb| {
-            let Some(at) = rows
-                .iter()
-                .rposition(|row| row.role == "user" && row.content == expected_content)
-            else {
+            let Some(at) = (0..rows.len()).find(|&at| {
+                rows[at].role == "user"
+                    && rows[at].content == expected_content
+                    && rows.get(at + 1).is_none_or(|next| next.role != "assistant")
+            }) else {
                 return ConversationReconciliation::Unchanged;
             };
             let breadcrumb_present =
@@ -29849,6 +29852,91 @@ api_key = "anthropic-key"
         );
         assert_eq!(persisted[0].content, "first");
         assert_eq!(persisted[1].content, "ok");
+    }
+
+    /// Runs `check` on both built-in backends with one failed turn admitted:
+    /// `earlier` is stored first, then the inbound `pending` row.
+    fn with_admitted_turn(
+        earlier: &[ChatMessage],
+        check: impl Fn(&ChannelRuntimeContext, &Arc<dyn SessionBackend>, &str),
+    ) {
+        let jsonl = tempfile::TempDir::new().unwrap();
+        let sqlite = tempfile::TempDir::new().unwrap();
+        let backends: [Arc<dyn SessionBackend>; 2] = [
+            Arc::new(zeroclaw_infra::session_store::SessionStore::new(jsonl.path()).unwrap()),
+            Arc::new(
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(sqlite.path()).unwrap(),
+            ),
+        ];
+        for store in backends {
+            let key = "synthetic_rollback";
+            for row in earlier {
+                store.append(key, row).unwrap();
+            }
+            let ctx = test_channel_ctx_with_backend(Arc::clone(&store));
+            append_sender_turn_admitted(&ctx, key, ChatMessage::user("pending"), true).unwrap();
+            check(&ctx, &store, key);
+        }
+    }
+
+    fn contents(store: &Arc<dyn SessionBackend>, key: &str) -> Vec<String> {
+        store.load(key).into_iter().map(|row| row.content).collect()
+    }
+
+    #[test]
+    fn rollback_removes_its_own_row_not_an_identical_later_copy() {
+        with_admitted_turn(&[], |ctx, store, key| {
+            store.append(key, &ChatMessage::user("between")).unwrap();
+            store.append(key, &ChatMessage::user("pending")).unwrap();
+
+            assert!(rollback_orphan_user_turn(ctx, key, "pending"));
+
+            assert_eq!(contents(store, key), ["between", "pending"]);
+        });
+    }
+
+    #[test]
+    fn rollback_removes_its_own_row_when_no_cursor_was_taken() {
+        with_admitted_turn(&[], |ctx, store, key| {
+            store.append(key, &ChatMessage::user("between")).unwrap();
+            store.append(key, &ChatMessage::user("pending")).unwrap();
+            acquire_persist_lock(ctx, key).set_seen(Seen::Lost);
+
+            assert!(rollback_orphan_user_turn(ctx, key, "pending"));
+
+            assert_eq!(contents(store, key), ["between", "pending"]);
+        });
+    }
+
+    #[test]
+    fn rollback_removes_its_own_row_after_the_transcript_was_rewritten() {
+        let earlier = [
+            ChatMessage::user("old"),
+            ChatMessage::assistant("old reply"),
+        ];
+        with_admitted_turn(&earlier, |ctx, store, key| {
+            store.append(key, &ChatMessage::user("between")).unwrap();
+            store.append(key, &ChatMessage::user("pending")).unwrap();
+            let trimmed = store.load(key).split_off(2);
+            store.rewrite_messages(key, &trimmed).unwrap();
+
+            assert!(rollback_orphan_user_turn(ctx, key, "pending"));
+
+            assert_eq!(contents(store, key), ["between", "pending"]);
+        });
+    }
+
+    #[test]
+    fn rollback_keeps_an_identical_row_that_was_answered() {
+        let earlier = [
+            ChatMessage::user("pending"),
+            ChatMessage::assistant("answered"),
+        ];
+        with_admitted_turn(&earlier, |ctx, store, key| {
+            assert!(rollback_orphan_user_turn(ctx, key, "pending"));
+
+            assert_eq!(contents(store, key), ["pending", "answered"]);
+        });
     }
 
     #[test]
