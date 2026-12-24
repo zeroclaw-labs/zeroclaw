@@ -32,6 +32,9 @@ mod auth_boundary;
 
 #[path = "architecture/rpc_proto_boundary.rs"]
 mod rpc_proto_boundary;
+
+#[path = "architecture/desktop_proto_boundary.rs"]
+mod desktop_proto_boundary;
 #[path = "architecture/stream_error_terminal.rs"]
 mod stream_error_terminal;
 
