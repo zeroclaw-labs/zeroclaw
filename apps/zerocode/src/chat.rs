@@ -13,10 +13,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{
-        Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
-        ScrollbarOrientation, ScrollbarState, Wrap,
-    },
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, ScrollbarState, Wrap},
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -61,14 +58,22 @@ use message_queue::{AdmissionError, MessageQueue, QueuePauseReason};
 pub(crate) use message_queue::{QueueItemStatus, QueuedMessage};
 use transcript_layout::{EntryLayoutInput, LinesDirty, TranscriptLayoutCache};
 
-// Height of the approval popup anchored to the bottom of the content area.
-// Used both in render_approval_overlay and to pad diffs so they aren't covered.
-const APPROVAL_OVERLAY_HEIGHT: u16 = 7;
+// The strict approval body scrolls while its decision footer stays visible. Reserve
+// its largest supported footprint in the transcript so the full binding never
+// obscures conversation content beneath the modal.
+const APPROVAL_OVERLAY_MAX_HEIGHT: u16 = 16;
+// Ordinary approvals retain the existing compact, non-scrolling presentation.
+const ORDINARY_APPROVAL_OVERLAY_HEIGHT: u16 = 7;
 
 /// How often the cwd line re-polls the daemon for the current git branch.
 const GIT_BRANCH_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const CANCEL_WATCHDOG: Duration = Duration::from_secs(30);
 const COPY_FEEDBACK_TTL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const LOCAL_FILE_DIFF_TTL: Duration = crate::client::LOCAL_FILE_DIFF_TTL;
+// Eight sessions per pane and two panes bound the raw pair cache to 1 MiB.
+const LOCAL_FILE_DIFF_SESSION_BYTES: usize = 64 * 1024;
+const LOCAL_FILE_DIFF_SESSION_COUNT: usize = 16;
 const SESSION_RECOVERY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const SESSION_RECOVERY_TERMINAL_TIMEOUT: Duration = Duration::from_secs(35);
 const SESSION_RECOVERY_MAX_ATTEMPTS: u8 = 4;
@@ -444,6 +449,7 @@ pub(crate) struct FocusedRuntimeContext<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SidebarSessionSummary {
     pub session_id: String,
+    pub session_name: Option<String>,
     pub agent_alias: String,
     /// Durable projected conversation-entry count, not visible bubbles.
     pub message_count: usize,
@@ -451,6 +457,15 @@ pub(crate) struct SidebarSessionSummary {
     pub pane_kind: PaneKind,
     /// Whether this session is the pane's focused (rendered) session.
     pub focused: bool,
+}
+
+impl SidebarSessionSummary {
+    pub(crate) fn label(&self) -> &str {
+        self.session_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&self.agent_alias)
+    }
 }
 
 /// One session to re-attach after a reconnect rebuild, captured from the
@@ -548,10 +563,6 @@ fn classify_turn_failure(content: &str) -> SessionError {
     }
 }
 
-/// Upper bound on sessions one chat-like pane tracks (focused + background).
-/// Two panes keep the TUI comfortably under the daemon's 64-session cap.
-pub(crate) const MAX_TRACKED_SESSIONS_PER_PANE: usize = 8;
-
 pub(crate) struct Chat {
     rpc: Arc<RpcClient>,
     rpc_out: Arc<RpcOutbound>,
@@ -596,6 +607,9 @@ pub(crate) struct Chat {
     prompt_completion_rx: mpsc::Receiver<PromptCompletion>,
     phase: ChatPhase,
     pane_kind: PaneKind,
+    /// Immutable effective client-side cap for this pane. The daemon enforces
+    /// its own independent aggregate session capacity.
+    max_tracked_sessions_per_pane: usize,
     /// Where a fresh session reads the directory zerocode was launched from.
     launch_dir: LaunchDirSource,
     /// Live but unfocused sessions of this pane. Each keeps its full
@@ -1001,16 +1015,33 @@ impl SteerOutcome {
 }
 
 impl Chat {
+    #[cfg(test)]
     pub(crate) fn new(rpc: Arc<RpcClient>, pane_kind: PaneKind) -> Self {
+        Self::new_with_max_tracked_sessions(
+            rpc,
+            pane_kind,
+            crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE,
+        )
+    }
+
+    pub(crate) fn new_with_max_tracked_sessions(
+        rpc: Arc<RpcClient>,
+        pane_kind: PaneKind,
+        max_tracked_sessions_per_pane: usize,
+    ) -> Self {
+        assert!(
+            (1..=crate::config::MAX_CONFIGURED_TRACKED_SESSIONS_PER_PANE)
+                .contains(&max_tracked_sessions_per_pane)
+        );
         let (git_branch_tx, git_branch_rx) = mpsc::channel(4);
         let (model_fetch_tx, model_fetch_rx) = mpsc::channel(4);
         let (path_open_tx, path_open_rx) = mpsc::channel(4);
         let (session_reattach_tx, session_reattach_rx) =
-            mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
-        let (session_resync_tx, session_resync_rx) = mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
+            mpsc::channel(max_tracked_sessions_per_pane);
+        let (session_resync_tx, session_resync_rx) = mpsc::channel(max_tracked_sessions_per_pane);
         let (session_refresh_tx, session_refresh_rx) = mpsc::channel(1);
         let (prompt_completion_tx, prompt_completion_rx) =
-            mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
+            mpsc::channel(max_tracked_sessions_per_pane);
         Self {
             rpc: rpc.clone(),
             rpc_out: rpc.rpc.clone(),
@@ -1040,6 +1071,7 @@ impl Chat {
                 loading: true,
             },
             pane_kind,
+            max_tracked_sessions_per_pane,
             launch_dir: std::env::current_dir,
             background: Vec::new(),
             session_order: Vec::new(),
@@ -1252,6 +1284,7 @@ impl Chat {
         let summarize = |out: &mut Vec<SidebarSessionSummary>, state: &ChatState, focused: bool| {
             out.push(SidebarSessionSummary {
                 session_id: state.session_id.clone(),
+                session_name: state.session_name.clone(),
                 agent_alias: state.agent_alias.clone(),
                 message_count: state.message_count,
                 status: state.sidebar_status(),
@@ -1272,6 +1305,7 @@ impl Chat {
             {
                 out.push(SidebarSessionSummary {
                     session_id: entry.session_id.clone(),
+                    session_name: None,
                     agent_alias: entry.agent_alias.clone(),
                     message_count: entry.message_count,
                     status: SidebarStatus::Errored,
@@ -1355,7 +1389,11 @@ impl Chat {
         };
         let old_sid = entry.session_id.clone();
         let agent_alias = entry.agent_alias.clone();
-        let mut fresh = Self::new(self.rpc.clone(), self.pane_kind);
+        let mut fresh = Self::new_with_max_tracked_sessions(
+            self.rpc.clone(),
+            self.pane_kind,
+            self.max_tracked_sessions_per_pane,
+        );
         fresh.launch_dir = self.launch_dir;
         match fresh.start_session(&agent_alias, None).await {
             SessionStartOutcome::Started => {
@@ -1547,6 +1585,7 @@ impl Chat {
                     // terminal frames can no longer be matched by generation.
                     self.begin_session_resync(resumed_id, SessionResyncMode::Cancel);
                 }
+                self.restore_chat_session_names().await;
                 self.pump_all_queues();
                 true
             }
@@ -1577,6 +1616,7 @@ impl Chat {
     /// The Sessions-header `-` closes the focused session; a row `✕` closes
     /// that row's session without requiring it to be focused first.
     pub(crate) async fn close_session(&mut self, session_id: &str) -> bool {
+        self.rpc.clear_local_file_diffs(session_id);
         let was_focused = matches!(
             &self.phase,
             ChatPhase::Active(state) if state.session_id == session_id
@@ -1937,6 +1977,9 @@ impl Chat {
             if agents.iter().any(|a| a == &prior) {
                 self.pick_or_start_session_inner(&prior, cancellation, phase)
                     .await;
+                if !is_cancelled(cancellation) {
+                    self.restore_chat_session_names().await;
+                }
                 return Ok(ChatInitOutcome::Other);
             }
             self.phase = ChatPhase::Error(crate::i18n::t_args(
@@ -1977,6 +2020,34 @@ impl Chat {
 
         self.show_agent_picker(agents);
         Ok(ChatInitOutcome::Other)
+    }
+
+    // session/new and session/messages do not return display names. Fetch
+    // the authoritative list once for the entire rebuilt pane, never once
+    // per background session. Listing is optional metadata on older daemons.
+    async fn restore_chat_session_names(&mut self) {
+        if self.pane_kind != PaneKind::Chat
+            || (self.background.is_empty() && !matches!(self.phase, ChatPhase::Active(_)))
+        {
+            return;
+        }
+        let Ok(Ok(list)) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            self.rpc.session_list(None),
+        )
+        .await
+        else {
+            return;
+        };
+        for entry in list.sessions {
+            // Gateway rows can have the same stripped ID as an RPC chat.
+            if entry.channel_id.is_none()
+                && entry.session_key.strip_prefix("rpc_") == Some(entry.session_id.as_str())
+                && let Some(state) = self.state_for_session_mut(&entry.session_id)
+            {
+                state.session_name = entry.name;
+            }
+        }
     }
 
     /// When the focused resume's agent is no longer enabled, focus the first
@@ -2206,13 +2277,13 @@ impl Chat {
         // A confirmed directory starts an *additional* session, so the pane cap
         // applies here exactly as it does to the sidebar "+". Refusing before
         // the stash keeps the live session focused instead of parking it
-        // behind a picker that cannot add the ninth tracked session it would
+        // behind a picker that cannot add the extra tracked session it would
         // need to honor the selection.
-        if self.tracked_session_count() >= MAX_TRACKED_SESSIONS_PER_PANE {
+        if self.tracked_session_count() >= self.max_tracked_sessions_per_pane {
             if let ChatPhase::Active(ref mut state) = self.phase {
                 state.set_info_notice(crate::i18n::t_args(
                     "zc-chat-session-cap",
-                    &[("max", &MAX_TRACKED_SESSIONS_PER_PANE.to_string())],
+                    &[("max", &self.max_tracked_sessions_per_pane.to_string())],
                 ));
             }
             return;
@@ -2353,11 +2424,11 @@ impl Chat {
 
     /// Sidebar "+" always creates a new session, preserving existing siblings.
     pub(crate) async fn add_agent_session(&mut self, agent_alias: &str) {
-        if self.tracked_session_count() >= MAX_TRACKED_SESSIONS_PER_PANE {
+        if self.tracked_session_count() >= self.max_tracked_sessions_per_pane {
             if let ChatPhase::Active(ref mut state) = self.phase {
                 state.set_info_notice(crate::i18n::t_args(
                     "zc-chat-session-cap",
-                    &[("max", &MAX_TRACKED_SESSIONS_PER_PANE.to_string())],
+                    &[("max", &self.max_tracked_sessions_per_pane.to_string())],
                 ));
             }
             return;
@@ -2411,11 +2482,16 @@ impl Chat {
         let worker_cancelled = Arc::clone(&cancelled);
         let phase = Arc::new(AtomicU8::new(ENTRY_RETRY_PRE_SESSION));
         let worker_phase = Arc::clone(&phase);
+        let max_tracked_sessions_per_pane = self.max_tracked_sessions_per_pane;
         let (result_tx, result_rx) = oneshot::channel();
         self.entry_retry_attempt = Some(EntryRetryAttempt {
             result_rx,
             worker: tokio::spawn(async move {
-                let mut retry = Chat::new(rpc, PaneKind::Chat);
+                let mut retry = Chat::new_with_max_tracked_sessions(
+                    rpc,
+                    PaneKind::Chat,
+                    max_tracked_sessions_per_pane,
+                );
                 retry.entry_retry_preparing = true;
                 if !resume_entries.is_empty() {
                     retry.set_resume_sessions(resume_entries);
@@ -2801,7 +2877,7 @@ impl Chat {
                     retained.push(entry);
                     continue;
                 }
-                if self.tracked_session_count() >= MAX_TRACKED_SESSIONS_PER_PANE {
+                if self.tracked_session_count() >= self.max_tracked_sessions_per_pane {
                     retained.push(entry);
                     continue;
                 }
@@ -3066,7 +3142,27 @@ impl Chat {
         loop {
             match self.notif_rx.try_recv() {
                 Ok(notif) if notif.method == "session/update" => {
-                    if let Some(update) = parse_session_update(&notif.params) {
+                    let update = if notif.params.get("type").and_then(serde_json::Value::as_str)
+                        == Some("local_file_diff_ready")
+                    {
+                        let sid = notif
+                            .params
+                            .get("session_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default();
+                        if self.state_for_session_mut(sid).is_some() {
+                            notif
+                                .params
+                                .get("token")
+                                .and_then(serde_json::Value::as_u64)
+                                .and_then(|token| self.rpc.take_local_file_diff(token, sid))
+                        } else {
+                            None
+                        }
+                    } else {
+                        parse_session_update(&notif.params)
+                    };
+                    if let Some(update) = update {
                         // Route by session id: background sessions receive
                         // their stream too, so transcripts and status dots
                         // stay current while unfocused.
@@ -3277,6 +3373,7 @@ impl Chat {
     }
 
     fn begin_session_resync(&mut self, session_id: String, mode: SessionResyncMode) {
+        self.rpc.clear_local_file_diffs(&session_id);
         if let Some(attempt) = self.session_refresh.as_mut()
             && attempt.session_id == session_id
         {
@@ -4357,6 +4454,17 @@ impl Chat {
         self.maybe_refresh_git_branch();
         self.refresh_resolved_path_links();
         self.drain_path_open_notices();
+        let connected = matches!(
+            self.rpc.connection_state(),
+            crate::client::ConnectionState::Connected
+        );
+        let now = Instant::now();
+        if let ChatPhase::Active(state) = &mut self.phase {
+            state.expire_local_file_diffs(now, connected);
+        }
+        for state in &mut self.background {
+            state.expire_local_file_diffs(now, connected);
+        }
     }
 
     fn refresh_resolved_path_links(&mut self) {
@@ -4546,9 +4654,10 @@ impl Chat {
                         crate::keymap::action_key_labels(crate::keymap::ChatTabAction::NewSession)
                             .join(" / ");
                     let hint = crate::i18n::t_args("zc-chat-restore-start-new", &[("key", &keys)]);
-                    let block = Block::default()
-                        .title(self.pane_kind.name())
-                        .borders(Borders::ALL);
+                    let block = theme::workspace_block(Span::styled(
+                        format!(" {}", self.pane_kind.name()),
+                        theme::title_style(),
+                    ));
                     frame.render_widget(
                         Paragraph::new(format!("{msg}\n\n{hint}"))
                             .block(block)
@@ -5230,6 +5339,10 @@ impl Chat {
                     Self::open_pane_session_picker(&self.rpc, self.pane_kind, state).await;
                     return false;
                 }
+                InputBarAction::RenameSession(name) => {
+                    Self::rename_session(&self.rpc, self.pane_kind, state, &name).await;
+                    return false;
+                }
                 InputBarAction::LoadSession(query) => {
                     self.load_session_by_query(&query).await;
                     return false;
@@ -5322,6 +5435,38 @@ impl Chat {
                     }
                 }
             }
+            Some(
+                ChatTabAction::BrowseUp | ChatTabAction::BrowseUpVim | ChatTabAction::ScrollUp,
+            ) if state
+                .pending_approval()
+                .is_some_and(PendingApproval::is_strict_session_prompt) =>
+            {
+                state.scroll_pending_approval(-1);
+            }
+            Some(
+                ChatTabAction::BrowseDown
+                | ChatTabAction::BrowseDownVim
+                | ChatTabAction::ScrollDown,
+            ) if state
+                .pending_approval()
+                .is_some_and(PendingApproval::is_strict_session_prompt) =>
+            {
+                state.scroll_pending_approval(1);
+            }
+            Some(ChatTabAction::PageUp)
+                if state
+                    .pending_approval()
+                    .is_some_and(PendingApproval::is_strict_session_prompt) =>
+            {
+                state.scroll_pending_approval(-5);
+            }
+            Some(ChatTabAction::PageDown)
+                if state
+                    .pending_approval()
+                    .is_some_and(PendingApproval::is_strict_session_prompt) =>
+            {
+                state.scroll_pending_approval(5);
+            }
             Some(ChatTabAction::ApprovalApprove) if state.pending_approval().is_some() => {
                 if let Some(pa) = state.take_pending_approval() {
                     let _ = self
@@ -5347,7 +5492,11 @@ impl Chat {
                 }
             }
             Some(ChatTabAction::ApprovalApproveAll) if state.pending_approval().is_some() => {
-                if let Some(pa) = state.take_pending_approval() {
+                let allow_always = state
+                    .pending_approval()
+                    .map(|pa| pa.allow_always)
+                    .unwrap_or(false);
+                if allow_always && let Some(pa) = state.take_pending_approval() {
                     let _ = self
                         .rpc
                         .session_approve(
@@ -5506,7 +5655,9 @@ impl Chat {
                 }
 
                 let item_count = state.model_picker.item_count();
-                if let Some(idx) = mouse::list_click_index(row, modal_rect, 0, item_count) {
+                if let Some(idx) =
+                    mouse::panel_list_click_index(col, row, modal_rect, 0, item_count)
+                {
                     if let Some(picker) = state.model_picker.picker_mut() {
                         picker.cursor = idx;
                     }
@@ -5526,6 +5677,47 @@ impl Chat {
                 }
             }
             _ => {}
+        }
+    }
+
+    async fn rename_session(rpc: &RpcClient, pane: PaneKind, state: &mut ChatState, name: &str) {
+        use zeroclaw_api::session_keys::MAX_SESSION_NAME_CHARS;
+
+        // The daemon's session/rename only owns the Chat store.
+        if pane != PaneKind::Chat {
+            state.set_info_notice(crate::i18n::t("zc-chat-rename-chat-only"));
+            return;
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            let current = state.session_name.as_deref().unwrap_or_default();
+            state
+                .input_bar
+                .insert_text(&format!("/rename-session {current}"));
+            state.set_info_notice(crate::i18n::t("zc-chat-help-rename-session"));
+            return;
+        }
+        if name.chars().count() > MAX_SESSION_NAME_CHARS || name.chars().any(char::is_control) {
+            state.set_info_notice(crate::i18n::t_args(
+                "zc-chat-rename-invalid",
+                &[("limit", &MAX_SESSION_NAME_CHARS.to_string())],
+            ));
+            return;
+        }
+        if state.session_name.as_deref() == Some(name) {
+            state.set_info_notice(crate::i18n::t("zc-chat-rename-unchanged"));
+            return;
+        }
+
+        // The active state is borrowed throughout the request. Only publish
+        // the confirmed name for this exact session.
+        match rpc.session_rename(&state.session_id, name).await {
+            Ok(reply) if reply.session_id == state.session_id && reply.name == name => {
+                state.session_name = Some(reply.name);
+                state.mark_dirty_full();
+                state.set_info_notice(crate::i18n::t("zc-chat-rename-done"));
+            }
+            _ => state.set_info_notice(crate::i18n::t("zc-chat-rename-failed")),
         }
     }
 
@@ -5628,11 +5820,11 @@ impl Chat {
             return;
         }
 
-        if self.tracked_session_count() >= MAX_TRACKED_SESSIONS_PER_PANE {
+        if self.tracked_session_count() >= self.max_tracked_sessions_per_pane {
             if let ChatPhase::Active(ref mut state) = self.phase {
                 state.set_info_notice(crate::i18n::t_args(
                     "zc-chat-session-cap",
-                    &[("max", &MAX_TRACKED_SESSIONS_PER_PANE.to_string())],
+                    &[("max", &self.max_tracked_sessions_per_pane.to_string())],
                 ));
             }
             return;
@@ -6080,7 +6272,8 @@ impl Chat {
                     MouseEventKind::Down(MouseButton::Left)
                         if mouse::in_rect(mouse.column, mouse.row, overlay_area) =>
                     {
-                        if let Some(idx) = mouse::list_click_index(
+                        if let Some(idx) = mouse::panel_list_click_index(
+                            mouse.column,
                             mouse.row,
                             click_area,
                             list_state.offset(),
@@ -6212,7 +6405,8 @@ impl Chat {
                             state.session_overlay = SessionOverlay::None;
                         } else {
                             let count = sessions.len();
-                            if let Some(idx) = mouse::list_click_index(
+                            if let Some(idx) = mouse::panel_list_click_index(
+                                col,
                                 row,
                                 overlay_area,
                                 list_state.offset(),
@@ -6912,25 +7106,7 @@ impl crate::widgets::HelpContext for Chat {
                     return HelpNode::entries(entries);
                 }
                 if state.pending_approval().is_some() {
-                    use crate::keymap::{ChatTabAction as C, action_key_labels};
-                    return HelpNode::entries(vec![
-                        E::new(
-                            action_key_labels(C::ApprovalApprove),
-                            crate::i18n::t("zc-chat-help-approve"),
-                        ),
-                        E::new(
-                            action_key_labels(C::ApprovalApproveAll),
-                            crate::i18n::t("zc-chat-help-always-approve"),
-                        ),
-                        E::new(
-                            action_key_labels(C::CancelTurn),
-                            crate::i18n::t("zc-chat-help-deny"),
-                        ),
-                        E::new(
-                            action_key_labels(C::CancelTurn),
-                            crate::i18n::t("zc-chat-help-cancel-turn"),
-                        ),
-                    ]);
+                    return HelpNode::entries(pending_approval_help_entries(state));
                 }
                 if state.in_browse_mode() {
                     use crate::keymap::{ChatTabAction as C, action_key_labels};
@@ -7028,6 +7204,9 @@ impl crate::widgets::HelpContext for Chat {
                 ];
                 pane_entries.extend(queue_sidebar_help_entries());
                 pane_entries.push(E::desc(crate::i18n::t("zc-chat-help-load-session")));
+                if self.pane_kind == PaneKind::Chat {
+                    pane_entries.push(E::desc(crate::i18n::t("zc-chat-help-rename-session")));
+                }
                 // Code owns a session root the user can re-select; Chat
                 // sessions keep the root they started with, so the hint is
                 // scoped to this pane.
@@ -7066,6 +7245,21 @@ fn picker_nav_keys() -> String {
     parts.join("/")
 }
 
+/// Width at which the picker's question and its key hint share one line.
+fn picker_header_inline_min_width() -> u16 {
+    crate::display_width::display_width(&format!(
+        "{}  {}",
+        crate::i18n::t("zc-chat-picker-header"),
+        crate::i18n::t_args(
+            "zc-chat-picker-header-hint",
+            &[("keys", &picker_nav_keys())]
+        )
+    )) as u16
+}
+
+/// Marker column shared by every agent-picker row.
+const PICKER_SELECTED_MARK: &str = "\u{258c} ";
+
 fn draw_agent_picker(
     frame: &mut Frame,
     area: Rect,
@@ -7075,12 +7269,9 @@ fn draw_agent_picker(
     tab_title: &str,
     acp_memory_note: Option<String>,
 ) -> Rect {
-    let block = Block::default()
-        .title(Span::styled(format!(" {tab_title} "), theme::title_style()))
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style());
-
+    let block = theme::workspace_block(Span::styled(format!(" {tab_title}"), theme::title_style()));
     let inner = block.inner(area);
+    frame.render_widget(Clear, area);
     frame.render_widget(block, area);
 
     if loading {
@@ -7112,27 +7303,51 @@ fn draw_agent_picker(
         ])
         .split(inner);
 
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            format!("{} ", crate::i18n::t("zc-chat-picker-header")),
-            theme::body_style(),
+    let hint = Span::styled(
+        crate::i18n::t_args(
+            "zc-chat-picker-header-hint",
+            &[("keys", &picker_nav_keys())],
         ),
-        Span::styled(
-            crate::i18n::t_args(
-                "zc-chat-picker-header-hint",
-                &[("keys", &picker_nav_keys())],
+        theme::dim_style(),
+    );
+    // Two `Line` values in the compact branch: a `Span::raw("\n")` would stay
+    // inside one `Line` and the hint would never move to its own row.
+    let header_lines: Vec<Line> = if chunks[0].width >= picker_header_inline_min_width() {
+        // One line when it fits: the hint rides beside the question instead of
+        // borrowing a row from the answer list.
+        vec![Line::from(vec![
+            Span::styled(
+                format!("{}  ", crate::i18n::t("zc-chat-picker-header")),
+                theme::heading_style(),
             ),
-            theme::dim_style(),
-        ),
-    ]));
-    frame.render_widget(header, chunks[0]);
+            hint,
+        ])]
+    } else {
+        vec![
+            Line::from(vec![Span::styled(
+                crate::i18n::t("zc-chat-picker-header"),
+                theme::heading_style(),
+            )]),
+            Line::from(vec![hint]),
+        ]
+    };
+    frame.render_widget(Paragraph::new(header_lines), chunks[0]);
 
+    // A selection mark in the marker column keeps every row aligned; the text
+    // of the focused row is painted over the theme's surface fill.
     let items: Vec<ListItem> = agents
         .iter()
-        .map(|a| ListItem::new(Span::styled(a.as_str(), theme::body_style())))
+        .map(|a| ListItem::new(Line::from(Span::styled(a.as_str(), theme::body_style()))))
         .collect();
-    let list = List::new(items).highlight_style(theme::list_highlight_style());
-    frame.render_stateful_widget(list, chunks[1], list_state);
+    let list = List::new(items)
+        .highlight_symbol(PICKER_SELECTED_MARK)
+        .highlight_style(theme::selected_style());
+    let mut state = ListState::default().with_offset(list_state.offset());
+    state.select(list_state.selected());
+    frame.render_stateful_widget(list, chunks[1], &mut state);
+    // Keep the offset this frame computed so clicks after a scroll resolve to
+    // the row the user sees.
+    *list_state = state;
 
     // On the ACP no-saved-session path (a fresh Code start with nothing to
     // resume) the resume picker never appears, so surface the same
@@ -7159,11 +7374,7 @@ fn draw_agent_picker(
 // ── Error rendering ──────────────────────────────────────────────
 
 fn draw_error(frame: &mut Frame, area: Rect, msg: &str, tab_title: &str) {
-    let block = Block::default()
-        .title(Span::styled(format!(" {tab_title} "), theme::title_style()))
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style());
-
+    let block = theme::workspace_block(Span::styled(format!(" {tab_title}"), theme::title_style()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -7550,11 +7761,7 @@ fn chord_label_pair(
 
 fn render_queue_shell(f: &mut Frame, area: Rect, count: usize) -> Rect {
     let title = crate::i18n::t_args("zc-queue-title", &[("count", &count.to_string())]);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style())
-        .title(Span::styled(format!(" {title} "), theme::title_style()))
-        .style(theme::fill_style());
+    let block = theme::drawer_block(&title);
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
@@ -7652,7 +7859,7 @@ fn render_queue_sidebar(f: &mut Frame, state: &mut ChatState, area: Rect) {
     // and pushed the queue out of alignment; the preview is already clipped to
     // the inner width above, and ratatui truncates anything still too wide.
     let para = Paragraph::new(rows)
-        .style(theme::fill_style())
+        .style(theme::panel_surface_style())
         .scroll((scroll, 0));
     f.render_widget(para, inner);
 }
@@ -7706,14 +7913,8 @@ fn file_ext(input: &serde_json::Value) -> Option<&str> {
 /// Return a prefix of `s` no longer than `max_bytes`, guaranteed to end on a
 /// valid UTF-8 char boundary. Never panics on multi-byte characters.
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    s.get(..s.floor_char_boundary(max_bytes))
+        .unwrap_or_default()
 }
 
 fn terminal_safe_tool_text_limited(
@@ -7859,7 +8060,7 @@ fn delegate_response_parts<'a>(
     let agent = input.get("agent")?.as_str()?;
     // Only separate the matching synchronous runtime envelope; never infer an outcome.
     let newline = truncate_utf8(result, TOOL_EXPANDED_MAX_BYTES).find('\n')?;
-    let header = &result[..newline];
+    let (header, body) = result.split_at_checked(newline)?;
     let details = header
         .strip_prefix(&format!("[Agent '{agent}' ("))?
         .strip_suffix(")]")?;
@@ -7873,7 +8074,7 @@ fn delegate_response_parts<'a>(
     {
         return None;
     }
-    Some((&result[newline + 1..], details))
+    Some((body.strip_prefix('\n')?, details))
 }
 
 fn bounded_tool_output(raw_output: String) -> String {
@@ -7891,6 +8092,88 @@ fn bounded_tool_output(raw_output: String) -> String {
     }
 }
 
+struct RecordedWriteEvidence {
+    bytes: u64,
+    previous_bytes: Option<u64>,
+}
+
+/// Whether `diff` belongs on `entry`: a `file_write` row with recorded write
+/// evidence whose UTF-8 content is exactly the diff's written text.
+fn local_diff_fits_entry(
+    entry: &ChatEntry,
+    diff: &zeroclaw_api::local_file_diff::LocalFileDiff,
+) -> bool {
+    let ChatEntry::Tool {
+        name,
+        input_json,
+        result,
+        ..
+    } = entry
+    else {
+        return false;
+    };
+    if name.as_ref() != "file_write"
+        || result
+            .as_deref()
+            .and_then(|value| recorded_write_evidence(value, input_json))
+            .is_none()
+    {
+        return false;
+    }
+    let Ok(input) = serde_json::from_str::<serde_json::Value>(input_json) else {
+        return false;
+    };
+    input.get("content").and_then(|v| v.as_str()) == Some(diff.written())
+        && !input
+            .get("encoding")
+            .is_some_and(|value| value.as_str() != Some("utf8"))
+}
+
+fn recorded_write_evidence(result: &str, input_json: &str) -> Option<RecordedWriteEvidence> {
+    // Consume the exact recorded path before recognizing the result suffix.
+    let (bytes, rest) = result.strip_prefix("Written ")?.split_once(" bytes to ")?;
+    let input = serde_json::from_str::<serde_json::Value>(input_json).ok()?;
+    let path = input.get("path")?.as_str()?;
+    let observation = rest.strip_prefix(path)?.strip_prefix(". Before write: ")?;
+    let observation = observation
+        .strip_suffix(". Previous contents are omitted from this result.")
+        .or_else(|| {
+            observation
+                .strip_suffix(". Content diff unavailable; previous contents were not retained.")
+        })?;
+    let previous_bytes = if observation == "file absent" {
+        None
+    } else {
+        Some(
+            observation
+                .strip_prefix("existing file, ")?
+                .strip_suffix(" bytes")?
+                .parse()
+                .ok()?,
+        )
+    };
+    Some(RecordedWriteEvidence {
+        bytes: bytes.parse().ok()?,
+        previous_bytes,
+    })
+}
+
+fn file_write_result_summary(result: &str, input_json: &str) -> Option<String> {
+    let evidence = recorded_write_evidence(result, input_json)?;
+    let bytes = evidence.bytes.to_string();
+    Some(match evidence.previous_bytes {
+        None => crate::i18n::t_args("zc-chat-tool-write-result-absent", &[("bytes", &bytes)]),
+        Some(previous_bytes) => crate::i18n::t_args(
+            "zc-chat-tool-write-result-existing",
+            &[
+                ("bytes", &bytes),
+                ("previous_bytes", &previous_bytes.to_string()),
+            ],
+        ),
+    })
+}
+
+#[cfg(test)]
 fn render_tool_entry(
     lines: &mut Vec<Line<'static>>,
     name: &str,
@@ -7899,6 +8182,28 @@ fn render_tool_entry(
     waiting: bool,
     is_selected: bool,
     disclosure: ToolDisclosure,
+) -> Option<usize> {
+    render_tool_entry_with_diff(
+        lines,
+        name,
+        input_json,
+        result,
+        waiting,
+        is_selected,
+        disclosure,
+        None,
+    )
+}
+
+fn render_tool_entry_with_diff(
+    lines: &mut Vec<Line<'static>>,
+    name: &str,
+    input_json: &str,
+    result: Option<&str>,
+    waiting: bool,
+    is_selected: bool,
+    disclosure: ToolDisclosure,
+    local_diff: Option<&zeroclaw_api::local_file_diff::LocalFileDiff>,
 ) -> Option<usize> {
     let sel_mod = if is_selected {
         Modifier::REVERSED
@@ -7948,6 +8253,12 @@ fn render_tool_entry(
     )]));
 
     let push_text = |lines: &mut Vec<Line<'static>>, label: &str, text: &str| {
+        let style = if name == "file_write" && label == "result" {
+            theme::body_style()
+        } else {
+            theme::dim_style()
+        }
+        .add_modifier(sel_mod);
         for (line_idx, text_line) in text.split('\n').enumerate() {
             let prefix = if line_idx == 0 {
                 format!("  {label}: ")
@@ -7956,7 +8267,7 @@ fn render_tool_entry(
             };
             lines.push(Line::from(Span::styled(
                 format!("{prefix}{text_line}"),
-                theme::dim_style().add_modifier(sel_mod),
+                style,
             )));
         }
     };
@@ -8049,24 +8360,49 @@ fn render_tool_entry(
         "file_write" => {
             if disclosure.is_open() {
                 let parsed = serde_json::from_str::<serde_json::Value>(input_json).ok();
-                let content = parsed
+                let file_input = parsed
                     .as_ref()
                     .filter(|input| valid_specialized_file_input(name, input))
-                    .and_then(|input| input.get("content"))
-                    .and_then(|value| value.as_str());
-                if let (Some(input), Some(content)) = (parsed.as_ref(), content) {
+                    .and_then(|input| {
+                        Some((
+                            input.get("path")?.as_str()?,
+                            input.get("content")?.as_str()?,
+                        ))
+                    });
+                if let (Some(input), Some((path, content))) = (parsed.as_ref(), file_input) {
+                    let (path, path_limited) =
+                        terminal_safe_tool_text_limited(path, TOOL_EXPANDED_MAX_BYTES, 1);
+                    display_limited |= path_limited;
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(path, theme::body_style().add_modifier(sel_mod)),
+                    ]));
+                    let observation =
+                        result.and_then(|res| recorded_write_evidence(res, input_json));
+                    let overwrite = observation
+                        .as_ref()
+                        .is_some_and(|value| value.previous_bytes.is_some());
+                    if overwrite {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {}", crate::i18n::t("zc-chat-tool-write-overwrite")),
+                            theme::body_style().add_modifier(Modifier::BOLD | sel_mod),
+                        )));
+                    }
                     let (metadata, metadata_limited) = terminal_safe_tool_text_limited(
-                        &semantic_tool_metadata(input, &["content"]),
+                        &semantic_tool_metadata(input, &["path", "content", "encoding"]),
                         TOOL_EXPANDED_MAX_BYTES,
                         TOOL_EXPANDED_MAX_LINES,
                     );
                     display_limited |= metadata_limited;
-                    push_text(lines, "input", &metadata);
+                    if metadata != "{}" {
+                        push_text(lines, "input", &metadata);
+                    }
                     let encoding = input
                         .get("encoding")
                         .and_then(|value| value.as_str())
                         .unwrap_or("utf8");
                     if encoding == "base64" {
+                        push_text(lines, &crate::i18n::t("zc-chat-tool-encoding"), encoding);
                         push_text(
                             lines,
                             "content",
@@ -8076,21 +8412,70 @@ fn render_tool_entry(
                             ),
                         );
                     } else {
-                        let (content, limited) = terminal_safe_tool_text_limited(
-                            content,
-                            TOOL_EXPANDED_MAX_BYTES,
-                            TOOL_EXPANDED_MAX_LINES,
-                        );
+                        let (content, limited) = if local_diff.is_some() {
+                            (String::new(), false)
+                        } else {
+                            terminal_safe_tool_text_limited(
+                                content,
+                                TOOL_EXPANDED_MAX_BYTES,
+                                TOOL_EXPANDED_MAX_LINES,
+                            )
+                        };
                         display_limited |= limited;
-                        let rendered = diff::write_lines_limited(
-                            &content,
-                            file_ext(input),
-                            matches!(disclosure, ToolDisclosure::Preview)
-                                .then_some(FILE_TOOL_PREVIEW_LINES),
-                        );
+                        // Only transient execution evidence supplies removed lines.
+                        let caption = if local_diff.is_some() {
+                            "zc-chat-tool-write-diff"
+                        } else if overwrite {
+                            "zc-chat-tool-write-preview-unavailable"
+                        } else {
+                            "zc-chat-tool-write-preview"
+                        };
+                        lines.push(Line::from(Span::styled(
+                            format!("  {}", crate::i18n::t(caption)),
+                            theme::dim_style().add_modifier(sel_mod),
+                        )));
+                        let limit = matches!(disclosure, ToolDisclosure::Preview)
+                            .then_some(FILE_TOOL_PREVIEW_LINES);
+                        let rendered = if let Some(local_diff) = local_diff
+                            && local_diff.previous() == local_diff.written()
+                        {
+                            diff::RenderedLines {
+                                lines: vec![Line::from(Span::styled(
+                                    crate::i18n::t("zc-chat-tool-write-unchanged"),
+                                    theme::dim_style(),
+                                ))],
+                                omitted: 0,
+                                total: 1,
+                            }
+                        } else if let Some(local_diff) = local_diff {
+                            diff::diff_lines_limited(
+                                local_diff.previous(),
+                                local_diff.written(),
+                                file_ext(input),
+                                None,
+                                limit,
+                            )
+                        } else {
+                            diff::content_lines_limited(&content, file_ext(input), limit)
+                        };
                         footer =
                             (rendered.total > FILE_TOOL_PREVIEW_LINES).then_some(rendered.omitted);
-                        lines.extend(rendered.lines);
+                        lines.extend(rendered.lines.into_iter().map(|mut line| {
+                            if local_diff.is_some() {
+                                // Compare original bytes first, then escape terminal controls.
+                                for span in &mut line.spans {
+                                    let (safe, limited) = terminal_safe_tool_text_limited(
+                                        span.content.as_ref(),
+                                        zeroclaw_api::local_file_diff::MAX_FILE_DIFF_BYTES * 4,
+                                        1,
+                                    );
+                                    span.content = safe.into();
+                                    display_limited |= limited;
+                                }
+                            }
+                            line.spans.insert(0, Span::raw("  "));
+                            line
+                        }));
                     }
                 } else {
                     display_limited |= render_generic_input(lines);
@@ -8281,6 +8666,15 @@ fn render_tool_entry(
             ]));
         }
     } else if let Some(res) = result {
+        let summary = if name == "file_write" {
+            file_write_result_summary(res, input_json)
+        } else {
+            None
+        };
+        let res = summary.as_deref().unwrap_or(res);
+        if name == "file_write" && disclosure.is_open() {
+            lines.push(Line::default());
+        }
         display_limited |= render_field(lines, "result", res, 200);
     }
 
@@ -8304,8 +8698,6 @@ fn render_tool_entry(
     footer_line
 }
 
-/// Render a single committed entry into `lines`.
-/// The transcript layout owner uses this renderer in every rebuild mode.
 /// The child tool calls under a delegate card: one summary line, and the
 /// call list when the card is open.
 fn render_delegate_activity(
@@ -8367,6 +8759,8 @@ fn render_delegate_activity(
     }
 }
 
+/// Render a single committed entry into `lines`.
+/// The transcript layout owner uses this renderer in every rebuild mode.
 fn render_entry_into(
     entry: &ChatEntry,
     is_selected: bool,
@@ -8374,7 +8768,9 @@ fn render_entry_into(
     tool_disclosure: ToolDisclosure,
     width: u16,
     waiting: bool,
+    local_diff: Option<&zeroclaw_api::local_file_diff::LocalFileDiff>,
     lines: &mut Vec<Line<'static>>,
+    fences: &mut Vec<CachedCodeBlock>,
 ) -> Option<usize> {
     let sel_mod = if is_selected {
         Modifier::REVERSED
@@ -8418,10 +8814,10 @@ fn render_entry_into(
             }
         }
         ChatEntry::AgentMessage(text) => {
-            render_agent_message_into(text, is_selected, width, lines);
+            render_agent_message_into(text, is_selected, width, lines, fences);
         }
         ChatEntry::AgentMessageContinuation(text) => {
-            render_agent_message_into(text, is_selected, width, lines);
+            render_agent_message_into(text, is_selected, width, lines, fences);
         }
         ChatEntry::AgentThought(text) => {
             if show_thoughts {
@@ -8446,7 +8842,7 @@ fn render_entry_into(
             delegate_activity,
             ..
         } => {
-            let footer = render_tool_entry(
+            let footer = render_tool_entry_with_diff(
                 lines,
                 name.as_ref(),
                 input_json.as_ref(),
@@ -8454,6 +8850,7 @@ fn render_entry_into(
                 waiting && result.is_none(),
                 is_selected,
                 tool_disclosure,
+                local_diff,
             );
             if let Some(log) = delegate_activity.as_deref() {
                 render_delegate_activity(
@@ -8475,6 +8872,7 @@ fn render_agent_message_into(
     is_selected: bool,
     width: u16,
     lines: &mut Vec<Line<'static>>,
+    fences: &mut Vec<CachedCodeBlock>,
 ) {
     let sel_mod = if is_selected {
         Modifier::REVERSED
@@ -8485,36 +8883,29 @@ fn render_agent_message_into(
         format!("{} ", crate::i18n::t("zc-chat-label-agent")),
         theme::agent_label_style().add_modifier(sel_mod),
     )]));
-    let md_lines = markdown_to_lines(text, width);
+    let offset = lines.len();
+    let md_lines = markdown_with_fences(text, width, |header, footer, body| {
+        fences.push(CachedCodeBlock {
+            header: offset + header,
+            footer: offset + footer,
+            text: Arc::from(body),
+        });
+    });
     for mut line in md_lines {
         if is_selected {
-            line = Line::from(
-                line.spans
-                    .into_iter()
-                    .map(|s| s.patch_style(Style::default().add_modifier(Modifier::REVERSED)))
-                    .collect::<Vec<_>>(),
-            );
+            for span in &mut line.spans {
+                span.style = span.style.add_modifier(Modifier::REVERSED);
+            }
         }
         lines.push(line);
     }
 }
 
-/// Locate the `[Copy]` label within a code-fence bar line. Returns the label's
-/// starting column (display cells from line start) and its trimmed width in
-/// cells, or `None` if the line has no copy label.
-fn label_cells(line: &Line<'static>, copy_lbl: &str) -> Option<(u16, u16)> {
-    use unicode_width::UnicodeWidthStr;
-    let mut col = 0u16;
-    for span in &line.spans {
-        let content = span.content.as_ref();
-        if content == copy_lbl {
-            let lead = copy_lbl.len() - copy_lbl.trim_start().len();
-            let trimmed = copy_lbl.trim();
-            return Some((col + lead as u16, UnicodeWidthStr::width(trimmed) as u16));
-        }
-        col += UnicodeWidthStr::width(content) as u16;
-    }
-    None
+/// Both actions use the same display-cell measurements, including when
+/// localized. A clipped label must not create a hit target in the dock.
+fn fence_action(width: u16, copy: &str) -> Option<(u16, u16)> {
+    let cells = u16::try_from(crate::display_width::display_width(copy)).ok()?;
+    (cells > 0 && cells <= width).then(|| ((width - cells) / 2, cells))
 }
 
 fn message_copy_label() -> String {
@@ -8619,28 +9010,6 @@ fn context_menu_rect(
     ))
 }
 
-/// Recover the fence language token from a code-fence header bar line. The
-/// header's first span is `┌─ lang ─────`; the ` code ` fallback label and an
-/// empty info string both yield `None` so the rebuilt fence stays unlabelled.
-fn header_fence_lang(line: &Line<'static>) -> Option<String> {
-    let first = line.spans.first().map(|s| s.content.as_ref()).unwrap_or("");
-    let token = first
-        .trim_start_matches('\u{250c}')
-        .trim_matches('\u{2500}')
-        .trim();
-    if token.is_empty() || token == "code" {
-        None
-    } else {
-        Some(token.to_string())
-    }
-}
-
-/// Return the code body for clipboard copy without markdown fences.
-/// Users pasting into a terminal expect raw commands, not fenced blocks.
-fn fenced_text(_lang: Option<&str>, body: &str) -> String {
-    body.to_string()
-}
-
 #[cfg(test)]
 fn url_line_regions_for_lines(lines: &[Line<'static>], width: u16) -> Vec<UrlLineRegion> {
     url_line_regions_with_path_links(lines, width, true)
@@ -8666,16 +9035,22 @@ fn url_line_regions_with_path_links(
             // actual wrapping and alignment; these colors are never displayed.
             let mut spans = Vec::new();
             let mut offset = 0;
+            // Link ranges are sorted, disjoint and on char boundaries of `text`.
             for (idx, (start, end, _)) in urls.iter().enumerate() {
-                spans.push(Span::raw(text[offset..*start].to_owned()));
+                spans.push(Span::raw(
+                    text.get(offset..*start).unwrap_or_default().to_owned(),
+                ));
                 let tag = u32::try_from(idx).ok().filter(|tag| *tag <= 0x00ff_ffff);
                 let style = tag.map_or_else(Style::default, |tag| {
                     Style::default().fg(Color::Rgb((tag >> 16) as u8, (tag >> 8) as u8, tag as u8))
                 });
-                spans.push(Span::styled(text[*start..*end].to_owned(), style));
+                spans.push(Span::styled(
+                    text.get(*start..*end).unwrap_or_default().to_owned(),
+                    style,
+                ));
                 offset = *end;
             }
-            spans.push(Span::raw(text[offset..].to_owned()));
+            spans.push(Span::raw(text.get(offset..).unwrap_or_default().to_owned()));
             let mut tagged = Line::from(spans);
             tagged.alignment = line.alignment;
 
@@ -8807,7 +9182,9 @@ fn append_wrapped_hit_rects(
         if screen_row < scroll || screen_row >= scroll.saturating_add(body.height) {
             continue;
         }
-        let width = crate::display_width::display_width(&text[visual_line.start..visual_line.end])
+        let width = text
+            .get(visual_line.start..visual_line.end)
+            .map_or(0, crate::display_width::display_width)
             .min(usize::from(body.width));
         if width > 0 {
             regions.push((
@@ -8827,7 +9204,10 @@ fn copy_region(
     text: &Arc<str>,
     group: usize,
 ) -> Option<CopyHitRegion> {
-    if global_row < scroll || global_row >= scroll + body.height {
+    if global_row < scroll
+        || global_row >= scroll.saturating_add(body.height)
+        || col.saturating_add(cells) > body.width
+    {
         return None;
     }
     Some(CopyHitRegion {
@@ -8982,7 +9362,9 @@ fn pinned_preview_source(message: &str, width: u16) -> &str {
         // One positive-width lookahead lets the existing wrapper settle the first
         // row's word boundary without laying out the invisible message tail.
         if cells >= usize::from(width) && grapheme_width > 0 {
-            return &message[..offset + grapheme.len()];
+            return message
+                .split_at_checked(offset + grapheme.len())
+                .map_or(message, |(source, _)| source);
         }
         cells += grapheme_width;
     }
@@ -9010,6 +9392,27 @@ type ConversationRenderResult = ConversationRenderWork;
 #[cfg(not(test))]
 type ConversationRenderResult = ();
 
+/// Centred placeholder for a session that has not exchanged a message yet.
+fn empty_transcript_lines(height: u16) -> Vec<Line<'static>> {
+    let blank = usize::from(height.saturating_sub(3) / 2);
+    let mut lines = vec![Line::from(""); blank];
+    lines.push(
+        Line::from(Span::styled(
+            crate::i18n::t("zc-chat-transcript-empty"),
+            theme::heading_style(),
+        ))
+        .centered(),
+    );
+    lines.push(
+        Line::from(Span::styled(
+            crate::i18n::t("zc-chat-transcript-empty-hint"),
+            theme::dim_style(),
+        ))
+        .centered(),
+    );
+    lines
+}
+
 #[cfg(test)]
 fn render_conversation(
     f: &mut Frame,
@@ -9025,16 +9428,17 @@ fn render_conversation_with_path_links(
     area: Rect,
     path_links: bool,
 ) -> ConversationRenderResult {
-    state.refresh_title_hit_rects(area);
     state.expire_copy_feedback();
-
-    // Width must be computed before cache rebuild — table column budgets
-    // depend on it, and a width change invalidates cached layouts.
-    let inner_width = area.width.saturating_sub(2);
+    // One geometry for wrapping, streaming, selection and hit testing. The
+    // left inset aligns with the prompt; the right is reserved for the track.
+    let block = theme::workspace_block(state.layout_title(area));
+    let inner = block.inner(area);
+    let inner_width = inner.width;
 
     state.refresh_labels_day(chrono::Local::now().date_naive());
 
     // ── Rebuild cached lines only when entries changed ────────
+    state.transcript_layout.check_palette();
     let width_changed = state.transcript_layout.view().cached_render_width != inner_width;
     let path_links_changed = state.transcript_layout.view().cached_path_links != path_links;
     if state.transcript_layout.view().dirty != LinesDirty::Clean
@@ -9042,9 +9446,8 @@ fn render_conversation_with_path_links(
         || path_links_changed
     {
         // Selection endpoints belong to one stable rendered-content geometry.
-        // Viewport movement preserves them, but a cache rebuild does not. A
-        // link restyle keeps text and geometry, so it keeps them too; the
-        // snapshot comparison below still clears them if the text moved.
+        // Link and palette restyles keep text and geometry. The snapshot
+        // comparison below still clears a selection if the text moved.
         let restyle_only = state.transcript_layout.view().dirty == LinesDirty::Restyle
             && !width_changed
             && !path_links_changed;
@@ -9066,38 +9469,6 @@ fn render_conversation_with_path_links(
         state.clear_transcript_selection();
     }
 
-    // Reserve a pinned top row inside the panel for the session's first user
-    // message — a recovery reminder that stays put across scroll and reload.
-    let show_first = state
-        .first_message
-        .as_deref()
-        .is_some_and(|m| !m.is_empty());
-    let first_row_h: u16 = if show_first && area.height > 2 { 1 } else { 0 };
-
-    let inner_height = area.height.saturating_sub(2).saturating_sub(first_row_h);
-
-    let block = theme::panel_block(&format!(" {} ", state.title()));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    if first_row_h == 1 {
-        let first_row = Rect::new(inner.x, inner.y, inner.width, 1);
-        let msg = state.first_message.as_deref().unwrap_or_default();
-        let line = Line::from(Span::styled(
-            pinned_preview_source(msg, first_row.width),
-            theme::dim_style(),
-        ));
-        f.render_widget(Paragraph::new(line).wrap(Wrap { trim: true }), first_row);
-    }
-
-    // Conversation paragraph fills the inner area below the pinned row.
-    let body_area = Rect::new(
-        inner.x,
-        inner.y + first_row_h,
-        inner.width,
-        inner.height.saturating_sub(first_row_h),
-    );
-
     // Build the overlay-only line buffer (streaming text / thinking /
     // approval padding) on transient frames. History is never cloned here —
     // `visible_transient_slice` slices the cached history the same bounded
@@ -9108,12 +9479,18 @@ fn render_conversation_with_path_links(
     } else {
         Vec::new()
     };
-    let transient_row_breaks = if transient {
+    // A fresh session has nothing to read yet; say so where the reply will
+    // appear instead of leaving a dark expanse under the title.
+    if !transient && state.entries.is_empty() && state.first_message.is_none() {
+        overlay_lines.extend(empty_transcript_lines(inner.height));
+    }
+    let overlay_present = transient || !overlay_lines.is_empty();
+    let transient_row_breaks = if overlay_present {
         row_breaks_for_lines(&overlay_lines, inner_width)
     } else {
         Vec::new()
     };
-    let transient_url_regions = if transient {
+    let transient_url_regions = if overlay_present {
         let mut regions = finalize_url_line_regions(&mut overlay_lines, inner_width, path_links);
         offset_url_line_regions(
             &mut regions,
@@ -9124,7 +9501,7 @@ fn render_conversation_with_path_links(
         Vec::new()
     };
 
-    let total_rows = if transient {
+    let total_rows = if overlay_present {
         let overlay_rows = Paragraph::new(overlay_lines.iter().map(borrow_line).collect::<Vec<_>>())
             .wrap(Wrap { trim: false })
             .line_count(inner_width) as u16;
@@ -9136,6 +9513,47 @@ fn render_conversation_with_path_links(
     } else {
         state.transcript_layout.view().cached_total_rows
     };
+
+    // Reserve a pinned top row inside the panel for the session's first user
+    // message — a recovery reminder that stays put across scroll and reload.
+    // It only earns that row when the transcript actually overflows: on a
+    // short conversation the pin would repeat the message sitting right
+    // beneath it.
+    let first_row_h: u16 = if state
+        .first_message
+        .as_deref()
+        .is_some_and(|m| !m.is_empty())
+        && total_rows > inner.height
+        && inner.height > 1
+    {
+        1
+    } else {
+        0
+    };
+    let inner_height = inner.height.saturating_sub(first_row_h);
+
+    // Clear resets the terminal background. Paint the whole canvas, even
+    // past the ends of short lines and below the last message.
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+
+    if first_row_h == 1 {
+        let first_row = Rect::new(inner.x, inner.y, inner_width, 1);
+        let msg = state.first_message.as_deref().unwrap_or_default();
+        let line = Line::from(Span::styled(
+            pinned_preview_source(msg, first_row.width),
+            theme::title_style().add_modifier(Modifier::DIM),
+        ));
+        f.render_widget(Paragraph::new(line).wrap(Wrap { trim: true }), first_row);
+    }
+
+    // Conversation paragraph fills the inner area below the pinned row.
+    let body_area = Rect {
+        y: inner.y + first_row_h,
+        height: inner_height,
+        ..inner
+    };
+
     let max_scroll = total_rows.saturating_sub(inner_height);
     let scroll = if state.pinned_to_bottom {
         max_scroll
@@ -9153,7 +9571,7 @@ fn render_conversation_with_path_links(
     // work stays O(log history + visible) instead of O(history), including
     // on transient frames (live streaming, approval overlay) where only the
     // small overlay buffer above is materialized in full.
-    let (render_lines, render_scroll) = if transient {
+    let (render_lines, render_scroll) = if overlay_present {
         state.visible_transient_slice(scroll, inner_height, &visible_cached_window, overlay_lines)
     } else {
         state.visible_line_slice(scroll, &visible_cached_window)
@@ -9182,25 +9600,20 @@ fn render_conversation_with_path_links(
         scroll,
         body_area,
     );
-    if transient {
+    if overlay_present {
         state.url_hit_regions.extend(project_url_hit_regions(
             &transient_url_regions,
             scroll,
             body_area,
         ));
     }
-    render_transcript_selection(f, state);
-
     state.last_total_rows = total_rows;
     state.last_inner_height = inner_height;
     state.scroll_offset = scroll;
 
     // Project each entry's line range into screen coords. Off-viewport
     // ranges get no rect.
-    let body_x = body_area.x;
-    let body_y = body_area.y;
-    let body_w = inner_width;
-    let body_h = inner_height;
+    let user_background = theme::surface_style().bg.map(|bg| Style::default().bg(bg));
     state.entry_rects.clear();
     state.tool_header_rects.clear();
     state.tool_footer_rects.clear();
@@ -9208,19 +9621,35 @@ fn render_conversation_with_path_links(
         let (entry_idx, screen_lo, screen_hi, content_width) =
             state.transcript_layout.view().cached_screen_ranges[range_idx];
         let visible_lo = screen_lo.max(scroll);
-        let visible_hi = screen_hi.min(scroll.saturating_add(body_h));
+        let visible_hi = screen_hi.min(scroll.saturating_add(body_area.height));
         debug_assert!(visible_hi > visible_lo);
         // Width follows the entry's rendered text, not the full panel, so a
         // click in the blank margin beside a short message misses every rect
         // and clears the highlight.
         let rect = Rect::new(
-            body_x,
-            body_y + (visible_lo - scroll),
-            content_width.min(body_w),
+            body_area.x,
+            body_area.y + (visible_lo - scroll),
+            content_width.min(body_area.width),
             visible_hi - visible_lo,
         );
         state.entry_rects.push((entry_idx, rect));
 
+        // Paint only the visible rows. The band is not a prefix or padding:
+        // it must never shift text or enter the selection and copy mappings.
+        if let Some(style) = user_background
+            && matches!(
+                state.entries.get(entry_idx),
+                Some(ChatEntry::UserMessage { .. })
+            )
+        {
+            f.buffer_mut().set_style(
+                Rect {
+                    width: body_area.width,
+                    ..rect
+                },
+                style,
+            );
+        }
         if matches!(state.entries.get(entry_idx), Some(ChatEntry::Tool { .. })) {
             let (_, line_lo, line_hi) =
                 state.transcript_layout.view().cached_line_ranges[range_idx];
@@ -9255,33 +9684,27 @@ fn render_conversation_with_path_links(
         }
     }
 
-    let body_rect = Rect::new(body_x, body_y, body_w, body_h);
-    let copy_cached_blocks = state.rebuild_copy_regions(scroll, body_rect);
+    render_transcript_selection(f, state);
+    let copy_cached_blocks = state.rebuild_copy_regions(scroll, body_area);
     if state.in_browse_mode() {
-        state.rebuild_message_copy_region(body_rect);
+        state.rebuild_message_copy_region(body_area);
     } else {
         render_transcript_copy_overlay(f, state);
     }
     render_copy_feedback(f, state);
-    render_message_copy_overlay(f, state, body_rect);
-    if area.height > 2 {
-        let track = Rect::new(
-            area.x + area.width.saturating_sub(1),
-            area.y + 1,
-            1,
-            area.height - 2,
-        );
-        let mut scrollbar_state = state.scrollbar_state();
+    render_message_copy_overlay(f, state, body_area);
+    // The cached window can fit while older entries remain seekable.
+    // Keep the mouse geometry even when a short history needs no thumb.
+    state.scrollbar_track_rect = (area.width > 0 && inner.height > 0)
+        .then(|| Rect::new(area.right() - 1, inner.y, 1, inner.height));
+    if let Some(track) = state.scrollbar_track_rect
+        && (total_rows > inner_height || state.entries.len() > MAX_RENDERED_ENTRIES)
+    {
         f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None),
+            crate::widgets::vertical_scrollbar(),
             track,
-            &mut scrollbar_state,
+            &mut state.scrollbar_state(),
         );
-        state.scrollbar_track_rect = Some(track);
-    } else {
-        state.scrollbar_track_rect = None;
     }
 
     #[cfg(test)]
@@ -9376,8 +9799,8 @@ fn render_transcript_copy_overlay(f: &mut Frame, state: &mut ChatState) {
             .alignment(Alignment::Center)
             .block(
                 Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(theme::accent_style()),
+                    .padding(ratatui::widgets::Padding::uniform(1))
+                    .style(theme::surface_style()),
             ),
             rect,
         );
@@ -9394,7 +9817,8 @@ fn render_message_copy_overlay(f: &mut Frame, state: &ChatState, body: Rect) {
             message_copy_label(),
             theme::accent_style().add_modifier(Modifier::BOLD),
         )))
-        .alignment(Alignment::Center),
+        .alignment(Alignment::Center)
+        .style(theme::surface_style()),
         region.rect,
     );
 }
@@ -9448,8 +9872,8 @@ fn render_context_menu(f: &mut Frame, state: &ChatState) {
     f.render_widget(
         Paragraph::new(lines).alignment(Alignment::Center).block(
             Block::default()
-                .borders(Borders::ALL)
-                .border_style(theme::accent_style()),
+                .padding(ratatui::widgets::Padding::uniform(1))
+                .style(theme::surface_style()),
         ),
         menu.rect,
     );
@@ -9462,24 +9886,127 @@ fn render_copied_label(f: &mut Frame, label: &str, rect: Rect) {
             label.to_string(),
             theme::success_style().add_modifier(Modifier::BOLD),
         )))
-        .alignment(Alignment::Center),
+        .alignment(Alignment::Center)
+        .style(theme::surface_style()),
         rect,
     );
 }
 
-fn render_approval_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
+fn pending_approval_help_entries(state: &ChatState) -> Vec<crate::widgets::HelpEntry> {
+    use crate::keymap::{ChatTabAction as C, action_key_labels};
+    use crate::widgets::HelpEntry as E;
+
+    let mut entries = vec![E::new(
+        action_key_labels(C::ApprovalApprove),
+        crate::i18n::t("zc-chat-help-approve"),
+    )];
+    let allow_always = state
+        .pending_approval()
+        .map(|pa| pa.allow_always)
+        .unwrap_or(false);
+    if allow_always {
+        entries.push(E::new(
+            action_key_labels(C::ApprovalApproveAll),
+            crate::i18n::t("zc-chat-help-always-approve"),
+        ));
+    }
+    entries.extend([
+        E::new(
+            action_key_labels(C::CancelTurn),
+            crate::i18n::t("zc-chat-help-deny"),
+        ),
+        E::new(
+            action_key_labels(C::CancelTurn),
+            crate::i18n::t("zc-chat-help-cancel-turn"),
+        ),
+    ]);
+    entries
+}
+
+fn render_approval_overlay(f: &mut Frame, state: &mut ChatState, area: Rect) {
     let pa = match state.pending_approval() {
-        Some(p) => p,
+        Some(p) => p.clone(),
         None => return,
     };
 
-    // Anchor to the bottom of the given area.
+    let is_edit_tool = matches!(pa.tool_name.as_str(), "file_edit" | "file_write");
+    let allow = crate::i18n::t("zc-chat-approval-action-allow");
+    let always = crate::i18n::t("zc-chat-approval-action-always");
+    let reject = crate::i18n::t("zc-chat-approval-action-reject");
+    let edit = crate::i18n::t("zc-chat-approval-action-edit");
+    let keys = if is_edit_tool && pa.allow_always {
+        format!("Enter={allow}  a={always}  Ctrl+D={reject}  e={edit}")
+    } else if is_edit_tool {
+        format!("Enter={allow}  Ctrl+D={reject}  e={edit}")
+    } else if pa.allow_always {
+        format!("Enter={allow}  a={always}  Ctrl+D={reject}")
+    } else {
+        // Required session-prompt approval is deliberately single-use. Keep
+        // ZeroCode from advertising an Always action that the daemon rejects.
+        format!("Enter={allow}  Ctrl+D={reject}")
+    };
+    let scroll_hint = crate::i18n::t("zc-chat-approval-scroll-hint");
+    let footer = format!("↑/↓ {scroll_hint} · {keys}");
+
+    // For file_edit/file_write, strip bulk content fields already shown by
+    // the conversation's edit diff or supplied-content preview.
+    let summary = if is_edit_tool {
+        strip_content_fields(&pa.arguments_summary)
+    } else {
+        pa.arguments_summary.clone()
+    };
+
+    let secs = pa.timeout_secs.to_string();
+    let title = crate::i18n::t_args(
+        "zc-chat-approval-title",
+        &[("tool", &pa.tool_name), ("secs", &secs)],
+    );
+    let text = if !pa.is_strict_session_prompt() {
+        if summary.is_empty() {
+            format!("{title}\n\n  {keys}")
+        } else {
+            format!("{title}\n\n  {summary}\n\n  {keys}")
+        }
+    } else if summary.is_empty() {
+        title
+    } else {
+        format!("{title}\n\n{summary}")
+    };
+
+    // Only required session-prompt previews own a scrollable body. Ordinary
+    // approvals keep their existing footprint and transcript navigation.
+    // Anchor both presentations to the bottom of the given area. Strict
+    // approvals keep their action footer visible above a scrollable binding.
+    let overlay_height = if pa.is_strict_session_prompt() {
+        let overlay_columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(5),
+                Constraint::Min(60),
+                Constraint::Percentage(5),
+            ])
+            .split(Rect::new(area.x, area.y, area.width, 1));
+        let estimated_inner_width = overlay_columns[1].width.saturating_sub(2).max(1);
+        let estimated_footer_height = Paragraph::new(footer.as_str())
+            .wrap(Wrap { trim: true })
+            .line_count(estimated_inner_width)
+            .max(1) as u16;
+        let content_height = Paragraph::new(text.as_str())
+            .wrap(Wrap { trim: false })
+            .line_count(estimated_inner_width) as u16;
+        let desired_height = content_height
+            .saturating_add(estimated_footer_height)
+            .saturating_add(2);
+        let max_height = area.height.saturating_sub(2).max(3);
+        desired_height
+            .clamp(3, APPROVAL_OVERLAY_MAX_HEIGHT)
+            .min(max_height)
+    } else {
+        ORDINARY_APPROVAL_OVERLAY_HEIGHT
+    };
     let vert = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(0),
-            Constraint::Length(APPROVAL_OVERLAY_HEIGHT),
-        ])
+        .constraints([Constraint::Min(0), Constraint::Length(overlay_height)])
         .split(area);
     let overlay_area = Layout::default()
         .direction(Direction::Horizontal)
@@ -9492,48 +10019,64 @@ fn render_approval_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
 
     f.render_widget(Clear, overlay_area);
 
-    let is_edit_tool = matches!(pa.tool_name.as_str(), "file_edit" | "file_write");
-    let allow = crate::i18n::t("zc-chat-approval-action-allow");
-    let always = crate::i18n::t("zc-chat-approval-action-always");
-    let reject = crate::i18n::t("zc-chat-approval-action-reject");
-    let edit = crate::i18n::t("zc-chat-approval-action-edit");
-    let keys = if is_edit_tool {
-        format!("Enter={allow}  a={always}  Ctrl+D={reject}  e={edit}")
-    } else {
-        format!("Enter={allow}  a={always}  Ctrl+D={reject}")
-    };
-
-    // For file_edit/file_write, strip the bulk content fields — the diff
-    // preview in the conversation already shows old/new content.
-    let summary = if is_edit_tool {
-        strip_content_fields(&pa.arguments_summary)
-    } else {
-        pa.arguments_summary.clone()
-    };
-
-    let secs = pa.timeout_secs.to_string();
-    let title = crate::i18n::t_args(
-        "zc-chat-approval-title",
-        &[("tool", &pa.tool_name), ("secs", &secs)],
-    );
-    let text = if summary.is_empty() {
-        format!("{title}\n\n  {keys}")
-    } else {
-        format!("{title}\n\n  {summary}\n\n  {keys}")
-    };
-
     let fill = theme::fill_style();
-    let p = Paragraph::new(text)
-        .style(fill)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(Span::styled(" Approval Required ", theme::warn_style()))
-                .border_style(theme::approval_border_style())
-                .style(fill),
-        )
-        .wrap(Wrap { trim: true });
-    f.render_widget(p, overlay_area);
+    if !pa.is_strict_session_prompt() {
+        f.render_widget(
+            Paragraph::new(text)
+                .style(fill)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(Span::styled(" Approval Required ", theme::warn_style()))
+                        .border_style(theme::approval_border_style())
+                        .style(fill),
+                )
+                .wrap(Wrap { trim: true }),
+            overlay_area,
+        );
+        return;
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(" Approval Required ", theme::warn_style()))
+        .border_style(theme::approval_border_style())
+        .style(fill);
+    let inner = block.inner(overlay_area);
+    f.render_widget(block, overlay_area);
+    // The footer is fixed, but it must still wrap on narrow terminals so every
+    // approval action remains visible rather than clipping the reject affordance.
+    let footer_height = Paragraph::new(footer.as_str())
+        .wrap(Wrap { trim: true })
+        .line_count(inner.width.max(1))
+        .clamp(1, overlay_height.saturating_sub(1) as usize) as u16;
+    let body_and_footer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
+        .split(inner);
+    let body_area = body_and_footer[0];
+    let max_scroll = Paragraph::new(text.clone())
+        .wrap(Wrap { trim: false })
+        .line_count(body_area.width.max(1))
+        .saturating_sub(body_area.height as usize) as u16;
+    // Rendering establishes the authoritative viewport bound for the current
+    // terminal geometry. Keep stored state in sync so one Up key immediately
+    // moves from the visible bottom after any number of Down/PageDown inputs.
+    let scroll_offset = pa.scroll_offset.min(max_scroll);
+    if let Some(approval) = state.pending_approval.as_mut() {
+        approval.scroll_offset = scroll_offset;
+    }
+    f.render_widget(
+        Paragraph::new(text)
+            .style(fill)
+            // Retain leading spaces after normal word-wrap boundary handling.
+            .wrap(Wrap { trim: false })
+            .scroll((scroll_offset, 0)),
+        body_area,
+    );
+    f.render_widget(
+        Paragraph::new(footer).style(fill).wrap(Wrap { trim: true }),
+        body_and_footer[1],
+    );
 }
 
 fn render_elicitation_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
@@ -9643,8 +10186,8 @@ fn strip_content_fields(summary: &str) -> String {
     let mut s = summary;
     for key in &["old_string", "new_string", "content"] {
         // Key appears mid-string as ", key: …"
-        if let Some(i) = s.find(&format!(", {key}:")) {
-            s = &s[..i];
+        if let Some((head, _)) = s.split_once(&format!(", {key}:")) {
+            s = head;
         } else if s.starts_with(&format!("{key}:")) {
             s = "";
         }
@@ -9738,12 +10281,7 @@ fn render_session_list_overlay(
 
     f.render_widget(Clear, overlay_area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(Span::styled(title, theme::overlay_border_style()))
-        .border_style(theme::overlay_border_style())
-        .style(theme::fill_style());
-
+    let block = theme::outlined_popup_block(&title);
     let inner = block.inner(overlay_area);
     f.render_widget(block, overlay_area);
 
@@ -9785,6 +10323,7 @@ fn render_session_list_overlay(
     // reserved note rows, so the offset stays consistent with the rows the
     // user can actually see.
     f.render_stateful_widget(list, list_area, list_state);
+    crate::widgets::render_scroll_track(f, list_area, sessions.len(), list_state.offset());
 
     if let (Some(text), Some(note_area)) = (note, note_area) {
         let note_line =
@@ -9793,8 +10332,7 @@ fn render_session_list_overlay(
     }
 }
 
-fn emit_code_block_body(lines: &mut Vec<Line<'static>>, text: &str, lang: Option<&str>) {
-    let body = text.strip_suffix('\n').unwrap_or(text);
+fn emit_code_block_body(lines: &mut Vec<Line<'static>>, body: &str, lang: Option<&str>) {
     if body.is_empty() {
         return;
     }
@@ -9819,40 +10357,42 @@ fn emit_code_block_body(lines: &mut Vec<Line<'static>>, text: &str, lang: Option
     }
 }
 
-/// Builds one full-width code-block border bar: `corner_l`, an optional left
-/// label (the language), then dashes wrapping a centered `[Copy]`, then
-/// `corner_r`. Header and footer share this so their geometry can never drift.
-fn code_block_bar(
-    width: u16,
-    corner_l: char,
-    corner_r: char,
-    label: Option<&str>,
-) -> Line<'static> {
-    let label = label.unwrap_or("");
-    let copy_lbl = " [Copy] ";
-    let label_len = label.chars().count();
-    let copy_len = copy_lbl.chars().count();
-    let inner = (width as usize).saturating_sub(2);
-    let left_total = inner.saturating_sub(copy_len) / 2;
-    let right = inner.saturating_sub(copy_len).saturating_sub(left_total);
-    let left_dashes = left_total.saturating_sub(label_len);
+/// Keep both copy actions centered. Reserve the label's space before
+/// truncating long language identifiers so they never push the button out.
+fn code_block_bar(width: u16, language: Option<&str>) -> Line<'static> {
+    let copy = message_copy_label();
+    let Some((col, cells)) = fence_action(width, &copy) else {
+        return Line::from(crate::widgets::truncate_to_width(
+            language.unwrap_or_default(),
+            width.into(),
+        ))
+        .style(theme::panel_surface_style());
+    };
+    let left = usize::from(col);
+    let label = language
+        .map(|lang| crate::widgets::truncate_to_width(&format!("  {lang}"), left.saturating_sub(1)))
+        .unwrap_or_default();
+    let padding = left.saturating_sub(crate::display_width::display_width(&label));
     Line::from(vec![
         Span::styled(
-            format!("{corner_l}{label}{}", "\u{2500}".repeat(left_dashes)),
-            theme::dim_style(),
+            format!("{label}{}", " ".repeat(padding)),
+            theme::heading_style(),
         ),
-        Span::styled(
-            copy_lbl.to_string(),
-            theme::accent_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{}{corner_r}", "\u{2500}".repeat(right)),
-            theme::dim_style(),
-        ),
+        Span::styled(copy, theme::accent_style()),
+        Span::raw(" ".repeat(usize::from(width - cells - col))),
     ])
+    .style(theme::panel_surface_style())
 }
 
 fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+    markdown_with_fences(text, width, |_, _, _| {})
+}
+
+fn markdown_with_fences(
+    text: &str,
+    width: u16,
+    mut on_fence: impl FnMut(usize, usize, &str),
+) -> Vec<Line<'static>> {
     use pulldown_cmark::{Alignment as MdAlign, HeadingLevel};
 
     let mut opts = MdOptions::empty();
@@ -9866,7 +10406,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
     let mut in_bold = false;
     let mut in_italic = false;
     let mut in_strike = false;
-    let mut in_code_block = false;
+    let mut code_header = None;
     let mut code_block_text: String = String::new();
     let mut code_block_lang: Option<String> = None;
     let mut heading_level: Option<HeadingLevel> = None;
@@ -9897,7 +10437,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
 
     let blockquote_gutter = |depth: u32| -> Vec<Span<'static>> {
         (0..depth)
-            .map(|_| Span::styled("\u{2502} ", theme::dim_style()))
+            .map(|_| Span::styled("▌ ", theme::dim_style()))
             .collect()
     };
 
@@ -9961,7 +10501,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             }
             MdEvent::Start(Tag::CodeBlock(kind)) => {
                 push_line(&mut lines, &mut current_spans);
-                in_code_block = true;
+                code_header = Some(lines.len());
                 code_block_text.clear();
                 code_block_lang = match kind {
                     pulldown_cmark::CodeBlockKind::Fenced(info) => info
@@ -9972,31 +10512,21 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
                     pulldown_cmark::CodeBlockKind::Indented => None,
                 };
 
-                // Header bar: ┌─ lang ──── [Copy] ────┐
-                let lang_display = code_block_lang.clone().unwrap_or_default();
-                let label = if lang_display.is_empty() {
-                    " code ".to_string()
-                } else {
-                    format!(" {} ", lang_display.as_str())
-                };
                 lines.push(code_block_bar(
                     width,
-                    '\u{250c}',
-                    '\u{2510}',
-                    Some(&format!("\u{2500}{label}")),
+                    Some(code_block_lang.as_deref().unwrap_or("code")),
                 ));
             }
             MdEvent::End(TagEnd::CodeBlock) => {
                 push_line(&mut lines, &mut current_spans);
-                in_code_block = false;
-
-                emit_code_block_body(&mut lines, &code_block_text, code_block_lang.as_deref());
-
-                // Footer bar: └──── [Copy] ────┘
-                lines.push(code_block_bar(width, '\u{2514}', '\u{2518}', None));
-
-                // Accumulated code text is ready for clipboard copy;
-                // the Copy action is handled by the chat pane.
+                let body = code_block_text
+                    .strip_suffix('\n')
+                    .unwrap_or(&code_block_text);
+                emit_code_block_body(&mut lines, body, code_block_lang.as_deref());
+                if let Some(header) = code_header.take() {
+                    on_fence(header, lines.len(), body);
+                }
+                lines.push(code_block_bar(width, None));
                 code_block_text.clear();
                 code_block_lang = None;
             }
@@ -10091,7 +10621,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             }
             MdEvent::Text(t) => {
                 let owned = t.to_string();
-                if in_code_block {
+                if code_header.is_some() {
                     code_block_text.push_str(&owned);
                 } else {
                     let mut style = theme::body_style();
@@ -10119,7 +10649,17 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
                 }
             }
             MdEvent::Code(t) => {
-                current_spans.push(Span::styled(t.to_string(), theme::code_inline_style()));
+                let mut style = theme::code_inline_style();
+                if in_bold {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                if in_italic {
+                    style = style.add_modifier(Modifier::ITALIC);
+                }
+                if in_strike {
+                    style = style.add_modifier(Modifier::CROSSED_OUT);
+                }
+                current_spans.push(Span::styled(t.to_string(), style));
             }
             MdEvent::SoftBreak => {
                 current_spans.push(Span::raw(" "));
@@ -10161,8 +10701,11 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
         .collect::<Vec<_>>();
     starts.sort_by_key(|(start, _)| *start);
     for (start, _) in starts {
+        let Some((preceding, rest)) = text.split_at_checked(start) else {
+            continue;
+        };
         let has_left_boundary = start == 0
-            || text[..start].chars().next_back().is_some_and(|ch| {
+            || preceding.chars().next_back().is_some_and(|ch| {
                 ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '<' | '\'' | '"')
             });
         if !has_left_boundary {
@@ -10171,16 +10714,17 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
         if ranges.last().is_some_and(|(_, end, _)| start < *end) {
             continue;
         }
-        let end = text[start..]
-            .char_indices()
-            .find_map(|(offset, ch)| ch.is_whitespace().then_some(start + offset))
-            .unwrap_or(text.len());
-        let mut candidate_end = end;
-        while let Some((offset, ch)) = text[start..candidate_end].char_indices().last() {
+        let mut candidate = rest
+            .split_once(char::is_whitespace)
+            .map_or(rest, |(token, _)| token);
+        while let Some(ch) = candidate.chars().next_back() {
             let trim = match ch {
                 '.' | ',' | ';' | ':' | '\'' | '"' | '>' => true,
                 '!' | '?' => {
-                    let before = text[start..start + offset].trim_end_matches(['!', '?']);
+                    let before = candidate
+                        .strip_suffix(ch)
+                        .unwrap_or_default()
+                        .trim_end_matches(['!', '?']);
                     match before.chars().next_back() {
                         Some('>' | '\'' | '"') => true,
                         Some(')') => before.matches('(').count() < before.matches(')').count(),
@@ -10189,26 +10733,17 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
                         _ => false,
                     }
                 }
-                ')' => {
-                    text[start..candidate_end].matches('(').count()
-                        < text[start..candidate_end].matches(')').count()
-                }
-                ']' => {
-                    text[start..candidate_end].matches('[').count()
-                        < text[start..candidate_end].matches(']').count()
-                }
-                '}' => {
-                    text[start..candidate_end].matches('{').count()
-                        < text[start..candidate_end].matches('}').count()
-                }
+                ')' => candidate.matches('(').count() < candidate.matches(')').count(),
+                ']' => candidate.matches('[').count() < candidate.matches(']').count(),
+                '}' => candidate.matches('{').count() < candidate.matches('}').count(),
                 _ => false,
             };
             if !trim {
                 break;
             }
-            candidate_end = start + offset;
+            candidate = candidate.strip_suffix(ch).unwrap_or_default();
         }
-        let candidate = &text[start..candidate_end];
+        let candidate_end = start + candidate.len();
         if !candidate.is_empty()
             && !candidate.contains('\u{2026}')
             && crate::url_open::validate_url(candidate).is_ok()
@@ -10327,16 +10862,23 @@ fn style_recognized_links(lines: &mut [Line<'static>], path_links: bool) {
                 if overlap_end <= overlap_start {
                     continue;
                 }
+                // Link ranges and span edges are char boundaries of the line text.
                 let local_start = overlap_start - span_start;
                 let local_end = overlap_end - span_start;
                 if local_start > cursor {
                     styled.push(Span::styled(
-                        content[cursor..local_start].to_string(),
+                        content
+                            .get(cursor..local_start)
+                            .unwrap_or_default()
+                            .to_string(),
                         span.style,
                     ));
                 }
                 styled.push(Span::styled(
-                    content[local_start..local_end].to_string(),
+                    content
+                        .get(local_start..local_end)
+                        .unwrap_or_default()
+                        .to_string(),
                     span.style
                         .fg(theme::active().accent)
                         .add_modifier(Modifier::UNDERLINED),
@@ -10344,7 +10886,10 @@ fn style_recognized_links(lines: &mut [Line<'static>], path_links: bool) {
                 cursor = local_end;
             }
             if cursor < content.len() {
-                styled.push(Span::styled(content[cursor..].to_string(), span.style));
+                styled.push(Span::styled(
+                    content.get(cursor..).unwrap_or_default().to_string(),
+                    span.style,
+                ));
             }
             line_offset = span_end;
         }
@@ -10510,7 +11055,8 @@ fn wrap_table_cell(text: &str, budget: usize) -> Vec<TableCellLine<'_>> {
         .into_iter()
         .zip(disabled_url_ranges)
         .map(|((start, end), disabled_url_ranges)| TableCellLine {
-            text: &text[start..end],
+            // Fragment edges are grapheme boundaries of `text`.
+            text: text.get(start..end).unwrap_or_default(),
             disabled_url_ranges,
         })
         .collect()
@@ -10557,20 +11103,20 @@ fn render_table(
 
     // Keep the normal one-cell padding on both sides when possible. Under
     // pressure, shed that optional padding before reducing a column below its
-    // widest grapheme. Only a grid whose borders plus graphemes cannot fit may
+    // widest grapheme. Only a grid whose gaps plus graphemes cannot fit may
     // still exceed the viewport.
-    let border_width = cols + 1;
+    let gap_width = cols + 1;
     let minimum_total: usize = minimum.iter().sum();
-    let padding_per_cell: usize = if border_width + cols * 2 + minimum_total <= width as usize {
+    let padding_per_cell: usize = if gap_width + cols * 2 + minimum_total <= width as usize {
         2
-    } else if border_width + cols + minimum_total <= width as usize {
+    } else if gap_width + cols + minimum_total <= width as usize {
         1
     } else {
         0
     };
     let outer_left_padding = usize::from(padding_per_cell > 0);
     let outer_right_padding = padding_per_cell.saturating_sub(outer_left_padding);
-    let frame = border_width + cols * padding_per_cell;
+    let frame = gap_width + cols * padding_per_cell;
     let avail = (width as usize).saturating_sub(frame);
     let total_natural: usize = natural.iter().sum();
 
@@ -10627,18 +11173,6 @@ fn render_table(
         }
     }
 
-    let border = |left: &str, mid: &str, right: &str| -> Line<'static> {
-        let mut s = String::from(left);
-        for (i, w) in widths.iter().enumerate() {
-            s.push_str(&"\u{2500}".repeat(w + padding_per_cell));
-            if i + 1 < widths.len() {
-                s.push_str(mid);
-            }
-        }
-        s.push_str(right);
-        Line::from(Span::styled(s, theme::dim_style()))
-    };
-
     let render_row = |cells: &[String]| -> Vec<Line<'static>> {
         let wrapped_cells = cells
             .iter()
@@ -10650,13 +11184,15 @@ fn render_table(
         (0..row_height)
             .map(|line_index| {
                 let mut spans: Vec<Span<'static>> = Vec::new();
-                spans.push(Span::styled("\u{2502}".to_string(), theme::dim_style()));
+                spans.push(Span::raw(" "));
                 for (index, cell_lines) in wrapped_cells.iter().enumerate() {
                     let align = alignments.get(index).copied().unwrap_or(MdAlign::None);
                     if let Some(fragment) = cell_lines.get(line_index) {
                         let content_range = table_fragment_content_range(fragment.text);
                         let text_start = content_range.start;
-                        let text = &fragment.text[content_range];
+                        // Content and disabled-link edges are char boundaries
+                        // of the fragment, measured by the wrapper above.
+                        let text = fragment.text.get(content_range).unwrap_or_default();
                         let (left_padding, right_padding) =
                             cell_padding(text, widths[index], align);
                         spans.push(Span::raw(" ".repeat(outer_left_padding + left_padding)));
@@ -10665,17 +11201,19 @@ fn render_table(
                             let start = start.saturating_sub(text_start).min(text.len());
                             let end = end.saturating_sub(text_start).min(text.len());
                             if start > cursor {
-                                spans.push(Span::raw(text[cursor..start].to_string()));
+                                spans.push(Span::raw(
+                                    text.get(cursor..start).unwrap_or_default().to_string(),
+                                ));
                             }
                             spans.push(Span::styled(
-                                text[start..end].to_string(),
+                                text.get(start..end).unwrap_or_default().to_string(),
                                 disabled_url_actions_style(),
                             ));
                             cursor = end;
                         }
                         spans.push(Span::raw(format!(
                             "{}{}{}",
-                            &text[cursor..],
+                            text.get(cursor..).unwrap_or_default(),
                             " ".repeat(right_padding),
                             " ".repeat(outer_right_padding),
                         )));
@@ -10684,24 +11222,24 @@ fn render_table(
                             " ".repeat(outer_left_padding + widths[index] + outer_right_padding),
                         ));
                     }
-                    spans.push(Span::styled("\u{2502}".to_string(), theme::dim_style()));
+                    spans.push(Span::raw(" "));
                 }
                 Line::from(spans)
             })
             .collect()
     };
 
-    let mut out: Vec<Line<'static>> = Vec::new();
-    out.push(border("\u{250C}", "\u{252C}", "\u{2510}"));
-    let mut iter = grid.into_iter();
-    if let Some(header) = iter.next() {
-        out.extend(render_row(&header));
-        out.push(border("\u{251C}", "\u{253C}", "\u{2524}"));
+    let mut out = Vec::new();
+    for (index, row) in grid.iter().enumerate() {
+        let mut lines = render_row(row);
+        if index == 0 {
+            let heading = theme::panel_surface_style().patch(theme::heading_style());
+            for line in &mut lines {
+                line.style = heading;
+            }
+        }
+        out.extend(lines);
     }
-    for row in iter {
-        out.extend(render_row(&row));
-    }
-    out.push(border("\u{2514}", "\u{2534}", "\u{2518}"));
     out
 }
 
@@ -10713,6 +11251,31 @@ pub struct PendingApproval {
     pub tool_name: String,
     pub arguments_summary: String,
     pub timeout_secs: u64,
+    /// Daemon-owned policy marker. `false` hides the persistent action; it
+    /// must not be inferred from the tool name because the explicit
+    /// `session_prompt_approval = "disabled"` override keeps the ordinary
+    /// action for these tools.
+    pub allow_always: bool,
+    /// Ephemeral viewport offset for the approval details. It is client-local:
+    /// the daemon owns the approval request and never needs presentation state.
+    pub scroll_offset: u16,
+}
+
+impl PendingApproval {
+    // The tool family identifies the strict preview format, while the daemon
+    // marker excludes disabled-policy prompts and unrelated ordinary approvals.
+    fn is_strict_session_prompt(&self) -> bool {
+        !self.allow_always
+            && zeroclaw_api::SESSION_PROMPT_MUTATION_TOOL_NAMES.contains(&self.tool_name.as_str())
+    }
+
+    fn reserved_height(&self) -> u16 {
+        if self.is_strict_session_prompt() {
+            APPROVAL_OVERLAY_MAX_HEIGHT
+        } else {
+            ORDINARY_APPROVAL_OVERLAY_HEIGHT
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -11167,13 +11730,11 @@ enum UrlPointerAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedCodeBlock {
-    header_row: u16,
-    block_end: u16,
-    header_label: (u16, u16),
-    footer_row: u16,
-    footer_label: Option<(u16, u16)>,
+    // Logical line indices. The transcript's wrapped-row index owns the
+    // projection to screen coordinates for both the header and footer.
+    header: usize,
+    footer: usize,
     text: Arc<str>,
-    group: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11190,6 +11751,11 @@ struct CopyFeedback {
 }
 
 #[derive(Debug)]
+struct CachedLocalFileDiff {
+    diff: zeroclaw_api::local_file_diff::LocalFileDiff,
+    expires: Instant,
+}
+
 pub struct ChatState {
     pub session_id: String,
     pub agent_alias: String,
@@ -11316,6 +11882,9 @@ pub struct ChatState {
     /// Tool calls this pane saw start in the turn still running. Only these
     /// may claim to be waiting; restored or abandoned calls stay neutral.
     live_tool_calls: HashSet<Arc<str>>,
+    /// Indexed by live card occurrence, since provider IDs can recur in history.
+    local_file_diffs: BTreeMap<usize, CachedLocalFileDiff>,
+    local_diff_live_start: usize,
     /// Clickable `[Copy]` labels from the last draw.
     copy_hit_regions: Vec<CopyHitRegion>,
     /// URL hit segments projected from the complete wrapped transcript into
@@ -11447,6 +12016,8 @@ impl ChatState {
             tool_footer_rects: Vec::new(),
             tool_disclosures: BTreeMap::new(),
             live_tool_calls: HashSet::new(),
+            local_file_diffs: BTreeMap::new(),
+            local_diff_live_start: 0,
             copy_hit_regions: Vec::new(),
             url_hit_regions: Vec::new(),
             pending_url_activation: None,
@@ -11478,6 +12049,76 @@ impl ChatState {
             todo_close_hit_rect: None,
             todo_tracker: crate::todo_tracker::TodoTracker::from_settings(todo_settings),
         }
+    }
+
+    fn invalidate_local_diff_rendering(&mut self) {
+        self.clear_transcript_selection_for_render_change();
+        self.transcript_snapshot = None;
+        self.transcript_layout.reset();
+        self.url_hit_regions.clear();
+        self.mark_dirty_full();
+    }
+
+    fn clear_local_file_diffs(&mut self) {
+        if !self.local_file_diffs.is_empty() {
+            self.local_file_diffs.clear();
+            self.invalidate_local_diff_rendering();
+        }
+    }
+
+    fn expire_local_file_diffs(&mut self, now: Instant, connected: bool) {
+        let before = self.local_file_diffs.len();
+        self.local_file_diffs.retain(|index, cached| {
+            connected && cached.expires > now && *index < self.entries.len()
+        });
+        if self.local_file_diffs.len() != before {
+            self.invalidate_local_diff_rendering();
+        }
+    }
+
+    #[cfg(test)]
+    fn retain_local_file_diff(
+        &mut self,
+        tool_call_id: &str,
+        diff: zeroclaw_api::local_file_diff::LocalFileDiff,
+    ) {
+        self.retain_local_file_diff_until(tool_call_id, diff, Instant::now() + LOCAL_FILE_DIFF_TTL);
+    }
+
+    fn retain_local_file_diff_until(
+        &mut self,
+        tool_call_id: &str,
+        diff: zeroclaw_api::local_file_diff::LocalFileDiff,
+        expires: Instant,
+    ) {
+        if expires <= Instant::now() {
+            return;
+        }
+        // Only the newest ID occurrence can receive this ordered notification.
+        // A history reload makes every loaded occurrence ineligible.
+        let Some(index) = self.entries.iter().rposition(|entry| {
+            matches!(entry,
+            ChatEntry::Tool { tool_call_id: id, .. } if id.as_ref() == tool_call_id)
+        }) else {
+            return;
+        };
+        if index < self.local_diff_live_start || !local_diff_fits_entry(&self.entries[index], &diff)
+        {
+            return;
+        }
+        self.local_file_diffs
+            .insert(index, CachedLocalFileDiff { diff, expires });
+        while self
+            .local_file_diffs
+            .values()
+            .map(|cached| cached.diff.previous().len() + cached.diff.written().len())
+            .sum::<usize>()
+            > LOCAL_FILE_DIFF_SESSION_BYTES
+            || self.local_file_diffs.len() > LOCAL_FILE_DIFF_SESSION_COUNT
+        {
+            self.local_file_diffs.pop_first();
+        }
+        self.invalidate_local_diff_rendering();
     }
 
     /// Append a transcript entry stamped with the local receive time.
@@ -12479,6 +13120,7 @@ impl ChatState {
         let browse_cursor = self.browse_cursor;
         let browse_multi = &self.browse_multi;
         let tool_disclosures = &self.tool_disclosures;
+        let local_file_diffs = &self.local_file_diffs;
         let live_tool_calls = &self.live_tool_calls;
         let entries = &self.entries;
         let marks = entry_time::time_marks_in(
@@ -12521,6 +13163,7 @@ impl ChatState {
                     highlighted,
                     disclosure,
                     waiting,
+                    local_file_diff: local_file_diffs.get(&index).map(|cached| &cached.diff),
                 }
             },
         );
@@ -12625,8 +13268,8 @@ impl ChatState {
                 Span::styled(self.streaming_thought.clone(), theme::dim_style()),
             ]));
         }
-        if self.pending_approval.is_some() {
-            for _ in 0..APPROVAL_OVERLAY_HEIGHT {
+        if let Some(approval) = &self.pending_approval {
+            for _ in 0..approval.reserved_height() {
                 lines.push(Line::default());
             }
         }
@@ -12664,50 +13307,36 @@ impl ChatState {
         let mut regions: Vec<CopyHitRegion> = Vec::new();
         let mut context_regions: Vec<CopyHitRegion> = Vec::new();
         let view_end = scroll.saturating_add(body.height);
-        let first = self
-            .transcript_layout
-            .view()
+        let view = self.transcript_layout.view();
+        let rows = &view.cached_line_screen_ranges;
+        let first = view
             .cached_code_blocks
-            .partition_point(|block| block.block_end <= scroll);
-        let visible_blocks = self.transcript_layout.view().cached_code_blocks[first..]
-            .iter()
-            .take_while(|block| block.header_row < view_end);
+            .partition_point(|block| rows[block.footer].1 <= scroll);
+        let action = view
+            .cached_code_blocks
+            .get(first)
+            .and_then(|_| fence_action(view.cached_render_width, &message_copy_label()));
         let mut visited_blocks = 0;
-        for block in visible_blocks {
+        for block in &view.cached_code_blocks[first..] {
+            let header = rows[block.header].0;
+            if header >= view_end {
+                break;
+            }
             visited_blocks += 1;
-            if let Some(region) = code_context_region(
-                block.header_row,
-                block.block_end,
-                scroll,
-                body,
-                &block.text,
-                block.group,
-            ) {
+            let (footer, end) = rows[block.footer];
+            let group = usize::from(header);
+            if let Some(region) = code_context_region(header, end, scroll, body, &block.text, group)
+            {
                 context_regions.push(region);
             }
-            if let Some(region) = copy_region(
-                block.header_row,
-                block.header_label.0,
-                block.header_label.1,
-                scroll,
-                body,
-                &block.text,
-                block.group,
-            ) {
-                regions.push(region);
-            }
-            if let Some((footer_col, footer_cells)) = block.footer_label
-                && let Some(region) = copy_region(
-                    block.footer_row,
-                    footer_col,
-                    footer_cells,
-                    scroll,
-                    body,
-                    &block.text,
-                    block.group,
-                )
-            {
-                regions.push(region);
+            if let Some((col, cells)) = action {
+                for row in [header, footer] {
+                    if let Some(region) =
+                        copy_region(row, col, cells, scroll, body, &block.text, group)
+                    {
+                        regions.push(region);
+                    }
+                }
             }
         }
         self.copy_hit_regions = regions;
@@ -12957,14 +13586,6 @@ impl ChatState {
         self.sync_transcript_selection_viewport();
     }
 
-    pub fn title(&self) -> String {
-        self.title_parts()
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>()
-            .join("  ")
-    }
-
     fn title_parts(&self) -> Vec<(Option<TitleHitTarget>, String)> {
         let short = self.session_id.get(..7).unwrap_or(self.session_id.as_str());
         let mut parts: Vec<(Option<TitleHitTarget>, String)> = Vec::with_capacity(5);
@@ -12982,26 +13603,40 @@ impl ChatState {
         parts
     }
 
-    fn refresh_title_hit_rects(&mut self, area: Rect) {
+    /// Derive the clickable spans from the exact line we paint, including
+    /// the leading identification mark and the gaps between fields.
+    fn layout_title(&mut self, area: Rect) -> Line<'static> {
         self.title_hit_rects.clear();
-        let mut x = area.x.saturating_add(2);
-        let right = area.x.saturating_add(area.width);
+        let mut line = Line::from(Span::styled("◆ ", theme::title_style()));
+        let mut x = area.x.saturating_add(line.width() as u16);
         for (idx, (target, text)) in self.title_parts().into_iter().enumerate() {
             if idx > 0 {
+                line.push_span("  ");
                 x = x.saturating_add(2);
             }
-            let width = crate::display_width::display_width(text.as_str()) as u16;
+            let style = match target {
+                Some(TitleHitTarget::Agent) => theme::title_style(),
+                Some(TitleHitTarget::Model) => theme::heading_style(),
+                Some(TitleHitTarget::ModelProvider) => theme::body_style(),
+                None => theme::dim_style(),
+            };
+            let span = Span::styled(text, style);
+            let width = span
+                .width()
+                .min(usize::from(area.right().saturating_sub(x))) as u16;
             if let Some(target) = target
                 && width > 0
-                && x < right
+                && area.height > 0
             {
                 self.title_hit_rects.push(TitleHitRect {
                     target,
-                    rect: Rect::new(x, area.y, width.min(right.saturating_sub(x)), 1),
+                    rect: Rect::new(x, area.y, width, 1),
                 });
             }
+            line.push_span(span);
             x = x.saturating_add(width);
         }
+        line
     }
 
     fn title_hit_target_at(&self, col: u16, row: u16) -> Option<TitleHitTarget> {
@@ -13041,6 +13676,18 @@ impl ChatState {
 
     pub fn take_pending_approval(&mut self) -> Option<PendingApproval> {
         self.pending_approval.take()
+    }
+
+    fn scroll_pending_approval(&mut self, delta: i16) {
+        let Some(approval) = self.pending_approval.as_mut() else {
+            return;
+        };
+        approval.scroll_offset = if delta.is_negative() {
+            approval.scroll_offset.saturating_sub(delta.unsigned_abs())
+        } else {
+            approval.scroll_offset.saturating_add(delta as u16)
+        };
+        self.mark_dirty_full();
     }
 
     pub fn pending_elicitation(&self) -> Option<&PendingElicitation> {
@@ -13199,6 +13846,7 @@ impl ChatState {
             | SessionUpdate::AgentThoughtChunk { session_id, .. }
             | SessionUpdate::ToolCall { session_id, .. }
             | SessionUpdate::ToolResult { session_id, .. }
+            | SessionUpdate::LocalFileDiff { session_id, .. }
             | SessionUpdate::ApprovalRequest { session_id, .. }
             | SessionUpdate::ContextUsage { session_id, .. }
             | SessionUpdate::HistoryTrimmed { session_id, .. }
@@ -13321,11 +13969,20 @@ impl ChatState {
                     }
                 }
             }
+            SessionUpdate::LocalFileDiff {
+                tool_call_id,
+                diff,
+                expires,
+                ..
+            } => {
+                self.retain_local_file_diff_until(&tool_call_id, diff, expires);
+            }
             SessionUpdate::ApprovalRequest {
                 request_id,
                 tool_name,
                 arguments_summary,
                 timeout_secs,
+                allow_always,
                 ..
             } => {
                 self.pending_approval = Some(PendingApproval {
@@ -13333,6 +13990,8 @@ impl ChatState {
                     tool_name,
                     arguments_summary,
                     timeout_secs,
+                    allow_always,
+                    scroll_offset: 0,
                 });
                 self.set_turn_activity(TurnStatus::WaitingForApproval);
             }
@@ -13790,6 +14449,7 @@ impl ChatState {
             return None;
         };
         let removed = text.as_deref().unwrap_or_default().to_string();
+        self.clear_local_file_diffs();
         self.remove_entry(entry_index);
         self.first_message = self.entries.iter().find_map(|entry| {
             let ChatEntry::UserMessage {
@@ -14307,6 +14967,7 @@ impl ChatState {
         prompt_error: Option<String>,
         steer_ended_early: bool,
     ) {
+        self.clear_local_file_diffs();
         self.clear_entries();
         self.first_message = None;
         self.transcript_layout.reset();
@@ -14374,6 +15035,7 @@ impl ChatState {
         messages: Vec<crate::client::MessageEntry>,
         strip_runtime_enrichment: bool,
     ) {
+        self.clear_local_file_diffs();
         let mut entries = std::mem::take(&mut self.entries);
         let mut entry_times = std::mem::take(&mut self.entry_times);
         Self::append_history(
@@ -14385,6 +15047,7 @@ impl ChatState {
         self.seed_first_message(&entries, strip_runtime_enrichment);
         self.entries = entries;
         self.entry_times = entry_times;
+        self.local_diff_live_start = self.entries.len();
         self.mark_dirty_full();
     }
 
@@ -14546,6 +15209,19 @@ impl ChatState {
             && self.entry_times.as_slice() == &entry_times[..self.entries.len()];
         self.entries = entries;
         self.entry_times = entry_times;
+        // File-write diffs are keyed by row: move each to its row's new index,
+        // and drop one whose row is gone or no longer carries that write.
+        // Rows loaded by the refresh stay ineligible for late diffs, as after
+        // a history load.
+        self.local_file_diffs = std::mem::take(&mut self.local_file_diffs)
+            .into_iter()
+            .filter_map(|(old_index, cached)| {
+                let index = mapped.get(old_index).copied().flatten()?;
+                local_diff_fits_entry(self.entries.get(index)?, &cached.diff)
+                    .then_some((index, cached))
+            })
+            .collect();
+        self.local_diff_live_start = self.entries.len();
         self.first_message = None;
         let entries = std::mem::take(&mut self.entries);
         self.seed_first_message(&entries, strip_runtime_enrichment);
@@ -14792,12 +15468,14 @@ impl ChatState {
         name: Option<String>,
         todo_settings: crate::todo_tracker::TodoTrackerSettings,
     ) {
+        self.local_diff_live_start = 0;
         self.session_id = session_id;
         self.session_name = name;
         self.model_provider_ref = None;
         self.model = None;
         self.input_bar.reset();
         let mut cleanup_report = self.input_bar.take_cleanup_report();
+        self.clear_local_file_diffs();
         self.clear_entries();
         self.streaming_text.clear();
         self.streaming_thought.clear();
@@ -14870,10 +15548,10 @@ fn strip_enrichment_prefix(content: &str) -> &str {
     let Some(rest) = content.strip_prefix("[CURRENT DATE & TIME:") else {
         return content;
     };
-    let Some(bracket_end) = rest.find(']') else {
+    let Some((_, message)) = rest.split_once(']') else {
         return content;
     };
-    rest[bracket_end + 1..].trim_start()
+    message.trim_start()
 }
 
 /// Strip the runtime envelope without discarding authored whitespace.
@@ -14881,13 +15559,11 @@ fn strip_refresh_enrichment_prefix(content: &str) -> &str {
     let Some(rest) = content.strip_prefix("[CURRENT DATE & TIME:") else {
         return content;
     };
-    let Some(bracket_end) = rest.find(']') else {
+    let Some((_, message)) = rest.split_once(']') else {
         return content;
     };
     // The runtime inserts exactly two newlines. Authored whitespace is identity.
-    rest[bracket_end + 1..]
-        .strip_prefix("\n\n")
-        .unwrap_or(content)
+    message.strip_prefix("\n\n").unwrap_or(content)
 }
 
 /// Body-only clipboard text.
@@ -15531,6 +16207,67 @@ mod tests {
     }
 
     #[test]
+    fn recognized_urls_keep_byte_ranges_around_non_ascii_text() {
+        let text = "見て https://example.com/a), 終わり (https://example.com/b(c))! \
+                    🙂 https://example.com/🙂. x日https://example.com/e";
+        let ranges = recognized_url_ranges(text);
+        let urls = ranges
+            .iter()
+            .map(|(_, _, url)| url.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/a",
+                "https://example.com/b(c)",
+                "https://example.com/🙂",
+            ]
+        );
+        for (start, end, url) in &ranges {
+            assert_eq!(text.get(*start..*end), Some(url.as_str()));
+        }
+    }
+
+    #[test]
+    fn truncate_utf8_cuts_on_a_char_boundary() {
+        assert_eq!(truncate_utf8("abc", 10), "abc");
+        assert_eq!(truncate_utf8("abc", 3), "abc");
+        assert_eq!(truncate_utf8("日本語", 4), "日");
+        assert_eq!(truncate_utf8("日本語", 2), "");
+        assert_eq!(truncate_utf8("日本語", 0), "");
+    }
+
+    #[test]
+    fn strip_content_fields_cuts_at_the_first_bulk_field() {
+        assert_eq!(
+            strip_content_fields("path: 日本.rs, old_string: é, new_string: 語"),
+            "path: 日本.rs"
+        );
+        assert_eq!(strip_content_fields("content: 日本"), "");
+        assert_eq!(strip_content_fields("path: é, "), "path: é");
+    }
+
+    #[test]
+    fn enrichment_prefix_strippers_keep_non_ascii_bodies() {
+        assert_eq!(
+            strip_enrichment_prefix("[CURRENT DATE & TIME: 日本]  語 "),
+            "語 "
+        );
+        assert_eq!(
+            strip_enrichment_prefix("[CURRENT DATE & TIME: 日本"),
+            "[CURRENT DATE & TIME: 日本"
+        );
+        assert_eq!(
+            strip_refresh_enrichment_prefix("[CURRENT DATE & TIME: é]\n\n 語"),
+            " 語"
+        );
+        assert_eq!(
+            strip_refresh_enrichment_prefix("[CURRENT DATE & TIME: é] 語"),
+            "[CURRENT DATE & TIME: é] 語"
+        );
+    }
+
+    #[test]
     fn user_message_urls_receive_the_same_link_style() {
         let mut lines = Vec::new();
         render_entry_into(
@@ -15543,7 +16280,9 @@ mod tests {
             ToolDisclosure::Collapsed,
             80,
             false,
+            None,
             &mut lines,
+            &mut Vec::new(),
         );
         let url_span = lines[0]
             .spans
@@ -18426,7 +19165,7 @@ mod tests {
         assert!(regions.iter().all(|region| region.rect.height == 3));
         assert_eq!(
             terminal.backend().buffer()[(regions[0].rect.x, regions[0].rect.y)].symbol(),
-            "┌"
+            " "
         );
         assert_eq!(
             terminal.backend().buffer()[(regions[0].rect.x + 1, regions[0].rect.y + 1)].symbol(),
@@ -19474,6 +20213,8 @@ mod tests {
             tool_name: "shell".into(),
             arguments_summary: "pwd".into(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         prior.pending_elicitation = Some(single_elicitation());
         chat.phase = ChatPhase::Active(Box::new(prior));
@@ -20035,6 +20776,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         }
     }
 
@@ -20068,7 +20811,7 @@ mod tests {
             slice.len()
         );
         assert!(
-            local_scroll < height + APPROVAL_OVERLAY_HEIGHT,
+            local_scroll < height + ORDINARY_APPROVAL_OVERLAY_HEIGHT,
             "local scroll ({local_scroll}) must land inside the visible window"
         );
     }
@@ -20199,6 +20942,84 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn configured_session_cap_blocks_creation_and_reports_effective_limit() {
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc));
+        let mut chat = Chat::new_with_max_tracked_sessions(client, PaneKind::Chat, 2);
+        chat.phase = ChatPhase::Active(Box::new(state_for("sess-a", "alpha")));
+        chat.background.push(state_for("sess-b", "beta"));
+        chat.session_order = vec!["sess-a".to_string(), "sess-b".to_string()];
+
+        chat.add_agent_session("gamma").await;
+
+        assert!(
+            rx.try_recv().is_err(),
+            "capacity refusal must not create a session"
+        );
+        let ChatPhase::Active(state) = &chat.phase else {
+            panic!("capacity refusal must preserve the focused session");
+        };
+        assert!(
+            state
+                .info_message
+                .as_ref()
+                .is_some_and(|message| message.text.contains('2')),
+            "capacity notice must contain the effective configured limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_session_cap_blocks_existing_session_attachment() {
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc));
+        let mut chat = Chat::new_with_max_tracked_sessions(client, PaneKind::Chat, 1);
+        chat.phase = ChatPhase::Active(Box::new(state_for("sess-a", "alpha")));
+        chat.session_order.push("sess-a".to_string());
+
+        chat.switch_to_session_entry(crate::client::SessionEntry {
+            session_id: "sess-b".to_string(),
+            session_key: "sess-b".to_string(),
+            created_at: "2026-09-06T00:00:00Z".to_string(),
+            last_activity: "2026-09-06T00:00:00Z".to_string(),
+            message_count: 0,
+            agent_alias: Some("beta".to_string()),
+            channel_id: None,
+            name: None,
+        })
+        .await;
+
+        assert!(
+            rx.try_recv().is_err(),
+            "capacity refusal must not attach a session"
+        );
+        assert_eq!(chat.current_session_id(), Some("sess-a"));
+        let ChatPhase::Active(state) = &chat.phase else {
+            panic!("capacity refusal must preserve the focused session");
+        };
+        assert!(
+            state
+                .info_message
+                .as_ref()
+                .is_some_and(|message| message.text.contains('1')),
+            "capacity notice must contain the effective configured limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_session_cap_sizes_per_session_result_channels() {
+        let (tx, _rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc));
+        let chat = Chat::new_with_max_tracked_sessions(client, PaneKind::Chat, 3);
+
+        assert_eq!(chat.session_reattach_tx.capacity(), 3);
+        assert_eq!(chat.session_resync_tx.capacity(), 3);
+        assert_eq!(chat.prompt_completion_tx.capacity(), 3);
+    }
+
     #[test]
     fn visible_transient_slice_empty_history_overlay_only() {
         let mut s = state();
@@ -20222,7 +21043,7 @@ mod tests {
             "overlay-only history renders the overlay verbatim"
         );
         assert_eq!(local_scroll, 0);
-        assert!(total_rows >= APPROVAL_OVERLAY_HEIGHT);
+        assert!(total_rows >= ORDINARY_APPROVAL_OVERLAY_HEIGHT);
     }
 
     #[test]
@@ -20508,19 +21329,22 @@ mod tests {
         );
         s.set_model_identity(Some("anthropic.personal_code"), Some("claude-opus-4-8"));
         assert_eq!(
-            s.title(),
-            "personal_code  9caf2a1  anthropic.personal_code  claude-opus-4-8"
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ personal_code  9caf2a1  anthropic.personal_code  claude-opus-4-8"
         );
     }
 
     #[test]
     fn title_falls_back_before_identity_resolved() {
-        let s = ChatState::new(
+        let mut s = ChatState::new(
             "abcdef1234".to_string(),
             "myagent".to_string(),
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
-        assert_eq!(s.title(), "myagent  abcdef1");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ myagent  abcdef1"
+        );
     }
 
     #[test]
@@ -20531,13 +21355,19 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
         s.set_model_identity(Some("openai.work"), Some("gpt-5"));
-        assert_eq!(s.title(), "ag  abcdef1  openai.work  gpt-5");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ ag  abcdef1  openai.work  gpt-5"
+        );
         s.set_model_identity(None, Some("gpt-5-mini"));
-        assert_eq!(s.title(), "ag  abcdef1  openai.work  gpt-5-mini");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ ag  abcdef1  openai.work  gpt-5-mini"
+        );
         s.set_model_identity(Some("anthropic.personal_code"), Some("claude-opus-4-8"));
         assert_eq!(
-            s.title(),
-            "ag  abcdef1  anthropic.personal_code  claude-opus-4-8"
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ ag  abcdef1  anthropic.personal_code  claude-opus-4-8"
         );
     }
 
@@ -20551,7 +21381,7 @@ mod tests {
         s.set_model_identity(Some("openai.work"), Some("gpt-5"));
         let area = Rect::new(10, 4, 80, 20);
 
-        s.refresh_title_hit_rects(area);
+        s.layout_title(area);
 
         assert_eq!(
             s.title_hit_target_at(25, 4),
@@ -20570,7 +21400,7 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
 
-        s.refresh_title_hit_rects(Rect::new(10, 4, 80, 20));
+        s.layout_title(Rect::new(10, 4, 80, 20));
 
         assert_eq!(s.title_hit_rects.len(), 1);
         assert_eq!(s.title_hit_target_at(12, 4), Some(TitleHitTarget::Agent));
@@ -20586,7 +21416,7 @@ mod tests {
         );
         s.set_model_identity(Some("openai.work"), Some("gpt-5"));
 
-        s.refresh_title_hit_rects(Rect::new(10, 4, 25, 20));
+        s.layout_title(Rect::new(10, 4, 25, 20));
 
         assert_eq!(
             s.title_hit_target_at(33, 4),
@@ -21481,6 +22311,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         prior.pending_elicitation = Some(PendingElicitation {
             request_id: serde_json::json!("elicitation-r"),
@@ -21671,6 +22503,8 @@ mod tests {
             tool_name: "shell".into(),
             arguments_summary: "ls".into(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         assert_eq!(
             s.sidebar_status(),
@@ -22367,6 +23201,9 @@ mod tests {
                                     "total": 2
                                 }),
                             ),
+                            Some(method::SESSION_LIST) => respond_err(
+                                &reconnect_rpc, &frame, -32601, "listing unavailable",
+                            ),
                             other => panic!("unexpected reconnect frame: {other:?}"),
                         }
                     }
@@ -22602,6 +23439,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         active.pending_elicitation = Some(PendingElicitation {
             request_id: serde_json::json!("elicitation-lag"),
@@ -25214,11 +26053,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_reattaches_background_sessions_after_focused() {
+    async fn reconnect_reattaches_background_sessions_at_configured_cap() {
         let (tx, mut rx) = mpsc::channel::<String>(16);
         let rpc = Arc::new(RpcOutbound::new(tx));
         let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
-        let mut chat = Chat::new(client, PaneKind::Chat);
+        let mut chat = Chat::new_with_max_tracked_sessions(client, PaneKind::Chat, 2);
         chat.set_resume_sessions(vec![
             resume_entry("sess-f", "beta", true),
             resume_entry("sess-bg", "alpha", false),
@@ -25293,6 +26132,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconnect_holds_excess_resume_entries_at_configured_cap() {
+        for pane_kind in [PaneKind::Chat, PaneKind::Acp] {
+            for cap in [1, 3] {
+                let (tx, mut rx) = mpsc::channel::<String>(16);
+                let rpc = Arc::new(RpcOutbound::new(tx));
+                let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+                let mut chat = Chat::new_with_max_tracked_sessions(client, pane_kind, cap);
+                chat.phase = ChatPhase::Active(Box::new(state_for("sess-f", "beta")));
+                chat.session_order.push("sess-f".to_string());
+                for idx in 1..=cap + 1 {
+                    let session_id = format!("sess-bg-{idx}");
+                    chat.session_order.push(session_id.clone());
+                    chat.resume_backgrounds
+                        .push(resume_entry(&session_id, "alpha", false));
+                }
+
+                let resume = tokio::spawn(async move {
+                    chat.after_session_start().await;
+                    chat
+                });
+
+                for idx in 1..cap {
+                    let session_id = format!("sess-bg-{idx}");
+                    let request = next_rpc_request(&mut rx, "background resume below cap").await;
+                    assert_eq!(request["method"], method::SESSION_NEW);
+                    assert_eq!(request["params"]["session_id"], session_id);
+                    respond_ok(
+                        &rpc,
+                        &request,
+                        serde_json::json!({ "session_id": session_id, "workspace_dir": "/w" }),
+                    );
+                    let request = next_rpc_request(&mut rx, "background model identity").await;
+                    assert_eq!(request["method"], method::CONFIG_LIST);
+                    respond_ok(&rpc, &request, serde_json::json!([]));
+                    let request = next_rpc_request(&mut rx, "background history replay").await;
+                    assert_eq!(request["method"], method::SESSION_MESSAGES);
+                    respond_ok(&rpc, &request, serde_json::json!({ "messages": [] }));
+                }
+
+                let chat = tokio::time::timeout(Duration::from_secs(2), resume)
+                    .await
+                    .expect("resume must finish without attaching beyond the cap")
+                    .unwrap();
+                assert!(rx.try_recv().is_err(), "excess entries must not send RPCs");
+                assert_eq!(chat.current_session_id(), Some("sess-f"));
+                assert_eq!(chat.background.len() + 1, cap);
+                assert_eq!(
+                    chat.resume_backgrounds
+                        .iter()
+                        .map(|entry| entry.session_id.as_str())
+                        .collect::<Vec<_>>(),
+                    vec![format!("sess-bg-{cap}"), format!("sess-bg-{}", cap + 1)]
+                );
+                let rows = chat.session_summaries();
+                assert_eq!(rows.len(), cap + 2, "retained entries stay visible");
+                assert_eq!(
+                    rows.iter().filter(|row| row.focused).count(),
+                    1,
+                    "background resume must preserve focus"
+                );
+                assert!(rows[0].focused);
+                assert!(
+                    rows[cap..]
+                        .iter()
+                        .all(|row| row.status == SidebarStatus::Errored)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn failed_background_resume_is_retained_for_reconnect_retry() {
         let (tx, mut rx) = mpsc::channel::<String>(16);
         let rpc = Arc::new(RpcOutbound::new(tx));
@@ -25362,6 +26272,7 @@ mod tests {
         assert_eq!(request["method"], method::SESSION_MESSAGES);
         respond_ok(&rpc, &request, serde_json::json!({ "messages": [] }));
 
+        respond_to_name_refresh(&rpc, &mut rx).await;
         let (chat, focused) = tokio::time::timeout(Duration::from_secs(2), retry)
             .await
             .expect("explicit retry should finish")
@@ -25380,14 +26291,17 @@ mod tests {
     async fn retained_resume_entries_count_toward_the_session_cap() {
         let mut chat = active_chat();
         chat.session_order = vec!["sess-1".to_string()];
-        for idx in 2..=MAX_TRACKED_SESSIONS_PER_PANE {
+        for idx in 2..=chat.max_tracked_sessions_per_pane {
             let session_id = format!("sess-{idx}");
             chat.session_order.push(session_id.clone());
             chat.resume_backgrounds
                 .push(resume_entry(&session_id, "agent", false));
         }
 
-        assert_eq!(chat.tracked_session_count(), MAX_TRACKED_SESSIONS_PER_PANE);
+        assert_eq!(
+            chat.tracked_session_count(),
+            chat.max_tracked_sessions_per_pane
+        );
     }
 
     #[tokio::test]
@@ -25828,6 +26742,12 @@ mod tests {
         chat
     }
 
+    async fn respond_to_name_refresh(rpc: &RpcOutbound, rx: &mut mpsc::Receiver<String>) {
+        let list = next_rpc_request(rx, "restore refreshes saved Chat names once").await;
+        assert_eq!(list["method"], method::SESSION_LIST);
+        respond_ok(rpc, &list, serde_json::json!({"sessions": []}));
+    }
+
     fn listed_session(id: &str, name: Option<&str>, channel: Option<&str>) -> serde_json::Value {
         serde_json::json!({
             "session_id": id,
@@ -26231,7 +27151,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<String>(16);
         let rpc = Arc::new(RpcOutbound::new(tx));
         let mut chat = local_code_chat_with_session(&rpc, "sess-old", "/old/project");
-        for idx in 2..=MAX_TRACKED_SESSIONS_PER_PANE {
+        for idx in 2..=crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE {
             let session_id = format!("sess-{idx}");
             chat.session_order.push(session_id.clone());
             chat.background.push(state_for(&session_id, "alpha"));
@@ -26258,9 +27178,184 @@ mod tests {
             active_info_notice(&chat),
             crate::i18n::t_args(
                 "zc-chat-session-cap",
-                &[("max", &MAX_TRACKED_SESSIONS_PER_PANE.to_string())]
+                &[(
+                    "max",
+                    &crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE.to_string()
+                )]
             )
         );
+    }
+
+    #[tokio::test]
+    async fn rename_session_updates_the_confirmed_chat_only() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        chat.session_order = vec!["session-a".into(), "session-b".into()];
+        chat.background.push(state_for("session-b", "alpha"));
+        chat.phase = ChatPhase::Active(Box::new(state_for("session-a", "alpha")));
+        let state = active_state(&mut chat);
+        state.session_name = Some("Previous".into());
+        state.input_bar.insert_text("/rename-session");
+        chat.handle_key(
+            KeyEvent::from(crossterm::event::KeyCode::Enter),
+            &mut headless_term(),
+        )
+        .await;
+        let state = active_state(&mut chat);
+        assert_eq!(state.input_bar.take_input(), "/rename-session Previous");
+        state.input_bar.insert_text("/rename-session Release audit");
+
+        let task = tokio::spawn(async move {
+            chat.handle_key(
+                KeyEvent::from(crossterm::event::KeyCode::Enter),
+                &mut headless_term(),
+            )
+            .await;
+            chat
+        });
+        let request = next_rpc_request(&mut rx, "rename the active chat").await;
+        assert_eq!(request["method"], "session/rename");
+        assert_eq!(
+            request["params"],
+            serde_json::json!({"session_id":"session-a","name":"Release audit"})
+        );
+        respond_ok(&rpc, &request, request["params"].clone());
+        let mut chat = task.await.unwrap();
+        let rows = chat.session_summaries();
+        assert_eq!(rows[0].label(), "Release audit");
+        assert_eq!(rows[0].agent_alias, "alpha");
+        assert_eq!(rows[1].label(), "alpha");
+        assert_eq!(chat.current_session_id(), Some("session-a"));
+        assert_eq!(
+            active_info_notice(&chat),
+            crate::i18n::t("zc-chat-rename-done")
+        );
+
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let mut sidebar = crate::agent_sidebar::AgentSidebar::new();
+        let ctx = crate::agent_sidebar::SidebarCtx {
+            active_pane: Some(PaneKind::Chat),
+            quickstart_active: false,
+            connected: true,
+        };
+        term.draw(|frame| {
+            sidebar.draw(frame, Rect::new(0, 0, 26, 24), &rows, &ctx);
+            chat.draw(frame, Rect::new(26, 0, 74, 24));
+        })
+        .unwrap();
+        let cells = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert_eq!(
+            cells.matches("Release audit").count(),
+            2,
+            "sidebar and title"
+        );
+        assert!(cells.contains("alpha"));
+        assert!(chat.focus_session("session-b").await);
+        assert_eq!(chat.session_summaries()[0].label(), "Release audit");
+        assert_eq!(active_state(&mut chat).session_name, None);
+
+        // Rebuild after changing focus. A fresh process has only IDs and
+        // aliases, while reconnect carries queue state but no name cache.
+        for entries in [
+            chat.resume_entries(),
+            vec![
+                ResumeEntry::saved("session-a".into(), "alpha".into(), false),
+                ResumeEntry::saved("session-b".into(), "alpha".into(), true),
+            ],
+        ] {
+            let (tx, mut rx) = mpsc::channel::<String>(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+            let mut rebuilt = Chat::new(client, PaneKind::Chat);
+            rebuilt.set_resume_sessions(entries);
+            let task = tokio::spawn(async move {
+                rebuilt.init().await.unwrap();
+                rebuilt
+            });
+            let agents = next_rpc_request(&mut rx, "agents").await;
+            respond_ok(
+                &rpc,
+                &agents,
+                serde_json::json!({"agents":[{"alias":"alpha","enabled":true}]}),
+            );
+            for id in ["session-b", "session-a"] {
+                let attach = next_rpc_request(&mut rx, "reattach").await;
+                assert_eq!(attach["params"]["session_id"], id);
+                respond_ok(&rpc, &attach, serde_json::json!({"session_id":id}));
+                let config = next_rpc_request(&mut rx, "config").await;
+                respond_ok(&rpc, &config, serde_json::json!([]));
+                let history = next_rpc_request(&mut rx, "messages").await;
+                respond_ok(&rpc, &history, serde_json::json!({"messages":[],"total":0}));
+            }
+            let list = next_rpc_request(&mut rx, "reload both names").await;
+            assert_eq!(list["method"], method::SESSION_LIST);
+            let mut a = listed_session("session-a", Some("Release audit"), None);
+            a["session_key"] = serde_json::json!("rpc_session-a");
+            let mut b = listed_session("session-b", Some("Second"), None);
+            b["session_key"] = serde_json::json!("rpc_session-b");
+            let mut other = listed_session("session-a", Some("Unrelated"), None);
+            other["session_key"] = serde_json::json!("gw_session-a");
+            respond_ok(&rpc, &list, serde_json::json!({"sessions":[b,a,other]}));
+            let mut rebuilt = task.await.unwrap();
+            assert_eq!(
+                active_state(&mut rebuilt).session_name.as_deref(),
+                Some("Second")
+            );
+            assert_eq!(rebuilt.session_summaries()[0].label(), "Release audit");
+            assert!(rebuilt.focus_session("session-a").await);
+            assert_eq!(
+                active_state(&mut rebuilt).session_name.as_deref(),
+                Some("Release audit")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_session_rejects_invalid_input_and_unconfirmed_changes() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+        let mut state = state_for("session-a", "alpha");
+        state.session_name = Some("Old".into());
+        for name in ["Old", "one\ntwo", &"x".repeat(201)] {
+            Chat::rename_session(&client, PaneKind::Chat, &mut state, name).await;
+        }
+        Chat::rename_session(&client, PaneKind::Acp, &mut state, "Other").await;
+        assert!(rx.try_recv().is_err());
+
+        for failed in [false, true] {
+            let client = client.clone();
+            let task = tokio::spawn(async move {
+                Chat::rename_session(&client, PaneKind::Chat, &mut state, "New").await;
+                state
+            });
+            let request = next_rpc_request(&mut rx, "rename request").await;
+            if failed {
+                respond_err(&rpc, &request, -32603, "unavailable");
+            } else {
+                respond_ok(
+                    &rpc,
+                    &request,
+                    serde_json::json!({"session_id":"session-b","name":"New"}),
+                );
+            }
+            state = task.await.unwrap();
+            assert_eq!(state.session_name.as_deref(), Some("Old"));
+        }
     }
 
     #[tokio::test]
@@ -26499,16 +27594,19 @@ mod tests {
         // A confirmed directory starts an *additional* session, so the picker
         // must refuse at the cap exactly like the sidebar "+": opening it
         // would stash the live session behind a picker that cannot add the
-        // ninth tracked session it would need to honor the selection.
+        // extra tracked session it would need to honor the selection.
         let (tx, _rx) = mpsc::channel::<String>(16);
         let rpc = Arc::new(RpcOutbound::new(tx));
         let mut chat = local_code_chat_with_session(&rpc, "sess-old", "/old/project");
-        for idx in 2..=MAX_TRACKED_SESSIONS_PER_PANE {
+        for idx in 2..=chat.max_tracked_sessions_per_pane {
             let session_id = format!("sess-{idx}");
             chat.session_order.push(session_id.clone());
             chat.background.push(state_for(&session_id, "alpha"));
         }
-        assert_eq!(chat.tracked_session_count(), MAX_TRACKED_SESSIONS_PER_PANE);
+        assert_eq!(
+            chat.tracked_session_count(),
+            chat.max_tracked_sessions_per_pane
+        );
 
         chat.begin_change_directory();
 
@@ -26517,12 +27615,12 @@ mod tests {
             active_info_notice(&chat),
             crate::i18n::t_args(
                 "zc-chat-session-cap",
-                &[("max", &MAX_TRACKED_SESSIONS_PER_PANE.to_string())]
+                &[("max", &chat.max_tracked_sessions_per_pane.to_string())]
             )
         );
         assert_eq!(
             chat.background.len(),
-            MAX_TRACKED_SESSIONS_PER_PANE - 1,
+            chat.max_tracked_sessions_per_pane - 1,
             "a refused picker must not stash the focused session"
         );
     }
@@ -27928,10 +29026,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _guard = ConfigDirGuard::set(dir.path());
         for pane in [PaneKind::Chat, PaneKind::Acp] {
-            for cap in [1, 4, MAX_TRACKED_SESSIONS_PER_PANE] {
+            for cap in [
+                1,
+                3,
+                crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE,
+                12,
+            ] {
                 let rows: Vec<_> = (0..=cap)
                     .map(|i| SidebarSessionSummary {
                         session_id: format!("saved-{i}"),
+                        session_name: None,
                         agent_alias: "alpha".into(),
                         message_count: 0,
                         status: SidebarStatus::Ready,
@@ -27947,7 +29051,7 @@ mod tests {
                     Arc::clone(&rpc),
                     crate::client::Transport::Local,
                 ));
-                let mut chat = Chat::new(client, pane);
+                let mut chat = Chat::new_with_max_tracked_sessions(client, pane, cap);
                 chat.launch_dir =
                     || panic!("a restored session must not read the launch directory");
                 chat.set_resume_sessions(match pane {
@@ -27982,12 +29086,22 @@ mod tests {
                     assert_eq!(request["method"], method::SESSION_MESSAGES);
                     respond_ok(&rpc, &request, serde_json::json!({ "messages": [] }));
                 }
+                if pane == PaneKind::Chat {
+                    respond_to_name_refresh(&rpc, &mut rx).await;
+                }
                 let chat = tokio::time::timeout(Duration::from_secs(2), task)
                     .await
                     .expect("restore must finish without attaching the extra saved entry")
                     .unwrap();
                 assert_eq!(chat.tracked_session_count(), cap);
-                assert_eq!(chat.session_summaries().len(), cap);
+                let summaries = chat.session_summaries();
+                let ids: Vec<_> = summaries
+                    .iter()
+                    .map(|row| row.session_id.as_str())
+                    .collect();
+                let expected: Vec<_> = (0..cap).map(|i| format!("saved-{i}")).collect();
+                assert_eq!(ids, expected);
+                assert!(summaries[0].focused);
                 assert!(rx.try_recv().is_err(), "restore must not attach cap + 1");
             }
         }
@@ -28043,6 +29157,7 @@ mod tests {
         let rows = [
             SidebarSessionSummary {
                 session_id: "saved-bg".into(),
+                session_name: None,
                 agent_alias: "beta".into(),
                 message_count: 2,
                 status: SidebarStatus::Ready,
@@ -28051,6 +29166,7 @@ mod tests {
             },
             SidebarSessionSummary {
                 session_id: "saved-focused".into(),
+                session_name: None,
                 agent_alias: "alpha".into(),
                 message_count: 3,
                 status: SidebarStatus::Ready,
@@ -28059,7 +29175,8 @@ mod tests {
             },
         ];
         let snapshot = crate::open_sessions::Snapshot::from_rows(&rows, Some(pane));
-        let (chat_entries, code_entries) = snapshot.resume_entries(MAX_TRACKED_SESSIONS_PER_PANE);
+        let (chat_entries, code_entries) =
+            snapshot.resume_entries(crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE);
         let (tx, mut rx) = mpsc::channel::<String>(16);
         let rpc = Arc::new(RpcOutbound::new(tx));
         let client = Arc::new(RpcClient::with_rpc_transport(
@@ -28105,6 +29222,9 @@ mod tests {
                 assert_eq!(request["method"], method::SESSION_MESSAGES);
                 respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
             }
+        }
+        if pane == PaneKind::Chat {
+            respond_to_name_refresh(&rpc, &mut rx).await;
         }
         let chat = tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -28352,6 +29472,7 @@ mod tests {
                 };
                 let other_row = SidebarSessionSummary {
                     session_id: "other-pane".into(),
+                    session_name: None,
                     agent_alias: "gamma".into(),
                     message_count: 0,
                     status: SidebarStatus::Ready,
@@ -29510,7 +30631,7 @@ mod tests {
             "beta".to_string(),
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
-        state.refresh_title_hit_rects(area);
+        state.layout_title(area);
         chat.phase = ChatPhase::Active(Box::new(state));
 
         let click = MouseEvent {
@@ -29572,7 +30693,7 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
         state.turn_in_flight = true;
-        state.refresh_title_hit_rects(area);
+        state.layout_title(area);
         chat.phase = ChatPhase::Active(Box::new(state));
 
         let click = MouseEvent {
@@ -29894,6 +31015,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         chat.phase = ChatPhase::Active(Box::new(active));
         let approve = tokio::spawn(async move {
@@ -30471,6 +31594,9 @@ mod tests {
             code_regions[0].group, code_regions[1].group,
             "top and bottom copy targets for one fence should share feedback"
         );
+        for region in &code_regions {
+            assert_eq!(overlay_text(&terminal, region.rect), message_copy_label());
+        }
         let copy_rect = code_regions[0].rect;
         let copy_group = code_regions[0].group;
         assert_eq!(state.transcript_layout.view().dirty, LinesDirty::Clean);
@@ -31010,6 +32136,8 @@ mod tests {
         assert_eq!(request["method"], method::SESSION_MESSAGES);
         respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
 
+        respond_to_name_refresh(&rpc, &mut rx).await;
+
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 chat.drain_entry_retry_results();
@@ -31125,6 +32253,7 @@ mod tests {
             assert_eq!(request["method"], method::SESSION_MESSAGES);
             respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
 
+            respond_to_name_refresh(&rpc, &mut rx).await;
             tokio::time::timeout(Duration::from_secs(2), async {
                 while !chat
                     .entry_retry_attempt
@@ -31991,7 +33120,7 @@ mod tests {
             "emergency threshold cannot move the canonical marker"
         );
         assert!(
-            after.contains('│'),
+            after.contains('◆'),
             "canonical trim marker remains visible: {after}"
         );
 
@@ -32348,7 +33477,9 @@ mod tests {
                 disclosure,
                 120,
                 true,
+                None,
                 &mut lines,
+                &mut Vec::new(),
             );
             rendered_text(&lines)
         };
@@ -32490,7 +33621,9 @@ mod tests {
                     ToolDisclosure::Full,
                     80,
                     false,
+                    None,
                     &mut lines,
+                    &mut Vec::new(),
                 );
                 rendered_text(&lines)
             })
@@ -32533,7 +33666,9 @@ mod tests {
             ToolDisclosure::Full,
             80,
             false,
+            None,
             &mut lines,
+            &mut Vec::new(),
         );
         let text = rendered_text(&lines);
         assert!(text.contains("[Delegation → reviewer]"));
@@ -32747,6 +33882,24 @@ mod tests {
     }
 
     #[test]
+    fn delegate_response_parts_split_at_the_first_newline_within_the_limit() {
+        let input = serde_json::json!({"agent": "fable"});
+        assert_eq!(
+            delegate_response_parts(&input, "[Agent 'fable' (anthropic/model)]\n日本\n語"),
+            Some(("日本\n語", "anthropic/model"))
+        );
+        assert_eq!(
+            delegate_response_parts(&input, "[Agent 'fable' (anthropic/model)]"),
+            None
+        );
+        let long_header = format!(
+            "[Agent 'fable' (anthropic/{})]\nbody",
+            "m".repeat(TOOL_EXPANDED_MAX_BYTES)
+        );
+        assert_eq!(delegate_response_parts(&input, &long_header), None);
+    }
+
+    #[test]
     fn tool_entry_disclosure_shows_full_retained_content_only_when_expanded() {
         let input = format!(r#"{{"command":"{}"}}"#, "x".repeat(180));
         let result = format!(
@@ -32875,9 +34028,13 @@ mod tests {
         let preview_text = rendered_text(&preview_lines);
         let footer_line = footer_line.expect("long preview has a disclosure footer");
         assert!(preview_text.starts_with("▼ [tool: file_write]"));
-        assert!(preview_text.contains(r#"input: {"path":"/tmp/example.txt"}"#));
+        assert!(preview_text.contains("  /tmp/example.txt"));
+        assert!(!preview_text.contains("input:"));
         assert!(preview_text.contains("line 0"));
         assert!(preview_text.contains("line 5"));
+        assert!(preview_text.contains("Content preview · not a diff"));
+        assert!(preview_text.contains("  1 + line 0"));
+        assert!(!preview_text.contains("1 | "));
         assert!(!preview_text.contains("line 6"));
         assert!(preview_text.contains("4 more lines"));
         assert!(!preview_text.contains(&write_input));
@@ -32905,12 +34062,483 @@ mod tests {
         );
         let full_text = rendered_text(&full_lines);
         assert!(full_text.contains("line 9"));
+        assert!(full_text.contains("  10 + line 9"));
+        assert!(full_text.contains("Content preview · not a diff"));
         assert!(full_text.contains("first"));
         assert!(full_text.contains(&"result".repeat(60)));
         assert!(full_text.contains("[Show less]"));
         assert!(!full_text.contains(&write_input));
         assert!(full_text.find("line 9").unwrap() < full_text.find("[Show less]").unwrap());
         assert!(full_text.find("[Show less]").unwrap() < full_text.find("result: first").unwrap());
+    }
+
+    #[test]
+    fn recorded_file_write_results_are_compact_without_rewriting_history() {
+        let path = "demo. Before write: file absent.txt";
+        let input = serde_json::json!({"path": path, "content": "new"}).to_string();
+        for (evidence, expected) in [
+            ("file absent", "Wrote 56 bytes · file previously absent."),
+            (
+                "existing file, 22 bytes",
+                "Wrote 56 bytes · file previously 22 bytes.",
+            ),
+            (
+                "existing file, 0 bytes",
+                "Wrote 56 bytes · file previously 0 bytes.",
+            ),
+        ] {
+            // A path can itself contain status-like text; only the final evidence counts.
+            let result = format!(
+                "Written 56 bytes to {path}. Before write: {evidence}. Content diff unavailable; previous contents were not retained."
+            );
+            for disclosure in [
+                ToolDisclosure::Collapsed,
+                ToolDisclosure::Preview,
+                ToolDisclosure::Full,
+            ] {
+                let mut lines = Vec::new();
+                render_tool_entry(
+                    &mut lines,
+                    "file_write",
+                    &input,
+                    Some(&result),
+                    false,
+                    false,
+                    disclosure,
+                );
+                let rendered = rendered_text(&lines);
+                assert!(rendered.contains(expected));
+                assert!(!rendered.contains("previous contents were not retained"));
+            }
+            let entry = ChatEntry::Tool {
+                tool_call_id: Arc::from("tc-summary"),
+                name: Arc::from("file_write"),
+                input_json: Arc::from(input.clone()),
+                result: Some(Arc::from(result.clone())),
+                delegate_activity: None,
+            };
+            assert!(clipboard_text(&entry).contains(&result));
+        }
+        for result in ["Written 56 bytes to demo.txt", "Error: write failed"] {
+            let mut lines = Vec::new();
+            render_tool_entry(
+                &mut lines,
+                "file_write",
+                &input,
+                Some(result),
+                false,
+                false,
+                ToolDisclosure::Preview,
+            );
+            let rendered = rendered_text(&lines);
+            assert!(rendered.contains(result));
+            assert!(!rendered.contains("file previously"));
+        }
+        let path = "demo.txt. Before write: existing file, 22 bytes. Content diff unavailable; previous contents were not retained.";
+        let input = serde_json::json!({"path": path, "content": "new"}).to_string();
+        let result = format!("Written 56 bytes to {path}");
+        let mut lines = Vec::new();
+        render_tool_entry(
+            &mut lines,
+            "file_write",
+            &input,
+            Some(&result),
+            false,
+            false,
+            ToolDisclosure::Full,
+        );
+        let rendered = rendered_text(&lines);
+        assert!(rendered.contains(&result));
+        assert!(!rendered.contains("file previously"));
+    }
+
+    fn local_diff_entry(id: &str, written: &str) -> ChatEntry {
+        ChatEntry::Tool {
+            tool_call_id: Arc::from(id),
+            name: Arc::from("file_write"),
+            input_json: Arc::from(
+                serde_json::json!({"path":"demo.txt", "content":written}).to_string(),
+            ),
+            result: Some(Arc::from(format!(
+                "Written {} bytes to demo.txt. Before write: existing file, 8 bytes. Previous contents are omitted from this result.",
+                written.len()
+            ))),
+            delegate_activity: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn local_file_diff_tokens_route_to_owning_pane_with_original_deadline() {
+        let (tx, _rx) = mpsc::channel(16);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(tx))));
+        let mut chat = Chat::new(rpc.clone(), PaneKind::Chat);
+        let mut code = Chat::new(rpc.clone(), PaneKind::Acp);
+        let mut chat_state = state();
+        chat_state
+            .entries
+            .push(local_diff_entry("reused", "chat new"));
+        chat.phase = ChatPhase::Active(Box::new(chat_state));
+        code.phase = ChatPhase::Active(Box::new(state_for("code-active", "agent")));
+        let mut background = state_for("code-background", "agent");
+        background
+            .entries
+            .push(local_diff_entry("reused", "code new"));
+        code.background.push(background);
+        let (code_token, code_deadline) = rpc
+            .push_local_file_diff_for_test(serde_json::json!({
+                "type":"local_file_diff", "session_id":"code-background", "tool_call_id":"reused",
+                "previous":"code private", "written":"code new"
+            }))
+            .unwrap();
+        let (chat_token, chat_deadline) = rpc
+            .push_local_file_diff_for_test(serde_json::json!({
+                "type":"local_file_diff", "session_id":"sess-1", "tool_call_id":"reused",
+                "previous":"chat private", "written":"chat new"
+            }))
+            .unwrap();
+        assert!(rpc.take_local_file_diff(code_token, "sess-1").is_none());
+        chat.drain_notifications();
+        code.drain_notifications();
+        let chat_pair = &active_state(&mut chat).local_file_diffs[&0];
+        assert_eq!(chat_pair.diff.previous(), "chat private");
+        assert_eq!(chat_pair.expires, chat_deadline);
+        let code_pair = &code.background[0].local_file_diffs[&0];
+        assert_eq!(code_pair.diff.previous(), "code private");
+        assert_eq!(code_pair.expires, code_deadline);
+        assert!(active_state(&mut code).local_file_diffs.is_empty());
+        assert!(
+            rpc.take_local_file_diff(code_token, "code-background")
+                .is_none()
+        );
+        assert!(rpc.take_local_file_diff(chat_token, "sess-1").is_none());
+    }
+
+    #[test]
+    fn local_file_diff_renders_removals_additions_and_disclosure() {
+        use zeroclaw_api::local_file_diff::LocalFileDiff;
+        let previous = (0..8).map(|i| format!("old {i}\n")).collect::<String>();
+        let written = (0..8).map(|i| format!("new {i}\n")).collect::<String>();
+        let diff = LocalFileDiff::new(previous, written.clone()).unwrap();
+        let ChatEntry::Tool {
+            input_json, result, ..
+        } = local_diff_entry("id", &written)
+        else {
+            unreachable!()
+        };
+        for disclosure in [ToolDisclosure::Preview, ToolDisclosure::Full] {
+            let mut lines = Vec::new();
+            let footer = render_tool_entry_with_diff(
+                &mut lines,
+                "file_write",
+                &input_json,
+                result.as_deref(),
+                false,
+                false,
+                disclosure,
+                Some(&diff),
+            );
+            let text = rendered_text(&lines);
+            assert!(text.contains("Overwrote existing file"));
+            assert!(text.contains("Changes · temporary local view"));
+            assert!(
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .any(|span| span.content.ends_with("- ")
+                        && span.style.fg == Some(theme::SyntaxScope::DiffMinus.color()))
+            );
+            assert!(footer.is_some());
+            if disclosure == ToolDisclosure::Preview {
+                assert!(!text.contains("old 6"));
+                assert!(text.contains("10 more lines"));
+            } else {
+                assert!(text.contains("new 7"));
+                assert!(text.contains("[Show less]"));
+                assert!(
+                    lines
+                        .iter()
+                        .flat_map(|line| &line.spans)
+                        .any(|span| span.content.ends_with("+ ")
+                            && span.style.fg == Some(theme::SyntaxScope::DiffPlus.color()))
+                );
+            }
+        }
+        let mut unchanged_lines = Vec::new();
+        let unchanged = LocalFileDiff::new(written.clone(), written.clone()).unwrap();
+        let unchanged_footer = render_tool_entry_with_diff(
+            &mut unchanged_lines,
+            "file_write",
+            &input_json,
+            result.as_deref(),
+            false,
+            false,
+            ToolDisclosure::Preview,
+            Some(&unchanged),
+        );
+        assert!(rendered_text(&unchanged_lines).contains("Content unchanged"));
+        assert!(unchanged_footer.is_none());
+        let mut lines = Vec::new();
+        render_tool_entry(
+            &mut lines,
+            "file_write",
+            &input_json,
+            result.as_deref(),
+            false,
+            false,
+            ToolDisclosure::Preview,
+        );
+        let text = rendered_text(&lines);
+        assert!(text.find("Overwrote existing file").unwrap() < text.find("new 0").unwrap());
+        assert!(text.contains("Content preview · diff unavailable"));
+        assert!(!text.contains("old 0"));
+    }
+
+    #[test]
+    fn local_file_diff_matches_session_content_and_completed_occurrence() {
+        use zeroclaw_api::local_file_diff::LocalFileDiff;
+        let mut s = state();
+        for (old, new) in [("private first", "first"), ("private second", "second")] {
+            s.entries.push(local_diff_entry("repeated", new));
+            s.apply_update(SessionUpdate::LocalFileDiff {
+                session_id: "sess-1".into(),
+                tool_call_id: "repeated".into(),
+                diff: LocalFileDiff::new(old.into(), new.into()).unwrap(),
+                expires: Instant::now() + LOCAL_FILE_DIFF_TTL,
+            });
+        }
+        assert_eq!(s.local_file_diffs[&0].diff.previous(), "private first");
+        assert_eq!(s.local_file_diffs[&1].diff.previous(), "private second");
+        for (session, id, content) in [
+            ("other", "repeated", "second"),
+            ("sess-1", "missing", "second"),
+            ("sess-1", "repeated", "mismatch"),
+        ] {
+            s.apply_update(SessionUpdate::LocalFileDiff {
+                session_id: session.into(),
+                tool_call_id: id.into(),
+                diff: LocalFileDiff::new("foreign".into(), content.into()).unwrap(),
+                expires: Instant::now() + LOCAL_FILE_DIFF_TTL,
+            });
+        }
+        assert_eq!(s.local_file_diffs.len(), 2);
+        assert_eq!(s.local_file_diffs[&1].diff.previous(), "private second");
+        let ChatEntry::Tool { result, .. } = &mut s.entries[1] else {
+            unreachable!()
+        };
+        *result = Some(Arc::from("Error: write failed"));
+        s.retain_local_file_diff(
+            "repeated",
+            LocalFileDiff::new("failed".into(), "second".into()).unwrap(),
+        );
+        assert_eq!(s.local_file_diffs[&1].diff.previous(), "private second");
+        assert!(!clipboard_text(&s.entries[0]).contains("private first"));
+        // Delayed private events cannot fall back to an older reused ID.
+        s.entries.push(local_diff_entry("repeated", "third"));
+        s.retain_local_file_diff(
+            "repeated",
+            LocalFileDiff::new("stale".into(), "first".into()).unwrap(),
+        );
+        assert_eq!(s.local_file_diffs[&0].diff.previous(), "private first");
+        for encoding in [
+            serde_json::json!("base64"),
+            serde_json::json!("hex"),
+            serde_json::json!(3),
+        ] {
+            let ChatEntry::Tool { input_json, .. } = &mut s.entries[2] else {
+                unreachable!()
+            };
+            *input_json =
+                serde_json::json!({"path":"demo.txt", "content":"third", "encoding":encoding})
+                    .to_string()
+                    .into();
+            s.retain_local_file_diff(
+                "repeated",
+                LocalFileDiff::new("invalid encoding".into(), "third".into()).unwrap(),
+            );
+            assert!(!s.local_file_diffs.contains_key(&2));
+        }
+        s.entries[2] = local_diff_entry("repeated", "third");
+        s.load_history(Vec::new(), false);
+        s.retain_local_file_diff(
+            "repeated",
+            LocalFileDiff::new("stale".into(), "third".into()).unwrap(),
+        );
+        assert!(s.local_file_diffs.is_empty());
+    }
+
+    /// A refresh that inserts rows moves each file-write diff to its row's
+    /// new index, drops a diff whose row is gone, and leaves refreshed rows
+    /// ineligible for a late diff.
+    #[test]
+    fn refresh_moves_local_file_diffs_to_their_new_rows() {
+        use zeroclaw_api::local_file_diff::LocalFileDiff;
+        fn history(entry: &ChatEntry) -> crate::client::MessageEntry {
+            match entry {
+                ChatEntry::UserMessage { text, .. } => crate::client::MessageEntry {
+                    role: "user".into(),
+                    content: text.as_deref().unwrap_or_default().into(),
+                    ..Default::default()
+                },
+                ChatEntry::AgentMessage(text) => crate::client::MessageEntry {
+                    role: "assistant".into(),
+                    content: text.to_string(),
+                    ..Default::default()
+                },
+                ChatEntry::Tool {
+                    tool_call_id,
+                    name,
+                    input_json,
+                    result,
+                    ..
+                } => crate::client::MessageEntry {
+                    role: "assistant".into(),
+                    kind: crate::client::MessageEntryKind::ToolCall,
+                    tool_call_id: Some(tool_call_id.to_string()),
+                    tool_name: Some(name.to_string()),
+                    tool_input: serde_json::from_str(input_json).ok(),
+                    tool_output: result.as_deref().map(str::to_string),
+                    ..Default::default()
+                },
+                _ => unreachable!(),
+            }
+        }
+        let user = |text: &str| ChatEntry::UserMessage {
+            text: Some(Arc::from(text)),
+            attachments: vec![],
+        };
+        let mut s = state();
+        s.entries = vec![
+            user("write one"),
+            local_diff_entry("w1", "first"),
+            user("write two"),
+            local_diff_entry("w2", "second"),
+        ];
+        s.retain_local_file_diff(
+            "w1",
+            LocalFileDiff::new("old one".into(), "first".into()).unwrap(),
+        );
+        s.retain_local_file_diff(
+            "w2",
+            LocalFileDiff::new("old two".into(), "second".into()).unwrap(),
+        );
+        assert_eq!(
+            s.local_file_diffs.keys().copied().collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+
+        // Another client's turn lands before each write.
+        let refreshed = [
+            user("write one"),
+            ChatEntry::AgentMessage(Arc::from("elsewhere")),
+            local_diff_entry("w1", "first"),
+            user("write two"),
+            ChatEntry::AgentMessage(Arc::from("elsewhere too")),
+            local_diff_entry("w2", "second"),
+        ];
+        s.refresh_history(refreshed.iter().map(history).collect(), false)
+            .unwrap();
+        assert_eq!(
+            s.local_file_diffs.keys().copied().collect::<Vec<_>>(),
+            vec![2, 5]
+        );
+        assert_eq!(s.local_file_diffs[&2].diff.previous(), "old one");
+        assert_eq!(s.local_file_diffs[&5].diff.previous(), "old two");
+
+        // A refreshed row is history: a late diff does not attach to it.
+        s.local_file_diffs.remove(&5);
+        s.retain_local_file_diff(
+            "w2",
+            LocalFileDiff::new("late".into(), "second".into()).unwrap(),
+        );
+        assert!(!s.local_file_diffs.contains_key(&5));
+
+        // The second write's row is gone from the store; only its diff goes.
+        let without_second = [
+            user("write one"),
+            ChatEntry::AgentMessage(Arc::from("elsewhere")),
+            local_diff_entry("w1", "first"),
+            user("write two"),
+            ChatEntry::AgentMessage(Arc::from("elsewhere too")),
+        ];
+        s.refresh_history(without_second.iter().map(history).collect(), false)
+            .unwrap();
+        assert_eq!(
+            s.local_file_diffs.keys().copied().collect::<Vec<_>>(),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn local_file_diff_expiry_disconnect_and_history_clear_derived_text() {
+        use zeroclaw_api::local_file_diff::LocalFileDiff;
+        for action in 0..3 {
+            let mut s = state();
+            s.entries = vec![local_diff_entry("id", "new")];
+            s.retain_local_file_diff(
+                "id",
+                LocalFileDiff::new(
+                    "private old https://example.invalid/retired".into(),
+                    "new".into(),
+                )
+                .unwrap(),
+            );
+            s.rebuild_lines(80);
+            assert!(
+                rendered_text(&s.transcript_layout.view().cached_lines).contains("private old")
+            );
+            assert!(!s.transcript_layout.view().cached_url_regions.is_empty());
+            s.copy_hit_regions.push(CopyHitRegion {
+                rect: Rect::new(0, 0, 1, 1),
+                text: Arc::from("private old"),
+                kind: CopyHitKind::Code,
+                group: 0,
+                action: CopyHitAction::Copy,
+            });
+            match action {
+                0 => s.expire_local_file_diffs(Instant::now() + LOCAL_FILE_DIFF_TTL, true),
+                1 => s.expire_local_file_diffs(Instant::now(), false),
+                _ => s.load_history(Vec::new(), false),
+            }
+            assert!(s.local_file_diffs.is_empty());
+            assert!(s.transcript_layout.view().cached_lines.is_empty());
+            assert!(s.transcript_layout.view().cached_code_blocks.is_empty());
+            assert!(s.transcript_layout.view().cached_url_regions.is_empty());
+            assert!(s.copy_hit_regions.is_empty());
+            assert!(s.context_copy_regions.is_empty());
+            assert!(s.transcript_snapshot.is_none());
+            s.rebuild_lines(80);
+            assert!(
+                !rendered_text(&s.transcript_layout.view().cached_lines).contains("private old")
+            );
+            assert!(
+                rendered_text(&s.transcript_layout.view().cached_lines)
+                    .contains("diff unavailable")
+            );
+        }
+    }
+
+    #[test]
+    fn local_file_diff_caps_pair_count_and_bytes() {
+        use zeroclaw_api::local_file_diff::{LocalFileDiff, MAX_FILE_DIFF_BYTES};
+        let mut s = state();
+        for i in 0..=LOCAL_FILE_DIFF_SESSION_COUNT {
+            let id = i.to_string();
+            s.entries.push(local_diff_entry(&id, ""));
+            s.retain_local_file_diff(
+                &id,
+                LocalFileDiff::new(String::new(), String::new()).unwrap(),
+            );
+        }
+        assert_eq!(s.local_file_diffs.len(), LOCAL_FILE_DIFF_SESSION_COUNT);
+        assert!(!s.local_file_diffs.contains_key(&0));
+        s.clear_local_file_diffs();
+        let text = "x".repeat(MAX_FILE_DIFF_BYTES);
+        for i in 0..3 {
+            let id = format!("big-{i}");
+            s.entries.push(local_diff_entry(&id, &text));
+            s.retain_local_file_diff(&id, LocalFileDiff::new(text.clone(), text.clone()).unwrap());
+        }
+        assert_eq!(s.local_file_diffs.len(), 2);
     }
 
     #[test]
@@ -32933,7 +34561,7 @@ mod tests {
         );
         let base64_text = rendered_text(&base64_lines);
         assert!(footer_line.is_none());
-        assert!(base64_text.contains(r#""encoding":"base64""#));
+        assert!(base64_text.contains("Encoding: base64"));
         assert!(base64_text.contains("content: 4000 encoded characters"));
         assert!(!base64_text.contains(&"A".repeat(200)));
 
@@ -33122,11 +34750,84 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "rm -rf /".to_string(),
             timeout_secs: 30,
+            allow_always: true,
         });
         assert!(s.pending_approval().is_some());
         let pa = s.pending_approval().unwrap();
         assert_eq!(pa.request_id, "req-1");
         assert_eq!(pa.tool_name, "shell");
+    }
+
+    // Key overrides are process-global; keep default bindings stable while
+    // exercising the production asynchronous key dispatcher.
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
+    #[tokio::test]
+    async fn approval_scroll_keys_preserve_ordinary_transcript_navigation() {
+        use crossterm::event::KeyCode;
+
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+
+        for (tool_name, allow_always, strict) in [
+            ("file_edit", true, false),
+            ("shell", false, false),
+            ("session_prompt_set", true, false),
+            ("session_prompt_set", false, true),
+            ("session_prompt_delete", false, true),
+        ] {
+            for (code, transcript_delta, approval_delta) in [
+                (KeyCode::Up, -1_i16, -1_i16),
+                (KeyCode::Down, 1, 1),
+                (KeyCode::PageUp, -10, -5),
+                (KeyCode::PageDown, 10, 5),
+            ] {
+                let (tx, mut rx) = mpsc::channel::<String>(16);
+                let client = Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(tx))));
+                let mut chat = Chat::new(client, PaneKind::Chat);
+                let mut active = state();
+                active.scroll_offset = 30;
+                active.last_total_rows = 100;
+                active.last_inner_height = 10;
+                active.pinned_to_bottom = false;
+                active.pending_approval = Some(PendingApproval {
+                    tool_name: tool_name.into(),
+                    allow_always,
+                    scroll_offset: 10,
+                    ..approval()
+                });
+                chat.phase = ChatPhase::Active(Box::new(active));
+                chat.handle_key(KeyEvent::from(code), &mut key_term()).await;
+
+                let active = active_state(&mut chat);
+                assert_eq!(
+                    active.scroll_offset,
+                    if strict {
+                        30
+                    } else {
+                        (30_i16 + transcript_delta) as u16
+                    },
+                    "transcript route for {tool_name}, always={allow_always}, {code:?}"
+                );
+                assert_eq!(
+                    active.pending_approval().unwrap().scroll_offset,
+                    if strict {
+                        (10_i16 + approval_delta) as u16
+                    } else {
+                        10
+                    },
+                    "approval route for {tool_name}, always={allow_always}, {code:?}"
+                );
+                assert!(
+                    rx.try_recv().is_err(),
+                    "scrolling must not resolve approval"
+                );
+            }
+        }
     }
 
     #[test]
@@ -33148,6 +34849,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "command: pwd".to_string(),
             timeout_secs: 120,
+            allow_always: true,
         });
 
         let area = Rect::new(0, 0, 100, 30);
@@ -33155,7 +34857,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
             .draw(|frame| {
-                render_approval_overlay(frame, &s, area);
+                render_approval_overlay(frame, &mut s, area);
             })
             .expect("draw approval overlay");
 
@@ -33168,15 +34870,292 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_approval_overlay_preserves_its_fixed_height_and_footer() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut s = state();
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "shell".to_string(),
+            arguments_summary: "command: pwd".to_string(),
+            timeout_secs: 120,
+            allow_always: true,
+        });
+
+        let area = Rect::new(0, 0, 100, 30);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render_approval_overlay(frame, &mut s, area))
+            .expect("draw approval overlay");
+
+        let top_border = (0..area.height)
+            .find(|&y| (0..area.width).any(|x| terminal.backend().buffer()[(x, y)].symbol() == "┌"))
+            .expect("approval overlay has a top border");
+        assert_eq!(top_border, area.height - ORDINARY_APPROVAL_OVERLAY_HEIGHT);
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("a=Always"));
+        assert!(!rendered.contains("↑/↓"));
+        assert_eq!(
+            s.build_overlay_lines(100).len(),
+            ORDINARY_APPROVAL_OVERLAY_HEIGHT as usize
+        );
+    }
+
+    #[test]
+    fn approval_overlay_scroll_is_ephemeral_and_bounded_at_zero() {
+        let mut s = state();
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: "content_escaped: a long exact binding".to_string(),
+            timeout_secs: 30,
+            allow_always: false,
+        });
+
+        s.scroll_pending_approval(5);
+        assert_eq!(s.pending_approval().unwrap().scroll_offset, 5);
+        s.scroll_pending_approval(-9);
+        assert_eq!(
+            s.pending_approval().unwrap().scroll_offset,
+            0,
+            "scrolling above the first exact detail must clamp to its start"
+        );
+    }
+
+    #[test]
+    fn strict_approval_overlay_preserves_spaces_at_soft_wraps() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let area = Rect::new(0, 0, 60, 30);
+        // The strict body is 58 columns wide here. Keep a short word after
+        // enough spaces to leave indentation after the normal wrap separator.
+        let summary = format!("{}    b", "a".repeat(56));
+        let mut s = state();
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".into(),
+            request_id: "strict-spaces".into(),
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: summary,
+            timeout_secs: 30,
+            allow_always: false,
+        });
+        let mut terminal =
+            Terminal::new(TestBackend::new(area.width, area.height)).expect("test terminal");
+        terminal
+            .draw(|frame| render_approval_overlay(frame, &mut s, area))
+            .expect("spaced overlay");
+        let buffer = terminal.backend().buffer();
+        let b_row = (0..area.height)
+            .find(|&y| (1..area.width - 1).any(|x| buffer[(x, y)].symbol() == "b"))
+            .expect("wrapped word");
+        assert_eq!(buffer[(1, b_row)].symbol(), " ");
+        assert_eq!(buffer[(2, b_row)].symbol(), "b");
+    }
+
+    #[test]
+    fn strict_approval_overlay_renders_markers_and_markup_literally() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut s = state();
+        let summary = "[FILE:report.txt] **literal** <b>text</b> @room";
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".into(),
+            request_id: "strict-test".into(),
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: summary.into(),
+            timeout_secs: 30,
+            allow_always: false,
+        });
+        assert_eq!(
+            s.pending_approval().expect("approval").arguments_summary,
+            summary
+        );
+        let area = Rect::new(0, 0, 120, 30);
+        let mut terminal =
+            Terminal::new(TestBackend::new(area.width, area.height)).expect("test terminal");
+        terminal
+            .draw(|frame| render_approval_overlay(frame, &mut s, area))
+            .expect("literal overlay");
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains(summary));
+        assert!(rendered.contains("Enter=Allow") && rendered.contains("Ctrl+D=Reject"));
+        assert!(!rendered.contains("Always"));
+    }
+
+    #[test]
+    fn approval_overlay_renders_scrolled_exact_details_with_fixed_actions() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut s = state();
+        let details = (0..28)
+            .map(|line| format!("exact detail line {line}"))
+            .chain(std::iter::once("BOTTOM_DETAILS_VISIBLE".to_string()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: details,
+            timeout_secs: 30,
+            allow_always: false,
+        });
+        s.scroll_pending_approval(24);
+
+        for width in [60, 80, 100] {
+            let area = Rect::new(0, 0, width, 30);
+            let backend = TestBackend::new(area.width, area.height);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|frame| render_approval_overlay(frame, &mut s, area))
+                .expect("draw scrolled approval overlay");
+
+            let rendered = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                rendered.contains("BOTTOM_DETAILS_VISIBLE"),
+                "the terminal viewport must expose the tail of a long exact binding at {width} columns"
+            );
+            assert!(
+                rendered.contains("↑/↓ scroll · Enter=Allow"),
+                "the current translated scroll affordance must remain visible at {width} columns"
+            );
+            assert!(
+                rendered.contains("Enter=Allow") && rendered.contains("Ctrl+D=Reject"),
+                "all approval actions must remain visible while details scroll at {width} columns"
+            );
+            assert!(
+                !rendered.contains("Always"),
+                "single-use session-prompt approval must not advertise an Always action at {width} columns"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_help_hides_always_for_session_prompt_mutations() {
+        let mut session_prompt_state = state();
+        session_prompt_state.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: "id: rule".to_string(),
+            timeout_secs: 30,
+            allow_always: false,
+        });
+
+        let session_prompt_entries = pending_approval_help_entries(&session_prompt_state);
+        assert!(
+            !session_prompt_entries
+                .iter()
+                .any(|entry| entry.keys.iter().any(|key| key == "a")),
+            "help must not advertise approve-all for one-shot session-prompt approval"
+        );
+
+        let mut ordinary_state = state();
+        ordinary_state.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-2".to_string(),
+            tool_name: "shell".to_string(),
+            arguments_summary: "command: true".to_string(),
+            timeout_secs: 30,
+            allow_always: true,
+        });
+        let ordinary_entries = pending_approval_help_entries(&ordinary_state);
+        assert!(
+            ordinary_entries
+                .iter()
+                .any(|entry| entry.keys.iter().any(|key| key == "a")),
+            "ordinary approval must retain the approve-all help action"
+        );
+
+        let mut disabled_state = state();
+        disabled_state.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-3".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: "id: rule".to_string(),
+            timeout_secs: 30,
+            allow_always: true,
+        });
+        assert!(
+            pending_approval_help_entries(&disabled_state)
+                .iter()
+                .any(|entry| entry.keys.iter().any(|key| key == "a")),
+            "the disabled session-prompt policy must retain the approve-all action"
+        );
+    }
+
+    #[test]
+    fn approval_scroll_clamps_to_the_rendered_viewport_before_the_next_keypress() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut s = state();
+        let details = (0..80)
+            .map(|line| format!("exact detail line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        s.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-1".to_string(),
+            tool_name: "session_prompt_set".to_string(),
+            arguments_summary: details,
+            timeout_secs: 30,
+            allow_always: false,
+        });
+        s.scroll_pending_approval(200);
+
+        let area = Rect::new(0, 0, 80, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render_approval_overlay(frame, &mut s, area))
+            .expect("draw approval overlay");
+
+        let rendered_bottom = s.pending_approval().unwrap().scroll_offset;
+        assert!(
+            rendered_bottom < 200,
+            "rendering stores the viewport ceiling"
+        );
+        s.scroll_pending_approval(-1);
+        assert_eq!(
+            s.pending_approval().unwrap().scroll_offset,
+            rendered_bottom.saturating_sub(1),
+            "one Up key must move immediately from the visible bottom"
+        );
+    }
+
+    #[test]
     fn queue_sidebar_uses_theme_background_after_clear() {
         use ratatui::{Terminal, backend::TestBackend};
 
         let _theme_guard = theme::set_active_for_test(theme::default_theme());
-        let expected_bg = theme::background();
+        let expected_bg = theme::panel_surface_style()
+            .bg
+            .expect("the selected theme has a concrete panel surface");
         assert_ne!(
             expected_bg,
             ratatui::style::Color::Reset,
-            "default ZeroCode theme should provide a concrete sidebar background"
+            "default ZeroCode theme should provide a concrete sidebar surface"
         );
 
         let mut s = state();
@@ -33199,7 +35178,7 @@ mod tests {
         assert_eq!(
             cell.style().bg,
             Some(expected_bg),
-            "queue sidebar interior must use the active ZeroCode theme background"
+            "queue sidebar interior must use the active ZeroCode panel surface"
         );
 
         let unselected_text_cell = &terminal.backend().buffer()[(6, 2)];
@@ -33211,7 +35190,7 @@ mod tests {
         assert_eq!(
             unselected_text_cell.style().bg,
             Some(expected_bg),
-            "unselected queue text must keep the themed fill background"
+            "unselected queue text must keep the panel surface"
         );
     }
 
@@ -33713,6 +35692,14 @@ mod tests {
             })
             .expect("draw session list overlay");
 
+        let border_cell = &terminal.backend().buffer()[(overlay_area.x, overlay_area.y)];
+        assert_eq!(border_cell.symbol(), "┌");
+        assert_eq!(
+            border_cell.style().fg,
+            theme::input_border_style().fg,
+            "session list overlay outline must match the composer border"
+        );
+
         let cell = &terminal.backend().buffer()[(overlay_area.x + 4, overlay_area.y + 6)];
         assert_eq!(
             cell.style().bg,
@@ -34142,6 +36129,194 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn workspace_uses_prompt_width_and_reflows_link_hits_after_resize() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut chat = chat_with_active_input(PaneKind::Acp);
+        let state = active_state(&mut chat);
+        let url = "https://example.org/docs";
+        let message = format!("{} {url}", "x".repeat(130));
+        state
+            .entries
+            .push(ChatEntry::AgentMessage(Arc::from(message.as_str())));
+        state.streaming_text = message;
+        state.set_model_identity(Some("provider.test"), Some("model"));
+        let mut terminal = Terminal::new(TestBackend::new(208, 22)).unwrap();
+        for width in [180, 54, 180] {
+            let pane = Rect::new(24, 1, width, 20);
+            terminal
+                .draw(|frame| chat.draw_with_dock(frame, pane, None, None))
+                .unwrap();
+            let state = active_state(&mut chat);
+            let body = state.transcript_snapshot.as_ref().unwrap().area;
+            assert_eq!((body.x, body.width), (pane.x + 1, width - 2));
+            assert_eq!(
+                state.transcript_layout.view().cached_render_width,
+                body.width
+            );
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(body.x, pane.bottom() - 2)].symbol(), "a");
+            assert_eq!(buffer[(pane.x, pane.bottom() - 3)].symbol(), "┌");
+            assert_eq!(buffer[(body.x, body.y + 1)].symbol(), "x");
+            assert_eq!(state.url_hit_regions.len(), 2, "history and stream");
+            for hit in &state.url_hit_regions {
+                assert_eq!(hit.url, url);
+                assert_eq!(buffer[(hit.rect.x, hit.rect.y)].symbol(), "h");
+                assert!(hit.rect.right() <= body.right());
+                if width == 180 {
+                    assert_eq!(hit.rect.x, body.x + 131);
+                }
+            }
+            for hit in &state.title_hit_rects {
+                let glyph = match hit.target {
+                    TitleHitTarget::Agent | TitleHitTarget::Model => "m",
+                    TitleHitTarget::ModelProvider => "p",
+                };
+                assert_eq!(buffer[(hit.rect.x, hit.rect.y)].symbol(), glyph);
+            }
+            assert_eq!(state.title_hit_rects.len(), 3);
+        }
+    }
+
+    #[test]
+    fn workspace_repaints_text_and_blank_cells_when_switching_themes() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let _guard = theme::set_active_for_test(theme::default_theme());
+        let mut state = state();
+        state
+            .entries
+            .push(ChatEntry::AgentMessage(Arc::from("Visible text")));
+        let mut terminal = Terminal::new(TestBackend::new(192, 14)).unwrap();
+        for name in ["operator_dark", "operator_light", "terminal"] {
+            theme::set_active(theme::theme_by_name(name).unwrap());
+            terminal
+                .draw(|frame| {
+                    render_conversation(frame, &mut state, frame.area());
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let palette = theme::active();
+            assert_eq!(buf[(1, 2)].symbol(), "V");
+            assert_eq!(buf[(1, 2)].fg, palette.body, "stale foreground: {name}");
+            assert!(
+                buf.content()
+                    .iter()
+                    .all(|cell| cell.bg == palette.background),
+                "{name} should cover the header, text, unused rows and both margins"
+            );
+            assert!(!overlay_text(&terminal, buf.area).contains(['─', '│', '╭', '╯', '█']));
+        }
+    }
+
+    #[test]
+    fn workspace_scrollbar_hatches_the_track_and_keeps_the_thumb_draggable() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = state();
+        state.entries.push(ChatEntry::AgentMessage(Arc::from(
+            "scroll me  \n".repeat(60),
+        )));
+        let pane = Rect::new(24, 2, 64, 14);
+        let mut terminal = Terminal::new(TestBackend::new(88, 16)).unwrap();
+        for at_bottom in [true, false] {
+            terminal
+                .draw(|frame| {
+                    render_conversation(frame, &mut state, pane);
+                })
+                .unwrap();
+            let track = state.scrollbar_track_rect.unwrap();
+            assert_eq!(track.x, pane.right() - 1);
+            let rail = overlay_text(&terminal, track);
+            assert!(rail.contains('░') && rail.contains('█'), "{rail}");
+            assert!(rail.lines().all(|cell| matches!(cell, "█" | "░")));
+            assert_eq!(rail.ends_with('█'), at_bottom);
+            state.seek_scrollbar(track.y);
+        }
+    }
+
+    #[test]
+    fn empty_session_renders_a_centred_placeholder() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // A fresh session used to paint an empty panel; the placeholder marks
+        // where the conversation will appear without showing a scrollbar.
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let mut state = state();
+        let area = Rect::new(0, 0, 80, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                render_conversation(frame, &mut state, area);
+            })
+            .expect("draw empty session");
+
+        let text = overlay_text(&terminal, area);
+        assert!(
+            text.contains(&crate::i18n::t("zc-chat-transcript-empty")),
+            "an empty transcript must explain itself: {text:?}"
+        );
+        assert!(
+            text.contains(&crate::i18n::t("zc-chat-transcript-empty-hint")),
+            "the placeholder keeps its hint under the headline: {text:?}"
+        );
+        // The track rect stays available for seek/drag; nothing scrolls yet,
+        // so its state reports no overflow to paint.
+        let track = state.scrollbar_track_rect.expect("track rect for seek");
+        assert!(overlay_text(&terminal, track).trim().is_empty());
+    }
+
+    #[test]
+    fn agent_picker_compact_header_moves_hint_to_its_own_row() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // Narrow pane: the one-line question+hint header cannot fit its
+        // minimum width, so the hint must move down onto its own row instead
+        // of being clipped onto the question's line.
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let agents = vec!["agent-a".to_string()];
+        let mut list_state = ListState::default();
+        list_state.select(Some(0));
+        let area = Rect::new(0, 0, 20, 10);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                draw_agent_picker(
+                    frame,
+                    area,
+                    &agents,
+                    &mut list_state,
+                    false,
+                    &PaneKind::Chat.name(),
+                    None,
+                );
+            })
+            .expect("draw compact agent picker");
+
+        let text = overlay_text(&terminal, area);
+        let question = crate::i18n::t("zc-chat-picker-header");
+        let hint = crate::i18n::t_args(
+            "zc-chat-picker-header-hint",
+            &[("keys", &picker_nav_keys())],
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        let question_row = lines
+            .iter()
+            .position(|l| l.contains(&question))
+            .expect("compact header renders the question");
+        let hint_row = lines
+            .iter()
+            .position(|l| l.contains(&hint))
+            .expect("compact header renders the hint");
+        assert!(
+            hint_row > question_row,
+            "hint must move onto its own second header row: {text:?}"
+        );
+    }
+
     #[test]
     fn agent_picker_renders_memory_isolation_note_on_acp_pane() {
         use ratatui::{Terminal, backend::TestBackend};
@@ -34217,6 +36392,58 @@ mod tests {
         assert!(
             crate::mouse::list_click_index(footer_row, list_area, 0, agents.len()).is_none(),
             "the disclosure footer must remain outside agent-list hit testing"
+        );
+    }
+
+    #[test]
+    fn agent_picker_marks_the_selection_in_its_own_column() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // Every row is painted on the theme fill, and the focus mark lives in a
+        // dedicated marker column so a selected row never reflows.
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let agents = vec!["alpha".to_string(), "beta".to_string()];
+        let mut list_state = ListState::default();
+        list_state.select(Some(1));
+        let area = Rect::new(0, 0, 60, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut list_area = Rect::default();
+        terminal
+            .draw(|frame| {
+                list_area = draw_agent_picker(
+                    frame,
+                    area,
+                    &agents,
+                    &mut list_state,
+                    false,
+                    &PaneKind::Chat.name(),
+                    None,
+                );
+            })
+            .expect("draw agent picker");
+
+        let text = overlay_text(&terminal, area);
+        let marker_row = text
+            .lines()
+            .find(|line| line.contains("beta"))
+            .expect("selected agent rendered");
+        assert!(
+            marker_row.contains(PICKER_SELECTED_MARK.trim_end()),
+            "the focused row carries the selection mark: {marker_row:?}"
+        );
+        let first_row = text
+            .lines()
+            .find(|line| line.contains("alpha"))
+            .expect("first agent rendered");
+        assert!(
+            !first_row.contains(PICKER_SELECTED_MARK.trim_end()),
+            "unfocused rows keep the marker column blank: {first_row:?}"
+        );
+        assert_eq!(list_state.selected(), Some(1));
+        assert!(
+            !list_area.is_empty(),
+            "the returned list rect keeps click mapping: {list_area:?}"
         );
     }
 
@@ -34896,8 +37123,10 @@ mod tests {
     fn md_code_block_bars_span_full_width() {
         let width: u16 = 50;
         let out = rendered("```rust\nlet x = 1;\n```\n", width);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
-        let footer = out.lines().find(|l| l.starts_with('\u{2514}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
+        let footer = out.lines().rfind(|l| l.contains("[Copy]")).unwrap();
+        assert_eq!(out.matches("[Copy]").count(), 2);
+        assert!(!out.contains(['┌', '─', '└']));
         assert_eq!(header.chars().count(), width as usize, "header: {header:?}");
         assert_eq!(
             header.chars().count(),
@@ -34915,7 +37144,7 @@ mod tests {
     #[test]
     fn md_code_block_header_shows_language() {
         let out = rendered("```python\nx = 1\n```\n", 50);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
         assert!(
             header.contains(" python "),
             "header must show the fence language: {header:?}"
@@ -34929,7 +37158,7 @@ mod tests {
     #[test]
     fn md_code_block_header_strips_info_extras() {
         let out = rendered("```python title=\"x\"\nx = 1\n```\n", 50);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
         assert!(
             header.contains(" python "),
             "only the language token is used as the label: {header:?}"
@@ -34943,7 +37172,7 @@ mod tests {
     #[test]
     fn md_code_block_unlabeled_fence_falls_back() {
         let out = rendered("```\nx = 1\n```\n", 50);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
         assert!(
             header.contains(" code "),
             "unlabeled fence keeps the ` code ` fallback: {header:?}"
@@ -35020,16 +37249,8 @@ mod tests {
     #[test]
     fn copy_label_cells_locate_copy_on_header_bar() {
         let lines = markdown_to_lines("```rust\nlet x = 1;\n```\n", 50);
-        let header = lines
-            .iter()
-            .find(|l| {
-                l.spans
-                    .first()
-                    .map(|s| s.content.starts_with('\u{250c}'))
-                    .unwrap_or(false)
-            })
-            .expect("header bar");
-        let (col, cells) = label_cells(header, " [Copy] ").expect("copy label present");
+        let header = &lines[0];
+        let (col, cells) = fence_action(50, &message_copy_label()).expect("copy label present");
         assert_eq!(cells, "[Copy]".chars().count() as u16);
         // The cell at `col` on the rendered header must be the '[' of [Copy].
         let rendered: String = header
@@ -35040,7 +37261,7 @@ mod tests {
         assert_eq!(
             rendered.chars().nth(col as usize),
             Some('['),
-            "label_cells column must point at '[' of [Copy]: {rendered:?}"
+            "copy column must point at '[' of [Copy]: {rendered:?}"
         );
     }
 
@@ -35137,22 +37358,33 @@ mod tests {
     }
 
     #[test]
-    fn fenced_text_returns_body_without_markdown_fences() {
-        assert_eq!(fenced_text(Some("python"), "x = 1"), "x = 1");
-        assert_eq!(fenced_text(None, "x = 1"), "x = 1");
+    fn fence_copy_ignores_literal_ui_text_and_preserves_raw_code() {
+        let mut chat = state();
+        chat.entries.push(ChatEntry::AgentMessage(Arc::from(
+            "```text\n┌ literal\n[Copy]\n└ literal\n```",
+        )));
+        chat.rebuild_lines(48);
+        let blocks = &chat.transcript_layout.view().cached_code_blocks;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text.as_ref(), "┌ literal\n[Copy]\n└ literal");
+        chat.rebuild_lines(4);
+        chat.rebuild_copy_regions(0, Rect::new(0, 0, 4, 40));
+        assert!(chat.copy_hit_regions.is_empty(), "no off-pane action");
+        assert_eq!(
+            chat.context_copy_regions.len(),
+            1,
+            "right-click still works"
+        );
     }
 
     #[test]
-    fn md_table_renders_box_drawing_borders() {
-        let out = rendered("| A | B |\n|---|---|\n| 1 | 2 |\n", 40);
-        assert!(out.contains('\u{250C}'), "missing top-left corner: {out}");
-        assert!(
-            out.contains('\u{2514}'),
-            "missing bottom-left corner: {out}"
-        );
-        assert!(out.contains('\u{2502}'), "missing vertical: {out}");
-        assert!(out.contains('A'));
-        assert!(out.contains('1'));
+    fn md_table_aligns_columns_without_rules() {
+        let table = "| A | B |\n|---|---|\n| 1 | 2 |\n";
+        let out = rendered(table, 40);
+        assert_eq!(out.lines().collect::<Vec<_>>(), ["  A   B  ", "  1   2  "]);
+        let lines = markdown_to_lines(table, 40);
+        assert!(lines[0].style.add_modifier.contains(Modifier::BOLD));
+        assert!(!lines[1].style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -35199,8 +37431,10 @@ mod tests {
         assert!(
             data_lines
                 .iter()
-                .all(|line| line.starts_with('\u{2502}') && line.ends_with('\u{2502}')),
-            "every wrapped line must retain table borders: {out}"
+                .all(|line| line.len() == data_lines[0].len()
+                    && line.starts_with(' ')
+                    && line.ends_with(' ')),
+            "every wrapped line must retain the column grid: {out}"
         );
         assert!(
             lines.iter().all(|line| {
@@ -35333,13 +37567,7 @@ mod tests {
             .flat_map(|line| &line.spans)
             .map(|span| span.content.as_ref())
             .collect::<String>()
-            .replace(
-                [
-                    ' ', '\u{2502}', '\u{250C}', '\u{2500}', '\u{2510}', '\u{251C}', '\u{253C}',
-                    '\u{2524}', '\u{2514}', '\u{2534}', '\u{2518}',
-                ],
-                "",
-            );
+            .replace(' ', "");
         assert!(reconstructed.contains(split_url));
         assert!(reconstructed.contains(fitting_url));
     }
@@ -35387,11 +37615,10 @@ mod tests {
                         .map(|span| span.content.as_ref())
                         .collect::<String>()
                 })
-                .filter(|line| line.starts_with('\u{2502}'))
                 .collect::<Vec<_>>();
             assert_eq!(rows.len(), expected.len());
             for (row, text) in rows.iter().zip(expected) {
-                assert_eq!(row, &format!("\u{2502} {text:<budget$} \u{2502}"));
+                assert_eq!(row, &format!("  {text:<budget$}  "));
                 assert!(crate::display_width::display_width(row) <= budget + 4);
             }
         }
@@ -35574,16 +37801,11 @@ mod tests {
                 "wide graphemes must remain visible at width {width}: {rendered:?}"
             );
             assert!(
-                rendered.iter().all(|line| {
-                    matches!(
-                        line.chars().next(),
-                        Some('\u{250C}' | '\u{251C}' | '\u{2514}' | '\u{2502}')
-                    ) && matches!(
-                        line.chars().last(),
-                        Some('\u{2510}' | '\u{2524}' | '\u{2518}' | '\u{2502}')
-                    )
-                }),
-                "compacted table must retain its border at width {width}: {rendered:?}"
+                rendered.iter().all(|line| line.starts_with(' ')
+                    && line.ends_with(' ')
+                    && crate::display_width::display_width(line)
+                        == crate::display_width::display_width(&rendered[0])),
+                "compacted table must retain its column widths at {width}: {rendered:?}"
             );
         }
     }
@@ -35604,7 +37826,7 @@ mod tests {
         // the emoji there is no content pad — only the trailing cell space
         // before the border.
         assert!(
-            after.starts_with(" \u{2502}"),
+            after.starts_with("   xx"),
             "emoji column natural width is 2 cells: {data:?}"
         );
         // And the header cell for A is padded to that same 2-cell budget.
@@ -35634,10 +37856,7 @@ mod tests {
     #[test]
     fn md_blockquote_prefixes_each_line() {
         let out = rendered("> quoted text\n", 80);
-        assert!(
-            out.contains('\u{2502}'),
-            "expected blockquote gutter: {out}"
-        );
+        assert!(out.contains('▌'), "expected blockquote gutter: {out}");
         assert!(out.contains("quoted text"));
     }
 
@@ -35654,6 +37873,44 @@ mod tests {
         // still render — proves the parser option is enabled.
         let out = rendered("~~gone~~\n", 80);
         assert!(out.contains("gone"));
+    }
+
+    #[test]
+    fn md_bold_code_span_carries_bold_modifier() {
+        // **`foo`** should render as bold-fixed-width: the code span must
+        // inherit the enclosing Strong modifier, not just code_inline_style.
+        let lines = markdown_to_lines("**`foo`**\n", 80);
+        let span = &lines[0].spans[0];
+        assert_eq!(span.content.as_ref(), "foo");
+        assert!(
+            span.style.add_modifier.contains(Modifier::BOLD),
+            "bold code span must carry BOLD modifier: {:?}",
+            span.style
+        );
+    }
+
+    #[test]
+    fn md_italic_code_span_carries_italic_modifier() {
+        let lines = markdown_to_lines("*``bar``*\n", 80);
+        let span = &lines[0].spans[0];
+        assert_eq!(span.content.as_ref(), "bar");
+        assert!(
+            span.style.add_modifier.contains(Modifier::ITALIC),
+            "italic code span must carry ITALIC modifier: {:?}",
+            span.style
+        );
+    }
+
+    #[test]
+    fn md_strike_code_span_carries_strike_modifier() {
+        let lines = markdown_to_lines("~~`baz`~~\n", 80);
+        let span = &lines[0].spans[0];
+        assert_eq!(span.content.as_ref(), "baz");
+        assert!(
+            span.style.add_modifier.contains(Modifier::CROSSED_OUT),
+            "strikethrough code span must carry CROSSED_OUT modifier: {:?}",
+            span.style
+        );
     }
 
     #[test]
@@ -36832,6 +39089,7 @@ mod tests {
                 tool_name: "shell".to_string(),
                 arguments_summary: "ls".to_string(),
                 timeout_secs: 30,
+                allow_always: true,
             },
         ];
         for update in late {
@@ -37061,6 +39319,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             timeout_secs: 30,
+            allow_always: true,
         });
         active.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
         chat.phase = ChatPhase::Active(Box::new(active));
@@ -37274,12 +39533,15 @@ mod tests {
 
     #[test]
     fn title_includes_short_session_hash() {
-        let s = ChatState::new(
+        let mut s = ChatState::new(
             "40be7731122334455".to_string(),
             "personal_code".to_string(),
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
-        assert_eq!(s.title(), "personal_code  40be773");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ personal_code  40be773"
+        );
     }
 
     #[test]
@@ -37290,7 +39552,10 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
         s.session_name = Some("my work".to_string());
-        assert_eq!(s.title(), "personal_code  — my work  40be773");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ personal_code  — my work  40be773"
+        );
     }
 
     fn pinned_preview_buffer(message: &str, width: u16) -> ratatui::buffer::Buffer {
@@ -38429,7 +40694,9 @@ mod tests {
                             "tool_result" => params["raw_output"].as_str().unwrap(),
                             _ => unreachable!(),
                         };
-                        if !token.contains(notice) {
+                        // Whitespace-only chunks are separator boundaries; the
+                        // rendered whitespace collapse cannot retain them.
+                        if !token.contains(notice) && !token.trim().is_empty() {
                             ordered.push(token);
                         }
                         let rendered = overlay_text(&terminal, area);
@@ -39906,6 +42173,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
 
         chat.handle_paste(" must not reach the composer");
@@ -40061,6 +42330,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         assert!(!chat.claims_pane_navigation(&word_left));
 
@@ -40105,6 +42376,8 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "pwd".to_string(),
             timeout_secs: 30,
+            allow_always: true,
+            scroll_offset: 0,
         });
         assert!(
             chat.claims_session_shortcut(&shortcut),

@@ -269,18 +269,22 @@ fn detect_best_backend_with(
 }
 
 /// Probe the explicitly requested backend and, when it refuses, return the
-/// explanation it produced. Only bubblewrap can explain itself today, so the
-/// other backends keep the generic fallback warning. The reason comes from the
-/// same probe that decided availability: re-probing on the failure path would
-/// run the launcher a second time, without a timeout, and could disagree with
-/// the first result.
+/// explanation it produced. Bubblewrap and Landlock can explain themselves;
+/// the remaining backends keep the generic fallback warning. The reason comes
+/// from the same probe that decided availability: re-probing on the failure
+/// path would run the launcher a second time, without a timeout, and could
+/// disagree with the first result.
 fn probe_requested_backend(
     backend: SelectedSandboxBackend,
     workspace_dir: Option<&Path>,
     extra_roots: &SandboxExtraRoots,
 ) -> (bool, Option<String>) {
-    if matches!(backend, SelectedSandboxBackend::Bubblewrap) {
-        return bubblewrap_availability();
+    match backend {
+        SelectedSandboxBackend::Bubblewrap => return bubblewrap_availability(),
+        SelectedSandboxBackend::Landlock => {
+            return landlock_availability(workspace_dir, extra_roots);
+        }
+        _ => {}
     }
     (
         sandbox_backend_available(backend, workspace_dir, extra_roots),
@@ -373,20 +377,39 @@ fn seatbelt_available() -> bool {
     false
 }
 
-#[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
 fn landlock_available(workspace_dir: Option<&Path>, extra_roots: &SandboxExtraRoots) -> bool {
-    super::landlock::LandlockSandbox::with_roots(
+    landlock_availability(workspace_dir, extra_roots).0
+}
+
+/// Landlock's refusal carries the kernel's own answer: the constructor builds
+/// the ruleset execution depends on, and a kernel that will not enforce it
+/// says so there. Dropping that message leaves an operator with a daemon that
+/// fell back to no sandbox at all and no record of why.
+#[cfg(all(feature = "sandbox-landlock", target_os = "linux"))]
+fn landlock_availability(
+    workspace_dir: Option<&Path>,
+    extra_roots: &SandboxExtraRoots,
+) -> (bool, Option<String>) {
+    match super::landlock::LandlockSandbox::with_roots(
         workspace_dir.map(Path::to_path_buf),
         extra_roots.read_write.clone(),
         extra_roots.read_only.clone(),
         extra_roots.write_only.clone(),
-    )
-    .is_ok()
+    ) {
+        Ok(_) => (true, None),
+        Err(error) => (false, Some(error.to_string())),
+    }
 }
 
 #[cfg(not(all(feature = "sandbox-landlock", target_os = "linux")))]
-fn landlock_available(_workspace_dir: Option<&Path>, _extra_roots: &SandboxExtraRoots) -> bool {
-    false
+fn landlock_availability(
+    _workspace_dir: Option<&Path>,
+    _extra_roots: &SandboxExtraRoots,
+) -> (bool, Option<String>) {
+    (
+        false,
+        Some("the landlock backend is not compiled for this build".to_string()),
+    )
 }
 
 fn sandbox_backend_name(backend: &SandboxBackend) -> &'static str {
@@ -1192,20 +1215,45 @@ mod tests {
     }
 
     #[test]
-    fn only_bubblewrap_explains_its_own_rejection() {
-        for backend in [SandboxBackend::Firejail, SandboxBackend::Landlock] {
-            let (_, reason) = configured_backend_selection(
-                &backend,
-                RuntimeKind::Native,
-                None,
-                &SandboxExtraRoots::default(),
-            );
+    fn firejail_keeps_the_generic_warning() {
+        let (_, reason) = configured_backend_selection(
+            &SandboxBackend::Firejail,
+            RuntimeKind::Native,
+            None,
+            &SandboxExtraRoots::default(),
+        );
 
-            assert!(
-                reason.is_none(),
-                "{backend:?} must keep the generic warning"
-            );
-        }
+        assert!(reason.is_none(), "Firejail must keep the generic warning");
+    }
+
+    /// Landlock explains its own refusal now, and the explanation has to be
+    /// checked against the same question the backend asks the kernel, not
+    /// against an expectation of silence.
+    ///
+    /// Before the hard kernel probe there genuinely was no reason to give:
+    /// the crate worked best-effort, a kernel without Landlock still produced
+    /// an empty ruleset, and selection stayed quiet. The earlier test pinned
+    /// that silence, so it failed on every host where Landlock is not enforced
+    /// (Astra 1.8.7 builds it but keeps it out of the LSM list) and passed
+    /// without checking anything where it is. It measured the runner's kernel
+    /// rather than the code.
+    #[test]
+    fn landlock_explains_itself_exactly_when_the_kernel_will_not_enforce_it() {
+        let (_, reason) = configured_backend_selection(
+            &SandboxBackend::Landlock,
+            RuntimeKind::Native,
+            None,
+            &SandboxExtraRoots::default(),
+        );
+
+        let enforced = landlock_available(None, &SandboxExtraRoots::default());
+        assert_eq!(
+            reason.is_none(),
+            enforced,
+            "the kernel {} enforce, yet the reason was {}given: {reason:?}",
+            if enforced { "does" } else { "does not" },
+            if reason.is_none() { "not " } else { "" }
+        );
     }
 
     #[cfg(not(feature = "sandbox-bubblewrap"))]
