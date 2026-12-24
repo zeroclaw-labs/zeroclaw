@@ -61958,12 +61958,11 @@ This is an example JSON object for profile settings."#;
 
     #[tokio::test]
     async fn paced_wrapper_preserves_listener_health_through_to_the_registry() {
-        // Telegram is registered through `PacedChannel::wrap`, which returns a
-        // wrapper whenever `reply_min_interval_secs > 0`. If the wrapper does
+        // Telegram is always registered inside this wrapper. If the wrapper does
         // not forward `listener_health`, dynamic dispatch hits the trait
         // default `None`, the supervisor maps that to `ok`, and the false-health
-        // bug survives for anyone with reply pacing configured. This drives the
-        // real production wrapper rather than the bare channel.
+        // bug survives for every Telegram bot. This drives the real production
+        // wrapper rather than the bare channel.
         struct Pacing;
         impl zeroclaw_config::schema::HasReplyPacing for Pacing {
             fn reply_min_interval_secs(&self) -> u64 {

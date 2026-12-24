@@ -2701,6 +2701,58 @@ mod forwarding_tests {
         PacedChannel::wrap(Arc::new(inner), &cfg)
     }
 
+    /// Each method in the source of `impl Channel for <channel>`, with its body.
+    fn channel_methods<'a>(source: &'a str, channel: &str) -> Vec<(&'a str, &'a str)> {
+        let header = format!("\nimpl Channel for {channel} {{\n");
+        let (_, rest) = source.split_once(&header).expect("the channel impl");
+        let (body, _) = rest.split_once("\n}\n").expect("the end of the impl");
+        body.split("\n    }\n")
+            .filter_map(|method| {
+                let (_, signature) = method
+                    .split_once("\n    async fn ")
+                    .or_else(|| method.split_once("    fn "))?;
+                Some((signature.split('(').next()?, method))
+            })
+            .collect()
+    }
+
+    /// The supervisor wraps every Telegram and Slack listener, paced or not, so
+    /// a method missing here falls back to the trait default for all of them.
+    #[test]
+    fn every_method_of_a_supervised_channel_is_forwarded() {
+        let forwarded = channel_methods(include_str!("paced_channel.rs"), "PacedChannel");
+        for (source, channel) in [
+            (include_str!("telegram.rs"), "TelegramChannel"),
+            (include_str!("slack.rs"), "SlackChannel"),
+        ] {
+            let implemented = channel_methods(source, channel);
+            assert!(implemented.len() > 15, "{channel}: {}", implemented.len());
+            for (method, _) in implemented {
+                assert!(
+                    forwarded.iter().any(|(name, _)| *name == method),
+                    "PacedChannel does not forward {channel}::{method}"
+                );
+            }
+        }
+    }
+
+    /// Whatever can reach the service must stop with the listener.
+    #[test]
+    fn every_outbound_method_stops_with_the_listener() {
+        for (method, body) in channel_methods(include_str!("paced_channel.rs"), "PacedChannel") {
+            // The supervisor ends `listen`. The others read or clean up state in
+            // this process.
+            let local = matches!(
+                method,
+                "listen" | "stop_typing" | "multi_message_confirmed_offset"
+            );
+            assert!(
+                local || !body.contains("async fn ") || body.contains(".active("),
+                "PacedChannel::{method} outlives its listener"
+            );
+        }
+    }
+
     /// The inner channel's answer must survive the wrapper.
     #[test]
     fn room_context_is_forwarded_to_the_inner_channel() {

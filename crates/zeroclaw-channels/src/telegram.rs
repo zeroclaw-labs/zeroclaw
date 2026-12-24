@@ -20815,9 +20815,9 @@ mod tests {
         }));
     }
 
-    /// Production assembles Telegram as `PacedChannel::wrap(TelegramChannel)`
-    /// whenever `reply_min_interval_secs > 0`. The picker is a control
-    /// surface, not paced outbound traffic: the wrapper must forward
+    /// Production always assembles Telegram inside a `PacedChannel`, here with
+    /// `reply_min_interval_secs > 0`. The picker is a control surface, not
+    /// paced outbound traffic: the wrapper must forward
     /// `present_model_picker` to the inner channel instead of falling
     /// through to the trait default's `Ok(false)`.
     #[tokio::test]
