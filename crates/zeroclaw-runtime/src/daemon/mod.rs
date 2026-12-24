@@ -1416,6 +1416,17 @@ pub async fn run_with_authority(
         Ok(Some(exit)) => Ok(exit),
         Ok(None) if startup_feedback_enabled => {
             record_daemon_started(&config, &host, port);
+            // A service launcher captures stderr into a file, and without
+            // `--verbose` no log event reaches it. Leave a dated pointer there
+            // so older content is not mistaken for the current state.
+            if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+                let mut stderr = std::io::stderr().lock();
+                let _ = write_log_destination_notice(
+                    Utc::now(),
+                    ::zeroclaw_log::active_log_path().as_deref(),
+                    &mut stderr,
+                );
+            }
             let readiness =
                 await_startup_readiness(startup_readiness_rx, gateway_required, socket_required);
             tokio::pin!(readiness);
@@ -1632,6 +1643,25 @@ pub fn stderr_is_interactive_foreground() -> bool {
 #[cfg(unix)]
 fn stderr_foreground_decision(foreground_pgrp: i32, own_pgrp: i32) -> bool {
     foreground_pgrp > 0 && foreground_pgrp == own_pgrp
+}
+
+/// Tell the reader of a captured stderr stream where log events are recorded.
+fn write_log_destination_notice<W: std::io::Write>(
+    started_at: chrono::DateTime<Utc>,
+    log_path: Option<&std::path::Path>,
+    mut out: W,
+) -> std::io::Result<()> {
+    use crate::i18n::get_required_cli_string_with_args as cli_ta;
+
+    let time = started_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let notice = match log_path {
+        Some(path) => cli_ta(
+            "cli-daemon-log-destination",
+            &[("time", &time), ("path", &path.display().to_string())],
+        ),
+        None => cli_ta("cli-daemon-log-destination-none", &[("time", &time)]),
+    };
+    writeln!(out, "{notice}")
 }
 
 /// Write the localized foreground startup banner before daemon initialization.
@@ -2222,7 +2252,14 @@ async fn connect_heartbeat_mcp_registry(
     // the "construct the registry once per worker" guarantee
     // still holds whenever the registry IS reachable — the healthy
     // case this targets.
-    match crate::tools::McpRegistry::connect_all(&servers).await {
+    // The heartbeat worker is the background runtime: it never opens a
+    // browser (design §5), so an unauthorized `oauth = true` server is
+    // skipped by the same non-fatal path as any unreachable server, with an
+    // actionable "sign in from an interactive session" error in the log.
+    let oauth_manager = zeroclaw_tools::mcp_oauth::shared_oauth_manager(config);
+    match crate::tools::McpRegistry::connect_all_with_oauth(&servers, oauth_manager.as_ref(), false)
+        .await
+    {
         Ok(registry) => Ok(Some(std::sync::Arc::new(registry))),
         Err(e) => {
             ::zeroclaw_log::record!(
@@ -4641,6 +4678,7 @@ mod tests {
                 reply_queue_depth_max: 0,
                 approval_timeout_secs: 300,
                 purpose_as_instructions: false,
+                ..Default::default()
             },
         );
         assert!(has_supervised_channels(&config));
@@ -5062,9 +5100,16 @@ mod tests {
         let _broadcast_guard = hold_broadcast_hooks().await;
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);
+        let mut ownership =
+            crate::live_config_authority::ConfigOwnershipGuard::acquire(&config.data_dir).unwrap();
         let mut previous: Option<zeroclaw_infra::gateway_session::GatewaySessionCoordination> =
             None;
         for _ in 0..2 {
+            // The production daemon transfers ownership between reloads. Reuse
+            // that guard instead of dropping and immediately reacquiring the
+            // lock while a parallel test may be spawning a child process.
+            let authority =
+                crate::LiveConfigAuthority::new_with_ownership(config.clone(), ownership);
             let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
             let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::unbounded_channel();
             let attempts = Arc::new(AtomicUsize::new(0));
@@ -5101,21 +5146,14 @@ mod tests {
                     Ok(())
                 })
             }));
-            let (exit, current) = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, async {
+            let (daemon_result, current) = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, async {
                 tokio::join!(
                     async {
                         // Preserve startup errors instead of masking them with
                         // a closed observation channel in the sibling future.
-                        run(
-                            config.clone(),
-                            "127.0.0.1".into(),
-                            0,
-                            registry,
-                            false,
-                            false,
-                        )
-                        .await
-                        .expect("coordination fixture daemon must start and reload")
+                        run_with_authority(authority, "127.0.0.1".into(), 0, registry, false, false)
+                            .await
+                            .expect("coordination fixture daemon must start and reload")
                     },
                     async {
                         let (first, _) = gateway_rx.recv().await.unwrap();
@@ -5132,13 +5170,16 @@ mod tests {
             })
             .await
             .expect("supervised restart and reload must complete");
+            let (exit, transferred_ownership) = daemon_result;
             assert_eq!(exit, DaemonExit::Reload);
+            ownership = transferred_ownership.expect("reload transfers process ownership");
             if let Some(old) = previous {
                 assert!(!Arc::ptr_eq(old.queue(), current.queue()));
                 assert!(!Arc::ptr_eq(old.cancellations(), current.cancellations()));
             }
             previous = Some(current);
         }
+        drop(ownership);
     }
 
     #[allow(clippy::await_holding_lock)]

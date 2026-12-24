@@ -278,6 +278,7 @@ async fn sop_session_fixture(
     .expect("the tool factory builds");
     let registry =
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "alpha",
             security: &security,
