@@ -12478,6 +12478,9 @@ mod tool_lifecycle_abandonment_tests {
             };
             let carrier = request.messages.iter().find_map(|message| {
                 zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content)
+                    .or_else(|| {
+                        zeroclaw_api::tool_carrier::parse_prompt_tool_carrier(&message.content)
+                    })
                     .filter(|parts| parts.declared && !parts.attachments.is_empty())
             });
             if let Some(carrier) = carrier {
@@ -12579,14 +12582,10 @@ mod tool_lifecycle_abandonment_tests {
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(!workspace.path().join(".zeroclaw").exists());
         assert!(history.iter().any(|message| {
-            zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content).is_some_and(
-                |carrier| {
-                    carrier
-                        .attachments
-                        .iter()
-                        .any(|attachment| attachment.target.starts_with("zeroclaw-ephemeral-png:"))
-                },
-            )
+            message
+                .attachments
+                .iter()
+                .any(|attachment| attachment.target.starts_with("zeroclaw-ephemeral-png:"))
         }));
         assert!(
             history
@@ -12638,14 +12637,14 @@ mod tool_lifecycle_abandonment_tests {
             let reference = history
                 .iter()
                 .find_map(|message| {
-                    zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content)
-                        .and_then(|carrier| {
-                            carrier.attachments.into_iter().find(|attachment| {
-                                attachment.kind == zeroclaw_api::media::AttachmentKind::Image
-                                    && attachment.target.starts_with("zeroclaw-ephemeral-png:")
-                            })
+                    message
+                        .attachments
+                        .iter()
+                        .find(|attachment| {
+                            attachment.kind == zeroclaw_api::media::AttachmentKind::Image
+                                && attachment.target.starts_with("zeroclaw-ephemeral-png:")
                         })
-                        .map(|attachment| attachment.target)
+                        .map(|attachment| attachment.target.clone())
                 })
                 .ok_or_else(|| anyhow::Error::msg("turn history omitted the TIFF attachment"))?;
 
