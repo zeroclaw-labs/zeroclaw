@@ -1132,6 +1132,9 @@ mod tests {
                     match state {
                         0 => Some((
                             Ok(StreamEvent::Usage(TokenUsage {
+                                reasoning_tokens: None,
+                                provider_total_tokens: None,
+                                provider_cost_usd: None,
                                 input_tokens: Some(10),
                                 output_tokens: Some(5),
                                 cached_input_tokens: None,
@@ -2113,6 +2116,9 @@ mod tests {
     #[tokio::test]
     async fn visible_output_refusal_preserves_usage_and_retains_typed_cause() {
         let refusal_usage = TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(412),
             output_tokens: Some(15),
             cached_input_tokens: Some(50),

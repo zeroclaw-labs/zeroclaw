@@ -6649,6 +6649,7 @@ mod tests {
             Some("signed reasoning".into()),
         );
         let result = ChatMessage::tool_result(ToolResultMessage {
+            session_prompt_tool_result: false,
             tool_call_id: "actual-call".into(),
             tool_name: "fixture".into(),
             success: Some(false),
@@ -8936,6 +8937,9 @@ mod tests {
                 "candidate-a".into(),
                 Box::new(RefusingCandidateProvider {
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(7),
                         output_tokens: Some(3),
                         cached_input_tokens: None,
@@ -9079,6 +9083,9 @@ mod tests {
                 RuntimeStreamPlan::EmptyWithUsage => futures_util::stream::iter(vec![
                     Ok(zeroclaw_providers::traits::StreamEvent::Usage(
                         zeroclaw_providers::traits::TokenUsage {
+                            reasoning_tokens: None,
+                            provider_total_tokens: None,
+                            provider_cost_usd: None,
                             input_tokens: Some(13),
                             output_tokens: Some(7),
                             cached_input_tokens: None,
@@ -10682,6 +10689,9 @@ mod tests {
                 })
                 .collect(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
+                reasoning_tokens: None,
+                provider_total_tokens: None,
+                provider_cost_usd: None,
                 input_tokens: Some(input_tokens),
                 output_tokens: Some(5),
                 ..Default::default()
@@ -14040,6 +14050,9 @@ mod tests {
                 text: Some("classified".into()),
                 tool_calls: vec![],
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(100),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
@@ -14830,6 +14843,9 @@ mod tests {
             Arc::new(build_model_provider_pricing(&config)),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(1_000_000),
             output_tokens: Some(1_000_000),
             cached_input_tokens: Some(0),
@@ -15243,6 +15259,7 @@ mod tests {
                 reasoning_content: Some("provider replay reasoning".into()),
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "restore-call".into(),
                 tool_name: "echo".into(),
                 content: "original failure".into(),
@@ -15338,7 +15355,7 @@ mod tests {
                 }]),
                 seen_messages: requests.clone(),
             });
-            let native = NativeSummaryFixture {
+            let native = Arc::new(NativeSummaryFixture {
                 request: vec![
                     ConversationMessage::Chat(ChatMessage::user("frozen request")),
                     ConversationMessage::AssistantToolCalls {
@@ -15352,6 +15369,7 @@ mod tests {
                         reasoning_content: Some("provider replay reasoning".into()),
                     },
                     ConversationMessage::ToolResults(vec![ToolResultMessage {
+                        session_prompt_tool_result: false,
                         tool_call_id: "summary-call".into(),
                         tool_name: "echo".into(),
                         content: "original failure".into(),
@@ -15361,13 +15379,13 @@ mod tests {
                     ConversationMessage::Chat(ChatMessage::user("summarize the frozen context")),
                 ],
                 fail_commit,
-            };
+            });
             let before = serde_json::to_value(&agent.history).unwrap();
             if fail_prompt {
                 agent.prompt_builder =
                     SystemPromptBuilder::default().add_section(Box::new(FailingPromptSection));
             }
-            let result = agent.compact_native_context(&native).await;
+            let result = agent.compact_native_context(Arc::clone(&native)).await;
             if fail_prompt {
                 assert!(
                     result
@@ -17567,6 +17585,9 @@ mod tests {
                     text: Some("provider answer".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -18697,6 +18718,7 @@ mod tests {
         ) -> Result<zeroclaw_providers::ChatResponse> {
             self.record(request, false);
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("native context complete".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -19386,6 +19408,7 @@ mod tests {
                 Some("signed reasoning".into()),
             ),
             ChatMessage::tool_result(ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "call-1".into(),
                 tool_name: "fixture".into(),
                 content: r#"{"tool_call_id":"literal body"}"#.into(),
@@ -19529,6 +19552,7 @@ mod tests {
         let mut responses = Vec::new();
         for (round, urls) in batches.iter().enumerate() {
             responses.push(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: urls
                     .iter()
@@ -19545,6 +19569,7 @@ mod tests {
             });
         }
         responses.push(zeroclaw_providers::ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("answer".into()),
             tool_calls: Vec::new(),
             usage: None,
@@ -20115,6 +20140,7 @@ mod tests {
                 responses: Mutex::new(
                     (0..2)
                         .map(|_| zeroclaw_providers::ChatResponse {
+                            output_blocks: Vec::new(),
                             text: Some("done".into()),
                             tool_calls: vec![],
                             usage: None,
@@ -20425,6 +20451,9 @@ mod tests {
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(estimated as u64 * 1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -21864,6 +21893,9 @@ mod tests {
                     text: Some("cached answer".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -21954,6 +21986,9 @@ mod tests {
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -22061,6 +22096,9 @@ mod tests {
                     text: Some("turn cost".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -22165,6 +22203,9 @@ mod tests {
                     text: Some("streamed cost".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -22526,6 +22567,9 @@ mod tests {
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(100),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -22704,6 +22748,9 @@ vision_model_provider = "custom.vision"
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(100),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -23828,15 +23875,12 @@ model_provider = "custom.only"
         // The next turn boundary republishes it.
         agent.sync_config_generation();
 
-        let switched = agent
-            .try_apply_model_switch(
-                "large-v1",
-                None,
-                "custom.large".to_string(),
-                "large-v2".to_string(),
-            )
-            .await
-            .expect("model switch observation");
+        let switched = agent.try_apply_model_switch(
+            "large-v1",
+            None,
+            "custom.large".to_string(),
+            "large-v2".to_string(),
+        );
         assert_eq!(
             switched.as_deref(),
             Some("large-v2"),
@@ -23965,163 +24009,15 @@ model_provider = "custom.only"
         );
     }
 
-    struct ModelSelectionCapture {
-        observations: Mutex<
-            Vec<(
-                zeroclaw_api::session_events::capture::ModelOverrideSelection,
-                zeroclaw_api::session_events::capture::ModelChangeDisposition,
-            )>,
-        >,
-        fail: bool,
-    }
-
-    #[async_trait]
-    impl zeroclaw_api::session_events::capture::ProviderAdmissionPort for ModelSelectionCapture {
-        async fn admit(
-            &self,
-            _: zeroclaw_api::session_events::capture::ProviderDispatchIntent,
-        ) -> Result<Arc<dyn zeroclaw_api::session_events::capture::ProviderObservationPort>>
-        {
-            unreachable!("switch observation does not dispatch a provider request")
-        }
-
-        async fn observe_model_change(
-            &self,
-            selection: zeroclaw_api::session_events::capture::ModelOverrideSelection,
-            outcome: zeroclaw_api::session_events::capture::ModelChangeDisposition,
-        ) -> Result<()> {
-            self.observations.lock().push((selection, outcome));
-            if self.fail {
-                anyhow::bail!("fixture_model_observation_failed");
-            }
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn model_switch_commits_observation_before_installing_the_route() {
-        use zeroclaw_api::session_events::capture::{
-            ModelChangeDisposition, ModelOverrideSelection, ModelRouteMode, is_capture_stopped,
-            scope_provider_capture,
-        };
-        for (configured, fail_capture) in [(true, false), (false, false), (true, true)] {
-            for route_mode in [ModelRouteMode::Manual, ModelRouteMode::Automatic] {
-                let config = configured.then(|| ProviderSwitchConfig {
-                    config: Some(Arc::new(Config::default())),
-                    ..Default::default()
-                });
-                let mut agent = build_test_agent("openai", "gpt-4o-mini", config);
-                agent.automatic_model_routing = route_mode == ModelRouteMode::Automatic;
-                let capture = Arc::new(ModelSelectionCapture {
-                    observations: Mutex::new(Vec::new()),
-                    fail: fail_capture,
-                });
-                let result = scope_provider_capture(
-                    capture.clone(),
-                    agent.try_apply_model_switch(
-                        "gpt-4o-mini",
-                        None,
-                        "ollama".into(),
-                        "llama3".into(),
-                    ),
-                )
-                .await;
-                let observations = capture.observations.lock();
-                assert_eq!(observations.len(), 1);
-                assert_eq!(
-                    observations[0].0,
-                    ModelOverrideSelection::Set {
-                        provider_ref: "ollama".into(),
-                        model: "llama3".into(),
-                        thinking: None,
-                        route_mode,
-                    }
-                );
-                if configured {
-                    assert_eq!(observations[0].1, ModelChangeDisposition::Applied);
-                } else {
-                    let ModelChangeDisposition::Rejected {
-                        reason_key,
-                        diagnostic: Some(diagnostic),
-                    } = &observations[0].1
-                    else {
-                        panic!(
-                            "failed construction must retain a rejected observation and diagnostic"
-                        );
-                    };
-                    assert_eq!(reason_key, "model_switch_construction_failed");
-                    assert!(diagnostic.contains("no provider_switch_config"));
-                }
-                if fail_capture {
-                    assert!(is_capture_stopped(&result.unwrap_err()));
-                } else {
-                    assert_eq!(result.unwrap().as_deref(), configured.then_some("llama3"));
-                }
-                assert_eq!(
-                    agent.model_provider_name,
-                    if configured && !fail_capture {
-                        "ollama"
-                    } else {
-                        "openai"
-                    }
-                );
-                assert_eq!(
-                    agent.model_name,
-                    if configured && !fail_capture {
-                        "llama3"
-                    } else {
-                        "gpt-4o-mini"
-                    }
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn restoring_committed_model_selection_resolves_current_provider_configuration() {
-        use zeroclaw_api::session_events::capture::{ModelOverrideSelection, ModelRouteMode};
-        let mut agent = build_test_agent(
-            "openai",
-            "gpt-4o-mini",
-            Some(ProviderSwitchConfig {
-                config: Some(Arc::new(Config::default())),
-                ..Default::default()
-            }),
-        );
-        agent
-            .restore_session_model_selection(ModelOverrideSelection::Set {
-                provider_ref: "ollama".into(),
-                model: "llama3".into(),
-                thinking: None,
-                route_mode: ModelRouteMode::Manual,
-            })
-            .unwrap();
-        assert_eq!(agent.model_provider_name, "ollama");
-        assert_eq!(agent.model_name, "llama3");
-        assert!(!agent.automatic_model_routing);
-        assert!(
-            agent
-                .restore_session_model_selection(ModelOverrideSelection::Inherit { thinking: None })
-                .is_err()
-        );
-        assert_eq!(
-            agent.model_name, "llama3",
-            "missing current defaults must not replace an installed route"
-        );
-    }
-
     #[tokio::test]
     async fn try_apply_model_switch_noop_when_identical_to_current() {
         let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
-        let result = agent
-            .try_apply_model_switch(
-                "gpt-4o-mini",
-                None,
-                "openai".to_string(),
-                "gpt-4o-mini".to_string(),
-            )
-            .await
-            .expect("model switch observation");
+        let result = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "openai".to_string(),
+            "gpt-4o-mini".to_string(),
+        );
         assert_eq!(result, None, "same-provider/same-model is a no-op");
     }
 
@@ -24129,15 +24025,12 @@ model_provider = "custom.only"
     async fn try_apply_model_switch_preserves_agent_without_switch_config() {
         // Agent has NO provider_switch_config — cannot rebuild provider.
         let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
-        let result = agent
-            .try_apply_model_switch(
-                "gpt-4o-mini",
-                None,
-                "anthropic".to_string(),
-                "claude-haiku".to_string(),
-            )
-            .await
-            .expect("model switch observation");
+        let result = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "anthropic".to_string(),
+            "claude-haiku".to_string(),
+        );
 
         // Returns None (failed switch) and leaves the agent unchanged.
         assert_eq!(result, None);
@@ -24252,20 +24145,16 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai.primary", "current-model", Some(switch_config));
         agent.agent_alias = "switcher".to_string();
 
-        let switched = agent
-            .try_apply_model_switch(
-                "current-model",
-                None,
-                "hailo_ollama.edge".to_string(),
-                "edge-model".to_string(),
-            )
-            .await
-            .expect("model switch observation");
+        let switched = agent.try_apply_model_switch(
+            "current-model",
+            None,
+            "hailo_ollama.edge".to_string(),
+            "edge-model".to_string(),
+        );
         assert_eq!(switched.as_deref(), Some("edge-model"));
         let response = agent
             .model_provider
             .chat_with_system(None, "hello", "edge-model", None)
-            .await
             .expect("switched target provider should answer");
         assert_eq!(response, "target");
         assert_eq!(current_capture.requests.load(Ordering::SeqCst), 0);
@@ -24286,15 +24175,12 @@ model_provider = "custom.only"
         };
 
         let mut agent = build_test_agent("openai", "gpt-4o-mini", Some(switch_cfg));
-        let result = agent
-            .try_apply_model_switch(
-                "gpt-4o-mini",
-                None,
-                "ollama".to_string(),
-                "llama3".to_string(),
-            )
-            .await
-            .expect("model switch observation");
+        let result = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "ollama".to_string(),
+            "llama3".to_string(),
+        );
 
         assert_eq!(
             result.as_deref(),
@@ -24351,15 +24237,12 @@ model_provider = "custom.only"
         assert_eq!(window_before, Some(128_000));
 
         // Apply in-turn switch
-        let result = agent
-            .try_apply_model_switch(
-                "gpt-4o-mini",
-                None,
-                "ollama.provider-b".to_string(),
-                "llama3".to_string(),
-            )
-            .await
-            .expect("model switch observation");
+        let result = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "ollama.provider-b".to_string(),
+            "llama3".to_string(),
+        );
         assert_eq!(
             result.as_deref(),
             Some("llama3"),
@@ -24386,15 +24269,12 @@ model_provider = "custom.only"
         };
 
         let mut agent = build_test_agent("openai", "shared-name", Some(switch_cfg));
-        let result = agent
-            .try_apply_model_switch(
-                "shared-name",
-                None,
-                "ollama".to_string(),
-                "shared-name".to_string(),
-            )
-            .await
-            .expect("model switch observation");
+        let result = agent.try_apply_model_switch(
+            "shared-name",
+            None,
+            "ollama".to_string(),
+            "shared-name".to_string(),
+        );
 
         assert_eq!(
             result.as_deref(),
@@ -24467,15 +24347,12 @@ model_provider = "custom.only"
         }));
 
         assert_eq!(agent.context_limits().context_token_budget, 180_000);
-        let switched = agent
-            .try_apply_model_switch(
-                "large",
-                None,
-                "ollama.small".to_string(),
-                "small".to_string(),
-            )
-            .await
-            .expect("model switch observation");
+        let switched = agent.try_apply_model_switch(
+            "large",
+            None,
+            "ollama.small".to_string(),
+            "small".to_string(),
+        );
 
         assert_eq!(switched.as_deref(), Some("small"));
         let selected = agent.model_route_resolver.resolve("small");
@@ -24513,15 +24390,12 @@ model_provider = "custom.only"
         };
 
         let mut agent = build_test_agent("openai", "gpt-4o-mini", Some(switch_cfg));
-        let result = agent
-            .try_apply_model_switch(
-                "gpt-4o-mini",
-                None,
-                "ollama".to_string(),
-                "tinyllama".to_string(),
-            )
-            .await
-            .expect("model switch observation");
+        let result = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "ollama".to_string(),
+            "tinyllama".to_string(),
+        );
 
         assert_eq!(
             result.as_deref(),
@@ -26410,15 +26284,12 @@ mod capability_construction_tests {
         // The route and the requested switch may use the same model string on
         // different provider profiles. This still rebuilds the session handle.
         assert_eq!(
-            agent
-                .try_apply_model_switch(
-                    "local-model",
-                    Some("openai.smart"),
-                    "openai.fast".into(),
-                    "local-model".into()
-                )
-                .await
-                .expect("model switch observation"),
+            agent.try_apply_model_switch(
+                "local-model",
+                Some("openai.smart"),
+                "openai.fast".into(),
+                "local-model".into()
+            ),
             Some("local-model".into())
         );
         assert_eq!(agent.model_provider.alias(), "switched");
@@ -26463,10 +26334,12 @@ mod capability_construction_tests {
 
         // A model switch asks the same source through its switch entry, still
         // for the same principal.
-        let switched = agent
-            .try_apply_model_switch("gpt-4o-mini", None, "openai.smart".into(), "gpt-4o".into())
-            .await
-            .expect("model switch observation");
+        let switched = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "openai.smart".into(),
+            "gpt-4o".into(),
+        );
         assert_eq!(switched.as_deref(), Some("gpt-4o"));
         assert_eq!(
             *providers.switches.lock(),
@@ -26638,15 +26511,12 @@ mod capability_construction_tests {
         assert_eq!(construction(&supplied), construction(&adapter));
 
         for agent in [&mut supplied, &mut adapter] {
-            let switched = agent
-                .try_apply_model_switch(
-                    "gpt-4o-mini",
-                    None,
-                    "ollama".to_string(),
-                    "tinyllama".to_string(),
-                )
-                .await
-                .expect("model switch observation");
+            let switched = agent.try_apply_model_switch(
+                "gpt-4o-mini",
+                None,
+                "ollama".to_string(),
+                "tinyllama".to_string(),
+            );
             assert_eq!(switched.as_deref(), Some("tinyllama"));
             assert_eq!(agent.model_provider_name, "ollama");
             assert_eq!(
@@ -26818,10 +26688,12 @@ mod capability_construction_tests {
         );
         agent.sync_config_generation();
 
-        let switched = agent
-            .try_apply_model_switch("gpt-4o-mini", None, "openai.smart".into(), "gpt-4.1".into())
-            .await
-            .expect("model switch observation");
+        let switched = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "openai.smart".into(),
+            "gpt-4.1".into(),
+        );
         assert_eq!(switched.as_deref(), Some("gpt-4.1"));
         assert_eq!(
             *providers.switch_target_models.lock(),

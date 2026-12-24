@@ -835,6 +835,9 @@ mod tests {
                 Arc::new(HashMap::from([(provider.to_string(), pricing)])),
             );
             let usage = zeroclaw_providers::traits::TokenUsage {
+                reasoning_tokens: None,
+                provider_total_tokens: None,
+                provider_cost_usd: None,
                 input_tokens: Some(100),
                 output_tokens: Some(20),
                 cached_input_tokens: Some(0),
@@ -1016,6 +1019,9 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(100),
             output_tokens: Some(20),
             cached_input_tokens: Some(0),
@@ -1261,6 +1267,9 @@ mod tests {
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(1_000_000),
                     output_tokens: Some(0),
                     cached_input_tokens: None,
@@ -1309,6 +1318,9 @@ mod tests {
                 text: Some("fail".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(1_000_000),
                     output_tokens: Some(0),
                     cached_input_tokens: None,
@@ -1867,6 +1879,9 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(5_000),
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
@@ -1972,6 +1987,9 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(5_000),
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
@@ -2040,6 +2058,9 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(5_000),
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
@@ -2087,6 +2108,9 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(5_000),
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
@@ -2158,6 +2182,9 @@ mod tests {
             Arc::new(HashMap::from([("configured".to_string(), pricing)])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(1_200),
             output_tokens: Some(500),
             cached_input_tokens: Some(200),
@@ -2202,6 +2229,9 @@ mod tests {
             Arc::new(HashMap::from([("configured".to_string(), configured)])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(1_200),
             output_tokens: Some(500),
             cached_input_tokens: Some(200),
@@ -2254,6 +2284,9 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(100),
             output_tokens: Some(50),
             cached_input_tokens: Some(0),
@@ -2331,6 +2364,9 @@ mod tests {
         );
         let ctx = ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Arc::new(pricing));
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(100),
             output_tokens: Some(20),
             cached_input_tokens: Some(0),
@@ -2386,6 +2422,9 @@ mod tests {
             )])),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(10_000_000),
             output_tokens: Some(0),
             cached_input_tokens: Some(0),
@@ -2437,6 +2476,9 @@ mod tests {
         );
         let turn_usage = Arc::new(Mutex::new(TurnUsage::default()));
         let usage = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(5_000),
             output_tokens: Some(200),
             cached_input_tokens: Some(4_000),
@@ -2470,6 +2512,9 @@ mod tests {
     fn rejected_usage_accumulates_cost_without_replacing_context_window_fill() {
         let turn_usage = Arc::new(Mutex::new(TurnUsage::default()));
         let rejected = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(80),
             output_tokens: Some(5),
             cached_input_tokens: Some(0),
@@ -2477,6 +2522,9 @@ mod tests {
             ..Default::default()
         };
         let accepted = zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(80),
             output_tokens: Some(7),
             cached_input_tokens: Some(0),

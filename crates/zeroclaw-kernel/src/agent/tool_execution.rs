@@ -3475,11 +3475,11 @@ mod tests {
             "precondition: outcome.output must already be scrubbed"
         );
 
-        let tool_calls = [ParsedToolCall {
+        let tool_calls = [Some(ParsedToolCall {
             name: "configurable_failing_tool".to_string(),
             arguments: serde_json::json!({}),
             tool_call_id: Some("call-1".to_string()),
-        }];
+        })];
         let ordered = vec![Some((
             "configurable_failing_tool".to_string(),
             Some("call-1".to_string()),
@@ -3489,7 +3489,7 @@ mod tests {
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let ignore: HashSet<&str> = HashSet::new();
         let collected = collect_tool_results(
-            ordered,
+            &ordered,
             &tool_calls,
             &mut history,
             &mut detector,
@@ -3539,9 +3539,7 @@ mod tests {
 
         let prompt_results = vec![ToolRoundResult {
             tool_call_id: None,
-            tool_name: "configurable_failing_tool".into(),
             output: collected.individual_results[0].output.clone(),
-            success: false,
             attachments: Vec::new(),
             sensitive_session_prompt: false,
         }];

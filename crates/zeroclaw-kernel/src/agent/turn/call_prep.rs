@@ -1031,6 +1031,8 @@ mod tests {
         hooks: Option<&'a crate::hooks::HookRunner>,
     ) -> TurnCtx<'a> {
         TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             approval,
             hooks,
             ..test_ctx(observer, pacing, on_delta)
@@ -1723,6 +1725,8 @@ mod tests {
         let channel = PendingApprovalChannel(writer_tx);
         let cancel = CancellationToken::new();
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             channel: Some(&channel),
             channel_reply_target: Some("operator"),
             cancellation_token: Some(&cancel),
@@ -2050,6 +2054,8 @@ mod tests {
         let approval = crate::approval::ApprovalManager::for_non_interactive(&risk_profile);
         let channel = ReplacingChannel;
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             approval: Some(&approval),
             hooks: Some(&runner),
             channel: Some(&channel),
@@ -2656,6 +2662,8 @@ mod tests {
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let channel = CountingDenyChannel(Arc::clone(&requests));
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             channel: Some(&channel),
             channel_reply_target: Some("operator"),

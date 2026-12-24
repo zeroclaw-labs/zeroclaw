@@ -82,6 +82,9 @@ pub(super) fn tool_response(calls: Vec<ToolCall>) -> ChatResponse {
 
 fn token_usage(input: u64, output: u64) -> TokenUsage {
     TokenUsage {
+        reasoning_tokens: None,
+        provider_total_tokens: None,
+        provider_cost_usd: None,
         input_tokens: Some(input),
         cached_input_tokens: None,
         cache_creation_input_tokens: None,

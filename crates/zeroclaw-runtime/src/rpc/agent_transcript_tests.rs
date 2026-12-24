@@ -163,6 +163,9 @@ fn round_response(text: &str, ids: &[&str], input_tokens: u64) -> zeroclaw_provi
             })
             .collect(),
         usage: Some(zeroclaw_providers::traits::TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(input_tokens),
             output_tokens: Some(5),
             ..Default::default()

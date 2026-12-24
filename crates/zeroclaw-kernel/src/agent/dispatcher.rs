@@ -164,6 +164,7 @@ mod tests {
 
         let results = dispatcher.to_provider_messages(&[ConversationMessage::ToolResults(vec![
             zeroclaw_providers::ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "tc_1".into(),
                 content: "done".into(),
                 success: Some(true),

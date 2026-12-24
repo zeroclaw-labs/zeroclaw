@@ -37104,7 +37104,7 @@ mod tests {
     #[tokio::test]
     async fn cron_trigger_rpc_reports_degraded_status_and_broadcasts() {
         crate::cron::scheduler::register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread_id, _unfurl, _output| {
+            |_config, channel, _target, _thread_id, _unfurl, _output, _addressing| {
                 Box::pin(async move {
                     if channel == "fail-delivery" {
                         anyhow::bail!("synthetic delivery failure");
@@ -42358,6 +42358,8 @@ mod tests {
                 reasoning_content: None,
             },
             ConversationMessage::ToolResults(vec![ToolResultMessage {
+                attachments: Vec::new(),
+                success: None,
                 tool_call_id: "call-1".into(),
                 content: "ok".into(),
                 tool_name: "shell".into(),
@@ -54283,6 +54285,7 @@ mod tests {
             requests: Arc::clone(&requests),
             responses: std::sync::Mutex::new(vec![
                 zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(
                         r#"<tool_call>
 {"name":"session_prompt_set","arguments":{"id":"task","content":"persisted RPC marker"}}
@@ -54294,12 +54297,14 @@ mod tests {
                     reasoning_content: None,
                 },
                 zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("first turn complete".into()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
                 },
                 zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("second turn complete".into()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -57775,6 +57780,9 @@ mod tests {
                 text: Some(format!("reply-{call}")),
                 tool_calls: vec![],
                 usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(11),
                     output_tokens: Some(4),
                     ..Default::default()

@@ -3,6 +3,8 @@
 //! history construction. Accepted-only telemetry is emitted by the caller
 //! after it commits the classification.
 
+use crate::agent::prompt::redact_session_prompt_text_protocol_for_export;
+
 use super::context::TurnCtx;
 use super::protocol_detect::{
     detect_internal_protocol_without_tools, detect_tool_call_parse_issue_for_known_tools,
@@ -669,6 +671,8 @@ mod argument_preservation_tests {
     ) -> InterpretedResponse {
         let pacing = zeroclaw_config::schema::PacingConfig::default();
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             parent_agent_alias: None,
             observer: &crate::observability::NoopObserver,
             provider_name: "test.provider",
@@ -853,7 +857,7 @@ mod argument_preservation_tests {
                 interpreted.tool_calls
             );
             assert!(interpreted.tool_calls.is_empty());
-            assert_eq!(interpreted.assistant_history_content, malformed);
+            assert_eq!(interpreted.assistant_history.content, malformed);
 
             // Truncated names are export-sensitive without changing upstream
             // parse-issue classification; only existing rejected shapes emit WARN.
@@ -1278,6 +1282,8 @@ mod cost_usd_regression_tests {
         let pacing = zeroclaw_config::schema::PacingConfig::default();
         let dedup_exempt_tools: Vec<String> = Vec::new();
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             parent_agent_alias: None,
             observer: &crate::observability::NoopObserver,
             provider_name: provider,
@@ -1318,6 +1324,9 @@ mod cost_usd_regression_tests {
             text: Some("hello".to_string()),
             tool_calls: vec![],
             usage: Some(TokenUsage {
+                reasoning_tokens: None,
+                provider_total_tokens: None,
+                provider_cost_usd: None,
                 input_tokens: Some(input_tokens),
                 output_tokens: Some(output_tokens),
                 cached_input_tokens: Some(0),
@@ -1723,6 +1732,8 @@ mod cost_usd_regression_tests {
         let pacing = zeroclaw_config::schema::PacingConfig::default();
         let dedup_exempt_tools = Vec::new();
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             parent_agent_alias: None,
             observer: &crate::observability::NoopObserver,
             provider_name: "requested.provider",
@@ -1757,6 +1768,9 @@ mod cost_usd_regression_tests {
             use_native_tools: false,
         };
         let usage = TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(10),
             output_tokens: Some(5),
             cached_input_tokens: None,
@@ -1804,6 +1818,8 @@ mod cost_usd_regression_tests {
         turn_id: &'a str,
     ) -> TurnCtx<'a> {
         TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             parent_agent_alias: None,
             observer: &crate::observability::NoopObserver,
             provider_name,
@@ -1911,6 +1927,9 @@ mod cost_usd_regression_tests {
             "fixture must exercise the impossible-total case"
         );
         let usage = TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: None,
             output_tokens: Some(7),
             cached_input_tokens: Some(80_000),
@@ -1968,6 +1987,9 @@ mod cost_usd_regression_tests {
         )];
         let raw_estimate = crate::agent::history::estimate_history_tokens(&history) as u64;
         let usage = TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: None,
             output_tokens: Some(7),
             cached_input_tokens: Some(3),
@@ -2013,6 +2035,9 @@ mod cost_usd_regression_tests {
 
         let history = vec![ChatMessage::user("hi")];
         let usage = TokenUsage {
+            reasoning_tokens: None,
+            provider_total_tokens: None,
+            provider_cost_usd: None,
             input_tokens: Some(1234),
             output_tokens: Some(56),
             cached_input_tokens: Some(10),

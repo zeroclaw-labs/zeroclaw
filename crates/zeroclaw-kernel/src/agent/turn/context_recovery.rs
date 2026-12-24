@@ -543,6 +543,7 @@ mod tests {
                     Some("provider replay reasoning".into()),
                 ),
                 ChatMessage::tool_result(ToolResultMessage {
+                    session_prompt_tool_result: false,
                     tool_call_id: "call-repair".into(),
                     tool_name: "shell".into(),
                     content: "original tool output".into(),

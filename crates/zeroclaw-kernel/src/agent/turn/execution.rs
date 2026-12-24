@@ -391,6 +391,9 @@ mod run_model_query_tests {
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(100),
                     output_tokens: Some(20),
                     cached_input_tokens: None,
@@ -441,6 +444,9 @@ mod run_model_query_tests {
                 text: (!rejected).then(|| "recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(80),
                     output_tokens: Some(if rejected { 5 } else { 7 }),
                     cached_input_tokens: None,
@@ -494,6 +500,9 @@ mod run_model_query_tests {
                 text: None,
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(80),
                     output_tokens: Some(5),
                     cached_input_tokens: None,
@@ -902,6 +911,9 @@ mod run_model_query_tests {
                 text: Some(String::new()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(5_000),
                     output_tokens: Some(200),
                     cached_input_tokens: Some(4_000),
@@ -971,6 +983,9 @@ mod run_model_query_tests {
                     text: Some(text.to_string()),
                     tool_calls: Vec::new(),
                     usage: Some(TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(80),
                         output_tokens: Some(5),
                         cached_input_tokens: None,
@@ -1024,6 +1039,9 @@ mod run_model_query_tests {
                     extra_content: None,
                 }],
                 usage: Some(TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(80),
                     output_tokens: Some(5),
                     cached_input_tokens: None,

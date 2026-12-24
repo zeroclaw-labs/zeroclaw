@@ -802,6 +802,8 @@ mod payload_capture_tests {
         draft_reasoning: StreamReasoningMode,
     ) -> TurnCtx<'a> {
         TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             parent_agent_alias: None,
             observer,
             provider_name: "stub",
@@ -1261,6 +1263,8 @@ mod streaming_fallback_tests {
 
     fn recovery_test_ctx<'a>(observer: &'a NoopObserver, pacing: &'a PacingConfig) -> TurnCtx<'a> {
         TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer,
             provider_name: "test-provider",
             model: "test-model",
@@ -1593,6 +1597,9 @@ mod streaming_fallback_tests {
                 text: Some("fallback response".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(20),
                     output_tokens: Some(7),
                     cached_input_tokens: None,
@@ -1619,6 +1626,9 @@ mod streaming_fallback_tests {
             Box::pin(
                 futures_util::stream::iter(vec![
                     Ok(StreamEvent::Usage(TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(10),
                         output_tokens: Some(5),
                         cached_input_tokens: None,
@@ -1718,6 +1728,9 @@ mod streaming_fallback_tests {
                     text: None,
                     tool_calls: Vec::new(),
                     usage: Some(TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(10),
                         output_tokens: Some(5),
                         cached_input_tokens: None,
@@ -1777,6 +1790,9 @@ mod streaming_fallback_tests {
                     requested_model: model.to_string(),
                     category: Some("private-safety-category".to_string()),
                     usage: Some(Box::new(TokenUsage {
+                        reasoning_tokens: None,
+                        provider_total_tokens: None,
+                        provider_cost_usd: None,
                         input_tokens: Some(7),
                         output_tokens: Some(3),
                         cached_input_tokens: Some(1),
@@ -1812,6 +1828,9 @@ mod streaming_fallback_tests {
                 text: Some("rescued".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(11),
                     output_tokens: Some(4),
                     cached_input_tokens: None,
@@ -1960,6 +1979,8 @@ mod streaming_fallback_tests {
         let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             provider_name: "test-provider",
             model: "test-model",
@@ -2078,6 +2099,8 @@ mod streaming_fallback_tests {
         let observer = NoopObserver;
         let pacing = PacingConfig::default();
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             provider_name: "test-provider",
             model: "test-model",
@@ -2185,6 +2208,8 @@ mod streaming_fallback_tests {
         let pacing = PacingConfig::default();
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             provider_name: "test-provider",
             model: "test-model",
@@ -2331,6 +2356,8 @@ mod streaming_fallback_tests {
                 1,
             );
             let ctx = TurnCtx {
+                session_prompt_approval_required: false,
+                channel_thread_ts: None,
                 observer: &observer,
                 provider_name: "test-provider",
                 model: "test-model",
@@ -2555,6 +2582,8 @@ mod streaming_fallback_tests {
         let observer = NoopObserver;
         let pacing = PacingConfig::default();
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             provider_name: "requested-provider",
             model: "requested-model",
@@ -2669,6 +2698,8 @@ mod streaming_fallback_tests {
         let observer = NoopObserver;
         let pacing = PacingConfig::default();
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             provider_name: "test-provider",
             model: "test-model",
@@ -2750,6 +2781,8 @@ mod streaming_fallback_tests {
             cancel_after_retry.cancel();
         });
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             provider_name: "requested-provider",
             model: "requested-model",
@@ -2832,6 +2865,8 @@ mod streaming_fallback_tests {
             ..PacingConfig::default()
         };
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             provider_name: "requested-provider",
             model: "requested-model",
@@ -3666,6 +3701,8 @@ mod streaming_fallback_tests {
         let cost_context = ToolLoopCostTrackingContext::usage_only();
         let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             provider_name: "router-test",
             model: "test-model",
@@ -3782,6 +3819,8 @@ mod streaming_fallback_tests {
         let cost_context = ToolLoopCostTrackingContext::usage_only();
         let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             provider_name: "router-test",
             model: "test-model",
@@ -3917,6 +3956,9 @@ mod streaming_fallback_tests {
                 text: Some("synthesized ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(3),
                     output_tokens: Some(2),
                     cached_input_tokens: None,
@@ -4009,6 +4051,9 @@ mod streaming_fallback_tests {
             Box::pin(futures_util::stream::iter(vec![
                 Ok(StreamEvent::ThinkingDelta("working".into())),
                 Ok(StreamEvent::Usage(TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(1),
                     output_tokens: Some(1),
                     cached_input_tokens: None,
@@ -4053,6 +4098,8 @@ mod streaming_fallback_tests {
         let cost_context = ToolLoopCostTrackingContext::usage_only();
         let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             provider_name: "router-test",
             model: "test-model",
@@ -4140,6 +4187,8 @@ mod streaming_fallback_tests {
         let cost_context = ToolLoopCostTrackingContext::usage_only();
         let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             observer: &observer,
             provider_name: "router-test",
             model: "test-model",

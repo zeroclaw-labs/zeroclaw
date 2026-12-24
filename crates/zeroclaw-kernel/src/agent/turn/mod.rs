@@ -7932,9 +7932,13 @@ mod active_route_context_tests {
         };
         let call_ctx = base_ctx.for_route("custom.vision", "vision-model", vision_limits);
         let response = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("done".to_string()),
             tool_calls: Vec::new(),
             usage: Some(TokenUsage {
+                reasoning_tokens: None,
+                provider_total_tokens: None,
+                provider_cost_usd: None,
                 input_tokens: Some(6_000),
                 output_tokens: Some(100),
                 cached_input_tokens: None,
@@ -8162,6 +8166,7 @@ vision_model_provider = "custom.vision"
                 let n = self.calls.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     Ok(ChatResponse {
+                        output_blocks: Vec::new(),
                         text: None,
                         tool_calls: vec![ToolCall {
                             id: "c1".into(),
@@ -8174,6 +8179,7 @@ vision_model_provider = "custom.vision"
                     })
                 } else {
                     Ok(ChatResponse {
+                        output_blocks: Vec::new(),
                         text: Some("text follow-up".into()),
                         tool_calls: Vec::new(),
                         usage: None,
@@ -8215,9 +8221,9 @@ vision_model_provider = "custom.vision"
                 // The producer declares its image; under the attachment
                 // contract nothing in the result text is promoted.
                 Ok(ToolResult::ok("here it is").with_attachment(
-                    zeroclaw_api::media::RenderedMarker {
+                    zeroclaw_api::media::AttachmentReference {
                         target: self.path.clone(),
-                        kind: zeroclaw_api::media::MarkerKind::Image,
+                        kind: zeroclaw_api::media::AttachmentKind::Image,
                     },
                 ))
             }
@@ -9061,6 +9067,7 @@ mod sop_step_reassembly_tests {
             _temperature: Option<f64>,
         ) -> Result<ChatResponse> {
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -9126,6 +9133,7 @@ mod sop_step_reassembly_tests {
                 temperature,
             ));
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("child-done".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -9838,6 +9846,7 @@ mod sop_step_reassembly_tests {
         ) -> Result<ChatResponse> {
             if request.tools.is_none_or(<[_]>::is_empty) {
                 return Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("local-cap-summary".into()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -9846,6 +9855,7 @@ mod sop_step_reassembly_tests {
             }
 
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(String::new()),
                 tool_calls: vec![ToolCall {
                     id: "budget-call".into(),
@@ -10359,6 +10369,7 @@ mod sop_step_reassembly_tests {
                 );
                 assert!(request.messages.iter().any(|m| m.content == "hook-rewrite"));
                 Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("prepared summary".into()),
                     tool_calls: vec![],
                     usage: None,
@@ -10737,6 +10748,7 @@ mod tool_lifecycle_abandonment_tests {
 
     fn text_response() -> ChatResponse {
         ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("done".to_string()),
             tool_calls: Vec::new(),
             usage: None,
@@ -11080,6 +11092,7 @@ mod tool_lifecycle_abandonment_tests {
         let provider = ScriptedProvider {
             calls: Mutex::new(0),
             responses: Mutex::new(vec![ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: (0..4)
                     .map(|i| {
@@ -11087,6 +11100,9 @@ mod tool_lifecycle_abandonment_tests {
                     })
                     .collect(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    reasoning_tokens: None,
+                    provider_total_tokens: None,
+                    provider_cost_usd: None,
                     input_tokens: Some(100_000),
                     ..Default::default()
                 }),
@@ -11213,6 +11229,7 @@ mod tool_lifecycle_abandonment_tests {
     async fn preflight_refusal_survives_hook_cancelled_result_before_it() {
         let repeated = |id: &str| tool_call(id, "repeat", serde_json::json!({"n":1}));
         let response = |tool_calls| ChatResponse {
+            output_blocks: Vec::new(),
             text: None,
             tool_calls,
             usage: None,
@@ -11858,6 +11875,7 @@ mod tool_lifecycle_abandonment_tests {
         let runner = lifecycle_runner(Arc::clone(&events), Vec::new());
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![
                     tool_call("call-a", "echo_first", serde_json::json!({"n": 1})),
@@ -11912,6 +11930,7 @@ mod tool_lifecycle_abandonment_tests {
         let runner = lifecycle_runner(Arc::clone(&events), Vec::new());
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![tool_call(
                     "call-1",
@@ -11961,6 +11980,7 @@ mod tool_lifecycle_abandonment_tests {
         let token = CancellationToken::new();
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![
                     tool_call("call-a", "interrupt_tool", serde_json::json!({"n": 1})),
@@ -12026,6 +12046,7 @@ mod tool_lifecycle_abandonment_tests {
         let runner = lifecycle_runner(Arc::clone(&events), Vec::new());
         let token = CancellationToken::new();
         let response = |last: bool| ChatResponse {
+            output_blocks: Vec::new(),
             text: None,
             tool_calls: {
                 let mut calls = vec![tool_call(
@@ -12282,6 +12303,7 @@ mod tool_lifecycle_abandonment_tests {
         let token = CancellationToken::new();
         let provider = ScriptedProvider {
             responses: Mutex::new(vec![ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![tool_call(
                     "call-a",
@@ -12458,7 +12480,7 @@ mod tool_lifecycle_abandonment_tests {
                 let attachment = carrier
                     .attachments
                     .iter()
-                    .find(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
+                    .find(|marker| marker.kind == zeroclaw_api::media::AttachmentKind::Image)
                     .ok_or_else(|| {
                         anyhow::Error::msg("provider request omitted its image attachment")
                     })?;
@@ -12485,6 +12507,7 @@ mod tool_lifecycle_abandonment_tests {
 
             anyhow::ensure!(call_number == 1, "provider call omitted the declared image");
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![tool_call(
                     "read-tiff",
@@ -12614,7 +12637,7 @@ mod tool_lifecycle_abandonment_tests {
                     zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content)
                         .and_then(|carrier| {
                             carrier.attachments.into_iter().find(|attachment| {
-                                attachment.kind == zeroclaw_api::media::MarkerKind::Image
+                                attachment.kind == zeroclaw_api::media::AttachmentKind::Image
                                     && attachment.target.starts_with("zeroclaw-ephemeral-png:")
                             })
                         })
