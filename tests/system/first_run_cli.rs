@@ -3,13 +3,17 @@
 //!
 //! Flags pre-seed the provider and agent selectors; the remaining checklist
 //! rows are filled the way a user would. The webhook family is used so the
-//! later `channel doctor` inspection needs no live vendor API.
+//! later `channel doctor` inspection needs no live vendor API. After the
+//! PTY session, the same install root is inspected with `zeroclaw doctor`,
+//! `zeroclaw channel doctor`, and daemon startup.
 
 #![cfg(unix)]
 
 use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -258,5 +262,176 @@ fn first_run_cli_quickstart_persists_provider_webhook_and_agent() {
     assert_eq!(
         store.decrypt(api_key).expect("api_key decrypts"),
         "placeholder-api-key"
+    );
+
+    let listing = stdout_of(
+        &run_zeroclaw(dir.path(), &["channel", "list"], None),
+        "channel list",
+    );
+    assert!(
+        listing.contains("✅ Webhook"),
+        "the real loader must see the webhook the CLI first run configured; got:\n{listing}"
+    );
+
+    let channel_doctor = stdout_of(
+        &run_zeroclaw(dir.path(), &["channel", "doctor"], None),
+        "channel doctor",
+    );
+    assert!(
+        !channel_doctor.contains("No real-time channels configured"),
+        "channel doctor must not report an empty CLI first-run webhook config; got:\n{channel_doctor}"
+    );
+    assert!(
+        channel_doctor.contains("Webhook") && channel_doctor.contains("healthy"),
+        "channel doctor must report the CLI first-run webhook as healthy; got:\n{channel_doctor}"
+    );
+
+    let empty_path = tempfile::tempdir().expect("empty PATH dir");
+    let doctor = run_zeroclaw(dir.path(), &["doctor"], Some(empty_path.path()));
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&doctor.stdout),
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    assert!(
+        report.contains("at least one channel configured"),
+        "doctor must see the channel the CLI first run configured; got:\n{report}"
+    );
+    assert!(
+        !report.contains("no channels configured"),
+        "doctor must not report a CLI first-run webhook config as channel-less; got:\n{report}"
+    );
+
+    assert_daemon_starts(dir.path());
+}
+
+fn run_zeroclaw(install_root: &Path, args: &[&str], path: Option<&Path>) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zeroclaw"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("ZEROCLAW_") {
+            command.env_remove(&key);
+        }
+    }
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    command
+        .args(args)
+        .env("ZEROCLAW_CONFIG_DIR", install_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .expect("failed to spawn the zeroclaw binary");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        if child
+            .try_wait()
+            .expect("failed to poll the zeroclaw child")
+            .is_some()
+        {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            if let Some(mut out) = child.stdout.take() {
+                out.read_to_end(&mut stdout).expect("read child stdout");
+            }
+            if let Some(mut err) = child.stderr.take() {
+                err.read_to_end(&mut stderr).expect("read child stderr");
+            }
+            let status = child.wait().expect("wait for zeroclaw child");
+            return std::process::Output {
+                status,
+                stdout,
+                stderr,
+            };
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("`zeroclaw {}` did not finish within 45s", args.join(" "));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn stdout_of(output: &std::process::Output, what: &str) -> String {
+    assert!(
+        output.status.success(),
+        "`zeroclaw {what}` exited with {:?} against a CLI first-run config\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn assert_daemon_starts(install_root: &Path) {
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .expect("bind an ephemeral port")
+        .local_addr()
+        .expect("ephemeral port")
+        .port();
+    let path = install_root.join("config.toml");
+    let mut doc: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&path).expect("read CLI first-run config"))
+            .expect("CLI first-run config is TOML");
+    let gateway = doc
+        .as_table_mut()
+        .expect("config table")
+        .entry("gateway")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .expect("gateway table");
+    gateway.insert("port".into(), toml::Value::Integer(i64::from(port)));
+    gateway.insert("require_pairing".into(), toml::Value::Boolean(false));
+    std::fs::write(
+        &path,
+        toml::to_string(&doc).expect("serialize gateway rewrite"),
+    )
+    .expect("write gateway rewrite");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zeroclaw"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("ZEROCLAW_") {
+            command.env_remove(&key);
+        }
+    }
+    let mut child = command
+        .args([
+            "daemon",
+            "--port",
+            &port.to_string(),
+            "--allow-degraded-security",
+        ])
+        .env("ZEROCLAW_CONFIG_DIR", install_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon against the CLI first-run config");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if child.try_wait().expect("poll daemon").is_some() {
+            break;
+        }
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let _ = child.kill();
+    let output = child
+        .wait_with_output()
+        .expect("collect daemon output after shutdown");
+    assert!(
+        ready,
+        "the daemon must start from the CLI first-run config\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
     );
 }

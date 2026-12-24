@@ -26,10 +26,10 @@
 //! driven through a PTY in [`super::first_run_cli`]. The gateway HTTP apply
 //! adapter is covered by `crates/zeroclaw-gateway/src/api_quickstart.rs`.
 //!
-//! **Not covered.** In-process `doctor::diagnose()` still probes host PATH
-//! with unbounded `Command::output()` calls, so the original in-process doctor
-//! tests stay ignored. Telegram `channel doctor` needs a live bot token and
-//! belongs in `tests/live/`.
+//! **Not covered.** Telegram `channel doctor` needs a live bot token and
+//! belongs in `tests/live/`. In-process doctor agreement uses
+//! [`zeroclaw_runtime::doctor::diagnose_config`], which inspects the config
+//! view without probing host PATH.
 //!
 //! In-process reloads use `migration::migrate_to_current`, which is the exact
 //! parse `load_or_init` performs on the file body but *not* the whole loader:
@@ -1040,13 +1040,9 @@ async fn first_run_daemon_starts_from_the_generated_config() {
 /// report it as credential-less. The motivating failure had these disagree —
 /// doctor counted a channel while the channel runtime had nothing usable.
 ///
-/// Ignored by default. `diagnose()` is the only public sync entry point and it
-/// bundles host probing with the config view: it shells out to git/curl and
-/// runs `<tool> --version` for every CLI tool on PATH through a
-/// `Command::output()` call with no timeout, so a single wedged binary on the
-/// host hangs the suite. The assertions below are the ones worth keeping the
-/// moment a config-only doctor entry point exists; until then they are opt-in.
-#[ignore = "needs a config-only doctor entry point; diagnose() probes host PATH unbounded"]
+/// In-process doctor agreement uses [`zeroclaw_runtime::doctor::diagnose_config`]
+/// so the suite never probes host PATH. The binary `zeroclaw doctor` path is
+/// covered separately with an empty PATH and a deadline.
 #[tokio::test]
 async fn first_run_doctor_agrees_the_channel_is_configured() {
     let run = FirstRun::quickstart(submission(
@@ -1059,7 +1055,7 @@ async fn first_run_doctor_agrees_the_channel_is_configured() {
     ))
     .await;
 
-    let report = zeroclaw_runtime::doctor::diagnose(&run.reloaded_with_paths());
+    let report = zeroclaw_runtime::doctor::diagnose_config(&run.reloaded_with_paths());
     let config_items: Vec<&str> = report
         .iter()
         .filter(|item| item.category == "config")
@@ -1372,8 +1368,7 @@ async fn guard_field_persistence_rejects_a_corrupted_secret_field() {
 
 /// Guard for the doctor assertion: doctor must actually notice a channel that
 /// is enabled with no credential, otherwise the "doctor agrees" test proves
-/// nothing. Ignored for the same reason as the test it guards.
-#[ignore = "needs a config-only doctor entry point; diagnose() probes host PATH unbounded"]
+/// nothing.
 #[tokio::test]
 async fn guard_doctor_reports_an_enabled_channel_with_no_credential() {
     let run = FirstRun::quickstart(submission(
@@ -1390,7 +1385,7 @@ async fn guard_doctor_reports_an_enabled_channel_with_no_credential() {
             .insert("bot_token".into(), toml::Value::String(String::new()));
     });
 
-    let report = zeroclaw_runtime::doctor::diagnose(&run.reloaded_with_paths());
+    let report = zeroclaw_runtime::doctor::diagnose_config(&run.reloaded_with_paths());
     let config_items: Vec<&str> = report
         .iter()
         .filter(|item| item.category == "config")
