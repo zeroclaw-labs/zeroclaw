@@ -1314,4 +1314,164 @@ mod tests {
         assert_eq!(snapshot(&history), before);
         assert!(!crumb);
     }
+
+    fn assert_native_tool_pairs_intact(history: &[ChatMessage]) {
+        let mut pending: Option<String> = None;
+        for message in history {
+            if message.role == "assistant"
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
+                && let Some(calls) = value.get("tool_calls").and_then(|calls| calls.as_array())
+            {
+                assert!(
+                    pending.is_none(),
+                    "tool call started before the previous result: {history:?}"
+                );
+                pending = calls
+                    .first()
+                    .and_then(|call| call.get("id"))
+                    .and_then(|id| id.as_str())
+                    .map(str::to_string);
+                continue;
+            }
+            if message.role == "tool" {
+                let value: serde_json::Value =
+                    serde_json::from_str(&message.content).expect("tool row is JSON");
+                let id = value["tool_call_id"]
+                    .as_str()
+                    .expect("tool row carries tool_call_id");
+                assert_eq!(
+                    pending.as_deref(),
+                    Some(id),
+                    "tool result is not paired with its call: {history:?}"
+                );
+                pending = None;
+                continue;
+            }
+            assert!(
+                pending.is_none(),
+                "tool call lost its result before {}: {history:?}",
+                message.role
+            );
+        }
+        assert!(
+            pending.is_none(),
+            "history ended with an unpaired tool call: {history:?}"
+        );
+    }
+
+    /// CLI count trim, interactive session reload, and a later compaction all
+    /// have to keep the summary row and the remaining tool pairs.
+    #[tokio::test]
+    async fn compacted_summary_survives_cli_count_trim_reload_and_later_compaction() {
+        let first = ScriptedProvider::new(Reply::Text("first summary".into()));
+        let mut history = conversation(6);
+        let mut crumb = false;
+        let outcome = run(Run {
+            provider: &first,
+            history: &mut history,
+            crumb: &mut crumb,
+            memory: &mut None,
+            reported: 6_000,
+            budget: 10_000,
+            cancel: None,
+            events: None,
+        })
+        .await;
+        assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
+        assert!(crumb);
+        assert_eq!(previous_summary(&history, crumb), Some("first summary"));
+        assert_native_tool_pairs_intact(&history);
+
+        for n in 6..10 {
+            history.extend(turn(n));
+        }
+        let cap = 4;
+        crate::agent::history::trim_history(&mut history, cap, &mut crumb);
+        assert!(crumb, "count trim must keep the compaction provenance flag");
+        assert_eq!(
+            previous_summary(&history, crumb),
+            Some("first summary"),
+            "count trim must keep the summary row: {history:?}"
+        );
+        assert_eq!(
+            count_turns(&history).saturating_sub(1),
+            cap,
+            "count trim must enforce the turn cap after compaction"
+        );
+        assert!(
+            history
+                .iter()
+                .any(|message| message.content.contains("question 9")),
+            "the newest turn must stay: {history:?}"
+        );
+        assert_native_tool_pairs_intact(&history);
+        assert_eq!(
+            remove_orphaned_tool_messages(&mut history.clone()).removed,
+            0
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        crate::agent::history::save_interactive_session_history_with_crumb(&path, &history, crumb)
+            .unwrap();
+        let (mut restored, mut restored_crumb) =
+            crate::agent::history::load_interactive_session_history_with_crumb(&path, "fallback")
+                .unwrap();
+        assert!(
+            restored_crumb,
+            "v2 reload must restore the compaction provenance flag"
+        );
+        assert_eq!(
+            previous_summary(&restored, restored_crumb),
+            Some("first summary"),
+            "reload must keep the summary row: {restored:?}"
+        );
+        assert_native_tool_pairs_intact(&restored);
+
+        for n in 14..18 {
+            restored.extend(turn(n));
+        }
+        crate::agent::history::trim_history(&mut restored, cap, &mut restored_crumb);
+        assert!(restored_crumb);
+        assert_eq!(
+            previous_summary(&restored, restored_crumb),
+            Some("first summary"),
+            "count trim after reload must keep the summary row: {restored:?}"
+        );
+        assert_native_tool_pairs_intact(&restored);
+
+        for n in 10..14 {
+            restored.extend(turn(n));
+        }
+        let second = ScriptedProvider::new(Reply::Text("second summary".into()));
+        let outcome = run(Run {
+            provider: &second,
+            history: &mut restored,
+            crumb: &mut restored_crumb,
+            memory: &mut None,
+            reported: 6_000,
+            budget: 10_000,
+            cancel: None,
+            events: None,
+        })
+        .await;
+        assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
+        let request = second.last_request_text();
+        assert!(
+            request.contains("<previous-summary>\nfirst summary\n</previous-summary>"),
+            "later compaction must roll the restored summary forward: {request}"
+        );
+        assert_eq!(
+            previous_summary(&restored, restored_crumb),
+            Some("second summary")
+        );
+        assert_eq!(
+            restored
+                .iter()
+                .filter(|message| message.content.contains("<summary>"))
+                .count(),
+            1
+        );
+        assert_native_tool_pairs_intact(&restored);
+    }
 }

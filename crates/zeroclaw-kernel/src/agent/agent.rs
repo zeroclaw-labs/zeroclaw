@@ -24676,6 +24676,290 @@ model_provider = "custom.only"
             "streamed and non-streamed enrichment must be byte-identical for the same clock and message"
         );
     }
+
+    fn compaction_chat_response(text: &str) -> zeroclaw_providers::ChatResponse {
+        zeroclaw_providers::ChatResponse {
+            text: Some(text.into()),
+            tool_calls: vec![],
+            usage: None,
+            reasoning_content: None,
+        }
+    }
+
+    fn compaction_tool_turn(n: usize) -> Vec<ConversationMessage> {
+        let call_id = format!("call_{n}");
+        vec![
+            ConversationMessage::Chat(ChatMessage::user(format!("question {n}"))),
+            ConversationMessage::AssistantToolCalls {
+                text: Some(String::new()),
+                tool_calls: vec![zeroclaw_providers::ToolCall {
+                    id: call_id.clone(),
+                    name: "echo".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                reasoning_content: None,
+            },
+            ConversationMessage::ToolResults(vec![ToolResultMessage {
+                session_prompt_tool_result: false,
+                tool_call_id: call_id,
+                content: format!("result {n}"),
+                tool_name: "echo".into(),
+            }]),
+            ConversationMessage::Chat(ChatMessage::assistant(format!("answer {n}"))),
+        ]
+    }
+
+    fn compaction_test_agent(
+        max_history_turns: usize,
+        responses: Vec<zeroclaw_providers::ChatResponse>,
+    ) -> Agent {
+        let memory_cfg = zeroclaw_config::schema::MemoryConfig {
+            backend: "none".into(),
+            ..zeroclaw_config::schema::MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> = Arc::from(
+            zeroclaw_memory::create_memory(&memory_cfg, std::path::Path::new("/tmp"), None)
+                .expect("memory creation should succeed with valid config"),
+        );
+        let mut agent_config = zeroclaw_config::schema::AliasedAgentConfig {
+            resolved: zeroclaw_config::schema::ResolvedRuntime::default(),
+            ..zeroclaw_config::schema::AliasedAgentConfig::default()
+        };
+        agent_config.resolved.context_compression.enabled = true;
+        agent_config.resolved.context_compression.timeout_secs = 0;
+        agent_config.resolved.max_context_tokens = Some(32_000);
+
+        Agent::builder()
+            .model_provider(Box::new(MockModelProvider {
+                responses: Mutex::new(responses),
+            }))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![Box::new(MockTool)],
+            ))
+            .memory(mem)
+            .observer(Arc::from(crate::observability::NoopObserver {}))
+            .tool_dispatcher(Box::new(NativeToolDispatcher))
+            .workspace_dir(std::path::PathBuf::from("/tmp"))
+            .model_name("test-model".into())
+            .config(agent_config)
+            .structured_max_history_turns(max_history_turns)
+            .build()
+            .expect("agent builder should succeed with valid config")
+    }
+
+    fn agent_summary_text(agent: &Agent) -> Option<String> {
+        let history: Vec<ChatMessage> = agent
+            .history()
+            .iter()
+            .filter_map(|message| match message {
+                ConversationMessage::Chat(chat) => Some(chat.clone()),
+                _ => None,
+            })
+            .collect();
+        crate::agent::turn::summary_compaction::previous_summary(
+            &history,
+            agent.history_has_trim_breadcrumb(),
+        )
+        .map(str::to_string)
+    }
+
+    fn assert_agent_tool_pairs_intact(agent: &Agent) {
+        let mut pending: Option<String> = None;
+        for message in agent.history() {
+            match message {
+                ConversationMessage::AssistantToolCalls { tool_calls, .. } => {
+                    assert!(
+                        pending.is_none(),
+                        "unpaired tool call in {:?}",
+                        agent.history()
+                    );
+                    pending = tool_calls.first().map(|call| call.id.clone());
+                }
+                ConversationMessage::ToolResults(results) => {
+                    let id = results
+                        .first()
+                        .map(|result| result.tool_call_id.as_str())
+                        .expect("tool results carry a call id");
+                    assert_eq!(pending.as_deref(), Some(id));
+                    pending = None;
+                }
+                ConversationMessage::Chat(chat) if chat.role == "assistant" => {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&chat.content)
+                        && let Some(calls) =
+                            value.get("tool_calls").and_then(|calls| calls.as_array())
+                    {
+                        assert!(
+                            pending.is_none(),
+                            "unpaired tool call in {:?}",
+                            agent.history()
+                        );
+                        pending = calls
+                            .first()
+                            .and_then(|call| call.get("id"))
+                            .and_then(|id| id.as_str())
+                            .map(str::to_string);
+                        continue;
+                    }
+                    assert!(
+                        pending.is_none(),
+                        "tool call lost its result: {:?}",
+                        agent.history()
+                    );
+                }
+                ConversationMessage::Chat(chat) if chat.role == "tool" => {
+                    let value: serde_json::Value =
+                        serde_json::from_str(&chat.content).expect("tool row is JSON");
+                    let id = value["tool_call_id"]
+                        .as_str()
+                        .expect("tool row carries tool_call_id");
+                    assert_eq!(pending.as_deref(), Some(id));
+                    pending = None;
+                }
+                ConversationMessage::Chat(_) => {
+                    assert!(
+                        pending.is_none(),
+                        "tool call lost its result: {:?}",
+                        agent.history()
+                    );
+                }
+            }
+        }
+        assert!(
+            pending.is_none(),
+            "history ended with an unpaired tool call"
+        );
+    }
+
+    /// Structured Agent: a summary must survive a later count trim, a restore
+    /// that sets the durable breadcrumb flag first, and another compaction.
+    #[tokio::test]
+    async fn compacted_summary_survives_agent_count_trim_restore_and_later_compaction() {
+        let cap = 5;
+        let mut agent = compaction_test_agent(
+            cap,
+            vec![
+                compaction_chat_response("first answer"),
+                compaction_chat_response("first summary"),
+                compaction_chat_response("second answer"),
+                compaction_chat_response("second summary"),
+            ],
+        );
+        agent.history = vec![ConversationMessage::Chat(ChatMessage::system("system"))];
+        for n in 0..6 {
+            agent.history.extend(compaction_tool_turn(n));
+        }
+
+        let response = agent
+            .turn("current question")
+            .await
+            .expect("first compacted turn succeeds");
+        assert_eq!(response, "first answer");
+        assert!(
+            agent.history_has_trim_breadcrumb(),
+            "compaction must set the breadcrumb provenance flag"
+        );
+        assert_eq!(agent_summary_text(&agent).as_deref(), Some("first summary"));
+        assert_agent_tool_pairs_intact(&agent);
+
+        for n in 7..11 {
+            agent.history.extend(compaction_tool_turn(n));
+        }
+        let over_cap_snapshot = agent.retained_context_snapshot();
+        let over_cap_chat = zeroclaw_providers::durable_chat_messages(agent.history());
+        let crumb = agent.history_has_trim_breadcrumb();
+
+        let mut over_cap_chat_restore = compaction_test_agent(cap, vec![]);
+        over_cap_chat_restore.set_history_has_trim_breadcrumb(crumb);
+        over_cap_chat_restore.seed_history(&over_cap_chat);
+        assert!(over_cap_chat_restore.history_has_trim_breadcrumb());
+        assert_eq!(
+            agent_summary_text(&over_cap_chat_restore).as_deref(),
+            Some("first summary"),
+            "over-cap Chat restore must keep the summary row: {:?}",
+            over_cap_chat_restore.history()
+        );
+
+        let mut over_cap_restore = compaction_test_agent(cap, vec![]);
+        over_cap_restore.set_history_has_trim_breadcrumb(over_cap_snapshot.breadcrumb);
+        over_cap_restore.seed_conversation_history(over_cap_snapshot.retained_messages);
+        assert!(over_cap_restore.history_has_trim_breadcrumb());
+        assert_eq!(
+            agent_summary_text(&over_cap_restore).as_deref(),
+            Some("first summary"),
+            "over-cap structured restore must keep the summary row: {:?}",
+            over_cap_restore.history()
+        );
+        assert_agent_tool_pairs_intact(&over_cap_restore);
+
+        let _ = agent.trim_history(None);
+        assert!(agent.history_has_trim_breadcrumb());
+        assert_eq!(
+            agent_summary_text(&agent).as_deref(),
+            Some("first summary"),
+            "count trim must keep the summary row: {:?}",
+            agent.history()
+        );
+        assert_agent_tool_pairs_intact(&agent);
+
+        let snapshot = agent.retained_context_snapshot();
+        let chat_projection = zeroclaw_providers::durable_chat_messages(agent.history());
+        let crumb = agent.history_has_trim_breadcrumb();
+
+        let mut chat_restored = compaction_test_agent(cap, vec![]);
+        chat_restored.set_history_has_trim_breadcrumb(crumb);
+        chat_restored.seed_history(&chat_projection);
+        assert!(chat_restored.history_has_trim_breadcrumb());
+        assert_eq!(
+            agent_summary_text(&chat_restored).as_deref(),
+            Some("first summary"),
+            "Chat restore must keep the summary row: {:?}",
+            chat_restored.history()
+        );
+
+        let mut restored = compaction_test_agent(
+            cap,
+            vec![
+                compaction_chat_response("second answer"),
+                compaction_chat_response("second summary"),
+            ],
+        );
+        restored.set_history_has_trim_breadcrumb(snapshot.breadcrumb);
+        restored.seed_conversation_history(snapshot.retained_messages);
+        assert!(restored.history_has_trim_breadcrumb());
+        assert_eq!(
+            agent_summary_text(&restored).as_deref(),
+            Some("first summary"),
+            "structured restore must keep the summary row: {:?}",
+            restored.history()
+        );
+        assert_agent_tool_pairs_intact(&restored);
+
+        let response = restored
+            .turn("follow-up question")
+            .await
+            .expect("second compacted turn succeeds");
+        assert_eq!(response, "second answer");
+        assert!(restored.history_has_trim_breadcrumb());
+        assert_eq!(
+            agent_summary_text(&restored).as_deref(),
+            Some("second summary"),
+            "later compaction must replace the restored summary: {:?}",
+            restored.history()
+        );
+        assert_eq!(
+            restored
+                .history()
+                .iter()
+                .filter(|message| matches!(
+                    message,
+                    ConversationMessage::Chat(chat) if chat.content.contains("<summary>")
+                ))
+                .count(),
+            1
+        );
+        assert_agent_tool_pairs_intact(&restored);
+    }
 }
 
 #[cfg(test)]

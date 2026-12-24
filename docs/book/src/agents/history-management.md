@@ -191,7 +191,10 @@ than `max_history_messages`, the runtime:
 3. Replaces those turns with one summary row in the breadcrumb slot. A later
    compaction passes the existing summary back as `<previous-summary>` so the
    model updates it rather than starting over; there is never more than one
-   summary row. The summary is capped at `summary_max_chars`.
+   summary row. The summary is capped at `summary_max_chars`. The later
+   whole-turn count trim keeps that summary row, and interactive CLI plus
+   structured Agent session restore keep it when the persisted breadcrumb
+   provenance flag is restored with the transcript.
 4. Emits `HistoryTrimmed` with the summarized reason.
 
 The summary call is metered and budget-gated like any other model call, honors
