@@ -63,6 +63,8 @@ expect_run "channel then runtime" "all" \
 expect_run "runtime then channel" "all" \
     "crates/zeroclaw-runtime/src/lib.rs" \
     "crates/zeroclaw-channels/src/orchestrator/mod.rs"
+expect_run "skills source" "all" \
+    "crates/zeroclaw-skills/src/suggestions.rs"
 
 expect_skip "ZeroCode-only changes" "apps/zerocode/src/app.rs"
 expect_skip "web-only changes" "web/src/pages/AgentChat.tsx"
@@ -116,6 +118,8 @@ expect_cargo_log "default scope" \
     'test --locked --quiet -p zeroclaw-kernel --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-runtime --lib --no-run' \
     'test --locked --quiet -p zeroclaw-runtime --lib -- --test-threads=16' \
+    'test --locked --quiet -p zeroclaw-skills --lib --no-run' \
+    'test --locked --quiet -p zeroclaw-skills --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-channels --lib --no-run' \
     'test --locked --quiet -p zeroclaw-channels --lib -- --test-threads=16'
 
@@ -131,6 +135,8 @@ expect_cargo_log "empty scope" \
     'test --locked --quiet -p zeroclaw-kernel --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-runtime --lib --no-run' \
     'test --locked --quiet -p zeroclaw-runtime --lib -- --test-threads=16' \
+    'test --locked --quiet -p zeroclaw-skills --lib --no-run' \
+    'test --locked --quiet -p zeroclaw-skills --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-channels --lib --no-run' \
     'test --locked --quiet -p zeroclaw-channels --lib -- --test-threads=16'
 

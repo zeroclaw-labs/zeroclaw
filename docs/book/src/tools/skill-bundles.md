@@ -90,7 +90,7 @@ description: Structured design review workflow for architecture proposals.
 
 Loaded bundle skills register under plugin-qualified IDs:
 `plugin:<plugin-name>/<skill-name>`, e.g. `plugin:my-toolkit/design-review`
-(`namespace_plugin_skill` in `skills/mod.rs`). Each skill also receives a
+(`namespace_plugin_skill` in `crates/zeroclaw-skills/src/lib.rs`). Each skill also receives a
 `plugin:<plugin-name>` tag. This prevents collisions with user-authored
 skills and between bundles: two bundles can both ship a `code-review` skill
 and coexist.
@@ -105,8 +105,8 @@ copy of the same bundle name is in play.
 
 A skill may carry a `scripts/` directory. Whether script-bearing skills load
 is governed by the operator's `skills.allow_scripts` setting, which the
-plugin-skill loader passes through unchanged (`discover_plugin_skills` in
-`skills/mod.rs`): a bundle skill with scripts is subject to exactly the same
+plugin-skill loader passes through unchanged (`load_plugin_skills_from_config` in
+`crates/zeroclaw-skills/src/lib.rs`): a bundle skill with scripts is subject to exactly the same
 audit-and-drop rules as a workspace skill. Do not assume your scripts run
 just because the bundle installed.
 

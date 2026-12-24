@@ -76,7 +76,7 @@ try {
     Invoke-CandidateTest -CargoArgs @('test', '--locked', '-p', 'zeroclaw-plugins', '--target', $target, '--lib', 'registry::tests::raw_registry_arguments_render_for_each_supported_shell', '--', '--exact')
     Invoke-CandidateTest -CargoArgs @('test', '--locked', '-p', 'zeroclaw-plugins', '--target', $target, '--lib', 'registry::tests::registry_copy_ready_boundary_refuses_unsafe_windows_values_only', '--', '--exact')
     Invoke-CandidateTest -CargoArgs @('test', '--locked', '-p', 'zeroclaw', '--target', $target, '--features', 'plugins-wasm-cranelift', '--test', 'component', 'component::plugin_registry_windows_cli::windows_plugin_list_reports_unavailable_recipe_without_hiding_metadata', '--', '--exact')
-    Invoke-CandidateTest -CargoArgs @('test', '--locked', '-p', 'zeroclaw-runtime', '--target', $target, '--features', 'plugins-wasm-cranelift', '--lib', 'skills::suggestions::tests::windows_cached_plugin_suggestion_keeps_metadata_but_has_no_unsafe_recipe', '--', '--exact')
+    Invoke-CandidateTest -CargoArgs @('test', '--locked', '-p', 'zeroclaw-skills', '--target', $target, '--features', 'plugins-wasm-cranelift', '--lib', 'suggestions::tests::windows_cached_plugin_suggestion_keeps_metadata_but_has_no_unsafe_recipe', '--', '--exact')
     # Existing root helper builds current in-tree tool-fixture with --locked,
     # --target wasm32-wasip2 in this fresh target's tmp/plugin-load-check-fixture.
     # It fails on missing target/compiler; no prebuilt WASM or skip is accepted.
