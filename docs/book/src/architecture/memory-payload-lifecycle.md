@@ -45,6 +45,64 @@ default. A PR that makes one of those surfaces persistent must name the memory
 category, session scope, agent scope, retention behavior, and operator-visible
 control.
 
+## Consolidation extraction
+
+Memory consolidation validates a complete extraction before decoding or storing
+its fields. The canonical contract is
+`crates/zeroclaw-memory/src/consolidation.schema.json`, using JSON Schema Draft
+2020-12. It also supplies the internal extraction tool's schema.
+
+The result requires a nonblank `history_entry` and a nullable `memory_update`.
+Optional `facts`, `trend`, and `kind` keep their existing defaults. Facts contain
+at most five nonblank strings. Kind is `preference`, `fact`, `decision`,
+`entity`, or null, and must be absent or null when the update is null. Unknown
+fields, invalid types, blank required values, excess facts, and strings over
+these limits reject the complete extraction:
+
+| String field | Maximum Unicode characters |
+| --- | ---: |
+| `history_entry` | 2,000 |
+| `memory_update` | 4,000 |
+| Each `facts` item | 1,000 |
+| `trend` | 2,000 |
+| `kind` | 10 |
+
+Consolidation selects one [provider extraction mode](../providers/configuration.md#consolidation-tool-forcing)
+and shares one allowance of two client generation submissions across initial
+extraction, one schema repair, adapter recovery, transport retries, and failover.
+Retries retain their configured order within that allowance. If recovery uses
+both submissions, invalid output falls back to history without another repair.
+The allowance caps client submissions, not work performed internally by a remote
+provider or gateway.
+Repair feedback contains at most eight schema keyword/path pairs within 256
+bytes. It includes neither candidate values nor unknown field names, and the
+failed response is not copied into the repair conversation.
+
+Native output must contain exactly one extraction call. Prompt output may
+contain one named tool envelope or one plain, fenced, or prefixed JSON object.
+Duplicate keys in raw JSON strings, multiple candidates, and partial JSON fail
+extraction. Native adapters may normalize object-valued tool arguments before
+consolidation receives them, so raw native duplicate keys cannot be detected
+here. Candidate
+JSON is capped at 256 KiB, including room for escaped Unicode at every field
+limit. The
+internal tool is never executed. Provider failure, missing output, or failed
+repair uses the existing UTF-8-safe, history-only raw-turn fallback. No partial
+memory update, fact, or trend is stored. After saving fallback history, provider
+failures return to the caller with a fixed error summary and the original cause
+retained. Channel and gateway callers handle these failures in background tasks
+outside response delivery. Missing or invalid output still returns success
+after fallback. Existing storage, policy, retention,
+deduplication, conflict resolution, and typed-memory controls still apply.
+
+Providers that cannot enforce the allowance decline extraction before submitting
+generation requests. CLI adapters and the directly constructed native Ollama
+adapter use the history-only fallback and return a fixed-context error.
+Configured Ollama and GLM routes use Compatible and support bounded extraction.
+
+There is no persisted migration. Reverting the extraction change restores the
+previous prompt-and-parse behavior without rewriting stored memories.
+
 ## Prompt context and recall
 
 At turn start, the runtime can recall relevant memories and inject a bounded
@@ -59,8 +117,10 @@ With `rerank_enabled = true` and `rerank_strategy = "external"`, one more
 party sees memory: the endpoint in `[memory.external_rerank]` receives the
 recall query and the text of the candidate memories, after the scope,
 eligibility, content-scan and relevance-floor checks and before the final
-selection. It returns only an order. If it times out, errors or answers in an
-unexpected shape, the block is the one the `none` strategy renders, and a
+selection. It returns only scores. Without `min_score`, if it times out,
+errors or answers in an unexpected shape, the block is the one the `none`
+strategy renders. With `min_score` set, only candidates it scored at or above
+the floor are injected, so a failed call injects no memories. Either way, a
 warning records the reason and the candidate count without any memory text.
 Point it at a service you would also trust with the memories themselves, such
 as a local llama.cpp server started with `--reranking`.
@@ -143,6 +203,8 @@ file artifact, a receipt, or a log event.
 ## Files and media
 
 Successful `file_write` results preserve the target's existence and byte size observed before the write, together with the byte count written. Previous contents are omitted from ordinary results, model messages, observers, receipts, checkpoints and restored history. The observation is bound to the authorized parent directory but is not an atomic snapshot of the inode replaced by a concurrent external writer.
+
+[Workspace identity history](../agents/multi-agent-setup.md#recover-workspace-instructions) is a separate opt-in operator facility. Before replacement, the authorized tools seal the previous bytes to the workspace recipient with HPKE. Only the CLI accepts the offline recovery key. No historical payload is added to the local diff collector, tool result, model context, session transcript, observer or log. The private journal records the file name, version, timestamp, public key and ciphertext. Its 30-day and 1 MiB limits apply across both files. An atomic update can temporarily require another journal-sized staging file. A subsequent open removes abandoned encrypted staging files. The existing local diff rules below remain independent.
 
 Trusted local native ZeroCode connections can receive temporary execution-time diffs through a separate connection-only notification. Capture requires an effective native `file_read` tool with no exclusion or outstanding read approval, workspace containment and readable-path authorization. It uses a no-follow read through the bound parent directory and skips unreadable files, binary or control-containing text, listed credential filenames and key extensions, Unix files with multiple hard links, and either text over 16 KiB or 1,024 lines. This capture is a read that does not count toward the `file_read` rate limit and emits no observer or audit read event. Failed capture does not fail an authorized write. The per-invocation collector publishes only after a successful replacement and never enters ordinary tool output or event-bus persistence. Before sending `TurnEvent::LocalFileDiff`, the runtime drops the entire pair if `scrub_credentials` changes either the previous or written text. ZeroCode then uses the labelled content preview instead of showing a partially redacted diff. Delivery checks current authority under a short lease and drops private evidence if the bounded writer queue is full. Direct ACP, remote RPC, gateway and channel adapters do not receive this evidence.
 

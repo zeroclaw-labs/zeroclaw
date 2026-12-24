@@ -61,11 +61,23 @@ pub fn init(locale: &str) {
     CLI_FTL_SOURCES.get_or_init(|| load_cli_ftl_sources(locale));
 }
 
+/// Get a tool catalog string by key (e.g. "tool-cron-add-param-delivery").
+pub fn get_tool_string(key: &str) -> Option<&'static str> {
+    let map = DESCRIPTIONS.get_or_init(|| load_descriptions(active_locale()));
+    map.get(key).map(String::as_str)
+}
+
+/// Get a required tool catalog string by key, reporting missing Fluent strings centrally.
+pub fn get_required_tool_string(key: &str) -> String {
+    get_tool_string(key)
+        .map(str::to_string)
+        .unwrap_or_else(|| missing_tool_string(key))
+}
+
 /// Get a tool description by tool name (e.g. "shell", "file_read").
 pub fn get_tool_description(tool_name: &str) -> Option<&'static str> {
-    let map = DESCRIPTIONS.get_or_init(|| load_descriptions(active_locale()));
     let key = format!("tool-{}", tool_name.replace('_', "-"));
-    map.get(&key).map(String::as_str)
+    get_tool_string(&key)
 }
 
 /// Get a CLI string by key (e.g. "cli-config-about").
@@ -131,6 +143,17 @@ fn missing_cli_string(key: &str) -> String {
             .with_outcome(zeroclaw_log::EventOutcome::Unknown)
             .with_attrs(serde_json::json!({"error_key": "i18n.missing_cli_string", "key": key})),
         "missing CLI Fluent string"
+    );
+    format!("{{{key}}}")
+}
+
+fn missing_tool_string(key: &str) -> String {
+    zeroclaw_log::record!(
+        WARN,
+        zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(serde_json::json!({"error_key": "i18n.missing_tool_string", "key": key})),
+        "missing tool Fluent string"
     );
     format!("{{{key}}}")
 }
@@ -425,6 +448,57 @@ mod tests {
         assert!(map.contains_key("tool-shell"));
         assert!(map.contains_key("tool-file-read"));
         assert!(!map.contains_key("tool-nonexistent"));
+    }
+
+    #[test]
+    fn cron_delivery_guidance_preserves_machine_fields_in_every_locale() {
+        let catalogs = [
+            ("en", include_str!("../locales/en/tools.ftl")),
+            ("es", include_str!("../locales/es/tools.ftl")),
+            ("fr", include_str!("../locales/fr/tools.ftl")),
+            ("ja", include_str!("../locales/ja/tools.ftl")),
+            ("zh-CN", include_str!("../locales/zh-CN/tools.ftl")),
+        ];
+        for (locale, source) in catalogs {
+            let map = format_ftl_messages(source, locale);
+            for (key, machine_field) in [
+                ("tool-cron-add", "delivery_configured=true"),
+                ("tool-cron-add-param-delivery", "'none'"),
+                ("tool-cron-list", "delivery_configured=false"),
+                ("tool-cron-run", "output_delivered"),
+            ] {
+                let description = map.get(key).map(String::as_str).unwrap_or_default();
+                assert!(
+                    description.contains(machine_field),
+                    "{locale} {key} must preserve {machine_field}: {description}"
+                );
+            }
+        }
+
+        let english = format_ftl_messages(include_str!("../locales/en/tools.ftl"), "en");
+        assert!(
+            english["tool-cron-add"]
+                .contains("only in supported channel turns with a reply target"),
+            "cron_add must preserve the supported-channel delivery default"
+        );
+        assert!(
+            english["tool-cron-add"].contains("no channel delivery is attempted"),
+            "cron_add must say what mode 'none' does"
+        );
+        assert!(
+            english["tool-cron-run"].contains("not proof of delivery"),
+            "cron_run must separate execution output from delivery"
+        );
+        assert!(
+            english["tool-cron-add"].contains("after_seconds")
+                && english["tool-cron-add"].contains("delivery.thread_id"),
+            "cron_add catalog text must preserve the native scheduling and threading guidance"
+        );
+        assert!(
+            english["tool-cron-add"].contains("schedule={\"kind\":\"after\"")
+                && english["tool-cron-add"].contains("delivery={\"mode\":\"announce\""),
+            "cron_add catalog examples must render literal JSON braces"
+        );
     }
 
     #[test]
@@ -1329,7 +1403,7 @@ mod tests {
         /// the substrings the rendered value must contain.
         type QuickstartPluginCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
 
-        let cases: [QuickstartPluginCase<'_>; 46] = [
+        let cases: [QuickstartPluginCase<'_>; 48] = [
             // Any failure to fetch the registry index is printed as it reads.
             (
                 "cli-quickstart-plugins-registry-unavailable",
@@ -1379,6 +1453,15 @@ mod tests {
                 "cli-quickstart-plugins-unverified-prompt",
                 &[("name", "weather-tool")],
                 &["weather-tool"],
+            ),
+            ("cli-plugin-registry-command-unavailable", &[], &[]),
+            (
+                "cli-quickstart-plugins-load-check-command-unavailable",
+                &[
+                    ("name", "weather-tool"),
+                    ("error", "failed to load WASM component"),
+                ],
+                &["weather-tool", "failed to load WASM component"],
             ),
             // Quickstart has no `--no-verify`; a package that does not load
             // names the install command that accepts it anyway, addressed to
@@ -1785,6 +1868,7 @@ mod tests {
             .filter(|id| {
                 *id == "cli-quickstart-row-plugins"
                     || *id == "cli-plugin-egress-withheld"
+                    || *id == "cli-plugin-registry-command-unavailable"
                     || id.starts_with("cli-quickstart-plugins-")
             })
             .collect();
@@ -1806,6 +1890,35 @@ mod tests {
                     "{key_name} in {locale} must interpolate the arguments en does; got: {value:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn status_memory_invalid_label_is_translated_in_every_locale() {
+        // `zeroclaw status` shows this when memory.backend names no backend.
+        // It must exist in every catalogue and be localized, not English.
+        const KEY: &str = "cli-status-memory-invalid";
+
+        let english = format_ftl_message(include_str!("../locales/en/cli.ftl"), "en", KEY, &[])
+            .unwrap_or_else(|| panic!("{KEY} should format in en"));
+        assert!(english.contains("memory.backend"), "en: {english:?}");
+
+        for (source, locale) in [
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            let value = format_ftl_message(source, locale, KEY, &[])
+                .unwrap_or_else(|| panic!("{KEY} should format in {locale}"));
+            assert!(
+                value.contains("memory.backend"),
+                "{KEY} in {locale} must keep the literal config key; got {value:?}"
+            );
+            assert_ne!(
+                value, english,
+                "{KEY} in {locale} is the English string verbatim"
+            );
         }
     }
 
@@ -2340,6 +2453,22 @@ mod tests {
 
         type ParityCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
         let cases: &[ParityCase] = &[
+            ("cli-plugin-command-unavailable", &[], &[]),
+            (
+                "cli-plugin-displaced-command-unavailable",
+                &[("name", NAME)],
+                &[NAME],
+            ),
+            (
+                "cli-plugin-not-installed-command-unavailable",
+                &[("name", NAME)],
+                &[NAME],
+            ),
+            (
+                "cli-plugin-interrupted-command-unavailable",
+                &[("name", NAME), ("error", ERROR), ("preserved", DISPLACED)],
+                &[NAME, ERROR, DISPLACED],
+            ),
             (
                 "cli-plugin-install-already-installed",
                 &[("name", NAME), ("command", COMMAND)],
@@ -3780,6 +3909,36 @@ mod tests {
                 !bar_formatted.contains("{pct}"),
                 "{locale}: cli-agent-context-bar has unformatted placeholder in: {bar_formatted}"
             );
+        }
+    }
+
+    #[test]
+    fn budget_refusal_strings_format_in_every_locale() {
+        // Both fail-closed budget refusals are user-facing in every committed
+        // locale: the floor refusal interpolates its measured numbers and the
+        // unconfigured-window refusal names the max_context_tokens remediation.
+        for (source, locale) in committed_locale_sources() {
+            for (key, args) in [
+                (
+                    "turn-system-floor-exceeds-budget-error",
+                    vec![("floor", "143448"), ("budget", "40000")],
+                ),
+                ("turn-context-window-unconfigured-error", vec![]),
+            ] {
+                let formatted = format_ftl_message(source, locale, key, &args)
+                    .unwrap_or_else(|| panic!("{locale}: {key} should format"));
+                assert!(!formatted.is_empty(), "{locale}: {key} should not be empty");
+                for (name, value) in args {
+                    assert!(
+                        formatted.contains(value),
+                        "{locale}: {key} missing {name} in: {formatted}"
+                    );
+                    assert!(
+                        !formatted.contains(&format!("{{${name}}}")),
+                        "{locale}: {key} has unformatted placeholder in: {formatted}"
+                    );
+                }
+            }
         }
     }
 

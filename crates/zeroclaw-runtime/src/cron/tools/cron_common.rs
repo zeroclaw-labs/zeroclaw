@@ -1,4 +1,6 @@
-use crate::cron::{CronJob, CronJobPatch, JobSnapshot, Schedule, deserialize_maybe_stringified};
+use crate::cron::{
+    CronJob, CronJobPatch, DeliveryConfig, JobSnapshot, Schedule, deserialize_maybe_stringified,
+};
 use chrono::DateTime;
 use serde_json::{Value, json};
 use std::str::FromStr;
@@ -24,6 +26,13 @@ pub(crate) fn deserialize_patch_arg(value: &Value) -> Result<CronJobPatch, Strin
 
     deserialize_maybe_stringified::<CronJobPatch>(value)
         .map_err(|err| format!("Invalid patch payload: {err}"))
+}
+
+/// True when the stored delivery config names a complete announce destination.
+/// The validation helper remains the source of truth for what counts as complete.
+pub(crate) fn has_configured_delivery(delivery: &DeliveryConfig) -> bool {
+    delivery.mode.eq_ignore_ascii_case("announce")
+        && crate::cron::validate_delivery_config(Some(delivery)).is_ok()
 }
 
 /// Who may read the output of a job's runs that were tied to a conversation.
@@ -69,7 +78,9 @@ pub(crate) fn cron_add_output(job: &CronJob) -> Value {
         "timezone_source": fields.timezone_source,
         "next_run_local": fields.next_run_local,
         "enabled": job.enabled,
-        "allowed_tools": job.allowed_tools
+        "allowed_tools": job.allowed_tools,
+        "delivery": &job.delivery,
+        "delivery_configured": has_configured_delivery(&job.delivery)
     })
 }
 
@@ -81,6 +92,10 @@ fn cron_job_output(job: &CronJob) -> serde_json::Result<Value> {
         object.insert("schedule_timezone".to_string(), fields.schedule_timezone);
         object.insert("timezone_source".to_string(), fields.timezone_source);
         object.insert("next_run_local".to_string(), fields.next_run_local);
+        object.insert(
+            "delivery_configured".to_string(),
+            json!(has_configured_delivery(&job.delivery)),
+        );
     }
     Ok(output)
 }

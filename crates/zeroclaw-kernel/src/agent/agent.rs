@@ -251,6 +251,11 @@ pub(crate) async fn resolve_routed_approval(
     let (reason, source): (&str, zeroclaw_api::channel::ApprovalSource) =
         if let Some((channel_name, channel)) = approver {
             let approver_recipient = approver_recipient.unwrap_or_default();
+            // The origin's thread does not exist in the approver's conversation.
+            let request = &zeroclaw_api::channel::ChannelApprovalRequest {
+                thread_ts: None,
+                ..request.clone()
+            };
             let dur = std::time::Duration::from_secs(route.timeout_secs.max(1));
             // Attributed, not legacy: if the approver channel synthesizes its own
             // `Some(Deny)` (its inner timeout firing before this outer one), that
@@ -546,6 +551,21 @@ async fn forward_history_trim_notice(
     if let Some(notice) = notice {
         let _ = event_tx.send(notice.into_turn_event()).await;
     }
+}
+
+/// Borrowed inputs to model selection on this Agent, not a prediction of the
+/// route that will serve the next turn.
+pub struct InstalledModelRoute<'a> {
+    pub agent_alias: &'a str,
+    pub model_provider: &'a str,
+    pub model: &'a str,
+    /// Provider-switch generation, if one was installed.
+    pub config: Option<&'a Config>,
+    /// Runtime settings retained at construction (distinct from the switch generation).
+    pub runtime: &'a zeroclaw_config::schema::ResolvedRuntime,
+    pub automatic_model_routing: bool,
+    pub query_classification_enabled: bool,
+    pub has_supplied_capabilities: bool,
 }
 
 pub struct Agent {
@@ -1831,6 +1851,21 @@ impl Agent {
         )
     }
 
+    /// Observe the currently installed selection without resolving a prompt or
+    /// falling back to the agent's configured provider.
+    pub fn installed_model_route(&self) -> InstalledModelRoute<'_> {
+        InstalledModelRoute {
+            agent_alias: &self.agent_alias,
+            model_provider: &self.model_provider_name,
+            model: &self.model_name,
+            config: self.full_config(),
+            runtime: &self.config.resolved,
+            automatic_model_routing: self.automatic_model_routing,
+            query_classification_enabled: self.classification_config.enabled,
+            has_supplied_capabilities: self.supplied_capabilities.is_some(),
+        }
+    }
+
     /// Capacity and proactive-trim budget for the currently selected route.
     /// This is resolved on demand so a model/provider switch cannot leave a
     /// stale snapshot in a long-lived session.
@@ -2070,6 +2105,7 @@ impl Agent {
             || zeroclaw_api::NATIVE_THINKING_OVERRIDE
                 .try_with(Option::is_some)
                 .unwrap_or(false)
+            || zeroclaw_api::reasoning_effort_override().is_some()
             || self
                 .hook_runner
                 .as_ref()
@@ -6532,6 +6568,7 @@ mod tests {
             trust: zeroclaw_api::ingress::TrustClass::Untrusted,
             origin: zeroclaw_api::ingress::TurnOrigin::Interactive,
             internal_principal: None,
+            thread_ts: None,
         }
     }
 
@@ -8839,6 +8876,7 @@ mod tests {
                         output_tokens: Some(3),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                 }) as Box<dyn ModelProvider>,
             )],
@@ -8980,6 +9018,7 @@ mod tests {
                             output_tokens: Some(7),
                             cached_input_tokens: None,
                             cache_creation_input_tokens: None,
+                            ..Default::default()
                         },
                     )),
                     Ok(zeroclaw_providers::traits::StreamEvent::Final),
@@ -10818,18 +10857,20 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!(
-                ordered,
-                [
-                    "text:before-first",
-                    "call:call-one",
-                    "result:call-one",
-                    "text:after-first",
-                    "call:call-two",
-                    "result:call-two",
-                    "text:done"
-                ]
-            );
+            let mut expected = vec![
+                "text:before-first",
+                "call:call-one",
+                "result:call-one",
+                "text:after-first",
+                "call:call-two",
+                "result:call-two",
+                "text:done",
+            ];
+            // The runtime closes each visible tool-call round with one separator,
+            // whether the narration streamed or arrived post-hoc.
+            expected.insert(1, "text:\n");
+            expected.insert(5, "text:\n");
+            assert_eq!(ordered, expected);
             let usage = *usage.lock();
             assert_eq!((usage.input_tokens, usage.output_tokens), (60, 15));
             assert!((usage.cost_usd - 0.00009).abs() < 1e-10);
@@ -10844,6 +10885,58 @@ mod tests {
             assert_eq!(calls.len(), 2);
             assert!(calls.iter().all(|batch| batch.len() == 1));
         }
+    }
+
+    #[tokio::test]
+    async fn post_hoc_tool_round_trims_trailing_narration_newlines() {
+        // Non-streaming provider: display_text arrives post-hoc. Its newline
+        // pair must be trimmed before the separator, or the pair becomes an
+        // internal blank line when the next segment arrives.
+        let (mut agent, _, _) = round_agent(
+            vec![
+                round_response("before-first\n\n", &["call-one"], 10),
+                round_response("done", &[], 10),
+            ],
+            false,
+            true,
+            Some(true),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        agent.turn_streamed("one step", tx, None).await.unwrap();
+
+        let mut chunks = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let TurnEvent::Chunk { delta } = event {
+                chunks.push(delta);
+            }
+        }
+        assert_eq!(chunks, vec!["before-first", "\n", "done"]);
+    }
+
+    #[tokio::test]
+    async fn whitespace_only_response_is_not_relayed_post_hoc() {
+        // The normalizer forwards nothing for whitespace-only content. The
+        // turn loop must not mistake that for withheld text and re-send it.
+        let (mut agent, _, _) = round_agent(
+            vec![round_response("\n\n", &[], 10)],
+            false,
+            true,
+            Some(true),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        // Empty output may be rejected by the turn; the guard is what matters.
+        let _ = agent.turn_streamed("say nothing", tx, None).await;
+
+        let mut chunks = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let TurnEvent::Chunk { delta } = event {
+                chunks.push(delta);
+            }
+        }
+        assert!(
+            chunks.is_empty(),
+            "whitespace-only output must not be re-sent"
+        );
     }
 
     #[tokio::test]
@@ -13863,6 +13956,7 @@ mod tests {
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
                     output_tokens: Some(20),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             }]),
@@ -14647,6 +14741,7 @@ mod tests {
             output_tokens: Some(1_000_000),
             cached_input_tokens: Some(0),
             cache_creation_input_tokens: None,
+            ..Default::default()
         };
 
         let (_, cost_usd) = TOOL_LOOP_COST_TRACKING_CONTEXT
@@ -17119,6 +17214,7 @@ mod tests {
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
                         output_tokens: Some(200),
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -19882,6 +19978,7 @@ mod tests {
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
                         output_tokens: Some(1),
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -21319,6 +21416,7 @@ mod tests {
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
                         output_tokens: Some(5),
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 }]),
@@ -21406,6 +21504,7 @@ mod tests {
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
                         output_tokens: Some(5),
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 }]),
@@ -21511,6 +21610,7 @@ mod tests {
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
                         output_tokens: Some(200),
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 }]),
@@ -21613,6 +21713,7 @@ mod tests {
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
                         output_tokens: Some(200),
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 }]),
@@ -21968,6 +22069,7 @@ mod tests {
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
                         output_tokens: Some(20),
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 },
@@ -22143,6 +22245,7 @@ vision_model_provider = "custom.vision"
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
                         output_tokens: Some(20),
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -23822,10 +23925,9 @@ model_provider = "custom.only"
 
     #[test]
     fn try_apply_model_switch_succeeds_with_switch_config() {
+        let config = Arc::new(Config::default());
         let switch_cfg = ProviderSwitchConfig {
-            config: Some(std::sync::Arc::new(
-                zeroclaw_config::schema::Config::default(),
-            )),
+            config: Some(Arc::clone(&config)),
             live_config: None,
             live: None,
         };
@@ -23843,16 +23945,14 @@ model_provider = "custom.only"
             Some("llama3"),
             "successful switch must return the new effective model"
         );
+        let installed = agent.installed_model_route();
+        assert!(std::ptr::eq(installed.config.unwrap(), config.as_ref()));
         assert_eq!(
-            agent.model_provider_name, "ollama",
-            "provider_name must reflect the switched provider after success"
-        );
-        assert_eq!(
-            agent.model_name, "llama3",
-            "model_name must reflect the switched model after success"
+            (installed.model_provider, installed.model),
+            ("ollama", "llama3")
         );
         assert!(
-            agent.automatic_model_routing,
+            installed.automatic_model_routing,
             "a model-issued switch must preserve automatic routing for the next turn"
         );
     }
@@ -24775,6 +24875,7 @@ mod approval_route_tests {
         behavior: StubBehavior,
         seen_recipient: Arc<parking_lot::Mutex<Option<String>>>,
         seen_route_timeout: Option<Arc<parking_lot::Mutex<Option<std::time::Duration>>>>,
+        seen_thread: Arc<parking_lot::Mutex<Option<String>>>,
     }
 
     impl zeroclaw_api::attribution::Attributable for StubChannel {
@@ -24824,6 +24925,7 @@ mod approval_route_tests {
             request: &ChannelApprovalRequest,
         ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
             *self.seen_recipient.lock() = Some(recipient.to_string());
+            self.seen_thread.lock().clone_from(&request.thread_ts);
             if matches!(&self.behavior, StubBehavior::RuntimeTimeout) {
                 return Ok(Some(
                     zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
@@ -24880,6 +24982,7 @@ mod approval_route_tests {
             arguments_summary: "rm -rf /".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         }
     }
@@ -24903,6 +25006,7 @@ mod approval_route_tests {
             behavior,
             seen_recipient: seen_recipient(),
             seen_route_timeout: None,
+            seen_thread: Arc::default(),
         }
     }
 
@@ -24951,6 +25055,31 @@ mod approval_route_tests {
             seen.lock().as_deref(),
             Some("configured-approver-recipient"),
             "the approver hop must not reuse the origin recipient"
+        );
+    }
+
+    #[tokio::test]
+    async fn routed_approval_drops_the_origin_thread() {
+        let approver = stub(
+            "ops",
+            StubBehavior::Answer(ChannelApprovalResponse::Approve),
+        );
+        let seen = Arc::clone(&approver.seen_thread);
+        *seen.lock() = Some("unset".into());
+        let h = registry(vec![approver]);
+        let request = ChannelApprovalRequest {
+            thread_ts: Some("$root:server".into()),
+            ..req()
+        };
+
+        let out =
+            resolve_routed_approval(&h, &route("ops", OnNoApprover::Deny), "origin", &request)
+                .await;
+        assert!(matches!(out, RoutedApproval::Decided { .. }));
+        assert_eq!(
+            seen.lock().as_deref(),
+            None,
+            "the origin's thread does not exist in the approver's conversation"
         );
     }
 

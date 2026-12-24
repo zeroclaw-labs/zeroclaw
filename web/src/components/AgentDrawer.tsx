@@ -7,7 +7,6 @@ import {
 } from '@/hooks/useFocusTrap';
 import {
   BookOpen,
-  Bot,
   Brain,
   Clock,
   Database,
@@ -25,6 +24,7 @@ import {
 } from 'lucide-react';
 import type { LucideProps } from 'lucide-react';
 import { memoryBackendDisplay, type AgentSummary } from '@/lib/agents';
+import AgentAvatar from './AgentAvatar';
 import { Badge } from '@/components/ui';
 import { t } from '@/lib/i18n';
 import { formatRelative, formatUsd } from '@/lib/format';
@@ -154,7 +154,7 @@ export default function AgentDrawer({
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-pc-border">
           <div className="flex items-center gap-3 min-w-0">
             <div className="h-10 w-10 rounded-[var(--radius-md)] flex-shrink-0 flex items-center justify-center bg-pc-accent/10">
-              <Bot className="h-5 w-5 text-pc-accent" />
+              <AgentAvatar alias={agent.alias} path={agent.avatar ?? null} className="h-5 w-5 text-pc-accent" imageClassName="h-full w-full" />
             </div>
             <div className="min-w-0">
               <EntityLink

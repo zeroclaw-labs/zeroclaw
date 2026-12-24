@@ -171,9 +171,8 @@ pub(crate) mod test_pki {
         let mut params = rcgen::CertificateParams::new(sans.to_vec()).expect("server params");
         params.is_ca = rcgen::IsCa::NoCa;
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let cert = params
-            .signed_by(&key, ca, ca_key)
-            .expect("sign server cert");
+        let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), ca_key).expect("load CA");
+        let cert = params.signed_by(&key, &issuer).expect("sign server cert");
         (cert.pem(), key.serialize_pem())
     }
 
@@ -191,7 +190,8 @@ pub(crate) mod test_pki {
         params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
         csr.params = params;
-        csr.signed_by(ca, ca_key).expect("sign CSR").pem()
+        let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), ca_key).expect("load CA");
+        csr.signed_by(&issuer).expect("sign CSR").pem()
     }
 
     pub(crate) fn tls_acceptor(cert_pem: &str, key_pem: &str) -> tokio_rustls::TlsAcceptor {
