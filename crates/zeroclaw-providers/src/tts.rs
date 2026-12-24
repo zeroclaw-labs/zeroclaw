@@ -1314,8 +1314,51 @@ fn prepare_spoken_text(text: &str) -> String {
         .into_owned();
     let without_blocks = strip_block_markdown(&without_code);
     let without_emphasis = strip_spoken_emphasis(&without_blocks);
-    let without_emoji = SPOKEN_EMOJI_RE.replace_all(&without_emphasis, "");
+    let without_emoji = strip_spoken_emoji(&without_emphasis);
     collapse_spoken_whitespace(&without_emoji)
+}
+
+fn strip_spoken_emoji(text: &str) -> String {
+    let protected = protect_text_form_mark_symbols(text);
+    let stripped = SPOKEN_EMOJI_RE.replace_all(&protected, "");
+    restore_text_form_mark_symbols(&stripped)
+}
+
+fn protect_text_form_mark_symbols(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(placeholder) = text_form_mark_placeholder(ch) {
+            if chars.peek() == Some(&'\u{FE0F}') {
+                out.push(ch);
+            } else {
+                out.push(placeholder);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn restore_text_form_mark_symbols(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\u{F000}' => '\u{00A9}',
+            '\u{F001}' => '\u{00AE}',
+            '\u{F002}' => '\u{2122}',
+            other => other,
+        })
+        .collect()
+}
+
+fn text_form_mark_placeholder(ch: char) -> Option<char> {
+    match ch {
+        '\u{00A9}' => Some('\u{F000}'),
+        '\u{00AE}' => Some('\u{F001}'),
+        '\u{2122}' => Some('\u{F002}'),
+        _ => None,
+    }
 }
 
 static SPOKEN_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1459,6 +1502,7 @@ fn strip_delimited_runs(
             && (!require_boundary || has_open_boundary(&chars, index))
             && let Some(close) = find_closing_run(&chars, index + width, delimiter, width)
             && close > index + width
+            && emphasis_markers_touch_inner_text(&chars, index, close, width)
             && (!require_boundary || has_close_boundary(&chars, close + width))
         {
             out.extend(chars[index + width..close].iter().copied());
@@ -1487,6 +1531,16 @@ fn find_closing_run(chars: &[char], start: usize, delimiter: char, width: usize)
         index += 1;
     }
     None
+}
+
+fn emphasis_markers_touch_inner_text(
+    chars: &[char],
+    open: usize,
+    close: usize,
+    width: usize,
+) -> bool {
+    let inner_start = open + width;
+    inner_start < close && !chars[inner_start].is_whitespace() && !chars[close - 1].is_whitespace()
 }
 
 fn has_open_boundary(chars: &[char], index: usize) -> bool {
@@ -1685,9 +1739,23 @@ mod tests {
             "set max_text_length to 2 * 3"
         );
         assert_eq!(
+            prepare_spoken_text("Compute 2 * 3 * 4."),
+            "Compute 2 * 3 * 4."
+        );
+        assert_eq!(
             prepare_spoken_text("plain ASCII :) stays"),
             "plain ASCII :) stays"
         );
+        assert_eq!(
+            prepare_spoken_text("Use ™, not ®. Also ©."),
+            "Use ™, not ®. Also ©."
+        );
+    }
+
+    #[test]
+    fn prepare_spoken_text_strips_emoji_forms_of_mark_symbols() {
+        assert_eq!(prepare_spoken_text("ZeroClaw™️ ®️ ©️"), "ZeroClaw");
+        assert_eq!(prepare_spoken_text("*hello*"), "hello");
     }
 
     #[test]
