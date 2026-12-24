@@ -2697,7 +2697,9 @@ async fn run_tool_call_loop_scoped<'a>(
                     )
                     .await;
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
-                    return summary_result;
+                    return summary_result.map_err(|error| {
+                        retain_summary_tool_phase(error, goal_tool_batch_started)
+                    });
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -4823,7 +4825,90 @@ async fn run_tool_call_loop_scoped<'a>(
     )
     .await;
     *history_has_trim_breadcrumb = turn_state.crumb_present;
-    summary_result
+    summary_result.map_err(|error| retain_summary_tool_phase(error, goal_tool_batch_started))
+}
+
+// A one-shot summary does not know whether this parent turn already ran tools.
+// Preserve that fact so Goal recovery checkpoints tool history before pausing.
+fn retain_summary_tool_phase(
+    error: anyhow::Error,
+    tool_batch_started: &std::sync::atomic::AtomicBool,
+) -> anyhow::Error {
+    if tool_batch_started.load(std::sync::atomic::Ordering::Relaxed)
+        && error
+            .chain()
+            .any(|cause| cause.is::<zeroclaw_goal::accounting::GoalOrdinarySpendRefusal>())
+        && matches!(
+            zeroclaw_api::turn_stop::turn_stop(&error),
+            Some(stop) if stop.code == zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
+        )
+    {
+        zeroclaw_goal::accounting::GoalOrdinarySpendRefusal::new(error, false).into()
+    } else {
+        error
+    }
+}
+
+#[cfg(test)]
+mod summary_tool_phase_tests {
+    use super::retain_summary_tool_phase;
+    use std::sync::atomic::AtomicBool;
+    use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag, turn_stop};
+    use zeroclaw_goal::accounting::GoalOrdinarySpendRefusal;
+
+    fn budget_refusal() -> anyhow::Error {
+        GoalOrdinarySpendRefusal::new(
+            anyhow::Error::new(TurnStop::fatal(TurnStopCode::BudgetExhausted, "spent")),
+            true,
+        )
+        .into()
+    }
+
+    #[test]
+    fn summary_budget_refusal_retains_tool_phase_without_changing_other_stops() {
+        let error = retain_summary_tool_phase(budget_refusal(), &AtomicBool::new(true));
+        assert_eq!(
+            turn_stop(&error).unwrap().code,
+            TurnStopCode::BudgetExhausted
+        );
+        let markers: Vec<_> = error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<GoalOrdinarySpendRefusal>())
+            .map(GoalOrdinarySpendRefusal::clean_tool_phase)
+            .collect();
+        assert_eq!(markers, [false, true]);
+
+        let clean = retain_summary_tool_phase(budget_refusal(), &AtomicBool::new(false));
+        assert!(
+            clean
+                .downcast_ref::<GoalOrdinarySpendRefusal>()
+                .unwrap()
+                .clean_tool_phase()
+        );
+        let capped = tag(
+            budget_refusal(),
+            TurnStop::close_out(TurnStopCode::MaxIterations, "iteration limit"),
+        );
+        let capped = retain_summary_tool_phase(capped, &AtomicBool::new(true));
+        assert_eq!(
+            turn_stop(&capped).unwrap().code,
+            TurnStopCode::MaxIterations
+        );
+        assert_eq!(
+            capped
+                .chain()
+                .filter(|cause| cause.is::<GoalOrdinarySpendRefusal>())
+                .count(),
+            1
+        );
+        let ordinary = anyhow::Error::new(TurnStop::fatal(TurnStopCode::BudgetExhausted, "spent"));
+        let ordinary = retain_summary_tool_phase(ordinary, &AtomicBool::new(true));
+        assert!(
+            !ordinary
+                .chain()
+                .any(|cause| cause.is::<GoalOrdinarySpendRefusal>())
+        );
+    }
 }
 
 #[doc(hidden)]

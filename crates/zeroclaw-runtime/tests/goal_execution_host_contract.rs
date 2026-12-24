@@ -1674,6 +1674,7 @@ enum ScriptedFault {
     CancelDuringOwnBudgetCheckpoint,
     ReplaceDuringOwnBudgetCheckpoint,
     RealOwnBudgetToolTurn,
+    RealOwnBudgetSummary,
     RealOwnBudgetNestedTool,
     RealOwnBudgetBadHistory(ReplayFault),
     ParentCheckpointFails,
@@ -1971,6 +1972,14 @@ impl ScriptedLease {
         let multimodal = zeroclaw_config::schema::MultimodalConfig::default();
         let pacing = zeroclaw_config::schema::PacingConfig::default();
         let knobs = LoopKnobs::default();
+        let max_tool_iterations = if matches!(
+            self.script.lock().unwrap().fault,
+            Some(ScriptedFault::RealOwnBudgetSummary)
+        ) {
+            2
+        } else {
+            3
+        };
         let mut breadcrumb = false;
         let mut preamble = None;
         let result =
@@ -1992,7 +2001,7 @@ impl ScriptedLease {
                             approval: None,
                             multimodal_config: &multimodal,
                             config: None,
-                            max_tool_iterations: 3,
+                            max_tool_iterations,
                             hooks: None,
                             excluded_tools: &[],
                             dedup_exempt_tools: &[],
@@ -2460,6 +2469,7 @@ impl GoalSessionExecutionLease for ScriptedLease {
             }
             Some(
                 ScriptedFault::RealOwnBudgetToolTurn
+                | ScriptedFault::RealOwnBudgetSummary
                 | ScriptedFault::RealOwnBudgetNestedTool
                 | ScriptedFault::RealOwnBudgetBadHistory(_),
             ) => return self.run_real_budget_tool_loop(real_history).await,
@@ -2744,6 +2754,7 @@ impl GoalSessionExecutionLease for ScriptedLease {
             fault,
             Some(
                 ScriptedFault::RealOwnBudgetToolTurn
+                    | ScriptedFault::RealOwnBudgetSummary
                     | ScriptedFault::RealOwnBudgetNestedTool
                     | ScriptedFault::RealOwnBudgetBadHistory(_)
             )
@@ -4406,14 +4417,8 @@ async fn engine_real_tool_checkpoint_rejects_invalid_or_uncertain_history() {
     }
 }
 
-#[tokio::test]
-async fn engine_real_tool_turn_checkpoints_before_goal_budget_pause() {
-    let mut fixture = EngineFixture::new(
-        &[],
-        &[SCRIPTED_COMPLETE],
-        Some(ScriptedFault::RealOwnBudgetToolTurn),
-    )
-    .await;
+async fn assert_real_tool_turn_checkpoints_before_goal_budget_pause(fault: ScriptedFault) {
+    let mut fixture = EngineFixture::new(&[], &[SCRIPTED_COMPLETE], Some(fault)).await;
     fixture
         .driver
         .sessions
@@ -4595,6 +4600,20 @@ async fn engine_real_tool_turn_checkpoints_before_goal_budget_pause() {
         assert_eq!((calls, results), (1, 1));
     }
     assert_eq!(fixture.task().await.status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn engine_real_tool_turn_checkpoints_before_goal_budget_pause() {
+    assert_real_tool_turn_checkpoints_before_goal_budget_pause(
+        ScriptedFault::RealOwnBudgetToolTurn,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn engine_summary_refusal_checkpoints_before_goal_budget_pause() {
+    assert_real_tool_turn_checkpoints_before_goal_budget_pause(ScriptedFault::RealOwnBudgetSummary)
+        .await;
 }
 
 #[tokio::test]

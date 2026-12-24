@@ -249,6 +249,8 @@ session history before that pause. Incomplete usage and an unverified tool
 phase still follow their own failure policies. A host that re-enters the tool
 loop during one logical turn must retain the same `ToolLoopRecovery` across
 entries, so a later refusal cannot forget earlier tool work.
+If a failed provider attempt has an unknown usage outcome, a successful retry
+does not make that attempt's usage known; the Goal cannot safely continue.
 
 Until their Goal accounting is wired and verified, `llm_task`, model-routing
 probes, single-call delegation, and Codex web search are refused inside a
