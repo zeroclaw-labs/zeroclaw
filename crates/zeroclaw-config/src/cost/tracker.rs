@@ -633,7 +633,9 @@ impl CostTracker {
     }
 
     /// Persist ordered task-scoped usage events with their actual provider
-    /// routes in one ledger append and one durable sync. This is for one
+    /// routes in one ledger append and one file sync. Before reporting success,
+    /// also sync the ledger's directory entries where the platform supports
+    /// it. A sync error can follow a completed append. This is for one
     /// already-admitted logical operation whose provider path surfaced more
     /// than one billed event; it does not coalesce or reattribute events.
     /// Each event updates every derived total and inherited ancestor exactly
@@ -652,6 +654,7 @@ impl CostTracker {
             task_id,
             conversation_id,
             File::sync_all,
+            crate::migration::sync_directory,
         )
     }
 
@@ -662,6 +665,7 @@ impl CostTracker {
         task_id: Option<String>,
         conversation_id: Option<String>,
         sync_file: fn(&File) -> std::io::Result<()>,
+        sync_directory: fn(&Path) -> Result<()>,
     ) -> Result<()> {
         if events.is_empty() {
             return Ok(());
@@ -700,7 +704,7 @@ impl CostTracker {
         }
 
         let mut storage = self.lock_storage();
-        let append_outcome = storage.add_records_with_sync(records, sync_file)?;
+        let append_outcome = storage.add_records_with_sync(records, sync_file, sync_directory)?;
 
         {
             let mut session_totals = self.lock_session_totals();
@@ -1223,6 +1227,13 @@ fn resolve_storage_path(workspace_dir: &Path) -> Result<PathBuf> {
     Ok(storage_path)
 }
 
+/// The directory holding `path`; a bare relative name lives in `.`.
+fn containing_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 fn build_model_stats<'a, I>(records: I) -> HashMap<String, ModelStats>
 where
     I: IntoIterator<Item = &'a CostRecord>,
@@ -1686,10 +1697,27 @@ impl CostStorage {
         }
     }
 
+    /// Sync the ledger's name in `state/`, then `state/` in the data directory.
+    /// Startup, ordinary appends, or migration may have created either name
+    /// without syncing it. The control plane shares the data directory, so
+    /// losing the data directory itself also loses the task state.
+    fn sync_ledger_entries(&self, sync_directory: fn(&Path) -> Result<()>) -> Result<()> {
+        let state_dir = containing_directory(&self.path);
+        sync_directory(state_dir)
+            .and_then(|()| sync_directory(containing_directory(state_dir)))
+            .with_context(|| {
+                format!(
+                    "Failed to sync directory entries for cost storage at {}",
+                    self.path.display()
+                )
+            })
+    }
+
     fn add_records_with_sync(
         &mut self,
         records: Vec<CostRecord>,
         sync_file: fn(&File) -> std::io::Result<()>,
+        sync_directory: fn(&Path) -> Result<()>,
     ) -> Result<AppendOutcome> {
         self.ensure_period_cache_current()?;
         let mut encoded = Vec::new();
@@ -1718,7 +1746,8 @@ impl CostStorage {
         }
 
         let sync_result = sync_file(&file)
-            .with_context(|| format!("Failed to sync cost storage at {}", self.path.display()));
+            .with_context(|| format!("Failed to sync cost storage at {}", self.path.display()))
+            .and_then(|()| self.sync_ledger_entries(sync_directory));
 
         Ok(match sync_result {
             Ok(()) => AppendOutcome::Synced,
@@ -1910,6 +1939,31 @@ mod tests {
             enabled: true,
             ..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    fn with_unsyncable_cost_directory<T>(path: &Path, body: impl FnOnce() -> T) -> Option<T> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode<'a>(&'a Path, u32);
+
+        impl Drop for RestoreMode<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let original = fs::metadata(path).unwrap().permissions().mode();
+        let guard = RestoreMode(path, original);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o300)).unwrap();
+        if File::open(path).is_ok() {
+            eprintln!("skipping directory-sync permission fault: directory can still be opened");
+            return None;
+        }
+        let outcome = body();
+        fs::set_permissions(path, fs::Permissions::from_mode(original)).unwrap();
+        drop(guard);
+        Some(outcome)
     }
 
     fn record_at(
@@ -2715,10 +2769,191 @@ mod tests {
                 Some("goal-a".to_owned()),
                 None,
                 count_sync,
+                crate::migration::sync_directory,
             )
             .unwrap();
 
         assert_eq!(SYNC_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scoped_batch_syncs_file_then_state_then_data_directory() {
+        use std::cell::RefCell;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum SyncStep {
+            File,
+            Directory(PathBuf),
+        }
+
+        thread_local! {
+            static STEPS: RefCell<Vec<SyncStep>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn record_file(_: &File) -> std::io::Result<()> {
+            STEPS.with_borrow_mut(|steps| steps.push(SyncStep::File));
+            Ok(())
+        }
+
+        fn fail_file(file: &File) -> std::io::Result<()> {
+            record_file(file)?;
+            Err(std::io::Error::other("fixture file sync failure"))
+        }
+
+        fn record_directory(path: &Path) -> Result<()> {
+            STEPS.with_borrow_mut(|steps| steps.push(SyncStep::Directory(path.to_path_buf())));
+            Ok(())
+        }
+
+        fn fail_directory(path: &Path) -> Result<()> {
+            record_directory(path)?;
+            anyhow::bail!("fixture directory sync failure");
+        }
+
+        // Existing names need the same ordering, whether an ordinary append
+        // or the legacy migration created them before this batch.
+        for (existing, legacy, file_failure, directory_failure) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            let temp = TempDir::new().unwrap();
+            if legacy {
+                let path = temp.path().join(".zeroclaw").join("costs.db");
+                fs::create_dir(path.parent().unwrap()).unwrap();
+                let mut wire =
+                    serde_json::to_string(&record_at("legacy", 0.0, Utc::now(), None)).unwrap();
+                wire.push('\n');
+                fs::write(&path, wire).unwrap();
+            }
+            let tracker = CostTracker::new(enabled_config(), temp.path()).unwrap();
+            if existing && !legacy {
+                tracker
+                    .record_usage(TokenUsage::new("ordinary", 1, 1, 0, 0.0, 0.0, 0.0))
+                    .unwrap();
+            }
+            let state = temp.path().join("state");
+            assert_eq!(state.join("costs.jsonl").exists(), existing);
+            STEPS.with_borrow_mut(Vec::clear);
+            let result = tracker
+                .record_scoped_usage_batch_with_owned_task_and_provider_attribution_with_sync(
+                    vec![(
+                        TokenUsage::new("goal-model", 3, 2, 0, 0.0, 0.0, 0.0),
+                        "provider".to_owned(),
+                    )],
+                    Some("agent"),
+                    Some("goal".to_owned()),
+                    None,
+                    if file_failure { fail_file } else { record_file },
+                    if directory_failure {
+                        fail_directory
+                    } else {
+                        record_directory
+                    },
+                );
+            assert_eq!(result.is_err(), file_failure || directory_failure);
+            let mut expected = vec![SyncStep::File];
+            if !file_failure {
+                expected.push(SyncStep::Directory(state));
+                if !directory_failure {
+                    expected.push(SyncStep::Directory(temp.path().to_path_buf()));
+                }
+            }
+            assert_eq!(STEPS.with_borrow_mut(std::mem::take), expected);
+        }
+    }
+
+    #[test]
+    fn containing_directory_resolves_bare_relative_names() {
+        let state = containing_directory(Path::new("state/costs.jsonl"));
+        assert_eq!(state, Path::new("state"));
+        assert_eq!(containing_directory(state), Path::new("."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_append_does_not_require_directory_sync() {
+        let temp = TempDir::new().unwrap();
+        let tracker = CostTracker::new(enabled_config(), temp.path()).unwrap();
+        let state = temp.path().join("state");
+        if let Some(result) = with_unsyncable_cost_directory(&state, || {
+            tracker.record_usage(TokenUsage::new("ordinary", 1, 1, 0, 0.0, 0.0, 0.0))
+        }) {
+            result.unwrap();
+            assert_eq!(
+                fs::read_to_string(state.join("costs.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_batch_reports_directory_sync_failure_after_append() {
+        for existing_ledger in [false, true] {
+            for lock_state_directory in [false, true] {
+                let temp = TempDir::new().unwrap();
+                let tracker = CostTracker::new(enabled_config(), temp.path()).unwrap();
+                if existing_ledger {
+                    tracker
+                        .record_usage(TokenUsage::new("ordinary", 1, 1, 0, 0.0, 0.0, 0.0))
+                        .unwrap();
+                }
+                let state = temp.path().join("state");
+                let locked_dir = if lock_state_directory {
+                    state.as_path()
+                } else {
+                    temp.path()
+                };
+                let append = |model, input| {
+                    tracker.record_scoped_usage_batch_with_owned_task_and_provider_attribution(
+                        vec![(
+                            TokenUsage::new(model, input, 2, 0, 0.0, 0.0, 0.0),
+                            "provider".to_owned(),
+                        )],
+                        Some("agent"),
+                        Some("goal".to_owned()),
+                        None,
+                    )
+                };
+
+                let Some(first) = with_unsyncable_cost_directory(locked_dir, || append("first", 4))
+                else {
+                    return;
+                };
+                let error = first.expect_err("a failed directory sync must not report settlement");
+                assert!(format!("{error:#}").contains("sync directory entries for cost storage"));
+                assert_eq!(
+                    tracker
+                        .get_strict_usage_totals_for_task_with_pricing("goal")
+                        .unwrap()
+                        .0,
+                    6
+                );
+
+                append("second", 7).unwrap();
+                assert_eq!(
+                    tracker
+                        .get_strict_usage_totals_for_task_with_pricing("goal")
+                        .unwrap()
+                        .0,
+                    15
+                );
+                let raw = fs::read_to_string(state.join("costs.jsonl")).unwrap();
+                let goal_rows: Vec<_> = raw
+                    .lines()
+                    .map(|line| serde_json::from_str::<CostRecord>(line).unwrap())
+                    .filter(|record| record.task_id.as_deref() == Some("goal"))
+                    .map(|record| record.usage.model)
+                    .collect();
+                assert_eq!(goal_rows, ["first", "second"]);
+            }
+        }
     }
 
     #[test]
@@ -2984,6 +3219,7 @@ mod tests {
                 Some("goal-a".to_owned()),
                 None,
                 fail_sync,
+                crate::migration::sync_directory,
             )
             .unwrap_err();
 

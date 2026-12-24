@@ -4251,6 +4251,92 @@ pub(crate) mod tests {
         drop(reopened);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ledger_directory_sync_failure_preserves_durable_pending_operation() {
+        use std::fs::{self, File, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        struct RestoreMode<'a>(&'a Path, u32);
+
+        impl Drop for RestoreMode<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, Permissions::from_mode(self.1));
+            }
+        }
+
+        let directory = TempDir::new().unwrap();
+        let control_dir = directory.path().join("control");
+        let store = Arc::new(SqliteTaskStore::new(&control_dir).unwrap());
+        let (store, factory, tracker, scope, directory) =
+            fixture_with_store(store, directory).await;
+        let accountant = factory.for_scope(scope.clone());
+        accountant
+            .admit(GoalOperationRequest::new("fallback", "model"))
+            .await
+            .unwrap();
+        let admitted = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert!(admitted.pending_call_id.is_some());
+
+        // Keep name lookup and appends available but deny opening the ledger
+        // directory itself for sync. The control plane lives outside it.
+        let state = directory.path().join("state");
+        let original = fs::metadata(&state).unwrap().permissions().mode();
+        let guard = RestoreMode(&state, original);
+        fs::set_permissions(&state, Permissions::from_mode(0o300)).unwrap();
+        if File::open(&state).is_ok() {
+            eprintln!("skipping directory-sync permission fault: directory can still be opened");
+            return;
+        }
+        let outcome = accountant
+            .settle(GoalOperationSettlement {
+                accounting_state: GoalAccountingState::Complete,
+                events: vec![GoalUsageEvent {
+                    provider_ref: "fallback".to_owned(),
+                    model: "model".to_owned(),
+                    usage: usage(41, 2),
+                    pricing: zeroclaw_goal::accounting::GoalUsagePricing::RateSheet,
+                }],
+            })
+            .await;
+        fs::set_permissions(&state, Permissions::from_mode(original)).unwrap();
+        drop(guard);
+
+        let error = outcome.expect_err("the pending marker must survive a directory sync failure");
+        assert!(format!("{error:#}").contains("sync directory entries for cost storage"));
+        let pending = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+        assert_eq!(pending.pending_call_id, admitted.pending_call_id);
+        assert_eq!(pending.pending_call_epoch, Some(scope.execution_epoch()));
+        assert_eq!(pending.accounting_state, GoalAccountingState::Complete);
+        assert_eq!(
+            tracker
+                .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                .unwrap()
+                .0,
+            43
+        );
+        assert!(
+            accountant
+                .admit(GoalOperationRequest::new("fallback", "model"))
+                .await
+                .is_err(),
+            "the recorded failure must fence the next call"
+        );
+        drop(accountant);
+        drop(factory);
+        drop(store);
+
+        let reopened = SqliteTaskStore::new(&control_dir).unwrap();
+        let durable = reopened
+            .get_goal_task(scope.task_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(durable.pending_call_id, admitted.pending_call_id);
+        assert_eq!(durable.pending_call_epoch, Some(scope.execution_epoch()));
+    }
+
     #[tokio::test]
     async fn invalid_cache_partition_retains_tokens_without_reporting_cost() {
         let (store, factory, tracker, scope, _directory) = fixture().await;

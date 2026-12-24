@@ -168,6 +168,12 @@ unreadable fragment anywhere in the shared ledger makes Goal usage uncertain,
 even when it cannot be attributed to the current Goal. The Goal fails closed
 instead of admitting another model call with an unreliable budget.
 
+Before settling a model call, Goal accounting syncs the ledger file and the
+directories that name it. If a sync fails after append, the usage stays in the
+running totals, the operation stays unsettled, and the Goal stops instead of
+admitting another call. Durability depends on the operating system and
+filesystem honoring directory syncs; Windows provides no equivalent guarantee.
+
 Before repairing a damaged ledger, stop its writers and preserve an unchanged
 copy for investigation. Restore or reconcile the missing records only from
 evidence that establishes their completeness. Removing an unreadable fragment
