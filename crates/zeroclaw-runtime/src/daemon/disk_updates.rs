@@ -136,6 +136,13 @@ impl Sample {
         fields: &[&str],
     ) -> Check<()> {
         for &field in fields {
+            // The loader cannot read a file that has both spellings, so leave
+            // the setting to a reload while the file uses the older one.
+            if field == "log_persistence_max_entries"
+                && section.contains_key("runtime_trace_max_entries")
+            {
+                continue;
+            }
             let Some(value) = section.remove(field) else {
                 continue;
             };
@@ -1480,6 +1487,27 @@ log_persistence_max_entries = 250
                 assert_eq!(config.get_prop(key).unwrap(), theirs);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn disk_updates_refuse_a_second_spelling_of_a_setting() {
+        let (_tmp, authority, watcher) = fixture();
+        let older = format!("{CONFIG}\n[observability]\nruntime_trace_max_entries = 300\n");
+        std::fs::write(&watcher.path, &older).unwrap();
+        let mut config = authority.snapshot_config();
+        config.observability.log_persistence_max_entries = 300;
+        let authority = LiveConfigAuthority::for_tests(config);
+        let mut watcher = Observer::arm(watcher.path.clone(), &authority).unwrap();
+        // The daemon could not load this file again.
+        let both = format!("{older}log_persistence_max_entries = 250\n");
+        assert!(toml::from_str::<Config>(&older).is_ok());
+        assert!(toml::from_str::<Config>(&both).is_err());
+        assert_eq!(
+            save(&mut watcher, &authority, &both).await,
+            Err("unsupported or mixed edit")
+        );
+        let running = authority.snapshot_config().observability;
+        assert_eq!(running.log_persistence_max_entries, 300);
     }
 
     #[tokio::test]
