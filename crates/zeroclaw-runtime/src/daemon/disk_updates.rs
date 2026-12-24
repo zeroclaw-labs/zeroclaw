@@ -1,6 +1,7 @@
 //! Observe bounded scalar edits in a supervised installation. The authority
-//! owns the only runtime configuration. File identity, the last eligible
-//! inputs and a digest of other settings distinguish new edits from drift.
+//! owns the only runtime configuration. File identity, the values loaded at
+//! startup, the last eligible inputs and a digest of other settings
+//! distinguish new edits from drift.
 
 use crate::LiveConfigAuthority;
 use sha2::{Digest, Sha256};
@@ -94,6 +95,30 @@ fn identity(path: &Path, root: Directory) -> Check<Stamp> {
         &std::fs::symlink_metadata(path).map_err(|_| "missing config file")?,
         root,
     )
+}
+
+fn plain_alias(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+/// What the daemon runs for every watched setting, whether or not the file
+/// names it.
+fn running(config: &Config) -> BTreeMap<String, String> {
+    let profiles = config
+        .runtime_profiles
+        .keys()
+        .filter(|alias| plain_alias(alias))
+        .map(|alias| (format!("runtime_profiles.{alias}"), PROFILE_FIELDS));
+    SECTIONS
+        .iter()
+        .map(|&(section, fields)| (section.to_owned(), fields))
+        .chain(profiles)
+        .flat_map(|(prefix, fields)| fields.iter().map(move |field| format!("{prefix}.{field}")))
+        .filter_map(|key| config.get_prop(&key).ok().map(|value| (key, value)))
+        .collect()
 }
 
 // Remove only the leaves below before fingerprinting the remaining TOML.
@@ -199,10 +224,7 @@ impl Sample {
             .and_then(toml::Value::as_table_mut)
         {
             for (alias, profile) in profiles.iter_mut() {
-                if !alias.is_empty()
-                    && alias
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                if plain_alias(alias)
                     && let Some(section) = profile.as_table_mut()
                 {
                     Self::extract(
@@ -221,8 +243,12 @@ impl Sample {
         })
     }
 
-    fn matches_live(&self, current: &Config) -> bool {
-        self.values.iter().all(|(path, value)| {
+    /// A setting the file leaves out still means what the daemon `loaded`.
+    fn matches_live(&self, current: &Config, loaded: &BTreeMap<String, String>) -> bool {
+        let left_out = loaded
+            .iter()
+            .filter(|(path, _)| !self.values.contains_key(*path));
+        self.values.iter().chain(left_out).all(|(path, value)| {
             current.prop_is_env_overridden(path)
                 || current
                     .get_prop(path)
@@ -237,6 +263,7 @@ struct Observer {
     root: Directory,
     seen: Stamp,
     revision: ConfigRevision,
+    loaded: BTreeMap<String, String>,
     prior: Sample,
 }
 
@@ -257,7 +284,8 @@ impl Observer {
         let sample = Sample::load(&path, root, seen)?;
         let live = authority.live_handle();
         let current = live.read();
-        if !sample.matches_live(&current) {
+        let loaded = running(&current);
+        if !sample.matches_live(&current, &loaded) {
             return Err("file differs at startup");
         }
         Ok(Self {
@@ -265,6 +293,7 @@ impl Observer {
             root,
             seen,
             revision: current.revision(),
+            loaded,
             prior: sample,
         })
     }
@@ -306,7 +335,8 @@ impl Observer {
             let active = candidate.get_prop(key).ok();
             // Once another writer has moved a setting, an older file cannot
             // replace that value. Edits to the other settings still count.
-            let superseded = revision != self.revision && active.as_ref() != prior;
+            let superseded =
+                revision != self.revision && active.as_ref() != prior.or(self.loaded.get(key));
             if superseded {
                 moved.insert(key.clone(), value.clone());
             }
@@ -348,7 +378,7 @@ impl Observer {
         // Publishing only the settings that changed would pair a rejected
         // reading with another writer's value, so the whole file has to agree.
         // Settle that first, because a mix of both writers is nobody's range.
-        let observation = if !sample.matches_live(&candidate) {
+        let observation = if !sample.matches_live(&candidate, &self.loaded) {
             Observation::Stale(moved)
         } else if changed {
             let hb = &candidate.heartbeat;
@@ -639,9 +669,9 @@ mod tests {
         assert!(Sample::parse(&CONFIG.replace("45", "true")).is_err());
         let scalar = Sample::parse(CONFIG).unwrap();
         let mut config = Config::default();
-        assert!(!scalar.matches_live(&config));
+        assert!(!scalar.matches_live(&config, &running(&config)));
         config.pacing.step_timeout_secs = Some(45);
-        assert!(scalar.matches_live(&config));
+        assert!(scalar.matches_live(&config, &running(&config)));
     }
 
     #[tokio::test]
@@ -927,15 +957,15 @@ log_persistence_max_entries = 250
         let (_tmp, owner, mut watcher) = fixture();
         let mut state = owner.snapshot_config();
         state.heartbeat.interval_minutes = 25;
+        state.knowledge.max_nodes = 500;
         let newer = owner.publish_for_test(state);
-        let original = owner.snapshot_config().knowledge.max_nodes;
         let mixed =
             format!("{CONFIG}\n[heartbeat]\ninterval_minutes = 25\n[knowledge]\nmax_nodes = 620\n");
         std::fs::write(&watcher.path, &mixed).unwrap();
         let stamp = identity(&watcher.path, watcher.root).unwrap();
         assert_eq!(watcher.refresh(&owner, stamp).await, Err("concurrent edit"));
         assert_eq!(owner.published_revision(), newer);
-        assert_eq!(owner.snapshot_config().knowledge.max_nodes, original);
+        assert_eq!(owner.snapshot_config().knowledge.max_nodes, 500);
         // An identical rewrite cannot be distinguished from an editor touching
         // metadata or adding a comment. Never replay the stale value silently.
         for stale in [mixed.clone(), mixed.replace("45", "90")] {
@@ -943,7 +973,7 @@ log_persistence_max_entries = 250
             let stamp = identity(&watcher.path, watcher.root).unwrap();
             assert_eq!(watcher.refresh(&owner, stamp).await, Err("concurrent edit"));
             assert_eq!(owner.published_revision(), newer);
-            assert_eq!(owner.snapshot_config().knowledge.max_nodes, original);
+            assert_eq!(owner.snapshot_config().knowledge.max_nodes, 500);
         }
         std::fs::write(
             &watcher.path,
@@ -1396,6 +1426,91 @@ log_persistence_max_entries = 250
         );
     }
 
+    #[tokio::test]
+    async fn disk_updates_compare_settings_the_file_leaves_out() {
+        let zero = format!("{CONFIG}\n[heartbeat]\ntask_timeout_secs = 0\n");
+        let profile = format!("{CONFIG}\n[runtime_profiles.work]\n");
+        for (file, key, theirs, named) in [
+            (
+                CONFIG,
+                "heartbeat.interval_minutes",
+                "25",
+                Some("[heartbeat]\ninterval_minutes = 25\n"),
+            ),
+            (
+                profile.as_str(),
+                "runtime_profiles.work.max_history_messages",
+                "12",
+                Some("max_history_messages = 12\n"),
+            ),
+            // A reserved zero is not read as a value either.
+            (zero.as_str(), "heartbeat.task_timeout_secs", "80", None),
+        ] {
+            let (_tmp, authority, watcher) = fixture();
+            let mut config = authority.snapshot_config();
+            config.heartbeat.task_timeout_secs = 0;
+            config
+                .runtime_profiles
+                .insert("work".into(), Default::default());
+            std::fs::write(&watcher.path, file).unwrap();
+            let authority = LiveConfigAuthority::for_tests(config.clone());
+            let mut watcher = Observer::arm(watcher.path.clone(), &authority).unwrap();
+            config.set_prop(key, theirs).unwrap();
+            let active = authority.publish_for_test(config);
+
+            // An editor saves the file it opened before the other writer.
+            let stale = file.replace("max_tasks = 64", "max_tasks = 16");
+            for text in [stale.clone(), stale.replace("45", "90")] {
+                assert_eq!(
+                    save(&mut watcher, &authority, &text).await,
+                    Err("concurrent edit"),
+                    "{key}"
+                );
+                assert_eq!(authority.published_revision(), active, "{key}");
+            }
+            if let Some(named) = named {
+                let agreed = format!("{stale}{named}");
+                assert_eq!(
+                    save(&mut watcher, &authority, &agreed).await,
+                    Ok(()),
+                    "{key}"
+                );
+                let config = authority.snapshot_config();
+                assert_eq!(config.scheduler.max_tasks, 16);
+                assert_eq!(config.get_prop(key).unwrap(), theirs);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_updates_keep_an_added_setting_pending_while_the_file_conflicts() {
+        // Another writer moves the interval. The first file sampled after that
+        // adds a setting which nobody else has touched.
+        let added = format!("{CONFIG}\n[knowledge]\nmax_nodes = 620\n");
+        let agreed = format!("{added}[heartbeat]\ninterval_minutes = 25\n");
+        for first_save in [&added, &agreed] {
+            let (_tmp, authority, mut watcher) = fixture();
+            let mut newer = authority.snapshot_config();
+            newer.heartbeat.interval_minutes = 25;
+            let active = authority.publish_for_test(newer);
+            let first = save(&mut watcher, &authority, first_save).await;
+            if first_save == &added {
+                assert_eq!(first, Err("concurrent edit"));
+                assert_eq!(authority.published_revision(), active);
+                assert_eq!(save(&mut watcher, &authority, &agreed).await, Ok(()));
+            } else {
+                assert_eq!(first, Ok(()));
+            }
+            let config = authority.snapshot_config();
+            assert_eq!(config.knowledge.max_nodes, 620);
+            assert_eq!(config.heartbeat.interval_minutes, 25);
+            assert_eq!(
+                authority.published_revision().sequence(),
+                active.sequence() + 1
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn disk_updates_retry_a_file_that_could_not_be_read() {
         let (tmp, authority, watcher) = fixture();
@@ -1472,6 +1587,23 @@ log_persistence_max_entries = 250
         wait().await;
         let lowest_running = || authority.snapshot_config().heartbeat.min_interval_minutes;
         assert_eq!(lowest_running(), 6);
+
+        // Another writer moves a setting which none of these files name.
+        let mut newer = authority.snapshot_config();
+        newer.knowledge.max_nodes = 620;
+        authority.publish_for_test(newer);
+        for minutes in [12, 9] {
+            std::fs::write(&watcher.path, lowest(minutes)).unwrap();
+            wait().await;
+            assert_eq!(refusals(), ["concurrent edit"]);
+        }
+        assert_eq!(lowest_running(), 6);
+        let agreed = lowest(9) + "[knowledge]\nmax_nodes = 620\n";
+        std::fs::write(&watcher.path, agreed).unwrap();
+        wait().await;
+        assert_eq!(refusals(), [""; 0]);
+        assert_eq!(lowest_running(), 9);
+        assert_eq!(authority.snapshot_config().knowledge.max_nodes, 620);
         cancel.cancel();
         task.await.unwrap();
     }
