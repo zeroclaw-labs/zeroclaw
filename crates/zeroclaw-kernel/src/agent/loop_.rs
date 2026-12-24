@@ -18935,6 +18935,7 @@ This is an example, not an invocation."#;
         // while the `<tool_call>` envelope shape unconditionally flags a
         // parse issue regardless of the known-tool set.
         let malformed = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some(
                 "<tool_call>{\"name\": \"nonexistent_tool_xyz\", BROKEN!!!</tool_call>".to_string(),
             ),
