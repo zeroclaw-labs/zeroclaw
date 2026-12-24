@@ -5,7 +5,7 @@
 //! a replacement for the published config or a daemon-wide acknowledgement.
 //! Pass it explicitly to participating tasks. Detached work must call
 //! [`DispatchPolicy::pin`] again when admitted.
-use super::{SecurityPolicy, command_allowlist_entries_equivalent};
+use super::{SecurityPolicy, allowlist_covers};
 use crate::live::{ConfigRevision, LiveConfigHandle, LiveConfigReadGuard};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -424,11 +424,7 @@ impl DispatchPolicy {
     fn restrict(&mut self, commands: &[String], forbidden: &[String]) {
         // Copy on change only. Cloning SecurityPolicy shares the tracker's
         // existing buckets, including outstanding reservations.
-        let retained = |entry: &String| {
-            commands
-                .iter()
-                .any(|other| command_allowlist_entries_equivalent(entry, other))
-        };
+        let retained = |entry: &String| allowlist_covers(commands, entry);
         if commands != self.effective.allowed_commands
             && !self.effective.allowed_commands.iter().all(retained)
         {
@@ -734,6 +730,33 @@ mod tests {
                 ),
                 "{change}"
             );
+        }
+    }
+
+    #[test]
+    fn a_blank_command_entry_is_no_grant_to_compare() {
+        let (_tmp, live, _) = fixture();
+        let handle = live.handle();
+        let publish = |commands: &[&str]| {
+            let mut config = handle.snapshot();
+            let profile = config.risk_profiles.get_mut("bounded").unwrap();
+            profile.allowed_commands = commands.iter().map(ToString::to_string).collect();
+            live.publish(live.next_revision().unwrap(), config).unwrap();
+        };
+        // The command parser skips these entries, so they grant nothing.
+        for blank in ["", "  ", "\"\"", " '' "] {
+            publish(&["echo", blank]);
+            let installed = SecurityPolicy::for_agent(&handle.snapshot(), "worker").unwrap();
+            let installed = Arc::new(installed);
+            for commands in [&["echo", blank][..], &["echo"], &["", "echo", "\"\""]] {
+                publish(commands);
+                let scope = DispatchPolicy::pin(&handle, "worker", &installed)
+                    .unwrap_or_else(|error| panic!("{blank:?}, {commands:?}: {error}"));
+                assert!(scope.effective.is_command_allowed("echo hello"));
+            }
+            publish(&[blank]);
+            let scope = DispatchPolicy::pin(&handle, "worker", &installed).unwrap();
+            assert!(!scope.effective.is_command_allowed("echo hello"));
         }
     }
 
