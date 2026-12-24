@@ -29178,15 +29178,24 @@ api_key = "anthropic-key"
                 .iter()
                 .rev()
                 .find(|message| {
-                    message.role == "user"
+                    (message.role == "user"
                         && message.content.starts_with("[Tool results]")
-                        && message.content.contains("[Session-prompt tool result]")
+                        && message.content.contains("[Session-prompt tool result]"))
+                        || (message.role == "tool"
+                            && message
+                                .tool_result
+                                .as_ref()
+                                .is_some_and(|result| result.session_prompt_tool_result))
                 })
                 .expect("the provider should receive the list result");
-            let (_, result) = result
-                .content
-                .rsplit_once("[Session-prompt tool result]")
-                .unwrap();
+            let result = if result.role == "user" {
+                result
+                    .content
+                    .rsplit_once("[Session-prompt tool result]")
+                    .map_or(result.content.as_str(), |(_, result)| result)
+            } else {
+                result.content.as_str()
+            };
             if max_tool_result_chars == 0 {
                 assert!(result.contains(RETENTION_PRIVATE_MARKER));
             } else {
@@ -29278,8 +29287,15 @@ api_key = "anthropic-key"
         assert_eq!(retained.len(), 2 + 2 * rounds);
         for exchange in retained[1..1 + 2 * rounds].as_chunks::<2>().0 {
             assert_eq!(exchange[0].role, "assistant");
-            assert_eq!(exchange[1].role, "user");
-            assert!(exchange[1].content.starts_with("[Tool results]"));
+            assert!(
+                (exchange[1].role == "user" && exchange[1].content.starts_with("[Tool results]"))
+                    || (exchange[1].role == "tool"
+                        && exchange[1]
+                            .tool_result
+                            .as_ref()
+                            .is_some_and(|result| result.session_prompt_tool_result)),
+                "session-prompt result must remain typed or use the provider carrier: {exchange:?}"
+            );
             assert!(
                 exchange
                     .iter()
