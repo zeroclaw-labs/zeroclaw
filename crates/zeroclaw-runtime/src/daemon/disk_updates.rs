@@ -79,6 +79,7 @@ struct Sample {
 
 impl Sample {
     fn load(path: &Path, root: Directory, expected: Stamp) -> Check<Self> {
+        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
         use cap_std::fs::OpenOptionsExt as _;
         use std::io::Read;
         let parent = std::fs::OpenOptions::new()
@@ -93,7 +94,8 @@ impl Sample {
         let mut options = cap_std::fs::OpenOptions::new();
         options
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            .follow(FollowSymlinks::No)
+            .custom_flags(libc::O_NONBLOCK);
         let file = cap_std::fs::Dir::from_std_file(parent)
             .open_with(path.file_name().ok_or("missing config file")?, &options)
             .map_err(|_| UNREADABLE)?
@@ -171,6 +173,9 @@ struct Observer {
     root: Directory,
     seen: Stamp,
     revision: ConfigRevision,
+    /// The values in force at `revision`. A refused file moves `prior` but not
+    /// these, so they alone show which settings another writer has changed.
+    live: [Option<u64>; FIELDS.len()],
     prior: Sample,
 }
 
@@ -189,6 +194,7 @@ impl Observer {
             root,
             seen,
             revision: current.revision(),
+            live: installed(&current),
             prior: sample,
         })
     }
@@ -227,7 +233,7 @@ impl Observer {
                 }
                 // Once another writer has moved a setting, an older file cannot
                 // replace that value. Edits to the other settings still count.
-                if revision == self.revision || live[i] == self.prior.values[i] {
+                if live[i] == self.live[i] && live[i] != Some(value) {
                     candidate
                         .set_prop(&key, &value.to_string())
                         .map_err(|_| "invalid setting")?;
@@ -238,7 +244,9 @@ impl Observer {
         if changed {
             candidate.validate().map_err(|_| "validation failed")?;
         }
-        if self.stamp().await? != expected {
+        // A failed check here also means "look again". Reported as a refusal,
+        // it would be tied to a stamp that is unchanged once the cause clears.
+        if self.stamp().await != Ok(expected) {
             return Err("unstable config");
         }
         // Finish all filesystem work before admission. If a writer holds the
@@ -259,15 +267,17 @@ impl Observer {
             // a setting no writer moved stays pending until the file agrees.
             if self.revision != revision {
                 for (i, prior) in self.prior.values.iter_mut().enumerate() {
-                    if live[i] != *prior {
+                    if live[i] != self.live[i] {
                         *prior = sample.values[i];
                     }
                 }
+                self.live = live;
                 self.revision = revision;
                 self.seen = expected;
             }
             return Err("concurrent edit");
         }
+        let live = installed(&candidate);
         if changed {
             let next = commit
                 .next_revision()
@@ -277,6 +287,7 @@ impl Observer {
                 .map_err(|_| "config publication failed")?;
         }
         self.revision = commit.published_revision();
+        self.live = live;
         self.prior = sample;
         self.seen = expected;
         Ok(())
@@ -349,11 +360,12 @@ pub(super) async fn start(
                 Err("generation closing") => return,
                 Err("writer busy" | "unstable config") => {}
                 Err(reason) => {
-                    let refusal = Some((stamp, authority.published_revision(), reason));
-                    if refused != refusal {
+                    // Another writer's publication is worth a second look at
+                    // the file, but not a second line in the log.
+                    if refused.is_none_or(|(file, _, logged)| (file, logged) != (stamp, reason)) {
                         warn(reason);
                     }
-                    refused = refusal;
+                    refused = Some((stamp, authority.published_revision(), reason));
                 }
             }
         }
@@ -621,6 +633,58 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn disk_updates_accept_a_correction_after_another_setting_moves() {
+        let (_tmp, authority, mut watcher) = fixture();
+        let save = |watcher: &Observer, tasks: usize, concurrent: usize| {
+            let text = CONFIG
+                .replace("max_tasks = 64", &format!("max_tasks = {tasks}"))
+                .replace(
+                    "max_concurrent = 4",
+                    &format!("max_concurrent = {concurrent}"),
+                );
+            std::fs::write(&watcher.path, text).unwrap();
+            identity(&watcher.path, watcher.root).unwrap()
+        };
+        let limits = |authority: &LiveConfigAuthority| {
+            let scheduler = authority.snapshot_config().scheduler;
+            (scheduler.max_tasks, scheduler.max_concurrent)
+        };
+        let publish = |tasks: usize, concurrent: usize| {
+            let mut newer = authority.snapshot_config();
+            newer.scheduler.max_tasks = tasks;
+            newer.scheduler.max_concurrent = concurrent;
+            authority.publish_for_test(newer)
+        };
+
+        // Another writer raises concurrency and a stale save is refused.
+        let raised = publish(64, 8);
+        let saved = save(&watcher, 64, 4);
+        assert_eq!(
+            watcher.refresh(&authority, saved).await,
+            Err("concurrent edit")
+        );
+        // Saving that writer's value settles it. Nothing changed, so nothing
+        // is published.
+        let saved = save(&watcher, 64, 8);
+        assert_eq!(watcher.refresh(&authority, saved).await, Ok(()));
+        assert_eq!(authority.published_revision(), raised);
+
+        // The same conflict again, then the other writer moves the task limit
+        // only. The next save corrects concurrency, which nobody else touched
+        // since the refusal, so it counts.
+        publish(64, 9);
+        let saved = save(&watcher, 64, 8);
+        assert_eq!(
+            watcher.refresh(&authority, saved).await,
+            Err("concurrent edit")
+        );
+        publish(16, 9);
+        let saved = save(&watcher, 16, 6);
+        assert_eq!(watcher.refresh(&authority, saved).await, Ok(()));
+        assert_eq!(limits(&authority), (16, 6));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn disk_updates_retry_a_file_that_could_not_be_read() {
         let (tmp, authority, watcher) = fixture();
@@ -648,6 +712,36 @@ mod tests {
         assert_eq!(timeout(), Some(120));
         cancel.cancel();
         task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disk_updates_log_a_refused_file_once() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let (_tmp, authority, watcher) = fixture();
+        let mut config = authority.snapshot_config();
+        config.loaded_from = Some(watcher.path.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = start(authority.clone(), &config, cancel.clone())
+            .await
+            .unwrap();
+
+        // The second publication changes nothing about the file, as when a
+        // writer's own save is seen just before that writer publishes it.
+        let mut logged = 0;
+        std::fs::write(&watcher.path, format!("{CONFIG}max_run_history = 7\n")).unwrap();
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            while let Ok(event) = events.try_recv() {
+                logged += usize::from(event["attributes"]["reason"] == "unsupported or mixed edit");
+            }
+            authority.publish_for_test(authority.snapshot_config());
+        }
+        cancel.cancel();
+        task.await.unwrap();
+        assert_eq!(logged, 1);
     }
 
     #[test]
@@ -682,6 +776,7 @@ mod tests {
             .unwrap()
             .set_len(MAX_BYTES + 1)
             .unwrap();
-        assert!(identity(&large, watcher.root).is_err());
+        private(&large, 0o600);
+        assert_eq!(identity(&large, watcher.root), Err("oversized config file"));
     }
 }
