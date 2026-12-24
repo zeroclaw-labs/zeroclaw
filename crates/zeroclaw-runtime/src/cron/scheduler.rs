@@ -30,9 +30,9 @@ const MIN_POLL_SECONDS: u64 = 5;
 // Tokio advances an interval by adding the period to an Instant. Keep the
 // conversion representable even for u64::MAX from an edited file.
 fn scheduler_period(seconds: u64) -> Duration {
-    // A 32-bit platform may use signed seconds and cannot represent even
-    // u32::MAX as a timer deadline. Never wrap a long poll to zero.
-    const MAX_TIMER_SECONDS: u64 = 365 * 24 * 60 * 60;
+    // Tokio shortens a longer period to this, about 30 years. Use the same
+    // bound, or a live edit past it would never match the interval's period.
+    const MAX_TIMER_SECONDS: u64 = 30 * 365 * 24 * 60 * 60;
     Duration::from_secs(seconds.clamp(MIN_POLL_SECONDS, MAX_TIMER_SECONDS))
 }
 const SHELL_JOB_TIMEOUT_SECS: u64 = 120;
@@ -2478,14 +2478,18 @@ mod tests {
 
     const TEST_AGENT: &str = "test-agent";
 
-    #[test]
-    fn schedule_period_accepts_the_full_range_without_instant_overflow() {
+    #[tokio::test]
+    async fn schedule_period_accepts_the_full_range_without_instant_overflow() {
         assert_eq!(scheduler_period(0), Duration::from_secs(MIN_POLL_SECONDS));
-        assert!(
-            time::Instant::now()
-                .checked_add(scheduler_period(u64::MAX))
-                .is_some()
+        let over_a_year = 366 * 24 * 60 * 60;
+        assert_eq!(
+            scheduler_period(over_a_year),
+            Duration::from_secs(over_a_year)
         );
+        let longest = scheduler_period(u64::MAX);
+        assert!(time::Instant::now().checked_add(longest).is_some());
+        // Tokio shortens a longer period, which would then never match.
+        assert_eq!(time::interval(longest).period(), longest);
     }
 
     #[tokio::test(start_paused = true)]
