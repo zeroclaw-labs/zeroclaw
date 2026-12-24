@@ -2321,6 +2321,67 @@ mod tests {
         assert!(!logged.to_string().contains("TEST-TOKEN"), "{logged}");
     }
 
+    #[tokio::test]
+    async fn listener_refusal_keeps_its_cause_in_the_log() {
+        struct Refusing;
+        #[async_trait::async_trait]
+        impl ListenerOwner for Refusing {
+            async fn prepare(
+                &self,
+                _: &Config,
+                _: &Config,
+                _: &[String],
+            ) -> Result<Option<PreparedListener>, &'static str> {
+                Err("fixture cause")
+            }
+        }
+        let mut config = Config::default();
+        config.channels.slack.insert(
+            "refused_listener".into(),
+            zeroclaw_config::schema::SlackConfig {
+                bot_token: Some("fixture".into()),
+                ..Default::default()
+            },
+        );
+        let mut candidate = config.clone();
+        candidate
+            .channels
+            .slack
+            .get_mut("refused_listener")
+            .unwrap()
+            .enabled = true;
+        let authority = LiveConfigAuthority::new(config.clone());
+        let owner = Arc::new(Refusing);
+        authority.register_listener_owner(owner.clone());
+        let mut commit = authority.begin_config_commit().await.unwrap();
+
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let refusal = commit
+            .prepare_channel_update(&config, &candidate)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+
+        assert_eq!(
+            refusal,
+            crate::i18n::get_required_cli_string_with_args(
+                "channel-update-refused",
+                &[("channel", "slack.refused_listener")],
+            )
+        );
+        assert!(!refusal.contains("fixture cause"), "{refusal}");
+        let logged = loop {
+            let event = events.try_recv().expect("the refusal must be logged");
+            if event["attributes"]["channel"] == "slack.refused_listener" {
+                break event;
+            }
+        };
+        assert_eq!(logged["attributes"]["error"], "fixture cause");
+    }
+
     #[test]
     fn refusals_follow_the_active_locale() {
         const CHILD_ENV: &str = "ZEROCLAW_CONFIG_REFUSAL_LOCALE_TEST_CHILD";
