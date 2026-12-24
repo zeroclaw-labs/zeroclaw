@@ -143,6 +143,9 @@ pub fn rust_native_backend_compiled() -> bool {
     cfg!(feature = "browser-native")
 }
 
+/// Deadline covering DNS lookup and TCP connect for rust-native readiness.
+const RUST_NATIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Bounded WebDriver reachability probe owned by the rust-native backend.
 pub fn rust_native_backend_available(
     native_headless: bool,
@@ -162,6 +165,65 @@ pub fn rust_native_backend_available(
         let _ = (native_headless, webdriver_url, chrome_path);
         false
     }
+}
+
+/// Whether `BrowserTool` construction would accept these destination lists.
+pub fn browser_destination_lists_valid(
+    allowed_domains: &[String],
+    allowed_private_hosts: &[String],
+) -> bool {
+    domain_guard::normalize_allowed_domains(allowed_domains.to_vec(), "browser.allowed_domains")
+        .is_ok()
+        && domain_guard::normalize_allowed_domains(
+            allowed_private_hosts.to_vec(),
+            "browser.allowed_private_hosts",
+        )
+        .is_ok()
+}
+
+/// Whether a rust-native WebDriver URL is an http(s) endpoint with a host.
+pub fn rust_native_webdriver_url_valid(webdriver_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(webdriver_url) else {
+        return false;
+    };
+    (parsed.scheme() == "http" || parsed.scheme() == "https")
+        && parsed.host_str().is_some_and(|host| !host.is_empty())
+}
+
+/// Async rust-native reachability probe. The deadline covers DNS and TCP so a
+/// status query cannot stall the runtime on a blocking resolver.
+pub async fn rust_native_backend_available_async(
+    native_headless: bool,
+    webdriver_url: &str,
+    chrome_path: Option<&str>,
+) -> bool {
+    let _ = (native_headless, chrome_path);
+    if !rust_native_backend_compiled() || !rust_native_webdriver_url_valid(webdriver_url) {
+        return false;
+    }
+    tokio::time::timeout(
+        RUST_NATIVE_PROBE_TIMEOUT,
+        rust_native_endpoint_reachable_async(webdriver_url),
+    )
+    .await
+    .unwrap_or(false)
+}
+
+async fn rust_native_endpoint_reachable_async(webdriver_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(webdriver_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
+        return false;
+    };
+    let port = parsed.port_or_known_default().unwrap_or(4444);
+    let Ok(mut addrs) = tokio::net::lookup_host((host, port)).await else {
+        return false;
+    };
+    let Some(addr) = addrs.next() else {
+        return false;
+    };
+    tokio::net::TcpStream::connect(addr).await.is_ok()
 }
 
 /// Probe the installed `agent-browser` CLI, or a test override path.
@@ -2966,6 +3028,40 @@ mod tests {
         assert!(
             tool.validate_url("https://[::ffff:10.0.0.1]:8080/")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn destination_lists_reject_invalid_hosts() {
+        assert!(browser_destination_lists_valid(
+            &["example.com".into()],
+            &[]
+        ));
+        assert!(!browser_destination_lists_valid(&["bad host".into()], &[]));
+        assert!(!browser_destination_lists_valid(
+            &["example.com".into()],
+            &["bad host".into()]
+        ));
+    }
+
+    #[test]
+    fn rust_native_webdriver_url_requires_http_host() {
+        assert!(rust_native_webdriver_url_valid("http://127.0.0.1:9515"));
+        assert!(rust_native_webdriver_url_valid("https://localhost:9515"));
+        assert!(!rust_native_webdriver_url_valid("not a url"));
+        assert!(!rust_native_webdriver_url_valid("ftp://127.0.0.1:9515"));
+        assert!(!rust_native_webdriver_url_valid("http://"));
+    }
+
+    #[tokio::test]
+    async fn async_native_probe_rejects_invalid_url_and_closed_port() {
+        assert!(
+            !rust_native_backend_available_async(true, "not a url", None).await,
+            "invalid WebDriver URLs must not probe as available"
+        );
+        assert!(
+            !rust_native_backend_available_async(true, "http://127.0.0.1:1", None).await,
+            "a closed local port must not probe as available"
         );
     }
 
