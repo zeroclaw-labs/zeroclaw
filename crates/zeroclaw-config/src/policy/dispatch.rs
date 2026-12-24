@@ -42,6 +42,9 @@ pub struct NativeToolPolicy {
     original_workspace: PathBuf,
     workspace: RegisteredWorkspace,
     installed: Arc<SecurityPolicy>,
+    // Approval wiring the policy itself has no field for. A running session
+    // reads it from the config it was built from.
+    session_prompt_approval: crate::schema::SessionPromptApproval,
     // Only bounded children carry this. Share their existing registration
     // config and keep the actual aliases traversed, never a second policy.
     bounded: Option<(Arc<crate::schema::Config>, Vec<String>)>,
@@ -86,6 +89,7 @@ impl NativeToolPolicy {
                 RegisteredWorkspace::Agent
             },
             installed,
+            session_prompt_approval: original.session_prompt_approval_for_agent(Some(agent)),
             bounded: None,
         }
     }
@@ -302,7 +306,11 @@ impl DispatchPolicy {
             .risk_profile_for_agent(agent)
             .ok_or(DispatchPolicyError::BindingChanged)?;
         let workspace = config.agent_workspace_dir(agent);
-        if registration.is_some_and(|registered| registered.original_workspace != workspace) {
+        if registration.is_some_and(|registered| {
+            registered.original_workspace != workspace
+                || registered.session_prompt_approval
+                    != config.session_prompt_approval_for_agent(Some(agent))
+        }) {
             return Err(DispatchPolicyError::BindingChanged);
         }
         let mut published =
@@ -620,6 +628,42 @@ mod tests {
                 .unwrap()
                 .is_command_allowed("newtool")
         );
+    }
+
+    #[test]
+    fn registered_dispatch_refuses_a_changed_session_prompt_approval() {
+        use crate::schema::SessionPromptApproval::{Disabled, Required};
+        let (_tmp, live, installed) = fixture();
+        let handle = live.handle();
+        let mut original = handle.snapshot();
+        original.session_prompt_approval = Disabled;
+        live.publish(live.next_revision().unwrap(), original.clone())
+            .unwrap();
+        let source = super::NativeToolPolicy::new(handle, "worker", &original, installed);
+        source.require_installed().unwrap();
+        for scope in ["installation", "profile"] {
+            let mut next = original.clone();
+            match scope {
+                "installation" => next.session_prompt_approval = Required,
+                _ => {
+                    let profile = next.risk_profiles.get_mut("bounded").unwrap();
+                    profile.session_prompt_approval = Some(Required);
+                }
+            }
+            live.publish(live.next_revision().unwrap(), next).unwrap();
+            assert_eq!(
+                source.require_installed(),
+                Err(Refusal::BindingChanged),
+                "{scope}"
+            );
+        }
+        // An override that settles on the same answer changes nothing.
+        let mut same = original;
+        same.session_prompt_approval = Required;
+        let profile = same.risk_profiles.get_mut("bounded").unwrap();
+        profile.session_prompt_approval = Some(Disabled);
+        live.publish(live.next_revision().unwrap(), same).unwrap();
+        source.require_installed().unwrap();
     }
 
     #[test]
