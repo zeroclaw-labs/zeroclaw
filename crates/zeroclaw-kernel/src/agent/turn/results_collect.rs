@@ -5,31 +5,53 @@
 use crate::agent::history::{append_or_merge_system_message, truncate_tool_result_with_metadata};
 use crate::agent::loop_detector::LoopDetector;
 use crate::agent::tool_execution::ToolExecutionOutcome;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use zeroclaw_api::media::RenderedMarker;
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_config::schema::PacingConfig;
-use zeroclaw_providers::{ChatMessage, ToolResultMessage};
+use zeroclaw_providers::ChatMessage;
 use zeroclaw_tool_call_parser::ParsedToolCall;
+
+/// One tool result of a round as it reaches history: the call id, the
+/// verbatim model-facing text, and the attachments the tool declared for it.
+/// Nothing is inferred from the text: a bare image path a tool printed is
+/// text, not an attachment — the attachment-identity boundary, nothing in
+/// tool text promoted unless the tool declared it.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolRoundResult {
+    pub(crate) tool_call_id: Option<String>,
+    pub(crate) output: String,
+    pub(crate) attachments: Vec<RenderedMarker>,
+    /// Privacy provenance bound to the executed identity, including hook rewrites.
+    pub(crate) sensitive_session_prompt: bool,
+}
 
 /// One round's collected tool results.
 pub(crate) struct CollectedResults {
-    /// Canonical per-call results, independent of the provider protocol.
-    pub(crate) results: Vec<ToolResultMessage>,
+    /// Per-call results so native-mode history can emit one `role=tool`
+    /// message per call with the correct ID, and prompt-mode history can
+    /// aggregate the round's attachments into one count header.
+    pub(crate) individual_results: Vec<ToolRoundResult>,
+    /// XML `<tool_result>` blocks for prompt-mode history.
+    pub(crate) tool_results: String,
     /// Concatenated non-ignored outputs feeding the identical-output hash.
     pub(crate) detection_relevant_output: String,
+    pub(crate) loop_stopped: bool,
 }
 
 /// Collect this round's tool results (upstream loop body, results-collection
 /// section): feed the loop detector (Warning/Block append system messages;
 /// Break bails), resolve each result's attachments (the tool's declarations
-/// alone), truncate, append receipts, and build canonical per-call results.
+/// alone), truncate, append receipts, and build the per-call and XML result
+/// forms.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_tool_results(
-    ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>>,
-    tool_calls: &[ParsedToolCall],
+    ordered_results: &[Option<(String, Option<String>, ToolExecutionOutcome)>],
+    executed_calls: &[Option<ParsedToolCall>],
     history: &mut Vec<ChatMessage>,
     loop_detector: &mut LoopDetector,
     loop_ignore_tools: &HashSet<&str>,
@@ -39,29 +61,27 @@ pub(crate) fn collect_tool_results(
     iteration: usize,
     turn_id: &str,
 ) -> Result<CollectedResults> {
-    let mut results = Vec::new();
+    let mut tool_results = String::new();
+    let mut individual_results: Vec<ToolRoundResult> = Vec::new();
     let mut detection_relevant_output = String::new();
+    let mut loop_stopped = false;
     // Use enumerate *before* filter_map so result_index stays aligned with
     // tool_calls even when some ordered_results entries are None.
     for (result_index, (tool_name, tool_call_id, outcome)) in ordered_results
-        .into_iter()
+        .iter()
         .enumerate()
-        .filter_map(|(i, opt)| opt.map(|v| (i, v)))
+        .filter_map(|(i, opt)| opt.as_ref().map(|v| (i, v)))
     {
-        if !loop_ignore_tools.contains(tool_name.as_str()) {
+        if let Some(call) = executed_calls.get(result_index).and_then(Option::as_ref)
+            && !loop_ignore_tools.contains(call.name.as_str())
+        {
             if outcome.success {
                 detection_relevant_output.push_str(&outcome.output);
             }
 
-            let args = tool_calls
-                .get(result_index)
-                .map(|c| &c.arguments)
-                .unwrap_or(&serde_json::Value::Null);
-            let det_result = if outcome.success {
-                loop_detector.record(&tool_name, args, &outcome.output)
-            } else {
-                crate::agent::loop_detector::LoopDetectionResult::Ok
-            };
+            let args = &call.arguments;
+            // Failed attempts also form retry loops; do not grant failures unlimited retries.
+            let det_result = loop_detector.record(&call.name, args, &outcome.output);
             match det_result {
                 crate::agent::loop_detector::LoopDetectionResult::Ok => {}
                 crate::agent::loop_detector::LoopDetectionResult::Warning(ref msg) => {
@@ -88,7 +108,14 @@ pub(crate) fn collect_tool_results(
                             ),
                         "loop detector blocked tool call"
                     );
-                    // Replace the tool output with the block message.
+                    // Equal output from different arguments is ambiguous (empty
+                    // searches and successful silent commands). Keep that advisory;
+                    // only an exact-repeat preflight refusal ends the tool phase.
+                    loop_stopped |= matches!(
+                        loop_detector.check_before_call(&call.name, args),
+                        crate::agent::loop_detector::LoopDetectionResult::Block(_)
+                    );
+                    // Retain the actual outcome for the tools-free closeout.
                     // We still continue the loop so the LLM sees the block feedback.
                     append_or_merge_system_message(
                         history,
@@ -110,11 +137,8 @@ pub(crate) fn collect_tool_results(
                             })),
                         "loop_detector_circuit_breaker"
                     );
-                    return Err(TurnStop::close_out(
-                        TurnStopCode::LoopDetector,
-                        format!("Agent loop aborted by loop detector: {msg}"),
-                    )
-                    .into());
+                    loop_stopped = true;
+                    append_or_merge_system_message(history, format!("[Loop Detection] {msg}"));
                 }
             }
         }
@@ -156,23 +180,25 @@ pub(crate) fn collect_tool_results(
                 v.push(format!("{tool_name}: {receipt}"));
             }
         }
-        let tool_call_id = tool_call_id
-            .or_else(|| tool_calls.get(result_index)?.tool_call_id.clone())
-            .with_context(|| {
-                crate::i18n::get_required_cli_string("turn-tool-result-missing-call-identity")
-            })?;
-        results.push(ToolResultMessage {
-            tool_call_id,
-            tool_name,
-            content: result_output,
-            success: Some(outcome.success),
+        individual_results.push(ToolRoundResult {
+            tool_call_id: tool_call_id.clone(),
+            output: result_output.clone(),
             attachments,
+            sensitive_session_prompt:
+                crate::agent::tool_execution::is_sensitive_session_prompt_tool(tool_name),
         });
+        let _ = writeln!(
+            tool_results,
+            "<tool_result name=\"{}\">\n{}\n</tool_result>",
+            tool_name, result_output
+        );
     }
 
     Ok(CollectedResults {
-        results,
+        individual_results,
+        tool_results,
         detection_relevant_output,
+        loop_stopped,
     })
 }
 
@@ -280,7 +306,7 @@ mod tests {
             tool_calls.push(ParsedToolCall {
                 name: "file_read".to_string(),
                 arguments: serde_json::json!({ "path": format!("file_{i}.rs") }),
-                tool_call_id: Some(format!("call-{i}")),
+                tool_call_id: None,
             });
             ordered.push(Some((
                 "file_read".to_string(),
@@ -289,8 +315,8 @@ mod tests {
             )));
         }
         let collected = collect_tool_results(
-            ordered,
-            &tool_calls,
+            &ordered,
+            &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
             &mut history,
             &mut detector,
             &ignore,
@@ -305,46 +331,6 @@ mod tests {
 
     fn run(n: usize, output: &str, success: bool) -> Result<(CollectedResults, Vec<ChatMessage>)> {
         run_with_limit(n, output, success, 10_000)
-    }
-
-    #[test]
-    fn sparse_results_retain_admitted_identity_body_and_declared_attachments() {
-        use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
-
-        let calls = ["skipped", "completed"].map(|id| ParsedToolCall {
-            name: "file_read".into(),
-            arguments: serde_json::json!({}),
-            tool_call_id: Some(id.into()),
-        });
-        let attachment = AttachmentReference {
-            kind: AttachmentKind::Image,
-            target: "declared.png".into(),
-        };
-        let body = r#"{"tool_call_id":"body-only","content":"[IMAGE:literal.png]"}"#;
-        let mut failed = outcome(body, false);
-        failed.attachments.push(attachment.clone());
-        let collected = collect_tool_results(
-            vec![None, Some(("file_read".into(), None, failed))],
-            &calls,
-            &mut Vec::new(),
-            &mut LoopDetector::new(LoopDetectorConfig::default()),
-            &HashSet::new(),
-            0,
-            None,
-            "test-model",
-            0,
-            "turn-test",
-        )
-        .unwrap();
-        assert_eq!(collected.results.len(), 1);
-        let message = ChatMessage::tool_result(collected.results.into_iter().next().unwrap());
-        assert_eq!(message.role, "tool");
-        assert_eq!(message.content, body);
-        assert_eq!(message.attachments, vec![attachment]);
-        let metadata = message.tool_result.unwrap();
-        assert_eq!(metadata.tool_call_id, "completed");
-        assert_eq!(metadata.tool_name, "file_read");
-        assert_eq!(metadata.success, Some(false));
     }
 
     #[allow(clippy::await_holding_lock)]
@@ -441,10 +427,10 @@ mod tests {
         let ignore: HashSet<&str> = HashSet::new();
         for iteration in 0..n {
             let mut history: Vec<ChatMessage> = Vec::new();
-            let tool_calls = vec![ParsedToolCall {
+            let tool_calls = [ParsedToolCall {
                 name: "file_read".to_string(),
                 arguments: serde_json::json!({ "path": format!("file_{iteration}.rs") }),
-                tool_call_id: Some("call-test".into()),
+                tool_call_id: None,
             }];
             let ordered = vec![Some((
                 "file_read".to_string(),
@@ -452,8 +438,8 @@ mod tests {
                 outcome(output, success),
             ))];
             let collected = collect_tool_results(
-                ordered,
-                &tool_calls,
+                &ordered,
+                &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
                 &mut history,
                 &mut detector,
                 &ignore,
@@ -496,15 +482,15 @@ mod tests {
         let mut detector = LoopDetector::new(LoopDetectorConfig::default());
         let ignore: HashSet<&str> = HashSet::new();
         let mut history: Vec<ChatMessage> = Vec::new();
-        let tool_calls = vec![ParsedToolCall {
+        let tool_calls = [ParsedToolCall {
             name: "shell".to_string(),
             arguments: serde_json::json!({ "command": "cat source.txt" }),
-            tool_call_id: Some("call-test".into()),
+            tool_call_id: None,
         }];
         let ordered = vec![Some(("shell".to_string(), None, outcome(&output, true)))];
         let collected = collect_tool_results(
-            ordered,
-            &tool_calls,
+            &ordered,
+            &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
             &mut history,
             &mut detector,
             &ignore,
@@ -516,14 +502,19 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(collected.results.len(), 1);
-        let result = &collected.results[0];
+        assert_eq!(collected.individual_results.len(), 1);
+        let result = &collected.individual_results[0];
         assert!(
             result.attachments.is_empty(),
             "a bare image path in tool text must not become an attachment"
         );
-        assert_eq!(result.content, output, "the tool text stays verbatim");
-        assert!(result.content.contains(&image.display().to_string()));
+        assert_eq!(result.output, output, "the tool text stays verbatim");
+        assert!(
+            collected
+                .tool_results
+                .contains(&image.display().to_string()),
+            "the path stays visible to the model as text"
+        );
     }
 
     #[test]
@@ -539,13 +530,13 @@ mod tests {
             tool_calls.push(ParsedToolCall {
                 name: "shell".to_string(),
                 arguments: serde_json::json!({ "command": "ls" }),
-                tool_call_id: Some("call-test".into()),
+                tool_call_id: None,
             });
             ordered.push(Some(("shell".to_string(), None, outcome("same", true))));
         }
         let err = collect_tool_results(
-            ordered,
-            &tool_calls,
+            &ordered,
+            &tool_calls.iter().cloned().map(Some).collect::<Vec<_>>(),
             &mut history,
             &mut detector,
             &ignore,
@@ -555,20 +546,10 @@ mod tests {
             0,
             "turn-test",
         );
-        let err = match err {
-            Ok(_) => panic!("identical tool+args must break the turn"),
-            Err(e) => e,
-        };
-
-        assert_eq!(
-            turn_stop(&err).expect("break must be typed").code,
-            TurnStopCode::LoopDetector
-        );
-        assert!(
-            err.to_string()
-                .starts_with("Agent loop aborted by loop detector:"),
-            "the message must not change: {err}"
-        );
+        let collected = err.expect("completed tool outcomes must be retained");
+        assert!(collected.loop_stopped);
+        assert_eq!(collected.individual_results.len(), 6);
+        assert!(collected.tool_results.contains("same"));
     }
 
     #[test]
@@ -589,5 +570,97 @@ mod tests {
     #[test]
     fn a_plain_error_stays_untyped_for_the_string_fallback() {
         assert!(turn_stop(&anyhow::Error::msg("upstream returned 500")).is_none());
+    }
+    #[test]
+    fn repeated_failures_close_out_and_retain_every_result() {
+        let calls: Vec<_> = (0..4)
+            .map(|_| ParsedToolCall {
+                name: "shell".into(),
+                arguments: serde_json::json!({"command":"ssh target hostname"}),
+                tool_call_id: None,
+            })
+            .collect();
+        let outcomes: Vec<_> = (0..4)
+            .map(|_| Some(("shell".into(), None, outcome("connection refused", false))))
+            .collect();
+        let collected = collect_tool_results(
+            &outcomes,
+            &calls.iter().cloned().map(Some).collect::<Vec<_>>(),
+            &mut Vec::new(),
+            &mut LoopDetector::new(Default::default()),
+            &HashSet::new(),
+            10000,
+            None,
+            "test",
+            0,
+            "turn-test",
+        )
+        .expect("failed outcomes preserved");
+        assert!(collected.loop_stopped);
+        assert_eq!(collected.individual_results.len(), 4);
+        assert!(collected.detection_relevant_output.is_empty());
+    }
+    #[test]
+    fn silent_distinct_commands_are_advisory_not_a_terminal_loop() {
+        let calls: Vec<_> = (0..8)
+            .map(|index| ParsedToolCall {
+                name: "shell".into(),
+                arguments: serde_json::json!({"command":format!("check-{index}")}),
+                tool_call_id: None,
+            })
+            .collect();
+        let outcomes: Vec<_> = (0..8)
+            .map(|_| Some(("shell".into(), None, outcome("(no output)", true))))
+            .collect();
+        let collected = collect_tool_results(
+            &outcomes,
+            &calls.iter().cloned().map(Some).collect::<Vec<_>>(),
+            &mut Vec::new(),
+            &mut LoopDetector::new(Default::default()),
+            &HashSet::new(),
+            10000,
+            None,
+            "test",
+            0,
+            "turn-test",
+        )
+        .expect("silent results retained");
+        assert!(
+            !collected.loop_stopped,
+            "different commands with equal output do not prove a loop"
+        );
+        assert_eq!(collected.individual_results.len(), 8);
+    }
+
+    #[test]
+    fn skipped_results_do_not_advance_the_execution_detector() {
+        let call = ParsedToolCall {
+            name: "file_read".into(),
+            arguments: serde_json::json!({"path":"same"}),
+            tool_call_id: None,
+        };
+        let ordered: Vec<_> = (0..4)
+            .map(|_| Some(("file_read".into(), None, outcome("same", true))))
+            .collect();
+        let mut detector = LoopDetector::new(LoopDetectorConfig::default());
+        let collected = collect_tool_results(
+            &ordered,
+            &[Some(call.clone()), None, None, None],
+            &mut Vec::new(),
+            &mut detector,
+            &HashSet::new(),
+            10000,
+            None,
+            "test",
+            0,
+            "turn-test",
+        )
+        .unwrap();
+        assert!(!collected.loop_stopped);
+        assert_eq!(collected.individual_results.len(), 4);
+        assert!(matches!(
+            detector.check_before_call(&call.name, &call.arguments),
+            crate::agent::loop_detector::LoopDetectionResult::Ok
+        ));
     }
 }

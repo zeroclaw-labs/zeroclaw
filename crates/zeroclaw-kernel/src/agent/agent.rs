@@ -4409,6 +4409,103 @@ impl Agent {
         })
     }
 
+    fn try_apply_model_switch(
+        &mut self,
+        current_effective_model: &str,
+        routed_provider_name: Option<&str>,
+        new_model_provider: String,
+        new_model: String,
+    ) -> Option<String> {
+        // A turn-local provider can serve the same model name as the session
+        // provider. An explicit switch must still install the requested handle.
+        if routed_provider_name.is_none()
+            && new_model_provider == self.model_provider_name
+            && new_model == current_effective_model
+        {
+            return None;
+        }
+
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            &format!(
+                "Model switch detected in turn_streamed: {} {} -> {} {}",
+                routed_provider_name.unwrap_or(&self.model_provider_name),
+                current_effective_model,
+                new_model_provider,
+                new_model
+            )
+        );
+
+        let switch_outcome: anyhow::Result<(
+            Box<dyn ModelProvider>,
+            Arc<zeroclaw_providers::router::ModelRouteResolver>,
+        )> = match (
+            self.provider_switch_config
+                .as_ref()
+                .and_then(|cfg| cfg.config.as_ref()),
+            self.supplied_capabilities.as_ref(),
+        ) {
+            // A capability-built agent asks the source it was built from, so a
+            // switch cannot step outside the embedder's providers.
+            (Some(full_config), Some(supplied)) => supplied
+                .capabilities
+                .providers
+                .switched_model_provider(&crate::composition::ProviderRequest {
+                    config: full_config,
+                    agent_alias: &self.agent_alias,
+                    provider_ref: Some(&new_model_provider),
+                    model: Some(&new_model),
+                    principal: supplied.principal.as_ref(),
+                })
+                .map(|provider| {
+                    (
+                        Box::new(provider) as Box<dyn ModelProvider>,
+                        zeroclaw_providers::model_route_resolver(
+                            &new_model_provider,
+                            &full_config.model_routes,
+                            &new_model,
+                        ),
+                    )
+                }),
+            (Some(full_config), None) => config_switch_provider(
+                full_config.as_ref(),
+                &self.agent_alias,
+                &new_model_provider,
+                &new_model,
+            ),
+            (None, _) => Err(anyhow::Error::msg(
+                "model_switch requested but agent has no provider_switch_config; \
+                 cannot rebuild provider safely",
+            )),
+        };
+
+        match switch_outcome {
+            Ok((new_prov, new_route_resolver)) => {
+                // Commit state only after the provider was built
+                // successfully.
+                self.model_provider = new_prov;
+                self.model_route_resolver = new_route_resolver;
+                self.model_provider_name = new_model_provider;
+                self.model_name = new_model.clone();
+                Some(new_model)
+            }
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"err": e.to_string()})),
+                    &format!(
+                        "Failed to apply model_switch in turn_streamed; staying on {} {}",
+                        self.model_provider_name, current_effective_model
+                    )
+                );
+                None
+            }
+        }
+    }
+
     fn classify_model(&self, user_message: &str) -> Result<TurnModelSelection> {
         let resolved_agent = self
             .full_config()

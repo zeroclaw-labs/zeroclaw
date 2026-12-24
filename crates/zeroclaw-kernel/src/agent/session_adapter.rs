@@ -11,11 +11,7 @@ pub fn build_session_model_provider_with_capabilities(
     model_override: Option<&str>,
     principal: Option<&zeroclaw_api::principal::PrincipalId>,
 ) -> Result<SessionModelProvider> {
-    let model = zeroclaw_providers::factory::resolve_session_model_name(
-        config,
-        provider_ref,
-        model_override,
-    )?;
+    let model = super::resolve_session_model(config, provider_ref, model_override)?.model_name;
     let provider = capabilities.model_provider(&crate::composition::ProviderRequest {
         config,
         agent_alias,
@@ -93,7 +89,6 @@ impl Agent {
             } else {
                 ModelRouteMode::Manual
             },
-            route_credentials: true,
         };
         let prepared = self.prepare_model_switch(
             routed_provider.is_none().then_some(current_model),
@@ -105,7 +100,7 @@ impl Agent {
                 Ok(_) => ModelChangeDisposition::Applied,
                 Err(error) => ModelChangeDisposition::Rejected {
                     reason_key: "model_switch_construction_failed".into(),
-                    diagnostic: Some(Self::session_execution_diagnostic(error)),
+                    diagnostic: Some(error.to_string()),
                 },
             })
             .await?;
@@ -119,11 +114,13 @@ impl Agent {
             }
             Ok(None) => Ok(None),
             Err(error) => {
-                ::zeroclaw_log::record!(ERROR,
+                ::zeroclaw_log::record!(
+                    ERROR,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                         .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"error":Self::session_execution_diagnostic(&error)})),
-                    "model_switch_construction_failed");
+                        .with_attrs(::serde_json::json!({"error":error.to_string()})),
+                    "model_switch_construction_failed"
+                );
                 Ok(None)
             }
         }
@@ -189,14 +186,7 @@ impl Agent {
                 model: Some(new_model),
                 principal: bound.principal.as_ref(),
             };
-            let provider = if selection.route_credentials {
-                bound
-                    .capabilities
-                    .providers
-                    .switched_model_provider(&request)?
-            } else {
-                bound.capabilities.providers.model_provider(&request)?
-            };
+            let provider = bound.capabilities.providers.model_provider(&request)?;
             return Ok(Some((
                 Box::new(provider),
                 new_model_provider.into(),
@@ -208,8 +198,7 @@ impl Agent {
                 ),
             )));
         }
-        crate::agent::build_session_model_provider(config, new_model_provider, Some(new_model))
-            .map(Some)
+        super::build_session_model_provider(config, new_model_provider, Some(new_model)).map(Some)
     }
 
     /// Manual native compaction uses the existing provider dispatch and lane.
@@ -241,6 +230,7 @@ impl Agent {
                             messages: &messages,
                             tools: None,
                             thinking: None,
+                            thinking_level: None,
                         },
                         model,
                         temperature,

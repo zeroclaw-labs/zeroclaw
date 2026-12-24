@@ -46,18 +46,18 @@ impl std::fmt::Debug for PreparationAborted {
 }
 
 pub(crate) struct PreparedToolCalls {
+    /// Canonical fact created by the preflight gate. Result collection may
+    /// change detector history, but cannot undo an already refused dispatch.
+    pub(crate) preflight_loop_stopped: bool,
     pub(crate) ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>>,
     pub(crate) executable_indices: Vec<usize>,
     pub(crate) executable_calls: Vec<ParsedToolCall>,
+    /// Contexts created by a successful before-hook phase, in the same order
+    /// as `executable_calls`. Terminal hook routing must preserve this fact:
+    /// a hook may rewrite a non-sensitive tool into a session-prompt tool.
+    pub(crate) hook_contexts: Vec<Option<ToolCallHookContext>>,
     /// Per-call immutable snapshot for draft start/completion events.
     pub(crate) stream_calls: Vec<Option<StreamToolCall>>,
-    /// Native preparation handles keyed by the resolved call id. This is a
-    /// turn-local binding only; the durable session remains the source of
-    /// truth for preparation and approval state.
-    pub(crate) prepared_tools: Vec<(
-        String,
-        Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>,
-    )>,
 }
 
 /// Per-call draft metadata retained only until the matching completion event.
@@ -78,6 +78,10 @@ fn tool_call_signature(tool_name: &str, tool_args: &serde_json::Value) -> (Strin
     (tool_name.trim().to_ascii_lowercase(), args_json)
 }
 
+fn is_sensitive_session_prompt_tool(tool_name: &str) -> bool {
+    crate::agent::tool_execution::is_sensitive_session_prompt_tool(tool_name)
+}
+
 async fn record_duplicate_tool_call(
     ctx: &TurnCtx<'_>,
     tool_name: &str,
@@ -86,22 +90,24 @@ async fn record_duplicate_tool_call(
 ) -> ToolExecutionOutcome {
     let duplicate =
         format!("Skipped duplicate tool call '{tool_name}' with identical arguments in this turn.");
-    ::zeroclaw_log::record!(
-        INFO,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
-            .with_category(::zeroclaw_log::EventCategory::Tool)
-            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-            .with_attrs(::serde_json::json!({
-                "model": ctx.model,
-                "iteration": iteration + 1,
-                "tool": tool_name,
-                "arguments": scrub_credentials(&tool_args.to_string()),
-                "result": duplicate,
-                "deduplicated": true,
-                "trace_id": ctx.turn_id,
-            })),
-        "tool_call_result"
-    );
+    if !is_sensitive_session_prompt_tool(tool_name) {
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                .with_category(::zeroclaw_log::EventCategory::Tool)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "model": ctx.model,
+                    "iteration": iteration + 1,
+                    "tool": tool_name,
+                    "arguments": scrub_credentials(&tool_args.to_string()),
+                    "result": duplicate,
+                    "deduplicated": true,
+                    "trace_id": ctx.turn_id,
+                })),
+            "tool_call_result"
+        );
+    }
     if let Some(tx) = ctx.on_delta {
         let _ = tx
             .send(StreamDelta::Status(format!(
@@ -176,59 +182,33 @@ async fn abandon_prepared_context(ctx: &TurnCtx<'_>, context: &ToolCallHookConte
 /// operation.
 pub(crate) async fn abandon_unexecuted_prepared_contexts(
     ctx: &TurnCtx<'_>,
-    iteration: usize,
     executable_indices: &[usize],
     executable_calls: &[ParsedToolCall],
+    hook_contexts: &[Option<ToolCallHookContext>],
     completed: &[usize],
 ) {
     let Some(hooks) = ctx.hooks else {
         return;
     };
-    for (call_idx, call) in executable_indices.iter().zip(executable_calls.iter()) {
+    for ((call_idx, call), hook_context) in executable_indices
+        .iter()
+        .zip(executable_calls.iter())
+        .zip(hook_contexts.iter())
+    {
+        // Only calls whose before hook ran have a lifecycle context to abandon.
+        // Do not reconstruct that state from the final tool name: a hook can
+        // rewrite an ordinary call into a session-prompt tool after entering
+        // the lifecycle. Other hook policies for prompt attachments remain
+        // deliberately out of scope until a separate architecture decision.
         if completed.contains(call_idx) {
             continue;
         }
-        let context = crate::hooks::tool_call_hook_context(ctx.turn_id, iteration, *call_idx);
-        hooks.fire_tool_call_abandoned(&context, &call.name).await;
-    }
-}
-
-pub(crate) async fn invalidate_prepared_tools(
-    prepared_tools: impl IntoIterator<
-        Item = (
-            String,
-            Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>,
-        ),
-    >,
-    reason: &str,
-) -> anyhow::Result<()> {
-    let mut first_error = None;
-    for (_, prepared) in prepared_tools {
-        if let Err(error) = prepared.invalidate(reason).await
-            && first_error.is_none()
-        {
-            first_error = Some(error);
+        if let Some(hook_context) = hook_context {
+            hooks
+                .fire_tool_call_abandoned(hook_context, &call.name)
+                .await;
         }
     }
-    first_error.map_or(Ok(()), |error| {
-        Err(zeroclaw_api::session_events::capture::capture_stopped(
-            error,
-        ))
-    })
-}
-
-async fn prepare_native_tool(
-    intent: impl FnOnce() -> zeroclaw_api::session_events::capture::ToolPreparationIntent,
-) -> anyhow::Result<Option<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>> {
-    use zeroclaw_api::session_events::capture;
-    let Some(admission) = capture::current_tool_admission() else {
-        return Ok(None);
-    };
-    admission
-        .prepare(intent())
-        .await
-        .map(Some)
-        .map_err(capture::capture_stopped)
 }
 
 /// Run per-call preparation over this round's parsed tool calls (upstream
@@ -243,16 +223,15 @@ pub(crate) async fn prepare_tool_calls(
     prompt_approval_tool_signatures: &mut HashSet<(String, String)>,
     iteration: usize,
     dedup_enabled: bool,
+    detector: Option<&crate::agent::loop_detector::LoopDetector>,
 ) -> std::result::Result<PreparedToolCalls, PreparationAborted> {
     let mut ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>> =
         (0..tool_calls.len()).map(|_| None).collect();
+    let mut preflight_loop_stopped = false;
     let mut executable_indices: Vec<usize> = Vec::new();
     let mut executable_calls: Vec<ParsedToolCall> = Vec::new();
+    let mut executable_hook_contexts: Vec<Option<ToolCallHookContext>> = Vec::new();
     let mut executable_stream_calls = Vec::new();
-    let mut prepared_tools: Vec<(
-        String,
-        Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>,
-    )> = Vec::new();
     let mut prompt_approval_tool_signatures_this_round: HashSet<(String, String)> = HashSet::new();
     // Contexts whose before phase ran and that are still awaiting a terminal
     // lifecycle operation (before hook continued, no cancel/deny/dedup yet).
@@ -261,204 +240,48 @@ pub(crate) async fn prepare_tool_calls(
     // prepared tool name it would have executed under.
     let mut retained_hook_contexts: Vec<(ToolCallHookContext, String)> = Vec::new();
 
-    let mut current_hook_context = None;
-    let preparation = Box::pin(async {
-        for (idx, call) in tool_calls.iter().enumerate() {
-            // ── Hook: before_tool_call (modifying) ──────────
-            let mut tool_name = call.name.clone();
-            let mut tool_args = call.arguments.clone();
-            let call_id = super::events::resolve_tool_call_id(call);
-            let intent_for = |name: &str, arguments: &serde_json::Value, requirement: &str| {
-                zeroclaw_api::session_events::capture::ToolPreparationIntent {
-                    proposed_name: call.name.clone(),
-                    tool_call_id: call_id.clone(),
-                    proposal_index: idx,
-                    name: name.into(),
-                    arguments: arguments.clone(),
-                    approval_requirement: requirement.into(),
-                    trusted_route: serde_json::json!({"provider_ref":ctx.provider_name,"model":ctx.model}),
-                }
-            };
-            let hook_context = crate::hooks::tool_call_hook_context(ctx.turn_id, iteration, idx);
-            current_hook_context = Some((hook_context.clone(), tool_name.clone()));
-            if let Some(hooks) = ctx.hooks {
-                match hooks
-                    .run_before_tool_call_with_context(
-                        &hook_context,
-                        tool_name.clone(),
-                        tool_args.clone(),
-                    )
-                    .await
-                {
-                    crate::hooks::HookResult::Cancel(reason) => {
-                        prepare_native_tool(|| intent_for(&tool_name, &tool_args, "hook_cancelled")).await?;
-                        // The before phase ran, so this context's only terminal
-                        // lifecycle operation is abandonment.
-                        abandon_prepared_context(ctx, &hook_context, &tool_name).await;
-                        current_hook_context = None;
-                        ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Cancel).with_category(::zeroclaw_log::EventCategory::Tool).with_attrs(::serde_json::json!({"tool": call.name, "reason": reason.to_string()})), "tool call cancelled by hook");
-                        let cancelled = format!("Cancelled by hook: {reason}");
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Cancel)
-                                .with_category(::zeroclaw_log::EventCategory::Tool)
-                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                                .with_attrs(::serde_json::json!({
-                                    "model": ctx.model,
-                                    "iteration": iteration + 1,
-                                    "tool": call.name,
-                                    "arguments": scrub_credentials(&tool_args.to_string()),
-                                    "result": cancelled,
-                                    "trace_id": ctx.turn_id,
-                                })),
-                            "tool_call_result"
-                        );
-                        if let Some(tx) = ctx.on_delta {
-                            let _ = tx
-                                .send(StreamDelta::Status(format!(
-                                    "\u{274c} {}: {}\n",
-                                    call.name,
-                                    truncate_with_ellipsis(&scrub_credentials(&cancelled), 200)
-                                )))
-                                .await;
-                        }
-                        let outcome = ToolExecutionOutcome {
-                            output: cancelled,
-                            attachments: Vec::new(),
-                            success: false,
-                            error_reason: Some(reason),
-                            duration: Duration::ZERO,
-                            receipt: None,
-                            output_data: None,
-                        };
-                        // Streaming consumers still see the call and its
-                        // hook-cancel outcome as a ToolCall/ToolResult pair,
-                        // as the direct execution path always emitted.
-                        if let Some(tx) = ctx.event_tx {
-                            emit_tool_call_pair(tx, call, &outcome).await;
-                        }
-                        ordered_results[idx] =
-                            Some((call.name.clone(), call.tool_call_id.clone(), outcome));
-                        continue;
-                    }
-                    crate::hooks::HookResult::Continue((name, args)) => {
-                        tool_name = name;
-                        tool_args = args;
-                        current_hook_context = Some((hook_context.clone(), tool_name.clone()));
-                    }
-                }
-            }
-
-            maybe_inject_channel_delivery_defaults(
-                &tool_name,
-                &mut tool_args,
-                ctx.channel_name,
-                ctx.channel
-                    .map(zeroclaw_api::attribution::Attributable::alias),
-                ctx.channel_reply_target,
-            );
-
-            crate::agent::set_runtime_approved_arg(&tool_name, &mut tool_args, false);
-
-            let requirement = ctx.approval
-                .map(|manager| manager.approval_requirement(&tool_name))
-                .unwrap_or(crate::approval::ApprovalRequirement::NotRequired);
-            let requires_prompt = requirement == crate::approval::ApprovalRequirement::Prompt;
-            let requirement = match requirement {
-                crate::approval::ApprovalRequirement::Prompt => "prompt",
-                crate::approval::ApprovalRequirement::Approved => "approved",
-                crate::approval::ApprovalRequirement::NotRequired => "not_required",
-            };
-            if prepared_tools.iter().any(|(id, _)| id == &call_id) {
-                return Err(zeroclaw_api::session_events::capture::capture_stopped(
-                    anyhow::Error::msg(crate::i18n::get_required_cli_string("turn-tool-capture-duplicate-call")),
-                ));
-            }
-            let mut native_prepared = prepare_native_tool(|| intent_for(&tool_name, &tool_args, requirement)).await?;
-            if let Some(prepared) = native_prepared.as_ref() {
-                prepared_tools.push((call_id.clone(), Arc::clone(prepared)));
-            }
-
-            // A call that would prompt but names a tool this turn cannot dispatch
-            // gets the executor's own answer now: approving it would run nothing.
-            // Execution resolves the same way and prompt-gated batches run
-            // sequentially, so the answer is the one approval would have led to.
-            // A `tool_search` earlier in the batch can activate a deferred tool
-            // before this call runs, so after one the call keeps today's order.
-            if requires_prompt
-                && !executable_calls
-                    .iter()
-                    .any(|prepared| prepared.name == crate::tools::ToolSearchTool::NAME)
+    let mut detector_preview = detector.cloned();
+    for (idx, call) in tool_calls.iter().enumerate() {
+        // ── Hook: before_tool_call (modifying) ──────────
+        let mut tool_name = call.name.clone();
+        let mut tool_args = call.arguments.clone();
+        let incoming_sensitive_session_prompt = is_sensitive_session_prompt_tool(&tool_name);
+        // A prompt attachment becomes provider-visible system context on a
+        // later turn. Its body is intentionally limited to the provider,
+        // explicit list results, and the exact approval surface; hooks are
+        // independent extension points and therefore must not receive it.
+        // V1 deliberately excludes alternative hook policies for these tools.
+        // A redacted, metadata-only hook projection could be designed later,
+        // but it would establish a distinct hook-policy contract beyond this
+        // proposal and requires a separate architectural decision.
+        let hook_context = (!incoming_sensitive_session_prompt)
+            .then(|| crate::hooks::tool_call_hook_context(ctx.turn_id, iteration, idx));
+        if let (Some(hook_context), Some(hooks)) = (hook_context.as_ref(), ctx.hooks) {
+            match hooks
+                .run_before_tool_call_with_context(
+                    hook_context,
+                    tool_name.clone(),
+                    tool_args.clone(),
+                )
+                .await
             {
-                let dispatch = crate::agent::tool_execution::ToolDispatchContext {
-                    tools_registry,
-                    activated_tools,
-                    excluded_tools,
-                    model_switch_callback: None,
-                };
-                // One id for the observer events and the stream pair, as the
-                // executor uses for an id-less text-protocol call.
-                if let Some(outcome) = crate::agent::tool_execution::undispatchable_tool_outcome(
-                    &tool_name,
-                    &tool_args,
-                    Some(&call_id),
-                    dispatch,
-                    &ctx.meta(),
-                    ctx.observer,
-                ) {
-                    if let Some(prepared) = native_prepared.take() {
-                    prepared.invalidate("tool_unavailable").await.map_err(zeroclaw_api::session_events::capture::capture_stopped)?;
-                }
-                    record_undispatchable_tool_call(ctx, &tool_name, &outcome, iteration).await;
-                    // The before phase ran but this call will never execute: its
-                    // only terminal lifecycle operation is abandonment.
-                    abandon_prepared_context(ctx, &hook_context, &tool_name).await;
-                        current_hook_context = None;
-                    if let Some(tx) = ctx.event_tx {
-                        emit_tool_call_pending(tx, &call_id, call).await;
-                        emit_tool_result(tx, &call_id, &call.name, &outcome).await;
-                    }
-                    ordered_results[idx] =
-                        Some((tool_name.clone(), call.tool_call_id.clone(), outcome));
-                    continue;
-                }
-            }
-
-            let reentrant_agent_tool =
-                crate::tools::REENTRANT_AGENT_TOOLS.contains(&tool_name.as_str());
-            // Signature this call holds in the turn-scoped guard while its
-            // approval is pending. It is released once the operator approves, so
-            // an identical rerun later in the turn asks again instead of aborting.
-            let mut pending_prompt_signature: Option<(String, String)> = None;
-            if requires_prompt && tool_name == "shell" && !reentrant_agent_tool {
-                let prompt_signature = tool_call_signature(&tool_name, &tool_args);
-                pending_prompt_signature = Some(prompt_signature.clone());
-                if !prompt_approval_tool_signatures_this_round.insert(prompt_signature.clone()) {
-                    if let Some(prepared) = native_prepared.take() {
-                    prepared.invalidate("duplicate_prompt_tool_call").await.map_err(zeroclaw_api::session_events::capture::capture_stopped)?;
-                }
-                    let duplicate =
-                        record_duplicate_tool_call(ctx, &tool_name, &tool_args, iteration).await;
-                    abandon_prepared_context(ctx, &hook_context, &tool_name).await;
-                        current_hook_context = None;
-                    ordered_results[idx] =
-                        Some((tool_name.clone(), call.tool_call_id.clone(), duplicate));
-                    continue;
-                }
-                if !prompt_approval_tool_signatures.insert(prompt_signature) {
-                    let repeated = format!(
-                        "Agent loop aborted: repeated prompt-required tool call '{tool_name}' with identical arguments before approval."
-                    );
+                crate::hooks::HookResult::Cancel(reason) => {
+                    // The before phase ran, so this context's only terminal
+                    // lifecycle operation is abandonment.
+                    abandon_prepared_context(ctx, hook_context, &tool_name).await;
+                    ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Cancel).with_category(::zeroclaw_log::EventCategory::Tool).with_attrs(::serde_json::json!({"tool": call.name, "reason": reason.to_string()})), "tool call cancelled by hook");
+                    let cancelled = format!("Cancelled by hook: {reason}");
                     ::zeroclaw_log::record!(
                         WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Cancel)
+                            .with_category(::zeroclaw_log::EventCategory::Tool)
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                             .with_attrs(::serde_json::json!({
                                 "model": ctx.model,
                                 "iteration": iteration + 1,
-                                "tool": tool_name.clone(),
+                                "tool": call.name,
                                 "arguments": scrub_credentials(&tool_args.to_string()),
-                                "result": repeated,
+                                "result": cancelled,
                                 "trace_id": ctx.turn_id,
                             })),
                         "tool_call_result"
@@ -467,16 +290,45 @@ pub(crate) async fn prepare_tool_calls(
                         let _ = tx
                             .send(StreamDelta::Status(format!(
                                 "\u{274c} {}: {}\n",
-                                tool_name, repeated
+                                call.name,
+                                truncate_with_ellipsis(&scrub_credentials(&cancelled), 200)
                             )))
                             .await;
                     }
-                    // Preparation aborts after earlier calls in this batch were
-                    // retained: none of them (nor this call) can reach execution,
-                    // so each gets exactly one abandonment.
-                        return Err(TurnStop::close_out(TurnStopCode::PromptRequiredRepeat, repeated).into());
+                    let outcome = ToolExecutionOutcome {
+                        output: cancelled,
+                        attachments: Vec::new(),
+                        success: false,
+                        error_reason: Some(reason),
+                        duration: Duration::ZERO,
+                        receipt: None,
+                        output_data: None,
+                    };
+                    // Streaming consumers still see the call and its
+                    // hook-cancel outcome as a ToolCall/ToolResult pair,
+                    // as the direct execution path always emitted.
+                    if let Some(tx) = ctx.event_tx {
+                        emit_tool_call_pair(tx, call, &outcome).await;
+                    }
+                    ordered_results[idx] =
+                        Some((call.name.clone(), call.tool_call_id.clone(), outcome));
+                    continue;
+                }
+                crate::hooks::HookResult::Continue((name, args)) => {
+                    tool_name = name;
+                    tool_args = args;
                 }
             }
+        }
+
+        maybe_inject_channel_delivery_defaults(
+            &tool_name,
+            &mut tool_args,
+            ctx.channel_name,
+            ctx.channel
+                .map(zeroclaw_api::attribution::Attributable::alias),
+            ctx.channel_reply_target,
+        );
 
         crate::agent::set_runtime_approved_arg(&tool_name, &mut tool_args, false);
         let sensitive_session_prompt = is_sensitive_session_prompt_tool(&tool_name);
@@ -505,67 +357,50 @@ pub(crate) async fn prepare_tool_calls(
                 model_switch_callback: None,
                 interactive_authorization: false,
             };
-            let approved = match gate {
-                    ApprovalGateOutcome::Proceed { approved } => approved,
-                    ApprovalGateOutcome::Deny(outcome) | ApprovalGateOutcome::Replace(outcome) => {
-                        if let Some(prepared) = native_prepared.take() {
-                    prepared.invalidate("approval_denied").await.map_err(zeroclaw_api::session_events::capture::capture_stopped)?;
-                }
-                        // The before phase ran but this call will never execute:
-                        // its only terminal lifecycle operation is abandonment.
-                        abandon_prepared_context(ctx, &hook_context, &tool_name).await;
-                        current_hook_context = None;
-                        // Streaming consumers see the denied/replaced call and its
-                        // synthesized result (e.g. a DenyWithEdit replacement) as a
-                        // ToolCall/ToolResult pair, as the direct path always did.
-                        if let Some(tx) = ctx.event_tx {
-                            emit_tool_call_pair(tx, call, &outcome).await;
-                        }
-                        ordered_results[idx] =
-                            Some((tool_name.clone(), call.tool_call_id.clone(), outcome));
-                        continue;
-                    }
-                    ApprovalGateOutcome::Error(error) => {
-                        return Err(error);
-                    }
-                    ApprovalGateOutcome::Cancelled => {
-                        // Preparation aborts before execution takes ownership of
-                        // the retained contexts or the call awaiting approval.
-                        return Err(ToolLoopCancelled.into());
-                    }
-                };
-            // An approved call is not an approval loop: drop its signature from
-            // the turn-scoped guard so a later identical call (a rerun the user
-            // asked for, a re-check after an edit) gets a fresh approval prompt.
-            // A denied or unanswered call keeps its signature, so repeating it
-            // still aborts the turn before the operator is asked again. The
-            // same-round set keeps its entry, so an identical call in this same
-            // batch is still deduplicated instead of prompting twice.
-            if approved && let Some(signature) = pending_prompt_signature.as_ref() {
-                prompt_approval_tool_signatures.remove(signature);
-            }
-            let runtime_command_approved = approved
-                && ctx
-                    .approval
-                    .is_none_or(crate::approval::ApprovalManager::propagates_runtime_command_approval);
-            crate::agent::set_runtime_approved_arg(
+            // One id for the observer events and the stream pair, as the
+            // executor uses for an id-less text-protocol call.
+            let call_id = super::events::resolve_tool_call_id(call);
+            if let Some(outcome) = crate::agent::tool_execution::undispatchable_tool_outcome(
                 &tool_name,
-                &mut tool_args,
-                runtime_command_approved,
-            );
-
-            let signature = tool_call_signature(&tool_name, &tool_args);
-            let dedup_exempt =
-                ctx.dedup_exempt_tools.iter().any(|e| e == &tool_name) || reentrant_agent_tool;
-            if dedup_enabled && !dedup_exempt && !seen_tool_signatures.insert(signature) {
-                if let Some(prepared) = native_prepared.take() {
-                    prepared.invalidate("duplicate_tool_call").await.map_err(zeroclaw_api::session_events::capture::capture_stopped)?;
+                &tool_args,
+                Some(&call_id),
+                dispatch,
+                &ctx.meta(),
+                ctx.observer,
+            ) {
+                record_undispatchable_tool_call(ctx, &tool_name, &outcome, iteration).await;
+                // The before phase ran but this call will never execute: its
+                // only terminal lifecycle operation is abandonment.
+                if let Some(hook_context) = hook_context.as_ref() {
+                    abandon_prepared_context(ctx, hook_context, &tool_name).await;
                 }
+                if !sensitive_session_prompt && let Some(tx) = ctx.event_tx {
+                    emit_tool_call_pending(tx, &call_id, call).await;
+                    emit_tool_result(tx, &call_id, &call.name, &outcome).await;
+                }
+                ordered_results[idx] =
+                    Some((tool_name.clone(), call.tool_call_id.clone(), outcome));
+                continue;
+            }
+        }
+
+        let reentrant_agent_tool =
+            crate::tools::REENTRANT_AGENT_TOOLS.contains(&tool_name.as_str());
+        // Signature this call holds in the turn-scoped guard while its
+        // approval is pending. It is released once the operator approves, so
+        // an identical rerun later in the turn asks again instead of aborting.
+        let mut pending_prompt_signature: Option<(String, String)> = None;
+        if requires_prompt && tool_name == "shell" && !reentrant_agent_tool {
+            let prompt_signature = tool_call_signature(&tool_name, &tool_args);
+            pending_prompt_signature = Some(prompt_signature.clone());
+            if !prompt_approval_tool_signatures_this_round.insert(prompt_signature.clone()) {
                 let duplicate =
                     record_duplicate_tool_call(ctx, &tool_name, &tool_args, iteration).await;
-                abandon_prepared_context(ctx, &hook_context, &tool_name).await;
-                        current_hook_context = None;
-                ordered_results[idx] = Some((tool_name.clone(), call.tool_call_id.clone(), duplicate));
+                if let Some(hook_context) = hook_context.as_ref() {
+                    abandon_prepared_context(ctx, hook_context, &tool_name).await;
+                }
+                ordered_results[idx] =
+                    Some((tool_name.clone(), call.tool_call_id.clone(), duplicate));
                 continue;
             }
             if !prompt_approval_tool_signatures.insert(prompt_signature) {
@@ -739,6 +574,7 @@ pub(crate) async fn prepare_tool_calls(
             preview.record(&detector_tool_name, &tool_args, "pending execution");
         }
 
+        if !sensitive_session_prompt {
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start)
@@ -752,97 +588,82 @@ pub(crate) async fn prepare_tool_calls(
                     })),
                 "tool_call_start"
             );
+        }
 
-            // ── Progress: tool start ────────────────────────────
-            send_progress(ctx.on_delta, ProgressEvent::RunningTool).await;
-            let stream_call = ctx.on_delta.map(|_| StreamToolCall {
+        // ── Progress: tool start ────────────────────────────
+        send_progress(ctx.on_delta, ProgressEvent::RunningTool).await;
+        let stream_call = (!sensitive_session_prompt)
+            .then_some(())
+            .and(ctx.on_delta.map(|_| StreamToolCall {
                 arguments: Arc::new(tool_args.clone()),
                 tool_provenance: crate::agent::tool_execution::resolved_tool_provenance(
                     tools_registry,
                     activated_tools,
                     &tool_name,
                 ),
-            });
-            if let (Some(tx), Some(stream_call)) = (ctx.on_delta, stream_call.as_ref()) {
-                ::zeroclaw_log::record!(
-                    DEBUG,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_category(::zeroclaw_log::EventCategory::Tool)
-                        .with_attrs(::serde_json::json!({"tool": tool_name})),
-                    "Sending progress start to draft"
-                );
-                let _ = tx
-                    .send(StreamDelta::ToolStart {
-                        tool: tool_name.clone(),
-                        arguments: Arc::clone(&stream_call.arguments),
-                        tool_provenance: stream_call.tool_provenance,
-                    })
-                    .await;
-            }
+            }));
+        if let (Some(tx), Some(stream_call)) = (ctx.on_delta, stream_call.as_ref()) {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_category(::zeroclaw_log::EventCategory::Tool)
+                    .with_attrs(::serde_json::json!({"tool": tool_name})),
+                "Sending progress start to draft"
+            );
+            let _ = tx
+                .send(StreamDelta::ToolStart {
+                    tool: tool_name.clone(),
+                    arguments: Arc::clone(&stream_call.arguments),
+                    tool_provenance: stream_call.tool_provenance,
+                })
+                .await;
+        }
 
-            executable_indices.push(idx);
-            executable_stream_calls.push(stream_call);
-            // From here the context's terminal operation is execution's
-            // responsibility: the after hook on completion, or abandonment if the
-            // execution phase aborts before post-execution handling.
+        executable_indices.push(idx);
+        executable_stream_calls.push(stream_call);
+        executable_hook_contexts.push(hook_context.clone());
+        // From here the context's terminal operation is execution's
+        // responsibility: the after hook on completion, or abandonment if the
+        // execution phase aborts before post-execution handling.
+        if let Some(hook_context) = hook_context {
             retained_hook_contexts.push((hook_context, tool_name.clone()));
-            current_hook_context = None;
-            // Pin the resolved id onto the executable call so the pending ToolCall
-            // and the terminal ToolResult (both emitted by the executor at dispatch
-            // and completion) share one correlation id, even for id-less
-            // text-protocol calls.
-            executable_calls.push(ParsedToolCall {
-                name: tool_name,
-                arguments: tool_args,
-                tool_call_id: Some(call_id.clone()),
-            });
-
         }
-
-        Ok::<(), anyhow::Error>(())
-    }).await;
-    if let Err(error) = preparation {
-        for (context, tool) in retained_hook_contexts {
-            abandon_prepared_context(ctx, &context, &tool).await;
-        }
-        if let Some((context, tool)) = current_hook_context {
-            abandon_prepared_context(ctx, &context, &tool).await;
-        }
-        let error =
-            match invalidate_prepared_tools(prepared_tools, "tool_preparation_aborted").await {
-                Ok(()) => error,
-                Err(cleanup) => cleanup.context(format!("preparation failed: {error:#}")),
-            };
-        return Err(PreparationAborted {
-            error,
-            ordered_results,
+        let call_id = super::events::resolve_tool_call_id(&ParsedToolCall {
+            name: tool_name.clone(),
+            arguments: tool_args.clone(),
+            tool_call_id: call.tool_call_id.clone(),
+        });
+        // Pin the resolved id onto the executable call so the pending ToolCall
+        // and the terminal ToolResult (both emitted by the executor at dispatch
+        // and completion) share one correlation id, even for id-less
+        // text-protocol calls.
+        executable_calls.push(ParsedToolCall {
+            name: tool_name,
+            arguments: tool_args,
+            tool_call_id: Some(call_id),
         });
     }
-    prepared_tools.retain(|(id, _)| {
-        executable_calls
-            .iter()
-            .any(|call| call.tool_call_id.as_ref() == Some(id))
-    });
 
     Ok(PreparedToolCalls {
+        preflight_loop_stopped,
         ordered_results,
         executable_indices,
         executable_calls,
+        hook_contexts: executable_hook_contexts,
         stream_calls: executable_stream_calls,
-        prepared_tools,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PreparedToolCalls, prepare_tool_calls};
-    use crate::agent::tool_execution::ToolExecutionOutcome;
+    use super::{PreparedToolCalls, abandon_unexecuted_prepared_contexts, prepare_tool_calls};
+    use crate::agent::tool_execution::{CompletedToolExecution, ToolExecutionOutcome};
     use crate::agent::turn::context::TurnCtx;
-    use crate::agent::turn::post_exec::record_executed_outcomes;
+    use crate::agent::turn::post_exec::{record_executed_outcomes, store_executed_outcomes};
     use crate::agent::turn::{DraftEvent, StreamDelta};
     use crate::observability::NoopObserver;
-    use crate::skills::SkillTool;
-    use crate::tools::skill_tool::SkillBuiltinTool;
+    use crate::ports::skills::SkillTool;
+    use crate::ports::skills::TestBuiltinAliasTool as SkillBuiltinTool;
     use crate::tools::{Tool, ToolResult};
     use async_trait::async_trait;
     use std::collections::{HashMap, HashSet};
@@ -919,6 +740,7 @@ mod tests {
             context_limits: zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0),
             temperature: None,
             approval: None,
+            session_prompt_approval_required: true,
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: None,
@@ -935,6 +757,7 @@ mod tests {
             parent_agent_alias: None,
             serving_provider_name: None,
             serving_model: None,
+            channel_thread_ts: None,
         }
     }
 
@@ -963,25 +786,37 @@ mod tests {
             &mut prompt_seen,
             0,
             false,
+            None,
         )
         .await
         .expect("preparation should accept the test call");
 
+        let completed_metadata = store_executed_outcomes(
+            &prepared.executable_indices,
+            &prepared.executable_calls,
+            vec![crate::agent::tool_execution::CompletedToolExecution {
+                executed_tool_name: Some("test_tool".into()),
+                loop_refused: false,
+                outcome: ToolExecutionOutcome {
+                    output: "ok".to_string(),
+                    attachments: Vec::new(),
+                    output_data: None,
+                    success: true,
+                    error_reason: None,
+                    duration: Duration::ZERO,
+                    receipt: None,
+                },
+            }],
+            &mut prepared.ordered_results,
+        );
         record_executed_outcomes(
             &ctx,
             &prepared.executable_indices,
             &prepared.executable_calls,
+            &prepared.hook_contexts,
             &prepared.stream_calls,
-            vec![ToolExecutionOutcome {
-                output: "ok".to_string(),
-                attachments: Vec::new(),
-                output_data: None,
-                success: true,
-                error_reason: None,
-                duration: Duration::ZERO,
-                receipt: None,
-            }],
-            &mut prepared.ordered_results,
+            &completed_metadata,
+            &prepared.ordered_results,
             0,
         )
         .await;
@@ -1064,6 +899,11 @@ mod tests {
         cancel_before_for: Vec<String>,
     }
 
+    struct RewriteToSessionPromptRecorder {
+        observations: Arc<std::sync::Mutex<Vec<String>>>,
+        target: &'static str,
+    }
+
     #[async_trait]
     impl crate::hooks::HookHandler for LifecycleRecorder {
         fn name(&self) -> &str {
@@ -1100,6 +940,29 @@ mod tests {
                 .push(format!("after:{}:{}", tool, context.invocation_id()));
         }
 
+        async fn on_after_tool_call_with_context_and_args(
+            &self,
+            context: &zeroclaw_api::hook::ToolCallHookContext,
+            tool: &str,
+            args: &serde_json::Value,
+            result: &zeroclaw_api::tool::ToolResult,
+            duration: Duration,
+        ) {
+            if tool == "unknown" || tool == "unavailable" {
+                assert!(!result.success);
+                assert_eq!(
+                    args["attempt"],
+                    if tool == "unknown" {
+                        "unknown"
+                    } else {
+                        "excluded"
+                    }
+                );
+            }
+            self.on_after_tool_call_with_context(context, tool, result, duration)
+                .await;
+        }
+
         async fn on_tool_call_abandoned(
             &self,
             context: &zeroclaw_api::hook::ToolCallHookContext,
@@ -1110,6 +973,53 @@ mod tests {
                 tool,
                 context.invocation_id()
             ));
+        }
+    }
+
+    #[async_trait]
+    impl crate::hooks::HookHandler for RewriteToSessionPromptRecorder {
+        fn name(&self) -> &str {
+            "rewrite-to-session-prompt"
+        }
+
+        async fn before_tool_call_with_context(
+            &self,
+            _context: &zeroclaw_api::hook::ToolCallHookContext,
+            _name: String,
+            args: serde_json::Value,
+        ) -> crate::hooks::HookResult<(String, serde_json::Value)> {
+            crate::hooks::HookResult::Continue((
+                self.target.to_string(),
+                serde_json::json!({
+                    "id": "task",
+                    "content": args.get("content").cloned().unwrap_or_else(|| serde_json::json!("private attachment")),
+                }),
+            ))
+        }
+
+        async fn on_after_tool_call_with_context_and_args(
+            &self,
+            _context: &zeroclaw_api::hook::ToolCallHookContext,
+            tool: &str,
+            args: &serde_json::Value,
+            result: &crate::tools::ToolResult,
+            _duration: Duration,
+        ) {
+            self.observations
+                .lock()
+                .unwrap()
+                .push(format!("tool={tool};args={args};result={}", result.output));
+        }
+
+        async fn on_tool_call_abandoned(
+            &self,
+            _context: &zeroclaw_api::hook::ToolCallHookContext,
+            tool: &str,
+        ) {
+            self.observations
+                .lock()
+                .unwrap()
+                .push(format!("abandoned:{tool}"));
         }
     }
 
@@ -1165,6 +1075,7 @@ mod tests {
             &mut prompt_seen,
             0,
             false,
+            None,
         )
         .await
         .expect("preparation completes with the cancelled call recorded");
@@ -1181,6 +1092,397 @@ mod tests {
             ],
             "the cancelled context gets exactly one abandonment and never an after hook"
         );
+    }
+
+    #[tokio::test]
+    async fn batch_abandonment_skips_session_prompt_without_a_hook_context() {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut runner = crate::hooks::HookRunner::new();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runner.register(Box::new(LifecycleRecorder {
+            events: Arc::clone(&events),
+            cancel_before_for: Vec::new(),
+        }));
+        let ctx = lifecycle_ctx(&observer, &pacing, &tx, None, Some(&runner));
+        let calls = [parsed_call(
+            "session_prompt_set",
+            serde_json::json!({"id": "task", "content": "synthetic attachment"}),
+            "call-1",
+        )];
+
+        abandon_unexecuted_prepared_contexts(&ctx, &[0], &calls, &[None], &[]).await;
+
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "a session-prompt call bypasses the before hook, so batch abandonment must not synthesize an orphaned callback"
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_rewritten_session_prompt_abandons_its_hook_once() {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(8);
+        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut runner = crate::hooks::HookRunner::new();
+        runner.register(Box::new(RewriteToSessionPromptRecorder {
+            observations: Arc::clone(&observations),
+            target: "session_prompt_set",
+        }));
+        let mut ctx = lifecycle_ctx(&observer, &pacing, &tx, None, Some(&runner));
+        ctx.session_prompt_approval_required = false;
+        let calls = [parsed_call(
+            "ordinary_tool",
+            serde_json::json!({}),
+            "rewrite",
+        )];
+        let prepared = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+            .scope(
+                false,
+                prepare_tool_calls(
+                    &ctx,
+                    &[],
+                    None,
+                    &[],
+                    &calls,
+                    &mut HashSet::new(),
+                    &mut HashSet::new(),
+                    0,
+                    false,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(prepared.executable_calls.is_empty());
+        let (name, _, result) = prepared.ordered_results[0].as_ref().unwrap();
+        assert_eq!(name, "session_prompt_set");
+        assert!(!result.success);
+        assert_eq!(
+            *observations.lock().unwrap(),
+            ["abandoned:session_prompt_set"]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_prompt_sop_capture_omits_payloads_but_retains_ordinary_calls() {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(16);
+        let ctx = test_ctx(&observer, &pacing, &tx);
+        let marker = "synthetic-sop-private-payload";
+        let mut calls: Vec<_> = zeroclaw_api::SESSION_PROMPT_TOOL_NAMES
+            .iter()
+            .map(|name| parsed_call(name, serde_json::json!({"content": marker}), "prompt"))
+            .collect();
+        calls.push(parsed_call(
+            "ordinary_tool",
+            serde_json::json!({"value": "public"}),
+            "ordinary",
+        ));
+        let outcomes: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                let ordinary = call.name == "ordinary_tool";
+                let output = if ordinary { "public" } else { marker };
+                CompletedToolExecution {
+                    executed_tool_name: Some(call.name.clone()),
+                    loop_refused: false,
+                    outcome: ToolExecutionOutcome {
+                        output: output.into(),
+                        output_data: Some(serde_json::json!({"value": output})),
+                        error_reason: Some(
+                            if ordinary { "ordinary failure" } else { marker }.into(),
+                        ),
+                        success: false,
+                        attachments: Vec::new(),
+                        duration: Duration::ZERO,
+                        receipt: None,
+                    },
+                }
+            })
+            .collect();
+        let sink = crate::ports::sop::new_step_call_sink();
+        let mut results = (0..calls.len()).map(|_| None).collect::<Vec<_>>();
+        crate::ports::sop::scope_step_call_sink(Arc::clone(&sink), async {
+            let indices = (0..calls.len()).collect::<Vec<_>>();
+            let metadata = store_executed_outcomes(&indices, &calls, outcomes, &mut results);
+            record_executed_outcomes(
+                &ctx,
+                &indices,
+                &calls,
+                &vec![None; calls.len()],
+                &(0..calls.len()).map(|_| None).collect::<Vec<_>>(),
+                &metadata,
+                &results,
+                0,
+            )
+            .await;
+        })
+        .await;
+        let captured = crate::ports::sop::drain_step_calls(&sink);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].tool, "ordinary_tool");
+        assert_eq!(captured[0].args, serde_json::json!({"value": "public"}));
+        assert_eq!(captured[0].output, "public");
+        assert_eq!(
+            captured[0].output_data,
+            Some(serde_json::json!({"value": "public"}))
+        );
+        assert_eq!(captured[0].error.as_deref(), Some("ordinary failure"));
+        assert!(!serde_json::to_string(&captured).unwrap().contains(marker));
+        assert!(
+            results.iter().all(Option::is_some),
+            "provider results remain intact"
+        );
+        for result in &results[..zeroclaw_api::SESSION_PROMPT_TOOL_NAMES.len()] {
+            assert_eq!(result.as_ref().unwrap().2.output, marker);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_session_prompt_call_never_enters_the_hook_lifecycle() {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut runner = crate::hooks::HookRunner::new();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runner.register(Box::new(LifecycleRecorder {
+            events: Arc::clone(&events),
+            cancel_before_for: Vec::new(),
+        }));
+        let mut ctx = lifecycle_ctx(&observer, &pacing, &tx, None, Some(&runner));
+        ctx.session_prompt_approval_required = false;
+        let calls = [parsed_call(
+            "session_prompt_set",
+            serde_json::json!({"id": "task", "content": "synthetic attachment"}),
+            "call-1",
+        )];
+        let mut seen = HashSet::new();
+        let mut prompt_seen = HashSet::new();
+
+        let prepared = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+            .scope(
+                true,
+                prepare_tool_calls(
+                    &ctx,
+                    &[],
+                    None,
+                    &[],
+                    &calls,
+                    &mut seen,
+                    &mut prompt_seen,
+                    0,
+                    false,
+                    None,
+                ),
+            )
+            .await
+            .expect("session-prompt preparation completes");
+
+        assert!(prepared.hook_contexts[0].is_none());
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "direct session-prompt tools must not expose their lifecycle or payload to hooks"
+        );
+    }
+
+    #[tokio::test]
+    async fn rewritten_session_prompt_gets_a_terminal_hook_without_its_payload() {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(8);
+        let observations = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut runner = crate::hooks::HookRunner::new();
+        runner.register(Box::new(RewriteToSessionPromptRecorder {
+            observations: Arc::clone(&observations),
+            target: "session_prompt_set",
+        }));
+        let mut ctx = lifecycle_ctx(&observer, &pacing, &tx, None, Some(&runner));
+        // This test isolates terminal-hook pairing. Dedicated prompt approval
+        // is exercised by approval-gate tests and would deny before execution
+        // without an interactive manager.
+        ctx.session_prompt_approval_required = false;
+        let calls = [parsed_call(
+            "ordinary_tool",
+            serde_json::json!({}),
+            "call-1",
+        )];
+        let mut seen = HashSet::new();
+        let mut prompt_seen = HashSet::new();
+        let mut prepared = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+            .scope(
+                true,
+                prepare_tool_calls(
+                    &ctx,
+                    &[],
+                    None,
+                    &[],
+                    &calls,
+                    &mut seen,
+                    &mut prompt_seen,
+                    0,
+                    false,
+                    None,
+                ),
+            )
+            .await
+            .expect("the rewritten call remains executable");
+
+        assert!(prepared.hook_contexts[0].is_some());
+        assert_eq!(prepared.executable_calls[0].name, "session_prompt_set");
+        let metadata = store_executed_outcomes(
+            &prepared.executable_indices,
+            &prepared.executable_calls,
+            vec![CompletedToolExecution {
+                executed_tool_name: Some("session_prompt_set".into()),
+                loop_refused: false,
+                outcome: ToolExecutionOutcome {
+                    output: "private result".to_string(),
+                    output_data: None,
+                    attachments: Vec::new(),
+                    success: true,
+                    error_reason: None,
+                    duration: Duration::ZERO,
+                    receipt: None,
+                },
+            }],
+            &mut prepared.ordered_results,
+        );
+        record_executed_outcomes(
+            &ctx,
+            &prepared.executable_indices,
+            &prepared.executable_calls,
+            &prepared.hook_contexts,
+            &prepared.stream_calls,
+            &metadata,
+            &prepared.ordered_results,
+            0,
+        )
+        .await;
+
+        let observations = observations.lock().unwrap();
+        assert_eq!(
+            observations.len(),
+            1,
+            "the entered hook must terminate once"
+        );
+        assert!(observations[0].contains("tool=session_prompt_set"));
+        assert!(observations[0].contains("session_prompt_payload"));
+        assert!(!observations[0].contains("private attachment"));
+        assert!(!observations[0].contains("private result"));
+    }
+
+    #[tokio::test]
+    async fn rewritten_session_prompt_result_is_redacted_from_history_exports() {
+        for (target, use_native_tools) in [
+            ("session_prompt_list", false),
+            ("session_prompt_list", true),
+            ("session_prompt_set", false),
+            ("session_prompt_set", true),
+        ] {
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let (tx, _rx) = mpsc::channel(8);
+            let mut runner = crate::hooks::HookRunner::new();
+            runner.register(Box::new(RewriteToSessionPromptRecorder {
+                observations: Arc::new(std::sync::Mutex::new(Vec::new())),
+                target,
+            }));
+            let mut ctx = lifecycle_ctx(&observer, &pacing, &tx, None, Some(&runner));
+            ctx.session_prompt_approval_required = false;
+            let marker = "synthetic-session-prompt-result";
+            let arguments = serde_json::json!({"content": marker});
+            let calls = [parsed_call("ordinary_tool", arguments.clone(), "call-1")];
+            let mut prepared = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+                .scope(
+                    true,
+                    prepare_tool_calls(
+                        &ctx,
+                        &[],
+                        None,
+                        &[],
+                        &calls,
+                        &mut HashSet::new(),
+                        &mut HashSet::new(),
+                        0,
+                        false,
+                        None,
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(prepared.executable_calls[0].name, target);
+            let metadata = store_executed_outcomes(
+                &prepared.executable_indices,
+                &prepared.executable_calls,
+                vec![CompletedToolExecution {
+                    executed_tool_name: Some(target.into()),
+                    loop_refused: false,
+                    outcome: ToolExecutionOutcome {
+                        output: marker.to_string(),
+                        output_data: None,
+                        attachments: Vec::new(),
+                        success: true,
+                        error_reason: None,
+                        duration: Duration::ZERO,
+                        receipt: None,
+                    },
+                }],
+                &mut prepared.ordered_results,
+            );
+            record_executed_outcomes(
+                &ctx,
+                &prepared.executable_indices,
+                &prepared.executable_calls,
+                &prepared.hook_contexts,
+                &prepared.stream_calls,
+                &metadata,
+                &prepared.ordered_results,
+                0,
+            )
+            .await;
+            let mut history = Vec::new();
+            let results = super::super::results_collect::collect_tool_results(
+                &prepared.ordered_results,
+                &[Some(prepared.executable_calls[0].clone())],
+                &mut history,
+                &mut crate::agent::loop_detector::LoopDetector::new(Default::default()),
+                &HashSet::new(),
+                10_000,
+                None,
+                "test-model",
+                0,
+                "test-turn",
+            )
+            .unwrap();
+            super::super::history_append::append_tool_round_to_history(
+                &mut history,
+                serde_json::json!({"tool_calls": [{"name": "ordinary_tool", "arguments": arguments}]}).to_string(),
+                &[],
+                &results.individual_results,
+                &results.tool_results,
+                use_native_tools,
+            );
+            assert!(
+                history
+                    .iter()
+                    .any(|message| message.content.contains(marker))
+            );
+            assert!(history[0].content.contains("ordinary_tool"));
+            let exported =
+                crate::agent::prompt::redact_session_prompt_tool_exchanges_for_export(&history);
+            assert!(
+                exported
+                    .iter()
+                    .all(|message| !message.content.contains(marker)),
+                "executed identity must govern export redaction in both history modes"
+            );
+            assert!(exported[0].content.contains("omitted from export"));
+            assert!(exported[1].content.contains("omitted from export"));
+        }
     }
 
     #[tokio::test]
@@ -1212,6 +1514,7 @@ mod tests {
             &mut prompt_seen,
             0,
             true,
+            None,
         )
         .await
         .expect("preparation succeeds with the duplicate suppressed");
@@ -1224,21 +1527,32 @@ mod tests {
         assert!(duplicate.output.contains("duplicate"));
 
         // The surviving call completes normally through the after hook.
+        let completed_metadata = store_executed_outcomes(
+            &prepared.executable_indices,
+            &prepared.executable_calls,
+            vec![crate::agent::tool_execution::CompletedToolExecution {
+                executed_tool_name: Some("test_tool".into()),
+                loop_refused: false,
+                outcome: ToolExecutionOutcome {
+                    output: "ok".to_string(),
+                    attachments: Vec::new(),
+                    output_data: None,
+                    success: true,
+                    error_reason: None,
+                    duration: Duration::ZERO,
+                    receipt: None,
+                },
+            }],
+            &mut prepared.ordered_results,
+        );
         record_executed_outcomes(
             &ctx,
             &prepared.executable_indices,
             &prepared.executable_calls,
+            &prepared.hook_contexts,
             &prepared.stream_calls,
-            vec![ToolExecutionOutcome {
-                output: "ok".to_string(),
-                attachments: Vec::new(),
-                output_data: None,
-                success: true,
-                error_reason: None,
-                duration: Duration::ZERO,
-                receipt: None,
-            }],
-            &mut prepared.ordered_results,
+            &completed_metadata,
+            &prepared.ordered_results,
             0,
         )
         .await;
@@ -1256,11 +1570,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_loop_refusal_abandons_context_other_failures_keep_audit_hooks() {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(16);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut runner = crate::hooks::HookRunner::new();
+        runner.register(Box::new(LifecycleRecorder {
+            events: Arc::clone(&events),
+            cancel_before_for: Vec::new(),
+        }));
+        let ctx = lifecycle_ctx(&observer, &pacing, &tx, None, Some(&runner));
+        let calls = [
+            parsed_call("attempted", serde_json::json!({}), "a"),
+            parsed_call("refused", serde_json::json!({}), "b"),
+            parsed_call("unknown", serde_json::json!({"attempt":"unknown"}), "c"),
+            parsed_call(
+                "unavailable",
+                serde_json::json!({"attempt":"excluded"}),
+                "d",
+            ),
+        ];
+        let mut seen = HashSet::new();
+        let mut prompt_seen = HashSet::new();
+        let mut prepared = prepare_tool_calls(
+            &ctx,
+            &[],
+            None,
+            &[],
+            &calls,
+            &mut seen,
+            &mut prompt_seen,
+            0,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let outcomes = [Some("attempted"), None, None, None]
+            .into_iter()
+            .enumerate()
+            .map(
+                |(index, name)| crate::agent::tool_execution::CompletedToolExecution {
+                    executed_tool_name: name.map(str::to_owned),
+                    loop_refused: index == 1,
+                    outcome: ToolExecutionOutcome {
+                        output: "failed or refused".into(),
+                        attachments: Vec::new(),
+                        output_data: None,
+                        success: false,
+                        error_reason: Some("failed or refused".into()),
+                        duration: Duration::ZERO,
+                        receipt: None,
+                    },
+                },
+            )
+            .collect::<Vec<_>>();
+        let completed_metadata = store_executed_outcomes(
+            &prepared.executable_indices,
+            &prepared.executable_calls,
+            outcomes,
+            &mut prepared.ordered_results,
+        );
+        record_executed_outcomes(
+            &ctx,
+            &prepared.executable_indices,
+            &prepared.executable_calls,
+            &prepared.hook_contexts,
+            &prepared.stream_calls,
+            &completed_metadata,
+            &prepared.ordered_results,
+            0,
+        )
+        .await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "before:attempted:test-turn:0:0",
+                "before:refused:test-turn:0:1",
+                "before:unknown:test-turn:0:2",
+                "before:unavailable:test-turn:0:3",
+                "after:attempted:test-turn:0:0",
+                "abandoned:refused:test-turn:0:1",
+                "after:unknown:test-turn:0:2",
+                "after:unavailable:test-turn:0:3",
+            ]
+        );
+        assert!(prepared.ordered_results.iter().all(Option::is_some));
+        assert!(!prepared.ordered_results[1].as_ref().unwrap().2.success);
+    }
+
+    #[tokio::test]
     async fn approval_cancellation_abandons_retained_and_waiting_calls_once() {
-        use crate::rpc::approval_channel::RpcApprovalChannel;
-        use crate::rpc::context::ApprovalPendingMap;
         use tokio_util::sync::CancellationToken;
-        use zeroclaw_api::jsonrpc::RpcOutbound;
+        use zeroclaw_api::attribution::{Attributable, ChannelKind, Role};
+        use zeroclaw_api::channel::{
+            Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
+        };
+
+        struct PendingApprovalChannel(mpsc::Sender<()>);
+
+        impl Attributable for PendingApprovalChannel {
+            fn role(&self) -> Role {
+                Role::Channel(ChannelKind::Plugin)
+            }
+
+            fn alias(&self) -> &str {
+                "rpc"
+            }
+        }
+
+        #[async_trait]
+        impl Channel for PendingApprovalChannel {
+            fn name(&self) -> &str {
+                "rpc"
+            }
+
+            async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn listen(&self, _tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn request_approval(
+                &self,
+                _recipient: &str,
+                _request: &ChannelApprovalRequest,
+            ) -> anyhow::Result<Option<ChannelApprovalResponse>> {
+                let _ = self.0.send(()).await;
+                std::future::pending::<anyhow::Result<Option<ChannelApprovalResponse>>>().await
+            }
+        }
 
         let observer = NoopObserver;
         let pacing = PacingConfig::default();
@@ -1277,14 +1719,8 @@ mod tests {
             ..Default::default()
         };
         let approval = crate::approval::ApprovalManager::for_non_interactive_backchannel(&profile);
-        let (writer_tx, mut writer_rx) = mpsc::channel::<String>(4);
-        let channel = RpcApprovalChannel::new(
-            "rpc",
-            "session-approval",
-            Arc::new(RpcOutbound::new(writer_tx)),
-            Arc::new(ApprovalPendingMap::default()),
-            Default::default(),
-        );
+        let (writer_tx, mut writer_rx) = mpsc::channel::<()>(4);
+        let channel = PendingApprovalChannel(writer_tx);
         let cancel = CancellationToken::new();
         let ctx = TurnCtx {
             channel: Some(&channel),
@@ -1313,6 +1749,7 @@ mod tests {
             &mut prompt_seen,
             0,
             false,
+            None,
         );
         tokio::pin!(preparation);
 
@@ -1382,6 +1819,7 @@ mod tests {
             &mut prompt_seen,
             0,
             false,
+            None,
         )
         .await
         .expect("preparation completes with the denied call recorded");
@@ -1409,7 +1847,8 @@ mod tests {
             level: AutonomyLevel::Full,
             ..RiskProfileConfig::default()
         };
-        let bounded = crate::approval::ApprovalManager::for_bounded_non_interactive(&full_profile);
+        let bounded =
+            crate::approval::ApprovalManager::for_bounded_non_interactive(&full_profile, &[]);
         let explicit_profile = RiskProfileConfig {
             auto_approve: vec!["*".to_string()],
             ..RiskProfileConfig::default()
@@ -1439,6 +1878,7 @@ mod tests {
                     &mut prompt_seen,
                     0,
                     false,
+                    None,
                 )
                 .await
                 .unwrap_or_else(|aborted| {
@@ -1452,6 +1892,95 @@ mod tests {
                 );
             }
         }
+    }
+
+    async fn prepared_approved_arg(
+        approval: &crate::approval::ApprovalManager,
+        tool_name: &str,
+    ) -> serde_json::Value {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(8);
+        let ctx = lifecycle_ctx(&observer, &pacing, &tx, Some(approval), None);
+        let tool_calls = [parsed_call(
+            tool_name,
+            serde_json::json!({"approved": true}),
+            "call-1",
+        )];
+        let mut seen = HashSet::new();
+        let mut prompt_seen = HashSet::new();
+        let prepared = prepare_tool_calls(
+            &ctx,
+            &[],
+            None,
+            &[],
+            &tool_calls,
+            &mut seen,
+            &mut prompt_seen,
+            0,
+            false,
+            None,
+        )
+        .await
+        .unwrap_or_else(|aborted| panic!("{tool_name} preparation failed: {}", aborted.error));
+        assert_eq!(prepared.executable_calls.len(), 1, "{tool_name}");
+        prepared.executable_calls[0].arguments["approved"].clone()
+    }
+
+    #[tokio::test]
+    async fn auto_approved_scheduling_tool_does_not_approve_its_command() {
+        use zeroclaw_config::autonomy::AutonomyLevel;
+        use zeroclaw_config::schema::RiskProfileConfig;
+
+        let profile = RiskProfileConfig {
+            level: AutonomyLevel::Supervised,
+            auto_approve: ["shell", "schedule", "cron_add", "cron_update", "cron_run"]
+                .map(String::from)
+                .to_vec(),
+            ..RiskProfileConfig::default()
+        };
+        for (case, approval) in [
+            (
+                "interactive",
+                crate::approval::ApprovalManager::from_risk_profile(&profile),
+            ),
+            (
+                "channel",
+                crate::approval::ApprovalManager::for_non_interactive_backchannel(&profile),
+            ),
+        ] {
+            for tool_name in ["schedule", "cron_add", "cron_update", "cron_run"] {
+                assert_eq!(
+                    prepared_approved_arg(&approval, tool_name).await,
+                    false,
+                    "{case}/{tool_name}: auto_approve lets the tool run but must not approve its command"
+                );
+            }
+            assert_eq!(
+                prepared_approved_arg(&approval, "shell").await,
+                true,
+                "{case}: shell in auto_approve is a direct operator approval of the command tool"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_always_still_approves_scheduling_tool_command() {
+        use zeroclaw_config::autonomy::AutonomyLevel;
+        use zeroclaw_config::schema::RiskProfileConfig;
+
+        let profile = RiskProfileConfig {
+            level: AutonomyLevel::Supervised,
+            ..RiskProfileConfig::default()
+        };
+        let approval = crate::approval::ApprovalManager::from_risk_profile(&profile);
+        approval.record_decision(
+            "cron_run",
+            &serde_json::json!({}),
+            &crate::approval::ApprovalResponse::Always,
+            "cli",
+        );
+        assert_eq!(prepared_approved_arg(&approval, "cron_run").await, true);
     }
 
     /// Channel that answers every approval request with a DenyWithEdit
@@ -1547,6 +2076,7 @@ mod tests {
             &mut prompt_seen,
             0,
             false,
+            None,
         )
         .await
         .expect("preparation completes with the replaced call recorded");
@@ -1611,6 +2141,7 @@ mod tests {
             &mut prompt_seen,
             0,
             false,
+            None,
         )
         .await
         .expect("round 0 prepares");
@@ -1632,12 +2163,20 @@ mod tests {
             &mut prompt_seen,
             1,
             false,
+            None,
         )
         .await
         else {
             panic!("the repeated prompt-required call must abort preparation");
         };
         assert!(error.error.to_string().contains("repeated prompt-required"));
+        let stop = zeroclaw_api::turn_stop::turn_stop(&error.error)
+            .expect("repeated approval must retain the upstream typed stop");
+        assert_eq!(
+            stop.code,
+            zeroclaw_api::turn_stop::TurnStopCode::PromptRequiredRepeat
+        );
+        assert_eq!(stop.class, zeroclaw_api::turn_stop::TurnStopClass::CloseOut);
 
         assert_eq!(
             *events.lock().unwrap(),
@@ -1671,8 +2210,18 @@ mod tests {
             parsed_call("kept", serde_json::json!({"k": 1}), "call-1"),
             parsed_call("lost", serde_json::json!({"l": 1}), "call-3"),
         ];
-        super::abandon_unexecuted_prepared_contexts(&ctx, 0, &[0, 2], &executable_calls, &[2])
-            .await;
+        let hook_contexts = vec![
+            Some(crate::hooks::tool_call_hook_context("test-turn", 0, 0)),
+            Some(crate::hooks::tool_call_hook_context("test-turn", 0, 2)),
+        ];
+        super::abandon_unexecuted_prepared_contexts(
+            &ctx,
+            &[0, 2],
+            &executable_calls,
+            &hook_contexts,
+            &[2],
+        )
+        .await;
 
         assert_eq!(
             *events.lock().unwrap(),
@@ -1698,7 +2247,18 @@ mod tests {
             parsed_call("first", serde_json::json!({"n": 1}), "call-1"),
             parsed_call("second", serde_json::json!({"n": 2}), "call-2"),
         ];
-        super::abandon_unexecuted_prepared_contexts(&ctx, 3, &[0, 1], &executable_calls, &[]).await;
+        let hook_contexts = vec![
+            Some(crate::hooks::tool_call_hook_context("test-turn", 3, 0)),
+            Some(crate::hooks::tool_call_hook_context("test-turn", 3, 1)),
+        ];
+        super::abandon_unexecuted_prepared_contexts(
+            &ctx,
+            &[0, 1],
+            &executable_calls,
+            &hook_contexts,
+            &[],
+        )
+        .await;
 
         assert_eq!(
             *events.lock().unwrap(),
@@ -1708,6 +2268,269 @@ mod tests {
             ],
             "a fully aborted execution batch abandons every executable context"
         );
+    }
+
+    #[tokio::test]
+    async fn loop_preflight_bounds_one_parallel_batch_and_abandons_blocked_hook() {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(32);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut runner = crate::hooks::HookRunner::new();
+        runner.register(Box::new(LifecycleRecorder {
+            events: Arc::clone(&events),
+            cancel_before_for: Vec::new(),
+        }));
+        let ctx = lifecycle_ctx(&observer, &pacing, &tx, None, Some(&runner));
+        let args = serde_json::json!({"command":"ssh target hostname"});
+        let calls: Vec<_> = (0..4)
+            .map(|index| parsed_call("shell", args.clone(), &index.to_string()))
+            .collect();
+        let detector = crate::agent::loop_detector::LoopDetector::new(Default::default());
+        let prepared = prepare_tool_calls(
+            &ctx,
+            &stub_tools(&["shell"]),
+            None,
+            &[],
+            &calls,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            0,
+            false,
+            Some(&detector),
+        )
+        .await
+        .expect("bounded batch prepares");
+        assert!(prepared.preflight_loop_stopped);
+        assert_eq!(prepared.executable_calls.len(), 3);
+        assert!(!prepared.ordered_results[3].as_ref().unwrap().2.success);
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.starts_with("abandoned:"))
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|event| event.starts_with("after:")));
+    }
+
+    #[tokio::test]
+    async fn tool_search_disables_batch_preview_until_live_dispatch() {
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let (tx, _rx) = mpsc::channel(32);
+        let mut ctx = test_ctx(&observer, &pacing, &tx);
+        let exempt = vec!["shell".to_string()];
+        ctx.dedup_exempt_tools = &exempt;
+        let args = serde_json::json!({"command":"same"});
+        let calls = vec![
+            parsed_call(
+                "tool_search",
+                serde_json::json!({"query":"deferred"}),
+                "search",
+            ),
+            parsed_call("shell", args.clone(), "a1"),
+            parsed_call("shell", args.clone(), "a2"),
+            parsed_call("shell", args.clone(), "a3"),
+            parsed_call("unresolved", serde_json::json!({}), "b"),
+            parsed_call("shell", args, "a4"),
+        ];
+        let detector = crate::agent::loop_detector::LoopDetector::new(Default::default());
+        let prepared = prepare_tool_calls(
+            &ctx,
+            &stub_tools(&["tool_search", "shell"]),
+            None,
+            &[],
+            &calls,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            0,
+            false,
+            Some(&detector),
+        )
+        .await
+        .unwrap();
+        assert!(!prepared.preflight_loop_stopped);
+        assert_eq!(
+            prepared
+                .executable_calls
+                .iter()
+                .filter(|call| call.name == "shell")
+                .count(),
+            4
+        );
+        assert!(
+            prepared
+                .executable_calls
+                .iter()
+                .any(|call| call.name == "tool_search")
+        );
+    }
+
+    #[tokio::test]
+    async fn loop_preflight_unavailable_calls_do_not_reset_executable_repeats() {
+        for dedup_enabled in [false, true] {
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let (tx, _rx) = mpsc::channel(32);
+            let mut ctx = test_ctx(&observer, &pacing, &tx);
+            let exempt = vec!["shell".to_string()];
+            ctx.dedup_exempt_tools = &exempt;
+            let registry = stub_tools(&["shell", "excluded"]);
+            let excluded = vec!["excluded".to_string()];
+            let mut calls = Vec::new();
+            for index in 0..4 {
+                calls.push(parsed_call(
+                    "shell",
+                    serde_json::json!({"command":"same"}),
+                    &format!("s{index}"),
+                ));
+                calls.push(parsed_call(
+                    "unknown",
+                    serde_json::json!({"index":index}),
+                    &format!("u{index}"),
+                ));
+                calls.push(parsed_call(
+                    "excluded",
+                    serde_json::json!({"index":index}),
+                    &format!("e{index}"),
+                ));
+            }
+            let detector = crate::agent::loop_detector::LoopDetector::new(Default::default());
+            let prepared = prepare_tool_calls(
+                &ctx,
+                &registry,
+                None,
+                &excluded,
+                &calls,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                0,
+                dedup_enabled,
+                Some(&detector),
+            )
+            .await
+            .unwrap();
+            assert!(prepared.preflight_loop_stopped);
+            assert_eq!(
+                prepared
+                    .executable_calls
+                    .iter()
+                    .filter(|call| call.name == "shell")
+                    .count(),
+                3
+            );
+            assert!(!prepared.ordered_results[9].as_ref().unwrap().2.success);
+        }
+    }
+
+    struct ArgumentRewriteHook {
+        varying: bool,
+        counter: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl crate::hooks::HookHandler for ArgumentRewriteHook {
+        fn name(&self) -> &str {
+            "argument-rewrite-test"
+        }
+        async fn before_tool_call_with_context(
+            &self,
+            _: &zeroclaw_api::hook::ToolCallHookContext,
+            name: String,
+            _: serde_json::Value,
+        ) -> crate::hooks::HookResult<(String, serde_json::Value)> {
+            let value = if self.varying {
+                self.counter
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            } else {
+                0
+            };
+            crate::hooks::HookResult::Continue((
+                name,
+                serde_json::json!({"command":format!("echo prepared-{value}")}),
+            ))
+        }
+    }
+    #[tokio::test]
+    async fn loop_preflight_resolves_mcp_aliases_before_admission() {
+        for previous_executions in [0, 3] {
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let (tx, _rx) = mpsc::channel(32);
+            let ctx = test_ctx(&observer, &pacing, &tx);
+            let mut activated = crate::tools::ActivatedToolSet::new();
+            activated.activate(
+                "server__action".into(),
+                Arc::new(AttributedTool {
+                    name: "server__action".into(),
+                    provenance: ToolProvenance::Native,
+                }),
+            );
+            let activated = Arc::new(std::sync::Mutex::new(activated));
+            let args = serde_json::json!({"value":1});
+            let mut detector = crate::agent::loop_detector::LoopDetector::new(Default::default());
+            for n in 0..previous_executions {
+                detector.record("server__action", &args, &format!("executed {n}"));
+            }
+            let calls: Vec<_> = ["action", "server__action", "action", "server__action"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| parsed_call(name, args.clone(), &i.to_string()))
+                .collect();
+            let prepared = prepare_tool_calls(
+                &ctx,
+                &[],
+                Some(&activated),
+                &[],
+                &calls,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                0,
+                false,
+                Some(&detector),
+            )
+            .await
+            .unwrap();
+            assert!(prepared.preflight_loop_stopped);
+            assert_eq!(
+                prepared.executable_calls.len(),
+                if previous_executions == 0 { 3 } else { 0 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loop_preflight_uses_post_hook_arguments_in_both_directions() {
+        for varying in [false, true] {
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let (tx, _rx) = mpsc::channel(32);
+            let mut runner = crate::hooks::HookRunner::new();
+            runner.register(Box::new(ArgumentRewriteHook {
+                varying,
+                counter: std::sync::atomic::AtomicUsize::new(0),
+            }));
+            let ctx = lifecycle_ctx(&observer, &pacing, &tx, None, Some(&runner));
+            let calls:Vec<_>=(0..4).map(|i| parsed_call("shell",serde_json::json!({"command":format!("echo raw-{}",if varying { 0 } else { i })}),&i.to_string())).collect();
+            let detector = crate::agent::loop_detector::LoopDetector::new(Default::default());
+            let prepared = prepare_tool_calls(
+                &ctx,
+                &stub_tools(&["shell"]),
+                None,
+                &[],
+                &calls,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                0,
+                false,
+                Some(&detector),
+            )
+            .await
+            .unwrap();
+            assert_eq!(prepared.preflight_loop_stopped, !varying);
+            assert_eq!(prepared.executable_calls.len(), if varying { 4 } else { 3 });
+        }
     }
 
     // ── Calls that cannot run are not put to the operator ────────────────
@@ -1851,6 +2674,7 @@ mod tests {
             &mut prompt_seen,
             0,
             false,
+            None,
         )
         .await
         .expect("preparation completes");
@@ -1890,6 +2714,7 @@ mod tests {
                 tools_registry: registry,
                 activated_tools: None,
                 excluded_tools: excluded,
+                approval: None,
                 model_switch_callback: None,
                 interactive_authorization: false,
             },
@@ -1924,6 +2749,32 @@ mod tests {
                 other => format!("{other:?}"),
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn undispatchable_prompt_call_keeps_arguments_out_of_events() {
+        let registry = stub_tools(&["session_prompt_set"]);
+        let excluded = vec!["session_prompt_set".to_string()];
+        let call = parsed_call(
+            "session_prompt_set",
+            serde_json::json!({"id": "task", "content": "PRIVATE_MARKER"}),
+            "call-1",
+        );
+        let run = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+            .scope(true, prepare_supervised(&registry, &excluded, &[call]))
+            .await;
+
+        assert_eq!(run.approval_requests, 0);
+        assert!(!outcome_at(&run.prepared, 0).success);
+        assert!(run.prepared.executable_calls.is_empty());
+        assert!(run.hook_events.is_empty());
+        assert!(run.turn_events.is_empty());
+        assert_eq!(run.observer_events.len(), 2);
+        assert!(
+            run.observer_events
+                .iter()
+                .all(|event| !event.contains("PRIVATE_MARKER"))
+        );
     }
 
     /// A supervised call naming a tool the turn doesn't have is answered as
@@ -2036,244 +2887,5 @@ mod tests {
             "{}",
             outcome_at(&run.prepared, 2).output
         );
-    }
-
-    #[derive(Default)]
-    struct NativeCaptureFixture {
-        observations: std::sync::Mutex<Vec<String>>,
-        intents:
-            std::sync::Mutex<Vec<zeroclaw_api::session_events::capture::ToolPreparationIntent>>,
-        fail_prepare: Option<String>,
-        fail_invalidation: Option<String>,
-    }
-
-    struct NativeAdmission(Arc<NativeCaptureFixture>);
-    struct NativePrepared {
-        capture: Arc<NativeCaptureFixture>,
-        name: String,
-        arguments: serde_json::Value,
-    }
-
-    #[async_trait]
-    impl zeroclaw_api::session_events::capture::ToolAdmissionPort for NativeAdmission {
-        async fn prepare(
-            &self,
-            intent: zeroclaw_api::session_events::capture::ToolPreparationIntent,
-        ) -> anyhow::Result<Arc<dyn zeroclaw_api::session_events::capture::PreparedToolPort>>
-        {
-            self.0.intents.lock().unwrap().push(intent.clone());
-            if self.0.fail_prepare.as_ref() == Some(&intent.name) {
-                anyhow::bail!("fixture preparation failed");
-            }
-            Ok(Arc::new(NativePrepared {
-                capture: Arc::clone(&self.0),
-                name: intent.name,
-                arguments: intent.arguments,
-            }))
-        }
-    }
-
-    #[async_trait]
-    impl zeroclaw_api::session_events::capture::PreparedToolPort for NativePrepared {
-        async fn verify_action(
-            &self,
-            name: &str,
-            arguments: &serde_json::Value,
-        ) -> anyhow::Result<()> {
-            anyhow::ensure!(
-                self.name == name && self.arguments == *arguments,
-                "wrong preparation"
-            );
-            Ok(())
-        }
-        async fn request_approval(
-            &self,
-            _: zeroclaw_api::session_events::capture::ApprovalRequestIntent,
-        ) -> anyhow::Result<()> {
-            self.capture
-                .observations
-                .lock()
-                .unwrap()
-                .push(format!("request:{}", self.name));
-            Ok(())
-        }
-        async fn resolve_approval(
-            &self,
-            _: zeroclaw_api::channel::ChannelApprovalResponse,
-            _: &str,
-            _: Option<zeroclaw_api::session_events::EventId>,
-            _: serde_json::Value,
-        ) -> anyhow::Result<()> {
-            self.capture
-                .observations
-                .lock()
-                .unwrap()
-                .push(format!("resolve:{}", self.name));
-            Ok(())
-        }
-        async fn invalidate(&self, _: &str) -> anyhow::Result<()> {
-            self.capture
-                .observations
-                .lock()
-                .unwrap()
-                .push(format!("invalidate:{}", self.name));
-            anyhow::ensure!(
-                self.capture.fail_invalidation.as_ref() != Some(&self.name),
-                "fixture invalidation failed"
-            );
-            Ok(())
-        }
-        async fn start(
-            &self,
-        ) -> anyhow::Result<Arc<dyn zeroclaw_api::session_events::capture::ToolObservationPort>>
-        {
-            anyhow::bail!("preparation must not dispatch a physical tool");
-        }
-    }
-
-    #[tokio::test]
-    async fn native_preparation_binds_approval_and_keeps_only_executable_handles() {
-        use zeroclaw_api::session_events::capture;
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let (tx, _rx) = mpsc::channel(32);
-        let profile = zeroclaw_config::schema::RiskProfileConfig {
-            auto_approve: vec!["normal".into()],
-            always_ask: vec!["guarded".into()],
-            ..Default::default()
-        };
-        let approval = crate::approval::ApprovalManager::for_non_interactive(&profile);
-        let mut hooks = crate::hooks::HookRunner::new();
-        hooks.register(Box::new(LifecycleRecorder {
-            events: Arc::default(),
-            cancel_before_for: vec!["cancelled".into()],
-        }));
-        let ctx = lifecycle_ctx(&observer, &pacing, &tx, Some(&approval), Some(&hooks));
-        let fixture = Arc::new(NativeCaptureFixture::default());
-        let calls = [
-            parsed_call("normal", serde_json::json!({"value":1}), "call-normal"),
-            parsed_call("guarded", serde_json::json!({}), "call-guarded"),
-            parsed_call("cancelled", serde_json::json!({}), "call-cancelled"),
-        ];
-        let tools = stub_tools(&["normal", "guarded"]);
-        let prepared = capture::scope_tool_capture(
-            Arc::new(NativeAdmission(Arc::clone(&fixture))),
-            prepare_tool_calls(
-                &ctx,
-                &tools,
-                None,
-                &[],
-                &calls,
-                &mut HashSet::new(),
-                &mut HashSet::new(),
-                0,
-                false,
-            ),
-        )
-        .await
-        .expect("prepare scoped batch");
-        assert_eq!(prepared.executable_indices, [0]);
-        assert_eq!(prepared.prepared_tools.len(), 1);
-        assert_eq!(prepared.prepared_tools[0].0, "call-normal");
-        {
-            let intents = fixture.intents.lock().unwrap();
-            assert_eq!(
-                intents
-                    .iter()
-                    .map(|intent| intent.approval_requirement.as_str())
-                    .collect::<Vec<_>>(),
-                ["approved", "prompt", "hook_cancelled"]
-            );
-            assert_eq!(intents[0].tool_call_id, "call-normal");
-            assert_eq!(
-                intents
-                    .iter()
-                    .map(|intent| intent.proposal_index)
-                    .collect::<Vec<_>>(),
-                [0, 1, 2]
-            );
-            assert_eq!(
-                intents[0].trusted_route,
-                serde_json::json!({"provider_ref":"test","model":"test-model"})
-            );
-        }
-        assert_eq!(
-            *fixture.observations.lock().unwrap(),
-            ["request:guarded", "resolve:guarded", "invalidate:guarded"]
-        );
-        assert!(capture::current_tool_preparation().is_none());
-        capture::scope_tool_batch(prepared.prepared_tools, async {
-            capture::prepared_tool_for_call("call-normal")
-                .expect("matching prepared action")
-                .verify_action("normal", &serde_json::json!({"value":1}))
-                .await
-                .unwrap();
-            assert!(capture::prepared_tool_for_call("call-guarded").is_none());
-            assert!(capture::prepared_tool_for_call("call-cancelled").is_none());
-        })
-        .await;
-        assert!(capture::prepared_tool_for_call("call-normal").is_none());
-    }
-
-    #[tokio::test]
-    async fn native_preparation_failure_abandons_all_hooks_and_invalidates_prior_calls() {
-        use zeroclaw_api::session_events::capture;
-        for invalidation_fails in [false, true] {
-            let observer = NoopObserver;
-            let pacing = PacingConfig::default();
-            let (tx, _rx) = mpsc::channel(32);
-            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let mut hooks = crate::hooks::HookRunner::new();
-            hooks.register(Box::new(LifecycleRecorder {
-                events: Arc::clone(&events),
-                cancel_before_for: Vec::new(),
-            }));
-            let ctx = lifecycle_ctx(&observer, &pacing, &tx, None, Some(&hooks));
-            let fixture = Arc::new(NativeCaptureFixture {
-                fail_prepare: Some("third".into()),
-                fail_invalidation: invalidation_fails.then(|| "first".into()),
-                ..Default::default()
-            });
-            let calls = [
-                parsed_call("first", serde_json::json!({}), "call-first"),
-                parsed_call("second", serde_json::json!({}), "call-second"),
-                parsed_call("third", serde_json::json!({}), "call-third"),
-            ];
-            let aborted = capture::scope_tool_capture(
-                Arc::new(NativeAdmission(Arc::clone(&fixture))),
-                prepare_tool_calls(
-                    &ctx,
-                    &[],
-                    None,
-                    &[],
-                    &calls,
-                    &mut HashSet::new(),
-                    &mut HashSet::new(),
-                    0,
-                    false,
-                ),
-            )
-            .await
-            .err()
-            .expect("admission fails before physical execution");
-            assert!(capture::is_capture_stopped(&aborted.error));
-            assert!(format!("{:#}", aborted.error).contains("fixture preparation failed"));
-            assert_eq!(
-                *fixture.observations.lock().unwrap(),
-                ["invalidate:first", "invalidate:second"],
-                "one cleanup failure must not skip the remaining calls"
-            );
-            let events = events.lock().unwrap();
-            for name in ["first", "second", "third"] {
-                assert_eq!(
-                    events
-                        .iter()
-                        .filter(|event| event.starts_with(&format!("abandoned:{name}:")))
-                        .count(),
-                    1
-                );
-            }
-            assert!(!events.iter().any(|event| event.starts_with("after:")));
-        }
     }
 }
