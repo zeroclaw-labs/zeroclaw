@@ -392,7 +392,8 @@ impl AccountedCallReport {
     }
 
     #[must_use]
-    /// Rejected attempts, in dispatch order, for cost-only accounting.
+    /// Rejected attempts, in dispatch order, with reported usage. An attempt
+    /// can report tokens even when the provider confirms it was not billed.
     pub fn rejected_attempts(&self) -> &[RejectedAttempt] {
         &self.rejected_attempts
     }
@@ -431,8 +432,9 @@ impl AccountedCallReport {
     }
 }
 
-/// A successful response plus billed usage from Reliable attempts that were
-/// rejected before that response was accepted.
+/// A successful response plus reported usage from attempts rejected before
+/// that response was accepted. Reported tokens do not by themselves imply
+/// that an attempt was billed.
 ///
 /// `response.usage` always describes the accepted attempt. The sidecar is for
 /// cost accounting only; it must not be used as context-window usage or

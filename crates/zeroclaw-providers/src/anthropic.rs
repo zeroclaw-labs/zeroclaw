@@ -2683,6 +2683,9 @@ impl AnthropicModelProvider {
         let output = counter(&iteration.output_tokens);
         let cache_read = counter(&iteration.cache_read_input_tokens);
         let cache_create = counter(&iteration.cache_creation_input_tokens);
+        // Cache counts are disjoint from uncached input, not a substitute
+        // for a missing input measurement. Keep them as a lower bound.
+        well_formed &= input.is_some();
         if input
             .unwrap_or(0)
             .checked_add(cache_read.unwrap_or(0))
@@ -2715,8 +2718,10 @@ impl AnthropicModelProvider {
             (Some(left), Some(right)) => {
                 left.input_tokens == right.input_tokens
                     && left.output_tokens == right.output_tokens
-                    && left.cached_input_tokens == right.cached_input_tokens
-                    && left.cache_creation_input_tokens == right.cache_creation_input_tokens
+                    && left.cached_input_tokens.unwrap_or(0)
+                        == right.cached_input_tokens.unwrap_or(0)
+                    && left.cache_creation_input_tokens.unwrap_or(0)
+                        == right.cache_creation_input_tokens.unwrap_or(0)
             }
             _ => false,
         }
@@ -2857,6 +2862,10 @@ impl AnthropicModelProvider {
             (None, None) => None,
         };
         let settled = terminal.well_formed
+            && response
+                .usage
+                .as_ref()
+                .is_some_and(|usage| usage.input_tokens.is_some() && usage.output_tokens.is_some())
             && terminal
                 .model
                 .as_deref()
@@ -11485,6 +11494,17 @@ data: {\"type\":\"message_stop\"}\n\n";
             Some(&top),
             Some(&entry)
         ));
+        for (read, creation) in [(Some(1), None), (None, Some(1))] {
+            let different = TokenUsage {
+                cached_input_tokens: read,
+                cache_creation_input_tokens: creation,
+                ..top.clone()
+            };
+            assert!(!AnthropicModelProvider::usage_equal(
+                Some(&top),
+                Some(&different)
+            ));
+        }
         let empty = TokenUsage::default();
         let merged = AnthropicModelProvider::merge_terminal_usage(Some(&top), Some(&empty))
             .expect("terminal observation");
@@ -11889,6 +11909,96 @@ data: {\"type\":\"message_stop\"}\n\n";
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn fallback_requires_uncached_input_even_with_cache_counts() {
+        for cache_key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+            for null_input in [false, true] {
+                let mut prior = serde_json::json!({
+                    "type": "message", "model": "model-a", "output_tokens": 2
+                });
+                prior[cache_key] = serde_json::json!(4);
+                if null_input {
+                    prior["input_tokens"] = serde_json::Value::Null;
+                }
+                let body = accounted_body(serde_json::json!([
+                    prior,
+                    {"type": "fallback_message", "model": "model-b", "input_tokens": 50, "output_tokens": 5}
+                ]));
+                let outcome = accounted_messages_response(body, true).await;
+                assert!(outcome.result.is_ok());
+                let attempts = outcome.accounting.attempts();
+                assert_eq!(attempts.len(), 2);
+                assert_accounted_attempt(
+                    &attempts[0],
+                    "model-a",
+                    true,
+                    "unknown",
+                    Some(4),
+                    Some(2),
+                );
+                assert_accounted_attempt(
+                    &attempts[1],
+                    "model-b",
+                    true,
+                    "complete",
+                    Some(50),
+                    Some(5),
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_terminal_requires_uncached_input_but_accepts_explicit_zero_cache() {
+        let prior = serde_json::json!({
+            "type": "message", "model": "model-a", "input_tokens": 7, "output_tokens": 2
+        });
+        let terminal = serde_json::json!({
+            "type": "fallback_message", "model": "model-b", "input_tokens": 50,
+            "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0
+        });
+        let body = accounted_body(serde_json::json!([prior.clone(), terminal.clone()]));
+        let outcome = accounted_messages_response(body, true).await;
+        let attempts = outcome.accounting.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_accounted_attempt(&attempts[1], "model-b", true, "complete", Some(50), Some(5));
+
+        for null_input in [false, true] {
+            let mut missing = terminal.clone();
+            if null_input {
+                missing["input_tokens"] = serde_json::Value::Null;
+            } else {
+                missing.as_object_mut().unwrap().remove("input_tokens");
+            }
+            missing["cache_read_input_tokens"] = serde_json::json!(4);
+            let mut body = accounted_body(serde_json::json!([prior.clone(), missing]));
+            body["usage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("input_tokens");
+            body["usage"]["cache_read_input_tokens"] = serde_json::json!(4);
+            let outcome = accounted_messages_response(body, true).await;
+            let attempts = outcome.accounting.attempts();
+            assert_eq!(attempts.len(), 2);
+            assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(4), Some(5));
+        }
+
+        let body = accounted_body(serde_json::json!([
+            {"type":"message", "model":"model-a", "input_tokens":0,
+             "cache_read_input_tokens":4, "output_tokens":2},
+            terminal
+        ]));
+        let outcome = accounted_messages_response(body, true).await;
+        assert_accounted_attempt(
+            &outcome.accounting.attempts()[0],
+            "model-a",
+            true,
+            "complete",
+            Some(4),
+            Some(2),
+        );
     }
 
     #[tokio::test]
