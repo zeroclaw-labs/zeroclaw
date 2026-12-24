@@ -1,7 +1,8 @@
-//! Turn-end summary compaction: when the context nears the token budget, the
-//! oldest whole turns are summarized by the turn's own model and the summary
-//! takes the trim-breadcrumb slot. Whole-turn trimming still runs afterwards
-//! as the hard bound, so a failed summary changes nothing.
+//! Turn-end summary compaction: when the context nears the token budget, or
+//! the conversation exceeds the whole-turn cap, the oldest whole turns are
+//! summarized by the turn's own model and the summary takes the
+//! trim-breadcrumb slot. Whole-turn trimming still runs afterwards as the
+//! hard bound, so a failed summary changes nothing.
 
 use super::events::{DraftEvent, ProgressEvent, send_progress};
 use super::execution::{ResolvedModelAccess, SettledAttemptSummary};
@@ -111,6 +112,27 @@ pub(crate) fn select_region(
         }
         region_end = boundary;
     }
+    (region_end.saturating_sub(body_start) >= 2).then_some(region_end)
+}
+
+/// Exclusive end of the oldest whole turns to summarize so that at most
+/// `keep_turns` newer turns remain. The newest turn is always kept. `None`
+/// when fewer than two rows would be summarized.
+pub(crate) fn select_region_keeping_turns(
+    history: &[ChatMessage],
+    crumb_present: bool,
+    keep_turns: usize,
+) -> Option<usize> {
+    let leading_system = history.iter().take_while(|m| m.role == "system").count();
+    let body_start = (leading_system + usize::from(crumb_present)).min(history.len());
+    let boundaries: Vec<usize> = (body_start..history.len())
+        .filter(|&i| is_turn_boundary(&history[i]))
+        .collect();
+    let keep_turns = keep_turns.max(1);
+    if boundaries.len() <= keep_turns {
+        return None;
+    }
+    let region_end = boundaries[boundaries.len() - keep_turns];
     (region_end.saturating_sub(body_start) >= 2).then_some(region_end)
 }
 
@@ -353,27 +375,41 @@ pub(crate) async fn compact_after_turn(
     agent_alias: Option<&str>,
     turn_id: &str,
 ) -> CompactionOutcome {
-    let Some(trigger) = trigger_tokens(settings.threshold_ratio, &context_limits) else {
+    let turn_count = count_turns(history).saturating_sub(usize::from(*crumb_present));
+    let over_turn_limit = settings.exceeds_turn_limit(turn_count);
+    let trigger = trigger_tokens(settings.threshold_ratio, &context_limits);
+    if trigger.is_none() && !over_turn_limit {
         return CompactionOutcome::Skipped;
-    };
+    }
     let tokens_before = estimate_history_tokens(history);
     let estimated = tokens_before + tool_schema_tokens;
     let used = reported_input_tokens.map_or(estimated, |reported| reported.max(estimated));
-    if used < trigger {
+    let token_triggered = trigger.is_some_and(|trigger| used >= trigger);
+    if !token_triggered && !over_turn_limit {
         return CompactionOutcome::Skipped;
     }
-    // Land inside 80% of the trigger so the next turn does not fire again.
-    let tail_budget = (trigger * 4 / 5).saturating_sub(
-        estimate_system_floor_tokens(history)
-            + tool_schema_tokens
-            + settings.summary_max_chars / 4
-            + client_context(history, *crumb_present)
-                .map_or(0, |context| escape_summary_close(&context).len() / 4),
-    );
-    // The tail is measured with the chars/4 estimate; shrink the budget by
-    // however much the provider's count exceeds it.
-    let tail_budget = tail_budget.saturating_mul(estimated) / used.max(1);
-    let Some(region_end) = select_region(history, *crumb_present, tail_budget) else {
+    let mut region_end = None;
+    if let (true, Some(trigger)) = (token_triggered, trigger) {
+        // Land inside 80% of the trigger so the next turn does not fire again.
+        let tail_budget = (trigger * 4 / 5).saturating_sub(
+            estimate_system_floor_tokens(history)
+                + tool_schema_tokens
+                + settings.summary_max_chars / 4
+                + client_context(history, *crumb_present)
+                    .map_or(0, |context| escape_summary_close(&context).len() / 4),
+        );
+        // The tail is measured with the chars/4 estimate; shrink the budget by
+        // however much the provider's count exceeds it.
+        let tail_budget = tail_budget.saturating_mul(estimated) / used.max(1);
+        region_end = select_region(history, *crumb_present, tail_budget);
+    }
+    if over_turn_limit
+        && let Some(turn_end) =
+            select_region_keeping_turns(history, *crumb_present, settings.turn_limit_keep())
+    {
+        region_end = Some(region_end.map_or(turn_end, |end| end.max(turn_end)));
+    }
+    let Some(region_end) = region_end else {
         return CompactionOutcome::Skipped;
     };
     let leading_system = history.iter().take_while(|m| m.role == "system").count();
@@ -672,6 +708,7 @@ mod tests {
             source_max_chars: 50_000,
             timeout_secs: 0,
             tool_result_chars: 2_000,
+            max_history_turns: 50,
         }
     }
 
@@ -731,8 +768,12 @@ mod tests {
     }
 
     async fn run(args: Run<'_>) -> CompactionOutcome {
+        run_with(settings(), args).await
+    }
+
+    async fn run_with(settings: SummaryCompaction, args: Run<'_>) -> CompactionOutcome {
         compact_after_turn(
-            settings(),
+            settings,
             &access(args.provider),
             args.history,
             false,
@@ -749,6 +790,15 @@ mod tests {
             "turn-test",
         )
         .await
+    }
+
+    fn short_conversation(turns: usize) -> Vec<ChatMessage> {
+        let mut history = vec![ChatMessage::system("system prompt")];
+        for n in 0..turns {
+            history.push(ChatMessage::user(format!("q{n}")));
+            history.push(ChatMessage::assistant(format!("a{n}")));
+        }
+        history
     }
 
     #[test]
@@ -779,6 +829,23 @@ mod tests {
         assert_eq!(select_region(&history, false, 0), Some(9));
         // A generous budget keeps everything, leaving nothing to summarize.
         assert_eq!(select_region(&history, false, usize::MAX), None);
+
+        assert_eq!(select_region_keeping_turns(&history, false, 3), None);
+        assert_eq!(select_region_keeping_turns(&history, false, 1), Some(9));
+        assert_eq!(select_region_keeping_turns(&single, false, 1), None);
+    }
+
+    #[test]
+    fn turn_limit_keep_is_eighty_percent_of_the_cap() {
+        let mut settings = settings();
+        settings.max_history_turns = 50;
+        assert_eq!(settings.turn_limit_keep(), 40);
+        assert!(!settings.exceeds_turn_limit(50));
+        assert!(settings.exceeds_turn_limit(51));
+        settings.max_history_turns = 0;
+        assert_eq!(settings.turn_limit_keep(), 1);
+        assert!(!settings.exceeds_turn_limit(1));
+        assert!(settings.exceeds_turn_limit(2));
 
         // With a crumb slot, a region of only that one older row is too small.
         let mut crumbed = vec![
@@ -1132,5 +1199,119 @@ mod tests {
                 .last_request_text()
                 .ends_with("Stay under 400 characters.")
         );
+    }
+
+    #[tokio::test]
+    async fn turn_limit_triggers_compaction_below_the_token_threshold() {
+        let provider = ScriptedProvider::new(Reply::Text("## Goal\nkeep the early turns".into()));
+        let mut history = short_conversation(6);
+        let estimated = estimate_history_tokens(&history);
+        assert!(
+            estimated < 5_000,
+            "short turns must stay below the token trigger: {estimated}"
+        );
+        let mut settings = settings();
+        settings.max_history_turns = 5;
+        let keep = settings.turn_limit_keep();
+        let cap = settings.max_history_turns;
+        let mut crumb = false;
+        let outcome = run_with(
+            settings,
+            Run {
+                provider: &provider,
+                history: &mut history,
+                crumb: &mut crumb,
+                memory: &mut None,
+                reported: 200,
+                budget: 10_000,
+                cancel: None,
+                events: None,
+            },
+        )
+        .await;
+        assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert!(crumb);
+        assert_eq!(
+            previous_summary(&history, crumb),
+            Some("## Goal\nkeep the early turns")
+        );
+        let kept_turns = count_turns(&history).saturating_sub(1);
+        assert_eq!(kept_turns, keep);
+        assert!(
+            history.iter().any(|m| m.content == "q5"),
+            "the newest turn must stay: {history:?}"
+        );
+        assert!(
+            !history.iter().any(|m| m.content == "q0"),
+            "the oldest turn must be summarized, not kept verbatim"
+        );
+        assert_eq!(
+            remove_orphaned_tool_messages(&mut history.clone()).removed,
+            0
+        );
+        let trim =
+            crate::agent::history_trim::trim_to_recent_turn_count(history.clone(), cap, crumb);
+        assert!(
+            !trim.trimmed,
+            "count trim must be a no-op after a successful turn-limit compaction"
+        );
+        assert_eq!(
+            previous_summary(&trim.history, crumb),
+            Some("## Goal\nkeep the early turns")
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_limit_at_the_cap_makes_no_call_when_tokens_are_below_trigger() {
+        let provider = ScriptedProvider::new(Reply::Text("unused".into()));
+        let mut history = short_conversation(5);
+        let before = snapshot(&history);
+        let mut settings = settings();
+        settings.max_history_turns = 5;
+        let outcome = run_with(
+            settings,
+            Run {
+                provider: &provider,
+                history: &mut history,
+                crumb: &mut false,
+                memory: &mut None,
+                reported: 200,
+                budget: 10_000,
+                cancel: None,
+                events: None,
+            },
+        )
+        .await;
+        assert_eq!(outcome, CompactionOutcome::Skipped);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(snapshot(&history), before);
+    }
+
+    #[tokio::test]
+    async fn failed_turn_limit_summary_leaves_history_untouched() {
+        let provider = ScriptedProvider::new(Reply::Error);
+        let mut history = short_conversation(6);
+        let before = snapshot(&history);
+        let mut settings = settings();
+        settings.max_history_turns = 5;
+        let mut crumb = false;
+        let outcome = run_with(
+            settings,
+            Run {
+                provider: &provider,
+                history: &mut history,
+                crumb: &mut crumb,
+                memory: &mut None,
+                reported: 200,
+                budget: 10_000,
+                cancel: None,
+                events: None,
+            },
+        )
+        .await;
+        assert_eq!(outcome, CompactionOutcome::Failed);
+        assert_eq!(snapshot(&history), before);
+        assert!(!crumb);
     }
 }

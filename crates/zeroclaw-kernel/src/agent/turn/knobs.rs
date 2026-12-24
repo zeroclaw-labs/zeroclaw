@@ -64,18 +64,42 @@ pub struct SummaryCompaction {
     pub source_max_chars: usize,
     pub timeout_secs: u64,
     pub tool_result_chars: usize,
+    /// Whole-turn cap from `max_history_messages`. Compaction also fires when
+    /// the conversation exceeds this cap, even if tokens are still below
+    /// `threshold_ratio`.
+    pub max_history_turns: usize,
 }
 
 impl SummaryCompaction {
     /// `None` unless `context_compression.enabled` is set.
     #[must_use]
-    pub fn from_config(config: &ContextCompressionConfig) -> Option<Self> {
+    pub fn from_config(
+        config: &ContextCompressionConfig,
+        max_history_turns: usize,
+    ) -> Option<Self> {
         config.enabled.then_some(Self {
             threshold_ratio: config.threshold_ratio,
             summary_max_chars: config.summary_max_chars,
             source_max_chars: config.source_max_chars,
             timeout_secs: config.timeout_secs,
             tool_result_chars: config.tool_result_retrim_chars,
+            max_history_turns,
         })
+    }
+
+    /// True when the conversation already holds more complete turns than the
+    /// configured cap, so the later count trim would drop the oldest turns.
+    #[must_use]
+    pub(crate) fn exceeds_turn_limit(self, turn_count: usize) -> bool {
+        turn_count > 1 && turn_count > self.max_history_turns
+    }
+
+    /// Newest turns kept when compaction fires because of the turn cap.
+    /// Eighty percent of the cap, matching the token-trigger tail, so the
+    /// next few turns do not compact again immediately. A cap of `0` still
+    /// keeps the newest complete turn.
+    #[must_use]
+    pub(crate) fn turn_limit_keep(self) -> usize {
+        (self.max_history_turns.max(1) * 4 / 5).max(1)
     }
 }

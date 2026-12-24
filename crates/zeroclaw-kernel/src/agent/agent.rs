@@ -4004,13 +4004,16 @@ impl Agent {
         self.forwarded_environment.clone()
     }
 
-    fn trim_history(&mut self, turn_id: Option<&str>) -> Option<HistoryTrimNotice> {
-        let max_turns = self
-            .structured_history_turn_limit_resolver
+    fn structured_history_turn_limit(&self) -> usize {
+        self.structured_history_turn_limit_resolver
             .as_ref()
             .map_or(self.config.resolved.max_history_messages, |resolve| {
                 resolve()
-            });
+            })
+    }
+
+    fn trim_history(&mut self, turn_id: Option<&str>) -> Option<HistoryTrimNotice> {
+        let max_turns = self.structured_history_turn_limit();
         let result = crate::agent::history_trim::trim_conversation_to_recent_turns(
             std::mem::take(&mut self.history),
             max_turns,
@@ -5032,6 +5035,7 @@ impl Agent {
             yield_to_steering: false,
             summary_compaction: crate::agent::loop_::SummaryCompaction::from_config(
                 &self.config.resolved.context_compression,
+                self.structured_history_turn_limit(),
             ),
         };
 
@@ -5755,6 +5759,7 @@ impl Agent {
             yield_to_steering: true,
             summary_compaction: crate::agent::loop_::SummaryCompaction::from_config(
                 &self.config.resolved.context_compression,
+                self.structured_history_turn_limit(),
             ),
         };
 

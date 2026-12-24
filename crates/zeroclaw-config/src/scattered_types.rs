@@ -351,11 +351,13 @@ fn default_tool_result_retrim_chars() -> usize {
 #[prefix = "agent.context_compression"]
 pub struct ContextCompressionConfig {
     /// Turn-end summary compaction: once a turn's input reaches
-    /// `threshold_ratio` of the context budget, older whole turns are replaced
-    /// by one model-written summary instead of being dropped. Applies to agent
+    /// `threshold_ratio` of the context budget, or the conversation exceeds
+    /// `max_history_messages`, older whole turns are replaced by one
+    /// model-written summary instead of being dropped. Applies to agent
     /// sessions and the interactive CLI; channel conversations still trim
     /// without summarizing. Uses the agent's own model. A failed summary
-    /// leaves history to the regular budget trim. Default: `false`.
+    /// leaves history to the regular budget and turn-count trims. Default:
+    /// `false`.
     #[serde(default = "default_cc_enabled")]
     pub enabled: bool,
     /// Fraction of the context budget (`(0, 1]`) at which summary compaction
