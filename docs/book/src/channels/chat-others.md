@@ -105,6 +105,8 @@ Build with `channel-lark` for either Lark or Feishu. The root `channel-feishu` f
 
 Quickstart asks for the app's `app_id` and `app_secret` before it stages the alias, and offers `use_feishu` so a Feishu (China) app is pointed at `open.feishu.cn` instead of the international `open.larksuite.com` endpoint.
 
+Inbound attachments for an agent-owned alias are saved under the owning agent's workspace in `lark_files/` (images, binary files, and text files over 50,000 bytes; smaller text files stay inline). The agent sees saved images as `[IMAGE:<path>]` and saved files as `[Document: <name>] <path>` markers; large text also keeps a truncated preview. Approval-only or unowned aliases keep attachments in memory instead of writing to shared storage. Saved files are not removed automatically.
+
 ## QQ
 
 Tencent's consumer messenger. Bot API access requires developer registration; `[channels.qq.<alias>]` takes the console's `app_id` and `app_secret`.

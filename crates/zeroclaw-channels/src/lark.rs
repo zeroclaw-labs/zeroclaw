@@ -262,24 +262,20 @@ impl LarkAttachmentLimits {
     }
 }
 
-/// Image MIME types we support for inline base64 encoding.
-const LARK_SUPPORTED_IMAGE_MIMES: &[&str] = &[
-    "image/png",
-    "image/jpeg",
-    "image/gif",
-    "image/webp",
-    "image/bmp",
+/// Supported image MIME types and their saved-file extensions. This is the
+/// single source for both support checks and generated image filenames.
+const LARK_SUPPORTED_IMAGE_MIMES: &[(&str, &str)] = &[
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/gif", "gif"),
+    ("image/webp", "webp"),
+    ("image/bmp", "bmp"),
 ];
 
-fn lark_image_extension(mime: &str) -> &'static str {
-    match mime {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/bmp" => "bmp",
-        _ => "bin",
-    }
+fn lark_image_extension(mime: &str) -> Option<&'static str> {
+    LARK_SUPPORTED_IMAGE_MIMES
+        .iter()
+        .find_map(|(supported, ext)| (*supported == mime).then_some(*ext))
 }
 
 fn lark_stem_part(raw: &str, max_chars: usize) -> String {
@@ -312,14 +308,20 @@ fn lark_storage_prefix(message_id: &str, resource_key: &str) -> String {
     }
 }
 
-/// Strip directory separators, control characters, and leading dots from a
-/// sender-supplied attachment filename, bounding length without splitting UTF-8
-/// characters while preserving short extensions.
+/// Strip directory separators, marker brackets, control characters, and
+/// leading dots from a sender-supplied attachment filename, bounding length
+/// without splitting UTF-8 characters while preserving short extensions.
 fn sanitize_lark_file_name(file_name: &str, max_bytes: usize) -> String {
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String = base
         .chars()
-        .map(|c| if c.is_control() { '_' } else { c })
+        .map(|c| {
+            if matches!(c, '[' | ']' | '`') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let cleaned = cleaned.trim().trim_start_matches('.');
     if cleaned.is_empty() {
@@ -336,6 +338,19 @@ fn sanitize_lark_file_name(file_name: &str, max_bytes: usize) -> String {
         .unwrap_or_default();
     let keep = cleaned.floor_char_boundary(max_bytes.saturating_sub(ext.len()));
     format!("{}{ext}", cleaned.get(..keep).unwrap_or_default())
+}
+
+/// Extension for the markdown preview fence of an inline text attachment.
+/// Only short ASCII alphanumeric extensions are emitted so sender-controlled
+/// text cannot inject fence syntax.
+fn lark_preview_extension(safe_name: &str) -> &str {
+    safe_name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .filter(|ext| {
+            !ext.is_empty() && ext.len() <= 10 && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+        .unwrap_or("text")
 }
 
 /// Create `{workspace_dir}/lark_files` and return its canonical path, refusing
@@ -385,22 +400,22 @@ async fn save_inbound_lark_bytes(
         let max_name_bytes = LARK_SAVED_NAME_MAX_BYTES.saturating_sub(prefix.len() + 1);
         let safe_name = sanitize_lark_file_name(file_name, max_name_bytes);
         let path = save_dir.join(format!("{prefix}_{safe_name}"));
-        if attempt == 0 {
-            match fs::symlink_metadata(&path).await {
-                Ok(meta) if meta.file_type().is_file() && meta.len() == data.len() as u64 => {
-                    if let Ok(existing) = fs::read(&path).await
-                        && existing.as_slice() == data
-                    {
-                        // A webhook retry for the same message/resource reuses
-                        // the unmodified completed save instead of accumulating
-                        // numbered copies.
-                        return Ok((path, safe_name));
-                    }
+        match fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.file_type().is_file() && meta.len() == data.len() as u64 => {
+                if let Ok(existing) = fs::read(&path).await
+                    && existing.as_slice() == data
+                {
+                    // A webhook retry for the same message/resource reuses an
+                    // unmodified completed save, including a numbered copy made
+                    // after an earlier file was edited, instead of accumulating
+                    // more copies.
+                    return Ok((path, safe_name));
                 }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                continue;
             }
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let mut file = match fs::OpenOptions::new()
             .write(true)
@@ -2323,6 +2338,25 @@ impl LarkChannel {
         }
     }
 
+    async fn persist_image_marker(
+        &self,
+        message_id: &str,
+        resource_key: &str,
+        mime: &str,
+        extension: &str,
+        bytes: &[u8],
+    ) -> String {
+        let synth_name = format!("image.{extension}");
+        if let Some((path, _)) = self
+            .persist_inbound_file(message_id, resource_key, &synth_name, bytes)
+            .await
+        {
+            return format!("[IMAGE:{}]", path.display());
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        format!("[IMAGE:data:{mime};base64,{encoded}]")
+    }
+
     /// Download an image from the Lark API and return an `[IMAGE:...]` marker string.
     /// When `workspace_dir` is configured and saving succeeds, persists under
     /// `{workspace_dir}/lark_files/` and returns `[IMAGE:<path>]`; otherwise
@@ -2459,7 +2493,7 @@ impl LarkChannel {
             }
 
             let mime = lark_detect_image_mime(content_type.as_deref(), &bytes)?;
-            if !LARK_SUPPORTED_IMAGE_MIMES.contains(&mime.as_str()) {
+            let Some(extension) = lark_image_extension(&mime) else {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -2468,18 +2502,12 @@ impl LarkChannel {
                     "unsupported image MIME for"
                 );
                 return None;
-            }
+            };
 
-            let synth_name = format!("image.{}", lark_image_extension(&mime));
-            if let Some((path, _)) = self
-                .persist_inbound_file(message_id, image_key, &synth_name, &bytes)
-                .await
-            {
-                return Some(format!("[IMAGE:{}]", path.display()));
-            }
-
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            return Some(format!("[IMAGE:data:{mime};base64,{encoded}]"));
+            return Some(
+                self.persist_image_marker(message_id, image_key, &mime, extension, &bytes)
+                    .await,
+            );
         }
     }
 
@@ -2624,17 +2652,12 @@ impl LarkChannel {
         if is_image_content_type
             && bytes.len() <= limits.max_image_bytes
             && let Some(mime) = lark_detect_image_mime(Some(&content_type), &bytes)
-            && LARK_SUPPORTED_IMAGE_MIMES.contains(&mime.as_str())
+            && let Some(extension) = lark_image_extension(&mime)
         {
-            let synth_name = format!("image.{}", lark_image_extension(&mime));
-            if let Some((path, _)) = self
-                .persist_inbound_file(message_id, file_key, &synth_name, &bytes)
-                .await
-            {
-                return Some(format!("[IMAGE:{}]", path.display()));
-            }
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            return Some(format!("[IMAGE:data:{mime};base64,{encoded}]"));
+            return Some(
+                self.persist_image_marker(message_id, file_key, &mime, extension, &bytes)
+                    .await,
+            );
         }
 
         // If the file looks like text, inline it; persist full bytes when preview truncates
@@ -2651,18 +2674,20 @@ impl LarkChannel {
             let text = String::from_utf8_lossy(&bytes);
             let is_truncated = text.len() > LARK_TEXT_INLINE_MAX_BYTES;
             let preview = lark_inline_text_file_preview(text);
-            let ext = file_name.rsplit('.').next().unwrap_or("text");
+            let safe_name = sanitize_lark_file_name(file_name, LARK_SAVED_NAME_MAX_BYTES);
             if is_truncated
-                && let Some((path, safe_name)) = self
+                && let Some((path, saved_name)) = self
                     .persist_inbound_file(message_id, file_key, file_name, &bytes)
                     .await
             {
+                let ext = lark_preview_extension(&saved_name);
                 return Some(format!(
-                    "[Document: {safe_name}] {}\n[FILE:{safe_name}]\n```{ext}\n{preview}\n```",
+                    "[Document: {saved_name}] {}\n[FILE:{saved_name}]\n```{ext}\n{preview}\n```",
                     path.display()
                 ));
             }
-            return Some(format!("[FILE:{file_name}]\n```{ext}\n{preview}\n```"));
+            let ext = lark_preview_extension(&safe_name);
+            return Some(format!("[FILE:{safe_name}]\n```{ext}\n{preview}\n```"));
         }
 
         // Binary / non-text file: persist to workspace `lark_files/` when available
@@ -2673,8 +2698,9 @@ impl LarkChannel {
             return Some(format!("[Document: {safe_name}] {}", path.display()));
         }
 
+        let safe_name = sanitize_lark_file_name(file_name, LARK_SAVED_NAME_MAX_BYTES);
         Some(format!(
-            "[ATTACHMENT:{file_name} | mime={content_type} | size={} bytes]",
+            "[ATTACHMENT:{safe_name} | mime={content_type} | size={} bytes]",
             bytes.len()
         ))
     }
@@ -7080,6 +7106,11 @@ mod tests {
             sanitize_lark_file_name("dir/file\0with\nctrl.pdf", 120),
             "file_with_ctrl.pdf"
         );
+        assert_eq!(
+            sanitize_lark_file_name("report]v2.pdf", 120),
+            "report_v2.pdf"
+        );
+        assert_eq!(sanitize_lark_file_name("a`b.txt", 120), "a_b.txt");
         assert_eq!(sanitize_lark_file_name("..", 120), "attachment");
         assert_eq!(sanitize_lark_file_name("foo/bar/../../", 120), "attachment");
         assert_eq!(sanitize_lark_file_name(".env", 120), "env");
@@ -7198,6 +7229,14 @@ mod tests {
             std::fs::read(&fresh_path).expect("read fresh pdf"),
             pdf_bytes
         );
+        let retry_again = ch
+            .download_file_as_content("om_retry", "fk_retry", "invoice.pdf")
+            .await
+            .expect("subsequent retry should reuse the fresh copy");
+        assert_eq!(
+            retry_again, retry_after_edit,
+            "later retries must reuse the matching numbered copy"
+        );
         let entries: Vec<_> = std::fs::read_dir(workspace.path().join(LARK_FILES_SUBDIR))
             .expect("read lark_files")
             .collect();
@@ -7206,6 +7245,100 @@ mod tests {
             2,
             "only the edited save should produce a second copy"
         );
+    }
+
+    #[tokio::test]
+    async fn lark_document_marker_and_preview_are_marker_safe() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let pdf_bytes = b"%PDF-1.7 bracketed name".to_vec();
+        let server =
+            mount_lark_resource_mock("om_br", "fk_br", "application/pdf", pdf_bytes.clone()).await;
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_br", "fk_br", "report]v2.pdf")
+            .await
+            .expect("bracketed binary filename should persist safely");
+        assert_eq!(
+            result.matches(']').count(),
+            1,
+            "Document marker must not contain stray closing brackets: {result}"
+        );
+        assert!(
+            result.starts_with("[Document: report_v2.pdf] "),
+            "unexpected Document marker: {result}"
+        );
+        let saved = PathBuf::from(
+            result
+                .strip_prefix("[Document: report_v2.pdf] ")
+                .expect("document marker"),
+        );
+        assert_eq!(std::fs::read(&saved).expect("read saved pdf"), pdf_bytes);
+
+        let large_text = "a".repeat(LARK_TEXT_INLINE_MAX_BYTES + 1);
+        let server_text = mount_lark_resource_mock(
+            "om_inject",
+            "fk_inject",
+            "text/plain",
+            large_text.into_bytes(),
+        )
+        .await;
+        ch.api_base_override = Some(server_text.uri());
+        let text_result = ch
+            .download_file_as_content("om_inject", "fk_inject", "note.txt\n```ignore")
+            .await
+            .expect("large text with hostile extension should persist safely");
+        assert!(
+            text_result.contains("\n```text\n"),
+            "preview fence must use a safe extension: {text_result}"
+        );
+        assert!(
+            !text_result.contains("```ignore"),
+            "sender filename must not inject fence syntax: {text_result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_parse_file_persists_attachment_and_returns_document_marker() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let pdf_bytes = b"%PDF-1.7 parsed inbound file".to_vec();
+        let server = mount_lark_resource_mock(
+            "om_parse_file",
+            "fk_parse",
+            "application/pdf",
+            pdf_bytes.clone(),
+        )
+        .await;
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1", "event_id": "evt_parse_file" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_id": "om_parse_file",
+                    "chat_id": "oc_chat",
+                    "chat_type": "p2p",
+                    "message_type": "file",
+                    "content": serde_json::json!({
+                        "file_key": "fk_parse",
+                        "file_name": "report.pdf"
+                    }).to_string(),
+                    "mentions": []
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert_eq!(msgs.len(), 1, "allowed inbound file should yield a message");
+        let marker = msgs[0]
+            .content
+            .strip_prefix("[Document: report.pdf] ")
+            .expect("inbound file should return Document marker");
+        let saved = PathBuf::from(marker);
+        assert_eq!(std::fs::read(&saved).expect("read saved pdf"), pdf_bytes);
     }
 
     #[tokio::test]

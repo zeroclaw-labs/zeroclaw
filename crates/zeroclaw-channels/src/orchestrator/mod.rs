@@ -15959,19 +15959,20 @@ fn build_channel_by_id(
                         }
                     })
                 };
-                let mut ch = LarkChannel::from_config(lk, alias.clone(), peer_resolver)
-                    .with_approval_timeout_secs(lk.approval_timeout_secs)
-                    .with_per_user_session(lk.per_user_session)
-                    .with_ack_reactions(lk.ack_reactions.unwrap_or(config.channels.ack_reactions))
-                    .with_ack_emoji_resolver(ack_emoji_resolver)
-                    .with_attachment_limits_resolver(attachment_limits_resolver)
-                    .with_streaming(lk.stream_mode, lk.draft_update_interval_ms);
-                if let Some(workspace_dir) =
-                    owning_agent_channel_workspace_dir(&config, &format!("lark.{alias}"))
-                {
-                    ch = ch.with_workspace_dir(workspace_dir);
-                }
-                Ok(Arc::new(ch))
+                Ok(Arc::new(
+                    LarkChannel::from_config(lk, alias, peer_resolver)
+                        .with_workspace_dir(one_shot_channel_workspace_dir(
+                            &config, "lark", "default",
+                        ))
+                        .with_approval_timeout_secs(lk.approval_timeout_secs)
+                        .with_per_user_session(lk.per_user_session)
+                        .with_ack_reactions(
+                            lk.ack_reactions.unwrap_or(config.channels.ack_reactions),
+                        )
+                        .with_ack_emoji_resolver(ack_emoji_resolver)
+                        .with_attachment_limits_resolver(attachment_limits_resolver)
+                        .with_streaming(lk.stream_mode, lk.draft_update_interval_ms),
+                ))
             }
             #[cfg(not(feature = "channel-lark"))]
             {
@@ -20887,16 +20888,12 @@ pub async fn deliver_announcement(
             let peers = config.channel_external_peers("lark", alias);
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
-            let mut ch = LarkChannel::from_config(lk, alias, peer_resolver)
+            let ch = LarkChannel::from_config(lk, alias, peer_resolver)
+                .with_workspace_dir(config.channel_workspace_dir(&format!("lark.{alias}")))
                 .with_approval_timeout_secs(lk.approval_timeout_secs)
                 .with_per_user_session(lk.per_user_session)
                 .with_ack_reactions(lk.ack_reactions.unwrap_or(config.channels.ack_reactions))
                 .with_streaming(lk.stream_mode, lk.draft_update_interval_ms);
-            if let Some(workspace_dir) =
-                owning_agent_channel_workspace_dir(config, &format!("lark.{alias}"))
-            {
-                ch = ch.with_workspace_dir(workspace_dir);
-            }
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-lark"))]
