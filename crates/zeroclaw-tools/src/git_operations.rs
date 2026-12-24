@@ -1374,59 +1374,6 @@ impl GitOperationsTool {
         self.ensure_git_paths_allowed(&paths, &root, GitAccess::Write, &operation)
     }
 
-    /// Drop the stash entry whose commit id is `stash_commit`, wherever it now
-    /// sits in the stash list. Returns whether that entry was dropped.
-    ///
-    /// Git drops by position only, so another Git process changing the list
-    /// between the lookup and the drop can make the position name a
-    /// different entry. Git reports the id of the entry it dropped; when that
-    /// is not `stash_commit`, the dropped entry is stored again under its
-    /// previous message, so no unrelated work is lost, and the restored
-    /// entry stays in the list. An entry already gone counts as dropped.
-    async fn drop_stash_entry(
-        &self,
-        stash_commit: &str,
-        working_dir: &Path,
-    ) -> anyhow::Result<bool> {
-        let listing = self
-            .run_git_read_command(
-                &["--no-optional-locks", "stash", "list", "--format=%H%x09%gs"],
-                working_dir,
-            )
-            .await?;
-        let entries: Vec<(&str, &str)> = listing
-            .lines()
-            .map(|line| line.split_once('\t').unwrap_or((line, "")))
-            .collect();
-        let Some(index) = entries.iter().position(|(id, _)| *id == stash_commit) else {
-            return Ok(true);
-        };
-        let dropped_output = self
-            .run_git_command(
-                &["stash", "drop", &format!("stash@{{{index}}}")],
-                working_dir,
-            )
-            .await?;
-        let dropped_ids: Vec<&str> = dropped_output
-            .split(|c: char| !c.is_ascii_hexdigit())
-            .filter(|token| matches!(token.len(), 40 | 64))
-            .collect();
-        if dropped_ids.contains(&stash_commit) {
-            return Ok(true);
-        }
-        for id in dropped_ids {
-            let message = entries
-                .iter()
-                .find(|(listed, _)| *listed == id)
-                .map(|(_, subject)| *subject)
-                .filter(|subject| !subject.is_empty())
-                .unwrap_or("restored stash entry");
-            self.run_git_command(&["stash", "store", "-m", message, id], working_dir)
-                .await?;
-        }
-        Ok(false)
-    }
-
     /// Check a stash action's mutation set against `deny_write`. `push`/`save`
     /// revert tracked modifications (and, with `include_untracked`, remove
     /// untracked files); `pop` is checked by [`Self::preflight_stash_pop`].
@@ -3115,11 +3062,15 @@ impl GitOperationsTool {
                 self.run_git_command(&cmd_refs, working_dir).await
             }
             "pop" => {
-                // Pin the entry once: the preflight lists this commit id,
-                // `apply` restores it (untracked half included), and only
-                // that entry is dropped afterwards. A bare `stash pop` would
-                // select `stash@{0}` again, which another Git process can
-                // replace between the check and the write.
+                // Pin the entry once: the preflight lists this commit id and
+                // `apply` restores it, untracked half included. A bare
+                // `stash pop` would select `stash@{0}` again, which another
+                // Git process can replace between the check and the write.
+                // The entry is not dropped afterwards: Git removes stash
+                // entries only by position, and the position of the applied
+                // entry can change between any lookup and the drop, which
+                // would delete someone else's saved work. The result names
+                // the retained entry so the caller can drop it.
                 let stash_commit = match self
                     .run_git_read_command(
                         &[
@@ -3150,23 +3101,17 @@ impl GitOperationsTool {
                 )? {
                     return Ok(refused);
                 }
-                let applied = self
-                    .run_git_command(&["stash", "apply", &stash_commit], working_dir)
-                    .await;
-                match applied {
-                    Ok(output) => match self.drop_stash_entry(&stash_commit, working_dir).await {
-                        Ok(true) => Ok(output),
-                        Ok(false) => Ok(format!(
+                self.run_git_command(&["stash", "apply", &stash_commit], working_dir)
+                    .await
+                    .map(|output| {
+                        format!(
                             "{output}{}",
                             crate::i18n::get_required_tool_string_with_args(
                                 "tool-git-operations-note-stash-kept",
                                 &[("commit", stash_commit.as_str())],
                             )
-                        )),
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
-                }
+                        )
+                    })
             }
             "list" => {
                 self.run_git_read_command(&["--no-optional-locks", "stash", "list"], working_dir)
@@ -3654,7 +3599,7 @@ impl Tool for GitOperationsTool {
                 "action": {
                     "type": "string",
                     "enum": ["push", "pop", "list", "drop"],
-                    "description": "Stash action (for 'stash' operation)"
+                    "description": "Stash action (for 'stash' operation). 'pop' restores the latest entry and leaves it in the stash list; remove it with 'drop'."
                 },
                 "index": {
                     "type": "integer",
@@ -8742,64 +8687,123 @@ mod tests {
         assert!(run_git(&repo, &["diff", "--cached", "--name-only"]).contains("notes.txt"));
     }
 
+    /// The racing boundary from [`racing_tool_at`], also returned so a test
+    /// can count the mutating commands the tool ran.
+    fn racing_tool_counted(
+        root: &std::path::Path,
+        fire_at: usize,
+        action: &[&str],
+    ) -> (GitOperationsTool, Arc<RacingActorBoundary>) {
+        let boundary = Arc::new(RacingActorBoundary {
+            root: root.to_path_buf(),
+            action: action.iter().map(|s| s.to_string()).collect(),
+            fire_at,
+            seen: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: root.to_path_buf(),
+            ..SecurityPolicy::default()
+        });
+        let tool = GitOperationsTool::new_with_command_boundary(security, boundary.clone());
+        (tool, boundary)
+    }
+
+    /// A repository with a stash entry changing `notes.txt` (the entry the
+    /// tool checks and restores) and a dangling stash commit, not yet listed,
+    /// that changes `field`. Returns `(checked, unrelated)` commit ids.
+    async fn stash_race_fixture(root: &std::path::Path, field: &str) -> (String, String) {
+        let ident = ["-c", "user.email=t@t", "-c", "user.name=t"];
+        std::fs::write(root.join(field), "unrelated work").unwrap();
+        let unrelated = run_git(root, &[&ident[..], &["stash", "create"]].concat());
+        run_git(root, &["checkout", "--", field]);
+        std::fs::write(root.join("notes.txt"), "checked change").unwrap();
+        run_git(
+            root,
+            &[&ident[..], &["stash", "push", "-m", "checked"]].concat(),
+        );
+        let checked = run_git(root, &["rev-parse", "refs/stash"]);
+        (checked, unrelated)
+    }
+
+    async fn assert_pop_kept_both_entries(
+        root: &std::path::Path,
+        result: &ToolResult,
+        boundary: &RacingActorBoundary,
+        checked: &str,
+        unrelated: &str,
+    ) {
+        assert!(result.success, "the restore failed: {:?}", result.error);
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "checked change",
+            "the checked entry must be restored"
+        );
+        let listed = run_git(root, &["stash", "list", "--format=%H"]);
+        assert!(
+            listed.lines().any(|id| id == unrelated),
+            "the unrelated entry must stay listed: {listed}"
+        );
+        assert!(
+            listed.lines().any(|id| id == checked),
+            "the restored entry must stay listed: {listed}"
+        );
+        assert_eq!(
+            boundary.seen.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "pop must run only `stash apply`, never a positional `stash drop`"
+        );
+        assert!(
+            result.output.as_str().contains(checked),
+            "the result must name the retained entry: {:?}",
+            result.output
+        );
+    }
+
     #[tokio::test]
     async fn stash_pop_restores_only_the_entry_its_preflight_checked() {
-        // Another Git process stores a new entry between the preflight and
-        // the restore. A bare `stash pop` would select that new `stash@{0}`
-        // and write its `.env` change unchecked; the pinned restore applies
-        // the checked entry and drops only that one.
+        // Another Git process stores an entry between the preflight and the
+        // restore. A bare `stash pop` would select that new `stash@{0}` and
+        // write its `.env` change unchecked; the pinned restore applies the
+        // checked entry and leaves both entries listed.
         let tmp = TempDir::new().unwrap();
         bootstrap_repo(tmp.path(), &[".env", "notes.txt"]).await;
         let root = tmp.path().canonicalize().unwrap();
-        let ident = ["-c", "user.email=t@t", "-c", "user.name=t"];
-        std::fs::write(root.join(".env"), "SECRET=unchecked").unwrap();
-        let unchecked = run_git(&root, &[&ident[..], &["stash", "create"]].concat());
-        run_git(&root, &["checkout", "--", ".env"]);
-        std::fs::write(root.join("notes.txt"), "checked change").unwrap();
-        run_git(
-            &root,
-            &[&ident[..], &["stash", "push", "-m", "checked"]].concat(),
-        );
+        let (checked, unrelated) = stash_race_fixture(&root, ".env").await;
 
-        let tool = racing_tool(&root, &["stash", "store", "-m", "unchecked", &unchecked]);
+        // Mutating command 1 is the restore itself.
+        let (tool, boundary) =
+            racing_tool_counted(&root, 1, &["stash", "store", "-m", "unchecked", &unrelated]);
         let result = tool
             .execute(json!({"operation": "stash", "action": "pop"}))
             .await
             .unwrap();
-        assert!(
-            result.success,
-            "pop of the checked entry failed: {:?}",
-            result.error
-        );
         assert_eq!(
             std::fs::read_to_string(root.join(".env")).unwrap(),
             "initial",
             "the entry stored after the preflight must not be restored"
         );
-        assert_eq!(
-            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
-            "checked change"
-        );
-        assert_eq!(
-            run_git(&root, &["stash", "list", "--format=%H"]),
-            unchecked,
-            "only the restored entry is dropped"
-        );
+        assert_pop_kept_both_entries(&root, &result, &boundary, &checked, &unrelated).await;
     }
 
     #[tokio::test]
-    async fn stash_pop_cleanup_never_loses_an_entry_stored_before_the_drop() {
-        // Another Git process stores an entry after the restore located its
-        // entry's position and before the drop, so `stash@{0}` now names the
-        // unrelated entry. The cleanup must not lose it: it is stored again
-        // and the restored entry stays in the list.
+    async fn stash_pop_never_drops_an_entry_by_position() {
+        // Git drops stash entries only by position, and any position can
+        // shift between a lookup and the drop. Pop therefore issues the
+        // restore and nothing else: an older entry below the restored one,
+        // and the restored entry itself, both stay listed. The racing
+        // boundary is armed for a second mutating command, which pop must
+        // never issue.
         let tmp = TempDir::new().unwrap();
         bootstrap_repo(tmp.path(), &["notes.txt", "other.txt"]).await;
         let root = tmp.path().canonicalize().unwrap();
         let ident = ["-c", "user.email=t@t", "-c", "user.name=t"];
         std::fs::write(root.join("other.txt"), "unrelated work").unwrap();
-        let unrelated = run_git(&root, &[&ident[..], &["stash", "create"]].concat());
-        run_git(&root, &["checkout", "--", "other.txt"]);
+        run_git(
+            &root,
+            &[&ident[..], &["stash", "push", "-m", "unrelated"]].concat(),
+        );
+        let unrelated = run_git(&root, &["rev-parse", "refs/stash"]);
         std::fs::write(root.join("notes.txt"), "checked change").unwrap();
         run_git(
             &root,
@@ -8807,35 +8811,12 @@ mod tests {
         );
         let checked = run_git(&root, &["rev-parse", "refs/stash"]);
 
-        // Mutating commands: 1 = apply, 2 = drop.
-        let tool = racing_tool_at(&root, 2, &["stash", "store", "-m", "unrelated", &unrelated]);
+        let (tool, boundary) = racing_tool_counted(&root, 2, &["stash", "clear"]);
         let result = tool
             .execute(json!({"operation": "stash", "action": "pop"}))
             .await
             .unwrap();
-        assert!(
-            result.success,
-            "the restore itself succeeded: {:?}",
-            result.error
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
-            "checked change"
-        );
-        let listed = run_git(&root, &["stash", "list", "--format=%H"]);
-        assert!(
-            listed.lines().any(|id| id == unrelated),
-            "the unrelated entry must survive: {listed}"
-        );
-        assert!(
-            listed.lines().any(|id| id == checked),
-            "the restored entry stays listed: {listed}"
-        );
-        assert!(
-            result.output.as_str().contains(&checked),
-            "the result must say the restored entry was kept: {:?}",
-            result.output
-        );
+        assert_pop_kept_both_entries(&root, &result, &boundary, &checked, &unrelated).await;
     }
 
     #[tokio::test]
