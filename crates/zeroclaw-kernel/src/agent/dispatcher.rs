@@ -132,7 +132,10 @@ mod tests {
             messages[0].reasoning_content.as_deref(),
             Some("thinking step")
         );
-        assert_eq!(messages[0].content, "answer");
+        assert_eq!(
+            messages[0].content,
+            "answer\n<tool_call>{\"arguments\":{},\"name\":\"shell\"}</tool_call>"
+        );
         assert_eq!(messages[0].tool_calls.len(), 1);
         assert_eq!(messages[0].tool_calls[0].id, "tc_1");
     }

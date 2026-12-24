@@ -501,7 +501,6 @@ mod run_model_query_tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
-                    ..TokenUsage::default()
                 }),
                 reasoning_content: None,
                 output_blocks: Vec::new(),
