@@ -2098,8 +2098,32 @@ impl BodyWithoutToken for reqwest::Response {
     }
 }
 
-/// What a reader removes: one request's own token, or the slot a rotation
-/// replaces, read once the body has arrived.
+/// The token requests are sent with, and the ones it replaced while the
+/// channel ran. An answer can quote the URL of a request sent before a
+/// rotation, so none of them may be left in it.
+struct BotToken {
+    current: String,
+    replaced: Vec<String>,
+}
+
+impl BotToken {
+    fn new(current: String) -> Self {
+        Self {
+            current,
+            replaced: Vec::new(),
+        }
+    }
+
+    fn rotate(&mut self, next: String) {
+        let previous = std::mem::replace(&mut self.current, next);
+        if !self.replaced.contains(&previous) {
+            self.replaced.push(previous);
+        }
+    }
+}
+
+/// What a reader removes: one request's own token, or every token the channel
+/// has used, looked up once the body has arrived.
 trait RedactBotToken: Sync {
     fn redact(&self, text: String) -> String;
 }
@@ -2110,9 +2134,14 @@ impl RedactBotToken for str {
     }
 }
 
-impl RedactBotToken for tokio::sync::watch::Sender<String> {
+impl RedactBotToken for tokio::sync::watch::Sender<BotToken> {
     fn redact(&self, text: String) -> String {
-        redact_bot_token(text, self.borrow().as_str())
+        let token = self.borrow();
+        let mut text = redact_bot_token(text, &token.current);
+        for replaced in &token.replaced {
+            text = redact_bot_token(text, replaced);
+        }
+        text
     }
 }
 
@@ -2562,7 +2591,7 @@ const TELEGRAM_REASONING_DRAFT_MAX_CHARS: usize = 600;
 
 /// Telegram channel — long-polls the Bot API for updates
 pub struct TelegramChannel {
-    bot_token: tokio::sync::watch::Sender<String>,
+    bot_token: tokio::sync::watch::Sender<BotToken>,
     /// The alias key under `[channels.telegram.<alias>]` this handle is
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
@@ -4305,7 +4334,7 @@ impl TelegramChannel {
         };
 
         Self {
-            bot_token: tokio::sync::watch::channel(bot_token).0,
+            bot_token: tokio::sync::watch::channel(BotToken::new(bot_token)).0,
             alias,
             peer_resolver,
             trusted_group_resolver: Arc::new(Vec::new)
@@ -5639,7 +5668,7 @@ impl TelegramChannel {
 
     fn try_add_ack_reaction_nonblocking(&self, chat_id: String, message_id: i64) {
         let client = self.http_client();
-        let bot_token = self.bot_token.borrow().clone();
+        let bot_token = self.bot_token.borrow().current.clone();
         let url = format!("{}/bot{bot_token}/setMessageReaction", self.api_base);
         let emoji = random_telegram_ack_reaction().to_string();
         let body = build_telegram_ack_reaction_request(&chat_id, message_id, &emoji);
@@ -5929,7 +5958,7 @@ impl TelegramChannel {
         format!(
             "{}/bot{}/{method}",
             self.api_base,
-            self.bot_token.borrow().as_str()
+            self.bot_token.borrow().current
         )
     }
 
@@ -6166,7 +6195,7 @@ impl TelegramChannel {
         let voice_chats = self.voice_chats.clone();
         let voice_peer_resolver = self.voice_peer_resolver.clone();
         let api_base = self.api_base.clone();
-        let bot_token = self.bot_token.borrow().clone();
+        let bot_token = self.bot_token.borrow().current.clone();
         let proxy_url = self.proxy_url.clone();
         zeroclaw_spawn::spawn!(async move {
             let mut result = job.finish(&text).await;
@@ -7329,7 +7358,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let url = format!(
             "{}/file/bot{}/{file_path}",
             self.api_base,
-            self.bot_token.borrow().as_str()
+            self.bot_token.borrow().current
         );
         let resp = self
             .http_client()
@@ -12328,7 +12357,7 @@ Ensure only one `zeroclaw` process is using this bot token."
             }
         }
 
-        let bot_token = self.bot_token.borrow().clone();
+        let bot_token = self.bot_token.borrow().current.clone();
         clear_telegram_reaction(
             &self.http_client(),
             &format!("{}/bot{bot_token}/setMessageReaction", self.api_base),
@@ -12691,7 +12720,7 @@ impl UpdateDisposition {
 }
 
 struct ListeningBot {
-    bot_token: tokio::sync::watch::Sender<String>,
+    bot_token: tokio::sync::watch::Sender<BotToken>,
     api_base: String,
     proxy_url: Option<String>,
     known_id: Arc<Mutex<Option<i64>>>,
@@ -12720,7 +12749,7 @@ impl ListeningBot {
     ) -> Option<i64> {
         // Keep the existing listener, update offset, approvals and delivery
         // handles. A different identity or endpoint requires a new listener.
-        if self.bot_token.borrow().as_str() != previous.bot_token
+        if self.bot_token.borrow().current != previous.bot_token
             || self.api_base != normalize_telegram_api_base(&previous.api_base_url)
             || self.proxy_url != previous.proxy_url
             || previous.api_base_url != next.api_base_url
@@ -12811,7 +12840,7 @@ impl zeroclaw_runtime::live_config_authority::TelegramRotation for ListeningBot 
         let token = next.bot_token.clone();
         let slot = self.bot_token.clone();
         Some(Box::new(move || {
-            slot.send_replace(token);
+            slot.send_modify(|slot| slot.rotate(token));
         }))
     }
 }
@@ -13280,6 +13309,58 @@ mod tests {
                 .ends_with("/bot41:candidate/sendMessage")
         );
         assert_eq!(commit.published_revision(), revision);
+    }
+
+    /// A channel at `api_base`, and the authority whose writer can rotate its
+    /// token once the channel is registered.
+    fn rotating_channel(api_base: String, token: &str) -> (LiveConfigAuthority, TelegramChannel) {
+        let mut config = Config::default();
+        config.channels.telegram.insert(
+            "fixture".into(),
+            TelegramConfig {
+                enabled: true,
+                bot_token: token.into(),
+                api_base_url: api_base.clone(),
+                ..TelegramConfig::default()
+            },
+        );
+        let authority = LiveConfigAuthority::new(config);
+        let channel = TelegramChannel::new(
+            token.into(),
+            "fixture",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(api_base)
+        .with_persistence_authority(authority.clone());
+        (authority, channel)
+    }
+
+    /// Publish `token` as a config writer does. The writer installs it before
+    /// it lets the commit go. A refusal publishes nothing.
+    async fn publish_rotation(
+        authority: &LiveConfigAuthority,
+        token: &str,
+    ) -> Result<
+        (
+            zeroclaw_runtime::live_config_authority::ConfigCommit,
+            zeroclaw_runtime::live_config_authority::PreparedTelegramRotation,
+        ),
+        String,
+    > {
+        let commit = authority.begin_config_commit().await.unwrap();
+        let current = commit.current_config();
+        let mut next = current.clone();
+        next.channels.telegram.get_mut("fixture").unwrap().bot_token = token.into();
+        let install = commit
+            .prepare_telegram_rotation(&current, &next)
+            .await
+            .map_err(|refused| refused.to_string())?
+            .expect("only the token changed");
+        commit
+            .publish(commit.next_revision().unwrap(), next)
+            .unwrap();
+        Ok((commit, install))
     }
 
     async fn await_telegram_mock<T>(
@@ -14997,6 +15078,64 @@ mod tests {
             !serialized.contains(QUOTED_URL_TEST_TOKEN),
             "a log record carries the bot token: {serialized}"
         );
+    }
+
+    /// A rotation can be installed while a request is on the wire. The answer
+    /// then quotes the token that request was sent with, not the channel's
+    /// current one, and it still must not reach an error or the log.
+    #[tokio::test]
+    async fn an_answer_read_after_a_rotation_carries_neither_bot_token() {
+        use wiremock::matchers::{any, method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        const REPLACED: &str = "41:REPLACED-TEST-TOKEN";
+        const CURRENT: &str = "41:CURRENT-TEST-TOKEN";
+
+        for envelope in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(format!("/bot{CURRENT}/getMe")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true, "result": {"id": 41, "is_bot": true}
+                })))
+                .mount(&server)
+                .await;
+            let (authority, channel) = rotating_channel(server.uri(), REPLACED);
+            let _registration = channel.register_live_rotation().await.unwrap();
+            let (_commit, install) = publish_rotation(&authority, CURRENT).await.unwrap();
+
+            // The stand-in holds a request sent with the replaced token when
+            // the rotation is installed, then quotes the URL it was asked for.
+            let install = Mutex::new(Some(install));
+            Mock::given(any())
+                .respond_with(move |request: &Request| {
+                    let quoted = format!("the request to {} was refused", request.url);
+                    assert!(quoted.contains(REPLACED), "{quoted}");
+                    (install.lock().take().expect("one request"))();
+                    if envelope {
+                        ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                            "ok": false, "error_code": 400, "description": quoted,
+                        }))
+                    } else {
+                        ResponseTemplate::new(403).set_body_string(quoted)
+                    }
+                })
+                .mount(&server)
+                .await;
+            let rendered = if envelope {
+                let err = channel.get_file_path("file-1").await.unwrap_err();
+                format!("{err} {err:?}")
+            } else {
+                let err = channel
+                    .send_document_by_url("123", None, "https://example.com/a.pdf", None)
+                    .await
+                    .unwrap_err();
+                format!("{err:#} {err:?}")
+            };
+            assert!(channel.api_url("getMe").contains(CURRENT));
+            assert!(!rendered.contains("TEST-TOKEN"), "{rendered}");
+            assert!(rendered.contains(REDACTED_BOT_TOKEN), "{rendered}");
+        }
     }
 
     #[test]
