@@ -181,6 +181,10 @@ another writer's save within a few seconds. From then on it can't tell an old
 editor buffer from a deliberate change back, so reopen the file before you edit
 it.
 
+A setting the file leaves out counts as the value the daemon started with. Once
+another writer changes it, direct edits need a reload, or that setting put back
+as it was.
+
 A refused edit stays on disk, the running values stay in place, and the daemon
 logs `Disk config change not applied` with the reason. Saving through the
 dashboard, the CLI or RPC can also change the rest of the file. Direct edits

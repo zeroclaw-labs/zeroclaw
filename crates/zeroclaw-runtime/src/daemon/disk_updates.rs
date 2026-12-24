@@ -1,6 +1,7 @@
 //! Observe explicit edits to existing non-secret, numeric fields in a supervised
 //! installation. The authority owns the only runtime configuration. Keep just
-//! file identity, the last three numeric inputs and a digest of other settings.
+//! file identity, a digest of other settings and the three numeric values as
+//! loaded at startup, as now in force and as last read.
 
 use crate::LiveConfigAuthority;
 use sha2::{Digest, Sha256};
@@ -149,12 +150,12 @@ impl Sample {
         })
     }
 
-    fn matches_live(&self, current: &Config) -> bool {
+    /// A setting the file leaves out still means what the daemon `loaded`.
+    fn matches_live(&self, current: &Config, loaded: &[Option<u64>; FIELDS.len()]) -> bool {
         let installed = installed(current);
         self.values.iter().enumerate().all(|(i, value)| {
             let (section, field) = FIELDS[i];
-            value.is_none()
-                || *value == installed[i]
+            value.or(loaded[i]) == installed[i]
                 || current.prop_is_env_overridden(&format!("{section}.{field}"))
         })
     }
@@ -173,6 +174,7 @@ struct Observer {
     root: Directory,
     seen: Stamp,
     revision: ConfigRevision,
+    loaded: [Option<u64>; FIELDS.len()],
     /// The values in force at `revision`. A refused file moves `prior` but not
     /// these, so they alone show which settings another writer has changed.
     live: [Option<u64>; FIELDS.len()],
@@ -186,7 +188,8 @@ impl Observer {
         let sample = Sample::load(&path, root, seen)?;
         let live = authority.live_handle();
         let current = live.read();
-        if !sample.matches_live(&current) {
+        let loaded = installed(&current);
+        if !sample.matches_live(&current, &loaded) {
             return Err("file differs at startup");
         }
         Ok(Self {
@@ -194,7 +197,8 @@ impl Observer {
             root,
             seen,
             revision: current.revision(),
-            live: installed(&current),
+            loaded,
+            live: loaded,
             prior: sample,
         })
     }
@@ -261,7 +265,7 @@ impl Observer {
         }
         // Publishing only the fields that changed would pair a rejected reading
         // with another writer's value, so the whole file has to agree.
-        if !sample.matches_live(&candidate) {
+        if !sample.matches_live(&candidate, &self.loaded) {
             // Quarantine the readings which lost to a concurrent writer, once. A
             // later deliberate edit may proceed without replaying them. An edit to
             // a setting no writer moved stays pending until the file agrees.
@@ -683,6 +687,75 @@ mod tests {
         let saved = save(&watcher, 16, 6);
         assert_eq!(watcher.refresh(&authority, saved).await, Ok(()));
         assert_eq!(limits(&authority), (16, 6));
+    }
+
+    #[tokio::test]
+    async fn disk_updates_refuse_an_older_copy_without_an_added_setting() {
+        // The file leaves out one setting. Another writer changes it, which adds
+        // it to the file, then an editor saves an older copy with its own edit.
+        for (left_out, theirs, [from, to]) in [
+            // Not set in the running configuration either.
+            (
+                "step_timeout_secs = 45\n",
+                "step_timeout_secs = 90\n",
+                ["max_tasks = 64", "max_tasks = 16"],
+            ),
+            (
+                "max_tasks = 64\n",
+                "max_tasks = 32\n",
+                ["max_concurrent = 4", "max_concurrent = 8"],
+            ),
+            (
+                "max_concurrent = 4\n",
+                "max_concurrent = 8\n",
+                ["max_tasks = 64", "max_tasks = 16"],
+            ),
+        ] {
+            for sampled in [false, true] {
+                let (_tmp, _, Observer { path, .. }) = fixture();
+                let load = |text: &str| Config {
+                    config_path: path.clone(),
+                    ..toml::from_str(text).unwrap()
+                };
+                let save = |watcher: &Observer, text: &str| {
+                    std::fs::write(&watcher.path, text).unwrap();
+                    identity(&watcher.path, watcher.root).unwrap()
+                };
+                let opened = CONFIG.replace(left_out, "");
+                std::fs::write(&path, &opened).unwrap();
+                let authority = LiveConfigAuthority::for_tests(load(&opened));
+                let mut watcher = Observer::arm(path.clone(), &authority).unwrap();
+
+                let newer = CONFIG.replace(left_out, theirs);
+                let active = authority.publish_for_test(load(&newer));
+                if sampled {
+                    let saved = save(&watcher, &newer);
+                    assert_eq!(
+                        watcher.refresh(&authority, saved).await,
+                        Err("unsupported or mixed edit")
+                    );
+                }
+                let older = opened.replace(from, to);
+                for _ in 0..2 {
+                    let saved = save(&watcher, &older);
+                    assert_eq!(
+                        watcher.refresh(&authority, saved).await,
+                        Err("concurrent edit"),
+                        "{theirs}"
+                    );
+                }
+                assert_eq!(authority.published_revision(), active);
+
+                // The same file agrees once that writer puts the setting back.
+                authority.publish_for_test(load(&opened));
+                let saved = save(&watcher, &older);
+                assert_eq!(watcher.refresh(&authority, saved).await, Ok(()));
+                assert_eq!(
+                    installed(&authority.snapshot_config()),
+                    installed(&load(&older))
+                );
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
