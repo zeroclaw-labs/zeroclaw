@@ -2754,6 +2754,25 @@ impl AnthropicModelProvider {
                 .or_else(|| entry.and_then(|u| u.provider_cost_usd));
             return Some(observation);
         }
+        // Prefer a coherent complete observation over a field-wise merge
+        // that could pair one input total with another attempt view's cache
+        // partition. These observations describe the same physical attempt.
+        if let Some(entry) = entry
+            && entry.input_tokens.is_some()
+            && entry.output_tokens.is_some()
+        {
+            let mut observation = entry.clone();
+            observation.reasoning_tokens = observation
+                .reasoning_tokens
+                .or_else(|| top.and_then(|u| u.reasoning_tokens));
+            observation.provider_total_tokens = observation
+                .provider_total_tokens
+                .or_else(|| top.and_then(|u| u.provider_total_tokens));
+            observation.provider_cost_usd = observation
+                .provider_cost_usd
+                .or_else(|| top.and_then(|u| u.provider_cost_usd));
+            return Some(observation);
+        }
         Some(TokenUsage {
             input_tokens: top
                 .and_then(|u| u.input_tokens)
@@ -12207,6 +12226,45 @@ data: {\"type\":\"message_stop\"}\n\n";
             Some(u64::MAX),
             Some(0),
         );
+    }
+
+    #[tokio::test]
+    async fn partial_terminal_views_keep_a_coherent_lower_bound() {
+        for stop in ["refusal", "max_tokens"] {
+            for (top, iteration, input, output) in [
+                (
+                    serde_json::json!({"input_tokens":412}),
+                    serde_json::json!({"type":"fallback_message","model":"model-b","input_tokens":412,"cache_read_input_tokens":5000,"output_tokens":0}),
+                    5412,
+                    0,
+                ),
+                (
+                    serde_json::json!({"cache_read_input_tokens":5000,"output_tokens":5}),
+                    serde_json::json!({"type":"fallback_message","model":"model-b","input_tokens":412}),
+                    5000,
+                    5,
+                ),
+            ] {
+                let mut usage = top;
+                usage["iterations"] = serde_json::json!([iteration]);
+                let outcome = accounted_messages_response(
+                    serde_json::json!({
+                        "model":"model-b", "stop_reason":stop, "content":[], "usage":usage
+                    }),
+                    true,
+                )
+                .await;
+                assert!(outcome.result.is_err());
+                assert_accounted_attempt(
+                    &outcome.accounting.attempts()[0],
+                    "model-b",
+                    true,
+                    "unknown",
+                    Some(input),
+                    Some(output),
+                );
+            }
+        }
     }
 
     #[tokio::test]
