@@ -219,9 +219,11 @@ same endpoint and serve different models.
 
 A single `config/set` on an existing profile uses the same handoff for
 `temperature`, `max_tokens`, `timeout_secs`, `model`, `api_key` and `uri`. It
-reaches every session that uses the profile directly, through a route or as a
-fallback. If the running turn switches models itself, the session keeps that
-choice and its next turn combines it with the saved settings.
+reaches every session configured to use the profile directly, through a route
+or as a fallback. When an edit waits for a turn that switches models itself,
+the session keeps that choice and its next turn combines it with the saved
+settings. A session that uses a profile only because a turn switched to it does
+not follow edits to that profile.
 
 `applied_live` covers only settings the installed provider reads. A fallback's
 `temperature`, for example, has no session record because each session takes
