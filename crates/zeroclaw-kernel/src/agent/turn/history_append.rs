@@ -66,7 +66,7 @@ pub(crate) fn append_tool_round_to_history(
                         return true;
                     }
                     let line = marker_line(marker);
-                    !line.contains('\n') && parse_marker_line(&line).as_ref() == Some(*marker)
+                    !line.contains('\n') && parse_marker_line(&line).as_ref() == Some(marker)
                 })
                 .cloned()
                 .collect();
@@ -105,7 +105,7 @@ mod tests {
     use super::ToolRoundResult;
     use super::append_tool_round_to_history;
     use crate::agent::prompt::redact_session_prompt_tool_exchanges_for_export;
-    use zeroclaw_api::media::{MarkerKind, RenderedMarker};
+    use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
     use zeroclaw_providers::{ChatMessage, ToolCall};
 
     #[test]
@@ -263,14 +263,18 @@ mod tests {
         assert_eq!(replayed.history[2].content, "current turn");
     }
 
-    fn image(target: &str) -> RenderedMarker {
-        RenderedMarker {
+    fn image(target: &str) -> AttachmentReference {
+        AttachmentReference {
             target: target.to_string(),
-            kind: MarkerKind::Image,
+            kind: AttachmentKind::Image,
         }
     }
 
-    fn result(id: Option<&str>, output: &str, attachments: Vec<RenderedMarker>) -> ToolRoundResult {
+    fn result(
+        id: Option<&str>,
+        output: &str,
+        attachments: Vec<AttachmentReference>,
+    ) -> ToolRoundResult {
         ToolRoundResult {
             tool_call_id: id.map(str::to_string),
             output: output.to_string(),
@@ -362,18 +366,18 @@ mod tests {
         let private = "synthetic-private-prompt-with-malformed-media";
         let body = format!("ordinary media output\n{private}");
         for kind in [
-            MarkerKind::Image,
-            MarkerKind::Audio,
-            MarkerKind::Video,
-            MarkerKind::Document,
+            AttachmentKind::Image,
+            AttachmentKind::Audio,
+            AttachmentKind::Video,
+            AttachmentKind::Document,
         ] {
             for invalid_target in ["/tmp/shot\nimage.png", ""] {
                 // An internal CR does not split this LF-delimited grammar.
-                let valid = RenderedMarker {
+                let valid = AttachmentReference {
                     kind,
                     target: "/tmp/synthetic\rmedia.png".into(),
                 };
-                let invalid = RenderedMarker {
+                let invalid = AttachmentReference {
                     kind,
                     target: invalid_target.into(),
                 };

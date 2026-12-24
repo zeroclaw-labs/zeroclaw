@@ -259,13 +259,10 @@ pub(crate) async fn try_recover_context_overflow(
     .await;
     if let Some(capture) = capture {
         if outcome.recovered() {
-            let snapshot = super::retained_context_snapshot(
-                history,
-                *crumb_present,
-                injected_memory_preamble
-                    .as_ref()
-                    .map(|memory| (memory.preamble.as_str(), memory.index)),
-            );
+            let snapshot = zeroclaw_api::session_events::capture::ContextSnapshot {
+                messages: crate::agent::Agent::replay_loop_messages_for_retention(history),
+                history_has_trim_breadcrumb: Some(*crumb_present),
+            };
             capture
                 .complete_snapshot(snapshot)
                 .await

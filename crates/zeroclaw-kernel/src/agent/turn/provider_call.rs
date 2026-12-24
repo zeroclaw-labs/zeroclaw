@@ -501,6 +501,7 @@ pub(crate) async fn call_provider(
                                     messages: recovery_messages,
                                     tools: request_tools,
                                     thinking: original_request.thinking,
+                                    thinking_level: None,
                                 };
                                 let recovery = with_exact_dispatch_route(
                                     active_model_provider_name.to_string(),
@@ -628,6 +629,7 @@ pub(crate) async fn call_provider(
                                             .unwrap_or(prepared_messages),
                                         tools: request_tools,
                                         thinking: original_request.thinking,
+                                        thinking_level: None,
                                     },
                                     active_dispatch_model,
                                     ctx.temperature,
@@ -1363,6 +1365,7 @@ mod streaming_fallback_tests {
                         .try_with(Clone::clone)
                         .ok()
                         .flatten(),
+                    thinking_level: None,
                 },
                 Some(&recovery),
                 false,
@@ -1417,6 +1420,7 @@ mod streaming_fallback_tests {
                         .try_with(Clone::clone)
                         .ok()
                         .flatten(),
+                    thinking_level: None,
                 },
                 Some(&recovery),
                 false,
@@ -1998,6 +2002,7 @@ mod streaming_fallback_tests {
                                 .try_with(Clone::clone)
                                 .ok()
                                 .flatten(),
+                            thinking_level: None,
                         },
                         None,
                         true,
@@ -2110,6 +2115,7 @@ mod streaming_fallback_tests {
                     .try_with(Clone::clone)
                     .ok()
                     .flatten(),
+                thinking_level: None,
             },
             None,
             true,
@@ -2216,6 +2222,7 @@ mod streaming_fallback_tests {
                     .try_with(Clone::clone)
                     .ok()
                     .flatten(),
+                thinking_level: None,
             },
             None,
             true,
@@ -2361,6 +2368,7 @@ mod streaming_fallback_tests {
                         .try_with(Clone::clone)
                         .ok()
                         .flatten(),
+                    thinking_level: None,
                 },
                 None,
                 true,
@@ -2493,6 +2501,7 @@ mod streaming_fallback_tests {
                     .try_with(Clone::clone)
                     .ok()
                     .flatten(),
+                thinking_level: None,
             },
             Some(&recovery),
             false,
@@ -2584,6 +2593,7 @@ mod streaming_fallback_tests {
                         .try_with(Clone::clone)
                         .ok()
                         .flatten(),
+                    thinking_level: None,
                 },
                 None,
                 true,
@@ -2696,6 +2706,7 @@ mod streaming_fallback_tests {
                     .try_with(Clone::clone)
                     .ok()
                     .flatten(),
+                thinking_level: None,
             },
             None,
             true,
@@ -2776,6 +2787,7 @@ mod streaming_fallback_tests {
                     .try_with(Clone::clone)
                     .ok()
                     .flatten(),
+                thinking_level: None,
             },
             None,
             false,
@@ -2857,6 +2869,7 @@ mod streaming_fallback_tests {
                     .try_with(Clone::clone)
                     .ok()
                     .flatten(),
+                thinking_level: None,
             },
             None,
             false,
@@ -2993,6 +3006,7 @@ mod streaming_fallback_tests {
                         messages: &original,
                         tools: None,
                         thinking: None,
+                        thinking_level: None,
                     },
                     Some(&recovery),
                     streaming,
@@ -3201,6 +3215,7 @@ mod streaming_fallback_tests {
                     .try_with(Clone::clone)
                     .ok()
                     .flatten(),
+                thinking_level: None,
             },
             Some(&recovery),
             true,
@@ -3261,6 +3276,7 @@ mod streaming_fallback_tests {
                     .try_with(Clone::clone)
                     .ok()
                     .flatten(),
+                thinking_level: None,
             },
             Some(&recovery),
             true,
@@ -3316,6 +3332,7 @@ mod streaming_fallback_tests {
                         .try_with(Clone::clone)
                         .ok()
                         .flatten(),
+                    thinking_level: None,
                 },
                 Some(&recovery),
                 true,
@@ -3455,6 +3472,7 @@ mod streaming_fallback_tests {
                         .try_with(Clone::clone)
                         .ok()
                         .flatten(),
+                    thinking_level: None,
                 },
                 Some(&recovery),
                 streaming,
@@ -3523,6 +3541,7 @@ mod streaming_fallback_tests {
                         .try_with(Clone::clone)
                         .ok()
                         .flatten(),
+                    thinking_level: None,
                 },
                 Some(&recovery),
                 true,
@@ -3689,6 +3708,7 @@ mod streaming_fallback_tests {
                                 .try_with(Clone::clone)
                                 .ok()
                                 .flatten(),
+                            thinking_level: None,
                         },
                         None,
                         true,
@@ -3804,6 +3824,7 @@ mod streaming_fallback_tests {
                                 .try_with(Clone::clone)
                                 .ok()
                                 .flatten(),
+                            thinking_level: None,
                         },
                         None,
                         true,
@@ -4074,6 +4095,7 @@ mod streaming_fallback_tests {
                                 .try_with(Clone::clone)
                                 .ok()
                                 .flatten(),
+                            thinking_level: None,
                         },
                         None,
                         true,
@@ -4160,6 +4182,7 @@ mod streaming_fallback_tests {
                                 .try_with(Clone::clone)
                                 .ok()
                                 .flatten(),
+                            thinking_level: None,
                         },
                         None,
                         true,

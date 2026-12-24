@@ -21,12 +21,7 @@ pub fn build_session_model_provider_with_capabilities(
     })?;
     let route_resolver =
         zeroclaw_providers::model_route_resolver(provider_ref, &config.model_routes, &model);
-    Ok(SessionModelProvider {
-        provider,
-        provider_ref: provider_ref.into(),
-        model,
-        route_resolver,
-    })
+    Ok((provider, provider_ref.into(), model, route_resolver))
 }
 
 /// Retain the actual base route only while a turn temporarily replaces it.
