@@ -98,6 +98,38 @@ pub(crate) fn test_limits(call_fuel: u64) -> PluginLimits {
     }
 }
 
+/// Raised when one of a channel's `wasi:http` requests has an answer.
+///
+/// A channel guest may leave a receive request open when a call returns: a
+/// long poll for new messages is the usual one. The answer then arrives
+/// while no call is running, and the guest only learns of it on its next
+/// `poll-message`. The channel's poll loop waits on this signal as well as on
+/// its pause, so that call happens when the answer does instead of up to a
+/// pause later.
+///
+/// One signal serves every store a channel builds, so a request made while
+/// sending or while parsing a webhook raises it too. It is raised when a
+/// request's response head, or its failure, is in: before the guest is sure
+/// to see either, and before any of the body. It says a poll is worth
+/// making, not what the poll will find.
+///
+/// It carries no data and grants nothing. A raise with nobody waiting is
+/// kept for the next wait, and several are kept as one.
+#[derive(Clone, Default)]
+pub(crate) struct ResponseSignal {
+    inner: Arc<tokio::sync::Notify>,
+}
+
+impl ResponseSignal {
+    pub(crate) fn raise(&self) {
+        self.inner.notify_one();
+    }
+
+    pub(crate) async fn raised(&self) {
+        self.inner.notified().await;
+    }
+}
+
 /// Complete host-side inputs for constructing one scoped plugin store.
 ///
 /// The immutable instance scope supplies identity and effective grants. Limits
@@ -111,6 +143,7 @@ pub(crate) struct PluginStoreSpec {
     http: bool,
     egress: Option<EgressHostService>,
     caller_alias: Option<String>,
+    responses: ResponseSignal,
 }
 
 impl PluginStoreSpec {
@@ -129,7 +162,17 @@ impl PluginStoreSpec {
             http: false,
             egress: None,
             caller_alias: None,
+            responses: ResponseSignal::default(),
         }
+    }
+
+    /// Share the signal this store's `wasi:http` answers raise.
+    ///
+    /// The default is a signal nobody waits on.
+    #[must_use]
+    pub(crate) fn with_response_signal(mut self, responses: ResponseSignal) -> Self {
+        self.responses = responses;
+        self
     }
 
     /// Attach the host-owned alias of the agent whose turn runs this tool.
@@ -221,6 +264,13 @@ pub mod bindings {
             exports: { default: async },
         });
     }
+    pub mod observer {
+        wasmtime::component::bindgen!({
+            world: "observer-plugin",
+            path: "wit/v0",
+            exports: { default: async },
+        });
+    }
 }
 
 pub struct PluginState {
@@ -239,7 +289,7 @@ pub struct PluginState {
     fuel_per_call: u64,
     call_timeout: Duration,
     /// The host-owned alias of the agent whose turn owns this store, if any.
-    /// Forwarded to the wake backend as the dispatch's caller identity.
+    /// Used by wake dispatch and, with a separate grant, by guest execute.
     caller_alias: Option<String>,
 }
 
@@ -300,7 +350,8 @@ impl PluginState {
     pub(crate) fn new(spec: PluginStoreSpec) -> Self {
         let http = spec.http.then(|| HttpSurface {
             ctx: WasiHttpCtx::new(),
-            hooks: PluginEgressHooks::new(spec.scope.clone(), spec.egress.clone()),
+            hooks: PluginEgressHooks::new(spec.scope.clone(), spec.egress.clone())
+                .with_response_signal(spec.responses.clone()),
         });
         Self {
             scope: spec.scope,
@@ -323,6 +374,13 @@ impl PluginState {
     #[must_use]
     pub(crate) fn scope(&self) -> &PluginInstanceScope {
         &self.scope
+    }
+
+    /// The current store's host-supplied caller, never taken from guest args.
+    pub(crate) fn caller_alias(&self) -> Option<&str> {
+        self.caller_alias
+            .as_deref()
+            .filter(|alias| !alias.trim().is_empty())
     }
 
     /// The egress authority transport imports authorize through, or `None`
@@ -631,7 +689,7 @@ impl PluginState {
             return Err(AgentWakeError::InvalidRequest);
         }
         let scope = self.scope.clone();
-        let caller = self.caller_alias.as_deref();
+        let caller = self.caller_alias();
         self.services
             .wake()
             .wake(&scope, caller, &target_agent, &prompt)
@@ -1560,11 +1618,11 @@ mod tests {
                 .distinguished_name
                 .push(rcgen::DnType::CommonName, name);
             ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-            let ca = ca_params.self_signed(&ca_key).expect("self-sign CA");
+            let ca = rcgen::CertifiedIssuer::self_signed(ca_params, &ca_key).expect("self-sign CA");
             let server_key = rcgen::KeyPair::generate().expect("server key");
             let server = rcgen::CertificateParams::new(vec!["service.example".to_string()])
                 .expect("server parameters")
-                .signed_by(&server_key, &ca, &ca_key)
+                .signed_by(&server_key, &ca)
                 .expect("sign server certificate");
             let server = rustls::ServerConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),

@@ -1,7 +1,7 @@
 use super::traits::{Memory, MemoryCategory};
 use super::{
     MemoryBackendKind, backend_kind_from_dotted, classify_memory_backend,
-    create_memory_for_migration, create_memory_from_config,
+    create_memory_for_migration, create_memory_from_config, validate_memory_backend_reference,
 };
 use crate::config::Config;
 use anyhow::{Result, bail};
@@ -56,6 +56,7 @@ pub async fn handle_command(command: crate::MemoryCommands, config: &Config) -> 
 }
 
 fn create_memory_with_embedder(config: &Config) -> Result<Box<dyn Memory>> {
+    validate_memory_backend_reference(&config.memory.backend)?;
     let backend = backend_kind_from_dotted(&config.memory.backend);
     if matches!(classify_memory_backend(&backend), MemoryBackendKind::None) {
         bail!("Memory backend is 'none' (disabled). No entries to manage.");
@@ -73,8 +74,8 @@ async fn handle_reindex(config: &Config) -> Result<()> {
     let count = mem.reindex().await?;
     if count == 0 {
         println!(
-            "{} FTS rebuilt. No embeddings to fill in (either everything is already embedded or the backend has no embedder configured).",
-            style("✓").green()
+            "{}",
+            mt("cli-memory-reindex-zero", "Re-embedded 0 entries.")
         );
     } else {
         println!(
@@ -87,14 +88,29 @@ async fn handle_reindex(config: &Config) -> Result<()> {
 }
 
 fn create_cli_memory(config: &Config) -> Result<Box<dyn Memory>> {
-    let backend = backend_kind_from_dotted(&config.memory.backend);
+    use zeroclaw_config::multi_agent::MemoryBackendKind as AgentBackend;
 
-    match classify_memory_backend(&backend) {
-        MemoryBackendKind::None => {
-            bail!("Memory backend is 'none' (disabled). No entries to manage.");
-        }
-        _ => create_memory_for_migration(config),
+    validate_memory_backend_reference(&config.memory.backend)?;
+
+    let backend = classify_memory_backend(&backend_kind_from_dotted(&config.memory.backend));
+    if backend == MemoryBackendKind::None {
+        bail!("Memory backend is 'none' (disabled). No entries to manage.");
     }
+
+    // Markdown lives in the agent workspace. Keep the operator read policy
+    // and never choose between agents on a command with no agent selector.
+    if backend == MemoryBackendKind::Markdown
+        && config.agents.len() == 1
+        && let Some(alias) = config.resolved_runtime_agent_alias()
+        && let Some(agent) = config.agent(alias)
+        && agent.enabled
+        && agent.memory.backend == AgentBackend::Markdown
+    {
+        let mut local = config.clone();
+        local.data_dir = config.agent_workspace_dir(alias);
+        return create_memory_for_migration(&local);
+    }
+    create_memory_for_migration(config)
 }
 
 async fn handle_list(
@@ -307,7 +323,7 @@ fn unsupported_clear_backend_message(backend: &str) -> String {
     #[cfg(not(feature = "agent-runtime"))]
     {
         format!(
-            "memory clear is unsupported for append-only backend '{backend}'; switch to a deletable backend (sqlite, lucid, or postgres)"
+            "memory clear is unsupported for append-only backend '{backend}'; switch to a deletable backend (sqlite or postgres)"
         )
     }
 }
@@ -362,9 +378,26 @@ async fn handle_clear(
         }
     }
 
+    let targets: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .agent_id
+                .as_deref()
+                .map(|agent| (entry.key.as_str(), agent))
+                .ok_or_else(|| {
+                    anyhow::Error::msg(mt_args(
+                        "cli-memory-entry-unattributed",
+                        &[("key", &entry.key)],
+                        "Cannot clear memory entry: it has no agent attribution.",
+                    ))
+                })
+        })
+        .collect::<Result<_>>()?;
+
     let mut deleted = 0usize;
-    for entry in &entries {
-        if mem.forget(&entry.key).await? {
+    for (key, agent_id) in targets {
+        if mem.forget_for_agent(key, agent_id).await? {
             deleted += 1;
         }
     }
@@ -380,12 +413,25 @@ async fn handle_clear(
 
 /// Delete a single entry by exact key or prefix match.
 async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> {
-    // Resolve the target key (exact match or unique prefix).
-    let target = if mem.get(key).await?.is_some() {
-        key.to_string()
-    } else {
-        let all = mem.list(None, None).await?;
-        let matches: Vec<_> = all.iter().filter(|e| e.key.starts_with(key)).collect();
+    let all = mem.list(None, None).await?;
+    let exact: Vec<_> = all.iter().filter(|entry| entry.key == key).collect();
+    let target = if exact.is_empty() {
+        // `list` hides superseded rows while `get` still returns them. Let an
+        // exact hidden key block a prefix fallback so clearing `plan` cannot
+        // delete an active `plan-new` row.
+        if let Some(hidden) = mem.get(key).await?
+            && hidden.key == key
+        {
+            bail!(mt_args(
+                "cli-memory-key-hidden",
+                &[("key", key)],
+                "Key exists but has no active rows; refusing to match a prefix. Nothing was deleted."
+            ));
+        }
+        let matches: Vec<_> = all
+            .iter()
+            .filter(|entry| entry.key.starts_with(key))
+            .collect();
         match matches.len() {
             0 => {
                 println!(
@@ -398,7 +444,7 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
                 );
                 return Ok(());
             }
-            1 => matches[0].key.clone(),
+            1 => matches[0],
             n => {
                 println!(
                     "{}\n",
@@ -425,11 +471,27 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
                 return Ok(());
             }
         }
+    } else if exact.len() > 1 {
+        bail!(mt_args(
+            "cli-memory-key-ambiguous",
+            &[("key", key), ("n", &exact.len().to_string())],
+            "Key exists for multiple agents; refusing to delete it without an agent selector. Nothing was deleted."
+        ));
+    } else {
+        exact[0]
     };
+
+    let agent_id = target.agent_id.as_deref().ok_or_else(|| {
+        anyhow::Error::msg(mt_args(
+            "cli-memory-entry-unattributed",
+            &[("key", &target.key)],
+            "Cannot clear memory entry: it has no agent attribution.",
+        ))
+    })?;
 
     if !yes {
         let confirmed = dialoguer::Confirm::new()
-            .with_prompt(format!("  Delete '{target}'?"))
+            .with_prompt(format!("  Delete '{}'?", target.key))
             .default(false)
             .interact()?;
         if !confirmed {
@@ -438,11 +500,15 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
         }
     }
 
-    if mem.forget(&target).await? {
+    if mem.forget_for_agent(&target.key, agent_id).await? {
         println!(
             "{} {}",
             style("✓").green().bold(),
-            mt_args("cli-memory-deleted-key", &[("key", &target)], "Deleted key")
+            mt_args(
+                "cli-memory-deleted-key",
+                &[("key", &target.key)],
+                "Deleted key"
+            )
         );
     }
 
@@ -471,6 +537,113 @@ fn truncate_content(s: &str, max_len: usize) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn cli_memory_rejects_blank_backend_instead_of_reporting_none() {
+        let tmp = TempDir::new().unwrap();
+        for raw in ["", "   "] {
+            let mut config = Config::default();
+            config.data_dir = tmp.path().to_path_buf();
+            config.memory.backend = raw.into();
+            for (path, result) in [
+                ("create_cli_memory", create_cli_memory(&config)),
+                (
+                    "create_memory_with_embedder",
+                    create_memory_with_embedder(&config),
+                ),
+            ] {
+                let msg = match result {
+                    Ok(_) => panic!("{path}: blank backend {raw:?} must not construct"),
+                    Err(err) => err.to_string(),
+                };
+                assert!(msg.contains("blank"), "{path} {raw:?}: {msg}");
+            }
+        }
+    }
+
+    fn markdown_config(tmp: &TempDir, alias: &str) -> Config {
+        let mut config = Config::default();
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().join("data");
+        config.memory.backend = "markdown".into();
+        config.memory.hygiene_enabled = false;
+        config.agents.clear();
+        let agent = config.agents.entry(alias.into()).or_default();
+        agent.memory.backend = zeroclaw_config::multi_agent::MemoryBackendKind::Markdown;
+        config
+    }
+
+    #[tokio::test]
+    async fn markdown_queries_read_the_only_agents_workspace() -> Result<()> {
+        use crate::MemoryCommands;
+
+        let tmp = TempDir::new()?;
+        let config = markdown_config(&tmp, "default");
+        let agent = zeroclaw_memory::create_memory_for_agent(&config, "default", None).await?;
+        agent
+            .store("plan", "agent note", MemoryCategory::Core, None)
+            .await?;
+        let stored = agent.list(None, None).await?;
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].content.contains("agent note"));
+
+        let list = || MemoryCommands::List {
+            category: None,
+            session: None,
+            limit: 10,
+            offset: 0,
+        };
+        handle_command(list(), &config).await?;
+        let before = create_cli_memory(&config)?.list(None, None).await?;
+
+        // The install-wide file has the same first key and a different count.
+        std::fs::create_dir_all(&config.data_dir)?;
+        std::fs::write(
+            config.data_dir.join("MEMORY.md"),
+            "- **plan**: other\n- extra\n",
+        )?;
+        handle_command(list(), &config).await?;
+        let key = stored[0].key.clone();
+        handle_command(MemoryCommands::Get { key: key.clone() }, &config).await?;
+        handle_command(MemoryCommands::Stats, &config).await?;
+
+        let cli = create_cli_memory(&config)?;
+        let after = cli.list(None, None).await?;
+        for entries in [before, after] {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].content, stored[0].content);
+        }
+        assert_eq!(cli.get(&key).await?.unwrap().content, stored[0].content);
+        assert_eq!(cli.count().await?, 1);
+        assert_eq!(create_memory_for_migration(&config)?.count().await?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn markdown_queries_respect_custom_paths_and_agent_isolation() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let mut config = markdown_config(&tmp, "solo");
+        config.memory.backend = "markdown.default".into();
+        let custom = tmp.path().join("custom");
+        config.agents.get_mut("solo").unwrap().workspace.path = Some(custom.clone());
+        std::fs::create_dir_all(&custom)?;
+        std::fs::write(custom.join("MEMORY.md"), "- custom note\n")?;
+        let entries = create_cli_memory(&config)?.list(None, None).await?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content, "custom note");
+
+        let agent = config.agents.entry("default".into()).or_default();
+        agent.memory.backend = zeroclaw_config::multi_agent::MemoryBackendKind::Markdown;
+        let sibling = config.agent_workspace_dir("default");
+        std::fs::create_dir_all(&sibling)?;
+        std::fs::write(sibling.join("MEMORY.md"), "- sibling note\n")?;
+        assert_eq!(create_cli_memory(&config)?.count().await?, 0);
+
+        config.agents.remove("solo");
+        config.agents.get_mut("default").unwrap().enabled = false;
+        assert_eq!(create_cli_memory(&config)?.count().await?, 0);
+        Ok(())
+    }
 
     #[cfg(feature = "agent-runtime")]
     #[tokio::test]
@@ -556,6 +729,105 @@ mod tests {
     #[test]
     fn truncate_content_empty_string() {
         assert_eq!(truncate_content("", 10), "");
+    }
+
+    #[tokio::test]
+    async fn clear_by_category_keeps_peer_agent_rows_sharing_the_key() -> Result<()> {
+        use zeroclaw_memory::SqliteMemory;
+
+        let tmp = TempDir::new()?;
+        let db = SqliteMemory::new("sqlite", tmp.path())?;
+        let peer = db.ensure_agent_uuid("peer").await?;
+        db.store("plan", "main", MemoryCategory::Core, None).await?;
+        db.store_with_agent(
+            "plan",
+            "peer",
+            MemoryCategory::Daily,
+            None,
+            None,
+            None,
+            Some(&peer),
+        )
+        .await?;
+
+        let mut config = Config::default();
+        config.data_dir = tmp.path().to_path_buf();
+        config.memory.backend = "sqlite".into();
+
+        handle_clear(&config, None, Some("core".into()), true).await?;
+
+        assert_eq!(db.count().await?, 1);
+        assert!(db.get_for_agent("plan", &peer).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clear_by_ambiguous_key_refuses_without_deleting() -> Result<()> {
+        use zeroclaw_memory::SqliteMemory;
+
+        let tmp = TempDir::new()?;
+        let db = SqliteMemory::new("sqlite", tmp.path())?;
+        let peer = db.ensure_agent_uuid("peer").await?;
+        db.store("plan", "main", MemoryCategory::Core, None).await?;
+        db.store_with_agent(
+            "plan",
+            "peer",
+            MemoryCategory::Daily,
+            None,
+            None,
+            None,
+            Some(&peer),
+        )
+        .await?;
+
+        let mut config = Config::default();
+        config.data_dir = tmp.path().to_path_buf();
+        config.memory.backend = "sqlite".into();
+
+        let error = handle_clear(&config, Some("plan".into()), None, true)
+            .await
+            .expect_err("ambiguous key must be refused");
+        assert!(
+            error.to_string().contains("plan"),
+            "error should name the key: {error}"
+        );
+        assert_eq!(db.count().await?, 2);
+        assert!(db.get_for_agent("plan", &peer).await?.is_some());
+        Ok(())
+    }
+
+    #[cfg(feature = "agent-runtime")]
+    #[tokio::test]
+    async fn clear_by_superseded_key_refuses_before_prefix_match() -> Result<()> {
+        use zeroclaw_memory::SqliteMemory;
+
+        let tmp = TempDir::new()?;
+        let db = SqliteMemory::new("sqlite", tmp.path())?;
+        db.store("plan", "old", MemoryCategory::Core, None).await?;
+        db.store("plan-new", "active", MemoryCategory::Core, None)
+            .await?;
+        drop(db);
+
+        let conn = rusqlite::Connection::open(tmp.path().join("memory/brain.db"))?;
+        conn.execute(
+            "UPDATE memories SET superseded_by = 'replacement' WHERE key = 'plan'",
+            [],
+        )?;
+        drop(conn);
+
+        let mut config = Config::default();
+        config.data_dir = tmp.path().to_path_buf();
+        config.memory.backend = "sqlite".into();
+
+        let error = handle_clear(&config, Some("plan".into()), None, true)
+            .await
+            .expect_err("hidden exact key must not fall through to prefix match");
+        assert!(error.to_string().contains("plan"), "got: {error}");
+
+        let db = SqliteMemory::new("sqlite", tmp.path())?;
+        assert!(db.get("plan").await?.is_some());
+        assert!(db.get("plan-new").await?.is_some());
+        Ok(())
     }
 
     #[tokio::test]
