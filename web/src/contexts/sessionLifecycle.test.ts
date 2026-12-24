@@ -1245,6 +1245,47 @@ test('an ask_request parks until the operator answers or dismisses it', async ()
   await unmount(mounted.renderer);
 });
 
+test('a later ask_request waits behind the earlier unanswered question', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'ask_request',
+      request_id: 'ask-1',
+      question: 'Deploy now?',
+      choices: ['Yes', 'No'],
+      timeout_secs: 30,
+    });
+    runtime.sockets[0]!.emitMessage({
+      type: 'ask_request',
+      request_id: 'ask-2',
+      question: 'What should I call this?',
+      choices: [],
+      timeout_secs: 60,
+    });
+  });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-1');
+  assert.deepEqual(mounted.context().pendingAsk?.choices, ['Yes', 'No']);
+
+  await act(async () => { mounted.context().respondToAsk({ answer: 'Yes' }); });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-2');
+  assert.equal(mounted.context().pendingAsk?.choices.length, 0);
+  assert.deepEqual(runtime.sockets[0]!.askResponses, [
+    { requestId: 'ask-1', reply: { answer: 'Yes' } },
+  ]);
+
+  await act(async () => { mounted.context().respondToAsk({ answer: 'notes' }); });
+  assert.equal(mounted.context().pendingAsk, null);
+  assert.deepEqual(runtime.sockets[0]!.askResponses[1], {
+    requestId: 'ask-2',
+    reply: { answer: 'notes' },
+  });
+  await unmount(mounted.renderer);
+});
+
 test('a channel_message escalation is shown in the transcript', async () => {
   const runtime = new FakeSessionRuntime();
   const mounted = await mountChat(runtime);

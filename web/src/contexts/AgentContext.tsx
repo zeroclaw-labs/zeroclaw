@@ -7,7 +7,11 @@ import type {
   WsMessage,
 } from '@/types/api';
 import {
+  dropExpiredPendingAsks,
+  enqueuePendingAsk,
+  msUntilNextPendingAskExpiry,
   pendingAskFromFrame,
+  removePendingAsk,
   type AskReply,
   type PendingAsk,
 } from '@/lib/askResponse.logic';
@@ -170,9 +174,10 @@ export interface AgentContextValue {
   pendingApproval: PendingApproval | null;
   respondToApproval: (decision: ApprovalDecision) => void;
   /**
-   * Pending `ask_user` / waiting escalate question, or null. Populated when
-   * the gateway emits an `ask_request` frame; cleared once the user answers,
-   * dismisses, the timeout elapses, or the socket that carried it closes.
+   * Oldest waiting `ask_user` / escalate question, or null. Later
+   * `ask_request` frames stay queued behind it. Cleared for a question once
+   * the user answers or dismisses it, its timeout elapses, or the socket
+   * that carried it closes.
    */
   pendingAsk: PendingAsk | null;
   respondToAsk: (reply: AskReply) => void;
@@ -440,7 +445,10 @@ export function AgentProvider({
   // loads it again.
   const hydrationFailedRef = useRef<string | null>(null);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
-  const [pendingAsk, setPendingAsk] = useState<PendingAsk | null>(null);
+  // Arrival order is the display order. The gateway can park more than one
+  // `ask_request` on the same socket when tools run together.
+  const [pendingAsks, setPendingAsks] = useState<PendingAsk[]>([]);
+  const pendingAsk = pendingAsks[0] ?? null;
   // Context window tracking (from "done" WS frames).
   const [contextLimits, setContextLimits] = useState(EMPTY_CONTEXT_LIMITS);
   // Count and provenance move together, including batched socket frames.
@@ -791,22 +799,21 @@ export function AgentProvider({
     return () => clearTimeout(id);
   }, [pendingApproval]);
 
-  // Auto-clear a pending question when its timeout elapses on the backend.
+  // Auto-clear waiting questions when their backend timeout elapses. A later
+  // question can expire while an earlier one is still on screen.
   useEffect(() => {
-    if (!pendingAsk) return;
-    const elapsed = Date.now() - pendingAsk.receivedAt;
-    const remainingMs = pendingAsk.timeoutSecs * 1000 - elapsed + 500;
+    if (pendingAsks.length === 0) return;
+    const remainingMs = msUntilNextPendingAskExpiry(pendingAsks, Date.now());
+    if (remainingMs === null) return;
     if (remainingMs <= 0) {
-      setPendingAsk(null);
+      setPendingAsks((queue) => dropExpiredPendingAsks(queue, Date.now()));
       return;
     }
     const id = setTimeout(() => {
-      setPendingAsk((current) =>
-        current && current.requestId === pendingAsk.requestId ? null : current,
-      );
+      setPendingAsks((queue) => dropExpiredPendingAsks(queue, Date.now()));
     }, remainingMs);
     return () => clearTimeout(id);
-  }, [pendingAsk]);
+  }, [pendingAsks]);
 
   const foldTurnStream = useCallback((frame: TurnStreamFrame) => {
     const result = reduceTurnFrame(turnStreamStateRef.current, frame);
@@ -1115,7 +1122,7 @@ export function AgentProvider({
         // Free-form or choice question. Backend parks until `ask_response`.
         const pending = pendingAskFromFrame(msg);
         if (!pending) break;
-        setPendingAsk(pending);
+        setPendingAsks((queue) => enqueuePendingAsk(queue, pending));
         break;
       }
 
@@ -1150,7 +1157,7 @@ export function AgentProvider({
         setStreamingThinking('');
         setTyping(false);
         setPendingApproval(null);
-        setPendingAsk(null);
+        setPendingAsks([]);
         break;
       }
 
@@ -1187,7 +1194,7 @@ export function AgentProvider({
         setStreamingContent('');
         setStreamingThinking('');
         setPendingApproval(null);
-        setPendingAsk(null);
+        setPendingAsks([]);
         break;
     }
   }, [foldTurnStream, perSocket, showStartedOver]);
@@ -1244,7 +1251,7 @@ export function AgentProvider({
       }
       if (askSocketVersionRef.current === version) {
         askSocketVersionRef.current = null;
-        setPendingAsk(null);
+        setPendingAsks([]);
       }
       if (version !== wsVersionRef.current) return;
       setConnected(false);
@@ -1631,7 +1638,7 @@ export function AgentProvider({
       // after we tear it down. Clear here explicitly because we null out the
       // old socket's callbacks below, so its onClose will not fire to do it.
       setPendingApproval(null);
-      setPendingAsk(null);
+      setPendingAsks([]);
 
       // Re-arm the watchdog with a fresh budget for the reconnect phase — the
       // one step no awaited promise covers. Bail first if the write phase
@@ -1706,7 +1713,7 @@ export function AgentProvider({
     setStreamingThinking('');
     setTyping(false);
     setPendingApproval(null);
-    setPendingAsk(null);
+    setPendingAsks([]);
     // Context-window figures describe the transcript we just dropped; leaving
     // them would show the outgoing conversation's token usage against an empty
     // one until the next `done` frame refreshes them.
@@ -1930,14 +1937,15 @@ export function AgentProvider({
   }, []);
 
   const respondToAsk = useCallback((reply: AskReply) => {
-    setPendingAsk((current) => {
-      if (!current) return null;
+    setPendingAsks((queue) => {
+      const current = queue[0];
+      if (!current) return queue;
       try {
         wsRef.current?.sendAskResponse(current.requestId, reply);
       } catch {
         // Socket closed mid-question; the gateway fails the waiting tool.
       }
-      return null;
+      return removePendingAsk(queue, current.requestId);
     });
   }, []);
 
@@ -1987,7 +1995,7 @@ export function AgentProvider({
       // backend on a late click anyway. Don't wait for the `aborted` frame
       // to round-trip; the user clicked Stop and expects the UI to follow.
       setPendingApproval(null);
-      setPendingAsk(null);
+      setPendingAsks([]);
       const target = perSocket ? conversationIdRef.current : sessionId;
       if (!target) return;
       const watched = watchedTurnRef.current;
