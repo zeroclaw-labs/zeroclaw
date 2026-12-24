@@ -600,15 +600,16 @@ fn create_firejail_sandbox(firejail_args: &[String]) -> Option<Arc<dyn Sandbox>>
         }));
     }
     let args = firejail_args.to_vec();
-    build_selected(SelectedSandboxBackend::Firejail, move || {
-        super::firejail::FirejailSandbox::with_args(&args)
-    })
+    Some(build_selected(
+        SelectedSandboxBackend::Firejail,
+        move || super::firejail::FirejailSandbox::with_args(&args),
+    ))
 }
 
-/// A backend was selected, but its launcher was not heard when the sandbox was
-/// built. Running commands without the sandbox would drop it for a reason that
-/// may soon have passed. Instead, each command builds it again, and is refused
-/// for as long as the launcher is not heard.
+/// A backend was selected, but its launcher did not answer, or was gone, when
+/// the sandbox was built. Running commands without the sandbox would drop it
+/// for a reason that may soon have passed. Instead, each command builds it
+/// again, and is refused for as long as that fails.
 struct SilentLauncherSandbox<B> {
     backend: SelectedSandboxBackend,
     build: B,
@@ -651,19 +652,19 @@ where
     }
 }
 
-/// The sandbox of a selected backend, or `None` when the backend is not there.
-/// One whose launcher was not heard counts as there.
+/// The sandbox of a selected backend. Building it asks the launcher again, and
+/// whatever that says, the backend is not dropped any more: there would be no
+/// sandbox at all in its place.
 fn build_selected<S: Sandbox + 'static>(
     backend: SelectedSandboxBackend,
     build: impl Fn() -> std::io::Result<S> + Send + Sync + 'static,
-) -> Option<Arc<dyn Sandbox>> {
+) -> Arc<dyn Sandbox> {
     match build() {
-        Ok(sandbox) => Some(Arc::new(sandbox)),
-        Err(error) if super::launcher::unheard(&error) => {
+        Ok(sandbox) => Arc::new(sandbox),
+        Err(error) => {
             log_silent_launcher(backend, &error);
-            Some(Arc::new(SilentLauncherSandbox { backend, build }))
+            Arc::new(SilentLauncherSandbox { backend, build })
         }
-        Err(_) => None,
     }
 }
 
@@ -715,7 +716,10 @@ fn create_selected_sandbox(
                 any(target_os = "linux", target_os = "macos")
             ))]
             {
-                build_selected(selected, super::bubblewrap::BubblewrapSandbox::new)
+                Some(build_selected(
+                    selected,
+                    super::bubblewrap::BubblewrapSandbox::new,
+                ))
             }
             #[cfg(not(all(
                 feature = "sandbox-bubblewrap",
@@ -727,10 +731,10 @@ fn create_selected_sandbox(
         }
         SelectedSandboxBackend::Docker => {
             let (image, workspace) = (image.to_string(), workspace_dir.map(Path::to_path_buf));
-            build_selected(selected, move || match workspace.clone() {
+            Some(build_selected(selected, move || match workspace.clone() {
                 Some(ws) => super::docker::DockerSandbox::with_workspace(image.clone(), ws),
                 None => super::docker::DockerSandbox::with_image(image.clone()),
-            })
+            }))
         }
         SelectedSandboxBackend::SandboxExec => {
             #[cfg(target_os = "macos")]
@@ -1244,8 +1248,8 @@ mod tests {
 
     /// This process can be short of file descriptors or threads when it asks a
     /// launcher something, or get only a part of the answer, and a launcher can
-    /// be there but not start. That says nothing about the backend, so it is
-    /// not taken for a missing one, and no command is wrapped with less
+    /// be there but not start, or be gone once its backend is selected. None of
+    /// this is taken for a missing backend, and no command is wrapped with less
     /// protection than the backend has.
     #[cfg(unix)]
     #[test]
@@ -1280,27 +1284,28 @@ mod tests {
                 std::fs::remove_file(killed).unwrap();
             }
         };
-        let launchers_run = |script: &str| {
-            for (_, launcher, _) in launchers.backends() {
-                TestLaunchers::install(&launchers.0.join(launcher), script);
+        let launchers_run = |script: &'static str| {
+            let launchers = &launchers;
+            move |short: bool| {
+                for (_, launcher, _) in launchers.backends() {
+                    let script = if short { script } else { SCRIPT };
+                    TestLaunchers::install(&launchers.0.join(launcher), script);
+                }
             }
         };
-        let no_interpreter =
-            |short: bool| launchers_run(if short { "#!/missing/sh\n" } else { SCRIPT });
-        let env_finds_none = |short: bool| {
-            launchers_run(if short {
-                "#!/usr/bin/env missing-sh\n"
-            } else {
-                SCRIPT
-            });
-        };
-        let shortages: [(&str, &dyn Fn(bool)); 6] = [
+        let no_interpreter = launchers_run("#!/missing/sh\n");
+        let env_finds_none = launchers_run("#!/usr/bin/env missing-sh\n");
+        let no_version = launchers_run("#!/bin/sh\nexit 126\n");
+        let gone_once_selected = launchers_run("#!/bin/sh\n/bin/rm \"$0\"\nexit 127\n");
+        let shortages: [(&str, &dyn Fn(bool)); 8] = [
             ("files", &no_files),
             ("threads", &no_threads),
             ("end of the answer", &no_end),
             ("launcher left alive", &no_life),
             ("interpreter for the launcher", &no_interpreter),
             ("interpreter that env can find", &env_finds_none),
+            ("version for a shim to run", &no_version),
+            ("launcher once it is selected", &gone_once_selected),
         ];
         let echo = || std::process::Command::new("/bin/echo");
         for (backend, launcher, questions) in launchers.backends() {
@@ -1471,7 +1476,7 @@ mod tests {
             &SandboxExtraRoots::default(),
         );
         // If Docker is available, it will be selected; if not, NoopSandbox fallback.
-        assert!(sandbox.is_available());
+        assert!(matches!(sandbox.name(), "docker" | "none"));
     }
 
     #[test]
