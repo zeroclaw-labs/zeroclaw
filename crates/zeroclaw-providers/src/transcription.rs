@@ -109,6 +109,28 @@ enum NormalizeAudioOutcome {
     TooLarge { size: u64 },
 }
 
+/// Audio payload prepared for multipart upload after optional normalization.
+struct PreparedAudio {
+    file_name: String,
+    mime: &'static str,
+    payload: Vec<u8>,
+}
+
+/// ffmpeg-backed audio normalizer for opt-in transcription preprocessing.
+struct AudioNormalizer {
+    ffmpeg_bin: PathBuf,
+    timeout: std::time::Duration,
+}
+
+impl Default for AudioNormalizer {
+    fn default() -> Self {
+        Self {
+            ffmpeg_bin: PathBuf::from(FFMPEG_BIN),
+            timeout: FFMPEG_NORMALIZE_TIMEOUT,
+        }
+    }
+}
+
 /// Create an owner-only staging directory for temporary audio files.
 fn create_private_temp_dir() -> Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
@@ -145,111 +167,118 @@ async fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Normalize audio to 16 kHz mono PCM WAV with EBU R128 loudness normalization.
-///
-/// Writes the input to a private temporary file (so containers that need
-/// seeking, such as M4A/MP4, probe correctly) and invokes ffmpeg directly. The
-/// temp directory is cleaned up when this function returns.
-///
-/// Output is bounded while converting: ffmpeg's `-fs` limit is set one byte
-/// above `max_audio_bytes`, and the output file metadata is checked before it
-/// is read so an incompressible/expanding recording cannot fill the temp disk
-/// or exhaust memory before being rejected.
-async fn normalize_audio_for_transcription(
-    audio_data: &[u8],
-    file_name: &str,
-    ffmpeg_bin: &Path,
-    max_audio_bytes: usize,
-    timeout: std::time::Duration,
-) -> Result<NormalizeAudioOutcome> {
-    use std::process::Stdio;
+impl AudioNormalizer {
+    /// Normalize audio to 16 kHz mono PCM WAV with EBU R128 loudness
+    /// normalization.
+    ///
+    /// Writes the input to a private temporary file (so containers that need
+    /// seeking, such as M4A/MP4, probe correctly) and invokes ffmpeg directly.
+    /// The temp directory is cleaned up when this method returns.
+    ///
+    /// Output is bounded while converting: ffmpeg's `-fs` limit is set one byte
+    /// above `max_audio_bytes`, and the output file metadata is checked before
+    /// it is read so an incompressible/expanding recording cannot fill the temp
+    /// disk or exhaust memory before being rejected.
+    async fn normalize(
+        &self,
+        audio_data: &[u8],
+        file_name: &str,
+        max_audio_bytes: usize,
+    ) -> Result<NormalizeAudioOutcome> {
+        use std::process::Stdio;
 
-    let temp_dir = create_private_temp_dir()?;
+        let temp_dir = create_private_temp_dir()?;
 
-    let input_extension = file_name
-        .rsplit_once('.')
-        .map(|(_, extension)| extension)
-        .filter(|extension| {
-            !extension.is_empty()
-                && extension.len() <= 10
-                && extension.chars().all(|c| c.is_ascii_alphanumeric())
-        })
-        .unwrap_or("audio");
-    let input_path = temp_dir.path().join(format!("input.{input_extension}"));
-    let output_path = temp_dir.path().join("normalized.wav");
+        let input_extension = file_name
+            .rsplit_once('.')
+            .map(|(_, extension)| extension)
+            .filter(|extension| {
+                !extension.is_empty()
+                    && extension.len() <= 10
+                    && extension.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+            .unwrap_or("audio");
+        let input_path = temp_dir.path().join(format!("input.{input_extension}"));
+        let output_path = temp_dir.path().join("normalized.wav");
 
-    write_private_file(&input_path, audio_data).await?;
-    // Pre-create the output with owner-only permissions so ffmpeg truncates an
-    // existing private file instead of creating one with umask defaults.
-    write_private_file(&output_path, b"").await?;
+        write_private_file(&input_path, audio_data).await?;
+        // Pre-create the output with owner-only permissions so ffmpeg truncates
+        // an existing private file instead of creating one with umask defaults.
+        write_private_file(&output_path, b"").await?;
 
-    // Allow one byte past the limit so a genuinely oversized output always
-    // leaves a file larger than `max_audio_bytes`, even when ffmpeg stops on a
-    // write chunk boundary.
-    let output_limit = max_audio_bytes.saturating_add(1);
+        // Allow one byte past the limit so a genuinely oversized output always
+        // leaves a file larger than `max_audio_bytes`, even when ffmpeg stops
+        // on a write chunk boundary.
+        let output_limit = max_audio_bytes.saturating_add(1);
 
-    let child = tokio::process::Command::new(ffmpeg_bin)
-        .arg("-hide_banner")
-        .arg("-nostdin")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-y")
-        .arg("-i")
-        .arg(&input_path)
-        .args([
-            "-vn",
-            "-af",
-            "loudnorm=I=-16:TP=-1.5:LRA=11",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            "-c:a",
-            "pcm_s16le",
-            "-f",
-            "wav",
-        ])
-        .arg("-fs")
-        .arg(output_limit.to_string())
-        .arg(&output_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| {
-            format!(
-                "failed to spawn {} for audio normalization",
-                ffmpeg_bin.display()
-            )
-        })?;
+        let child = tokio::process::Command::new(&self.ffmpeg_bin)
+            .arg("-hide_banner")
+            .arg("-nostdin")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-y")
+            .arg("-i")
+            .arg(&input_path)
+            .args([
+                "-vn",
+                "-af",
+                "loudnorm=I=-16:TP=-1.5:LRA=11",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+            ])
+            .arg("-fs")
+            .arg(output_limit.to_string())
+            .arg(&output_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "failed to spawn {} for audio normalization",
+                    self.ffmpeg_bin.display()
+                )
+            })?;
 
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .with_context(|| format!("ffmpeg audio normalization timed out after {timeout:?}"))?
-        .context("ffmpeg audio normalization process error")?;
+        let output = tokio::time::timeout(self.timeout, child.wait_with_output())
+            .await
+            .with_context(|| {
+                format!(
+                    "ffmpeg audio normalization timed out after {:?}",
+                    self.timeout
+                )
+            })?
+            .context("ffmpeg audio normalization process error")?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("ffmpeg audio normalization failed: {}", stderr.trim());
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("ffmpeg audio normalization failed: {}", stderr.trim());
+        }
+
+        let output_size = tokio::fs::metadata(&output_path)
+            .await
+            .context("failed to inspect normalized audio")?
+            .len();
+        if output_size > max_audio_bytes as u64 {
+            return Ok(NormalizeAudioOutcome::TooLarge { size: output_size });
+        }
+
+        let normalized = tokio::fs::read(&output_path)
+            .await
+            .context("failed to read normalized audio")?;
+        anyhow::ensure!(
+            !normalized.is_empty(),
+            "ffmpeg produced empty normalized audio"
+        );
+        Ok(NormalizeAudioOutcome::Normalized(normalized))
     }
-
-    let output_size = tokio::fs::metadata(&output_path)
-        .await
-        .context("failed to inspect normalized audio")?
-        .len();
-    if output_size > max_audio_bytes as u64 {
-        return Ok(NormalizeAudioOutcome::TooLarge { size: output_size });
-    }
-
-    let normalized = tokio::fs::read(&output_path)
-        .await
-        .context("failed to read normalized audio")?;
-    anyhow::ensure!(
-        !normalized.is_empty(),
-        "ffmpeg produced empty normalized audio"
-    );
-    Ok(NormalizeAudioOutcome::Normalized(normalized))
 }
 
 /// Validate audio data and resolve MIME type from file name.
@@ -1120,8 +1149,7 @@ pub struct LocalWhisperProvider {
     max_audio_bytes: usize,
     timeout_secs: u64,
     normalize_audio: bool,
-    ffmpeg_bin: PathBuf,
-    ffmpeg_timeout: std::time::Duration,
+    normalizer: AudioNormalizer,
 }
 
 impl LocalWhisperProvider {
@@ -1201,8 +1229,7 @@ impl LocalWhisperProvider {
             max_audio_bytes: config.max_audio_bytes,
             timeout_secs: config.timeout_secs,
             normalize_audio: config.normalize_audio,
-            ffmpeg_bin: PathBuf::from(FFMPEG_BIN),
-            ffmpeg_timeout: FFMPEG_NORMALIZE_TIMEOUT,
+            normalizer: AudioNormalizer::default(),
         })
     }
 
@@ -1231,6 +1258,18 @@ impl LocalWhisperProvider {
         };
         Self::from_http_config(family, alias, &bridge)
     }
+
+    #[cfg(test)]
+    fn with_test_ffmpeg(mut self, ffmpeg_bin: PathBuf) -> Self {
+        self.normalizer.ffmpeg_bin = ffmpeg_bin;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_test_ffmpeg_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.normalizer.timeout = timeout;
+        self
+    }
 }
 
 #[async_trait]
@@ -1251,27 +1290,23 @@ impl AsrProvider for LocalWhisperProvider {
         }
 
         let (normalized_name, mime) = resolve_audio_format(file_name)?;
-        let (upload_name, upload_mime, payload) = if self.normalize_audio {
-            match normalize_audio_for_transcription(
-                audio_data,
-                file_name,
-                &self.ffmpeg_bin,
-                self.max_audio_bytes,
-                self.ffmpeg_timeout,
-            )
-            .await
+        let normalized_payload = if self.normalize_audio {
+            match self
+                .normalizer
+                .normalize(audio_data, file_name, self.max_audio_bytes)
+                .await
             {
                 Ok(NormalizeAudioOutcome::Normalized(normalized)) => {
                     ::zeroclaw_log::record!(
                         INFO,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                        &format!(
-                            "transcription: normalized audio ({} -> {} bytes)",
-                            audio_data.len(),
-                            normalized.len()
-                        )
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({
+                                "input_bytes": audio_data.len(),
+                                "output_bytes": normalized.len(),
+                            })),
+                        "transcription: normalized audio"
                     );
-                    ("normalized.wav".to_string(), "audio/wav", normalized)
+                    Some(normalized)
                 }
                 Ok(NormalizeAudioOutcome::TooLarge { size }) => {
                     return Err(TranscriptionError::permanent(format!(
@@ -1290,11 +1325,24 @@ impl AsrProvider for LocalWhisperProvider {
                             })),
                         "transcription: audio normalization failed, sending original audio"
                     );
-                    (normalized_name, mime, audio_data.to_vec())
+                    None
                 }
             }
         } else {
-            (normalized_name, mime, audio_data.to_vec())
+            None
+        };
+
+        let upload = match normalized_payload {
+            Some(payload) => PreparedAudio {
+                file_name: "normalized.wav".to_string(),
+                mime: "audio/wav",
+                payload,
+            },
+            None => PreparedAudio {
+                file_name: normalized_name,
+                mime,
+                payload: audio_data.to_vec(),
+            },
         };
 
         let client = zeroclaw_config::schema::build_runtime_proxy_client(&format!(
@@ -1305,9 +1353,9 @@ impl AsrProvider for LocalWhisperProvider {
         // to_vec() clones the buffer for the multipart payload; peak memory per
         // call is ~2× max_audio_bytes. TODO: replace with streaming upload once
         // reqwest supports body streaming in multipart parts.
-        let file_part = Part::bytes(payload)
-            .file_name(upload_name)
-            .mime_str(upload_mime)?;
+        let file_part = Part::bytes(upload.payload)
+            .file_name(upload.file_name)
+            .mime_str(upload.mime)?;
 
         let mut req = client.post(&self.url);
         // Only send `Authorization` when a token is configured. whisper.cpp's
@@ -3389,8 +3437,9 @@ printf 'normalized-wav-bytes' > "$last""#,
 
         let mut cfg = local_whisper_config(&format!("{}/v1/transcribe", server.uri()));
         cfg.normalize_audio = true;
-        let mut provider = LocalWhisperProvider::from_config("local_whisper", &cfg).unwrap();
-        provider.ffmpeg_bin = script;
+        let provider = LocalWhisperProvider::from_config("local_whisper", &cfg)
+            .unwrap()
+            .with_test_ffmpeg(script);
 
         let text = provider
             .transcribe(b"original-audio-bytes", "voice.m4a")
@@ -3476,8 +3525,9 @@ printf 'normalized-wav-bytes' > "$last""#,
 
         let mut cfg = local_whisper_config(&format!("{}/v1/transcribe", server.uri()));
         cfg.normalize_audio = true;
-        let mut provider = LocalWhisperProvider::from_config("local_whisper", &cfg).unwrap();
-        provider.ffmpeg_bin = script;
+        let provider = LocalWhisperProvider::from_config("local_whisper", &cfg)
+            .unwrap()
+            .with_test_ffmpeg(script);
 
         let text = provider
             .transcribe(b"original-audio-bytes", "voice.ogg")
@@ -3513,12 +3563,13 @@ printf 'normalized-wav-bytes' > "$last""#,
 
         let mut cfg = local_whisper_config(&format!("{}/v1/transcribe", server.uri()));
         cfg.normalize_audio = true;
-        let mut provider = LocalWhisperProvider::from_config("local_whisper", &cfg).unwrap();
         let missing = tempfile::TempDir::new()
             .unwrap()
             .path()
             .join("no-such-ffmpeg");
-        provider.ffmpeg_bin = missing;
+        let provider = LocalWhisperProvider::from_config("local_whisper", &cfg)
+            .unwrap()
+            .with_test_ffmpeg(missing);
 
         let text = provider
             .transcribe(b"original-audio-bytes", "voice.ogg")
@@ -3551,8 +3602,9 @@ printf 'this-output-is-too-big-for-the-limit' > "$last""#,
         let mut cfg = local_whisper_config(&format!("{}/v1/transcribe", server.uri()));
         cfg.normalize_audio = true;
         cfg.max_audio_bytes = 10;
-        let mut provider = LocalWhisperProvider::from_config("local_whisper", &cfg).unwrap();
-        provider.ffmpeg_bin = script;
+        let provider = LocalWhisperProvider::from_config("local_whisper", &cfg)
+            .unwrap()
+            .with_test_ffmpeg(script);
 
         let err = provider.transcribe(b"tiny", "voice.ogg").await.unwrap_err();
         assert!(
@@ -3651,9 +3703,10 @@ exec sleep 120"#,
 
         let mut cfg = local_whisper_config(&format!("{}/v1/transcribe", server.uri()));
         cfg.normalize_audio = true;
-        let mut provider = LocalWhisperProvider::from_config("local_whisper", &cfg).unwrap();
-        provider.ffmpeg_bin = script;
-        provider.ffmpeg_timeout = std::time::Duration::from_secs(1);
+        let provider = LocalWhisperProvider::from_config("local_whisper", &cfg)
+            .unwrap()
+            .with_test_ffmpeg(script)
+            .with_test_ffmpeg_timeout(std::time::Duration::from_secs(1));
 
         let text = provider
             .transcribe(b"original-audio-bytes", "voice.ogg")
@@ -3694,9 +3747,10 @@ exec sleep 120"#,
 
         let mut cfg = local_whisper_config("http://127.0.0.1:9/v1/transcribe");
         cfg.normalize_audio = true;
-        let mut provider = LocalWhisperProvider::from_config("local_whisper", &cfg).unwrap();
-        provider.ffmpeg_bin = script;
-        provider.ffmpeg_timeout = std::time::Duration::from_secs(60);
+        let provider = LocalWhisperProvider::from_config("local_whisper", &cfg)
+            .unwrap()
+            .with_test_ffmpeg(script)
+            .with_test_ffmpeg_timeout(std::time::Duration::from_secs(60));
 
         let task = ::zeroclaw_spawn::spawn!(async move {
             provider
@@ -3832,15 +3886,10 @@ exec sleep 120"#,
             .collect();
         let input = wav_pcm16_mono(sample_rate, &samples);
 
-        let normalized = match normalize_audio_for_transcription(
-            &input,
-            "quiet.wav",
-            Path::new(FFMPEG_BIN),
-            MAX_AUDIO_BYTES,
-            FFMPEG_NORMALIZE_TIMEOUT,
-        )
-        .await
-        .expect("real ffmpeg normalization must succeed")
+        let normalized = match AudioNormalizer::default()
+            .normalize(&input, "quiet.wav", MAX_AUDIO_BYTES)
+            .await
+            .expect("real ffmpeg normalization must succeed")
         {
             NormalizeAudioOutcome::Normalized(normalized) => normalized,
             NormalizeAudioOutcome::TooLarge { size } => {
