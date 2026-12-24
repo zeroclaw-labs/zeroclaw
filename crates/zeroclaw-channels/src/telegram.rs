@@ -2364,13 +2364,24 @@ fn format_attachment_content(
     }
 }
 
+/// Basename used both for the saved file and its label. The saved path is
+/// rendered inside an `[IMAGE:...]` marker, which ends at the first `]`, so
+/// brackets and control characters are replaced to keep the marker parseable.
 fn safe_attachment_filename(raw: &str) -> String {
     Path::new(raw)
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .unwrap_or("document")
-        .to_string()
+        .chars()
+        .map(|c| {
+            if matches!(c, '[' | ']') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn media_group_document_storage_filename(
@@ -33278,6 +33289,22 @@ mod tests {
             media_group_document_storage_filename(&display, "-100", 10),
             media_group_document_storage_filename(&display, "-100", 11)
         );
+    }
+
+    #[test]
+    fn bracketed_image_file_name_keeps_marker_parseable() {
+        let filename = safe_attachment_filename("[1] photo.png");
+        let local_path = std::path::Path::new("/tmp/ws").join(&filename);
+
+        let content = format_attachment_content(
+            &envelope(&filename, None, b"\x89PNG\r\n\x1a\nrest"),
+            &local_path,
+        );
+        let (_, refs) = zeroclaw_providers::multimodal::parse_image_markers(&content);
+
+        assert_eq!(refs, vec![local_path.display().to_string()], "{content}");
+        assert_eq!(safe_attachment_filename("a]b\n.jpg"), "a_b_.jpg");
+        assert_eq!(safe_attachment_filename("写真.jpg"), "写真.jpg");
     }
 
     /// Photo attachments with image extension must use `[IMAGE:/path]` marker
