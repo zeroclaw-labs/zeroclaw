@@ -1202,6 +1202,7 @@ const V3_ONLY_DESTINATIONS: &[&[&str]] = &[
 const V3_AGENT_FIELDS: &[&str] = &[
     "a2a",
     "acp_enable_mcp",
+    "avatar",
     "channels",
     "classifier_provider",
     "cron_jobs",
