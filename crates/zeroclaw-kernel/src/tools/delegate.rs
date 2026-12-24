@@ -653,6 +653,11 @@ pub struct DelegateTool {
     delegate_config: DelegateToolConfig,
     /// Workspace directory inherited from the root agent context.
     workspace_dir: PathBuf,
+    /// Where the rebuilt workspace tools of a bounded child operate, when that is not
+    /// `workspace_dir`. Set on the delegate tool handed to a cross-profile bounded child,
+    /// so a same-profile hop further down, which keeps those tools, names their workspace
+    /// in its prompt. `None` on the root tool and on workers.
+    tool_workspace: Option<PathBuf>,
     /// Cancellation token for cascade control of background tasks.
     cancellation_token: CancellationToken,
     /// The running turn's cancellation lineage, handed to an instance built
@@ -798,6 +803,26 @@ impl DelegateAction {
     }
 }
 
+/// The `## Workspace` prompt section of a bounded child whose workspace tools run in a
+/// directory other than the one its skills are resolved from. Same text as
+/// `WorkspaceSection`.
+struct BoundedTargetWorkspaceSection {
+    dir: PathBuf,
+}
+
+impl crate::agent::prompt::PromptSection for BoundedTargetWorkspaceSection {
+    fn name(&self) -> &str {
+        "workspace"
+    }
+
+    fn build(&self, _ctx: &PromptContext<'_>) -> anyhow::Result<String> {
+        Ok(format!(
+            "## Workspace\n\nWorking directory: `{}`",
+            self.dir.display()
+        ))
+    }
+}
+
 #[doc(hidden)]
 pub struct IndependentTargetTools {
     pub tools: crate::tools::scoped::ScopedToolRegistry,
@@ -859,6 +884,7 @@ impl DelegateTool {
             multimodal_config: zeroclaw_config::schema::MultimodalConfig::default(),
             delegate_config: DelegateToolConfig::default(),
             workspace_dir: PathBuf::new(),
+            tool_workspace: None,
             cancellation_token: CancellationToken::new(),
             turn_token: None,
             memory: None,
@@ -921,6 +947,7 @@ impl DelegateTool {
             multimodal_config: zeroclaw_config::schema::MultimodalConfig::default(),
             delegate_config: DelegateToolConfig::default(),
             workspace_dir: PathBuf::new(),
+            tool_workspace: None,
             cancellation_token: CancellationToken::new(),
             turn_token: None,
             memory: None,
@@ -4354,6 +4381,7 @@ impl DelegateTool {
         let multimodal_config = self.multimodal_config.clone();
         let delegate_config = self.delegate_config.clone();
         let workspace_dir = self.workspace_dir.clone();
+        let tool_workspace = self.tool_workspace.clone();
         let child_token = self.cancellation_token.child_token();
         // Register the live token so `cancel_task` can actually abort THIS task (removed
         // when it settles, in the spawned closure below).
@@ -4480,6 +4508,7 @@ impl DelegateTool {
                     multimodal_config,
                     delegate_config,
                     workspace_dir: workspace_dir.clone(),
+                    tool_workspace: tool_workspace.clone(),
                     cancellation_token: child_token.clone(),
                     turn_token: None,
                     memory,
@@ -4800,6 +4829,7 @@ impl DelegateTool {
             let multimodal_config = self.multimodal_config.clone();
             let delegate_config = self.delegate_config.clone();
             let workspace_dir = self.workspace_dir.clone();
+            let tool_workspace = self.tool_workspace.clone();
             // The worker's own delegate tool keeps the two lineages apart,
             // as the bounded child's does: background tasks it launches
             // descend from this tool's token, its foreground children
@@ -4877,6 +4907,7 @@ impl DelegateTool {
                         multimodal_config,
                         delegate_config,
                         workspace_dir,
+                        tool_workspace,
                         cancellation_token,
                         turn_token: Some(turn_token),
                         memory,
@@ -5658,6 +5689,41 @@ impl DelegateTool {
         approval_policy: Option<&ApprovalManager>,
         inject_memory: bool,
     ) -> Option<String> {
+        self.build_enriched_system_prompt_with_workspace_section(
+            config,
+            agent_alias,
+            agent_config,
+            model_name,
+            sub_tools,
+            hidden_builtin_names,
+            workspace_dir,
+            sends_native_tool_specs,
+            skills_override,
+            approval_policy,
+            inject_memory,
+            None,
+        )
+    }
+
+    /// As `build_enriched_system_prompt_from_config`, with `workspace_section` naming a
+    /// directory for the `## Workspace` line other than `workspace_dir`, which keeps
+    /// resolving the skills.
+    #[allow(clippy::too_many_arguments)]
+    fn build_enriched_system_prompt_with_workspace_section(
+        &self,
+        config: Option<&Config>,
+        agent_alias: &str,
+        agent_config: &AliasedAgentConfig,
+        model_name: &str,
+        sub_tools: &[Box<dyn Tool>],
+        hidden_builtin_names: Option<&HashSet<String>>,
+        workspace_dir: &Path,
+        sends_native_tool_specs: bool,
+        skills_override: Option<&[crate::ports::skills::Skill]>,
+        approval_policy: Option<&ApprovalManager>,
+        inject_memory: bool,
+        workspace_section: Option<&Path>,
+    ) -> Option<String> {
         let mut resolved_agent_config = agent_config.clone();
         resolved_agent_config.resolved =
             self.resolve_loop_runtime_from_config(config, agent_alias, agent_config);
@@ -5728,7 +5794,12 @@ impl DelegateTool {
             .add_section(Box::new(crate::agent::prompt::SafetySection))
             .add_section(Box::new(crate::agent::prompt::ShellSection))
             .add_section(Box::new(crate::agent::prompt::SkillsSection))
-            .add_section(Box::new(crate::agent::prompt::WorkspaceSection))
+            .add_section(match workspace_section {
+                Some(dir) => Box::new(BoundedTargetWorkspaceSection {
+                    dir: dir.to_path_buf(),
+                }) as Box<dyn crate::agent::prompt::PromptSection>,
+                None => Box::new(crate::agent::prompt::WorkspaceSection),
+            })
             .add_section(Box::new(crate::agent::prompt::RuntimeSection))
             .add_section(Box::new(crate::agent::prompt::DateTimeSection));
 
@@ -5927,8 +5998,9 @@ impl DelegateTool {
         // For an INDEPENDENT target, build the sub-agent's system prompt (skills, identity)
         // from the TARGET's workspace, not the caller's - so skill *prompt* content matches
         // the skill *tools* assembled above. `None` for bounded delegation, which keeps the
-        // caller's `self.workspace_dir` unless the target's workspace tools were rebuilt for
-        // its own policy; then it is the target's workspace.
+        // caller's `self.workspace_dir` for skills; its `## Workspace` line names the target's
+        // workspace when the tools were rebuilt for its own policy (`sub_workspace`), or the one
+        // inherited from an earlier hop (`tool_workspace`).
         let mut sub_workspace: Option<PathBuf> = None;
         // The target's canonical skills (Some for independent), so the prompt's SkillsSection
         // describes exactly the assembled skill tools rather than the local bundle resolver's
@@ -6151,6 +6223,11 @@ impl DelegateTool {
                         multimodal_config: self.multimodal_config.clone(),
                         delegate_config: self.delegate_config.clone(),
                         workspace_dir: self.workspace_dir.clone(),
+                        // The workspace the child's tools operate in, for its own
+                        // children's prompts: the rebuilt one, else the one inherited.
+                        tool_workspace: sub_workspace
+                            .clone()
+                            .or_else(|| self.tool_workspace.clone()),
                         // The child's own delegate tool keeps the two
                         // lineages apart. Its background tasks descend from
                         // this tool's own token, as they would from the root,
@@ -6284,11 +6361,21 @@ impl DelegateTool {
 
         // Build enriched system prompt with tools, skills, workspace, datetime context.
         // Independent delegation builds it from the TARGET's workspace (`sub_workspace`), so
-        // the skill prompt content matches the target's skill tools; bounded delegation
-        // keeps the caller's `self.workspace_dir` unless its workspace tools were rebuilt for a
-        // cross-profile target, in which case this is the target's workspace and the skills the
-        // prompt describes are loaded from it.
-        let prompt_workspace = sub_workspace.as_deref().unwrap_or(&self.workspace_dir);
+        // the skill prompt content matches the target's skill tools. Bounded delegation keeps
+        // loading skills from the caller's `self.workspace_dir`, because the `read_skill` it
+        // inherits resolves the caller's skills; only the `## Workspace` line follows the
+        // directory the bounded child's workspace tools operate in.
+        let independent_target = target_mode == DelegateExecutionMode::Independent;
+        let prompt_workspace = if independent_target {
+            sub_workspace.as_deref().unwrap_or(&self.workspace_dir)
+        } else {
+            &self.workspace_dir
+        };
+        let workspace_section = if independent_target {
+            None
+        } else {
+            sub_workspace.as_deref().or(self.tool_workspace.as_deref())
+        };
         let hidden_builtin_names = sub_tools.hidden_builtin_names();
         if let Some(state) = &sub_activated {
             let section = state
@@ -6302,7 +6389,7 @@ impl DelegateTool {
                 sub_deferred_section.push_str(&section);
             }
         }
-        let enriched_system_prompt = self.build_enriched_system_prompt_from_config(
+        let enriched_system_prompt = self.build_enriched_system_prompt_with_workspace_section(
             target_config,
             agent_name,
             agent_config,
@@ -6316,6 +6403,7 @@ impl DelegateTool {
             // exact policy in the prompt. Bounded delegates have none here.
             approval_manager.as_ref(),
             self.inject_memory_for_target_mode(target_mode),
+            workspace_section,
         );
         // Independent delegates surface the target's deferred MCP tools the way a fresh
         // target turn does. See `compose_independent_system_prompt`: it applies the turn
@@ -20007,6 +20095,18 @@ mod tests {
         mid: RiskProfileConfig,
         last: RiskProfileConfig,
     ) -> ScriptedHops {
+        scripted_hops_fixture_with_last_profile(responses, caller, mid, last, "last").await
+    }
+
+    /// As `scripted_hops_fixture`, with the last agent running under the risk profile
+    /// named `last_risk_profile` (`"mid"` makes the second hop a same-profile one).
+    async fn scripted_hops_fixture_with_last_profile(
+        responses: &[serde_json::Value],
+        caller: RiskProfileConfig,
+        mid: RiskProfileConfig,
+        last: RiskProfileConfig,
+        last_risk_profile: &str,
+    ) -> ScriptedHops {
         use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
 
         let (server, captured) = start_scripted_chat_server(responses).await;
@@ -20073,7 +20173,11 @@ mod tests {
         ] {
             let mut agent = AliasedAgentConfig {
                 model_provider: "custom.local".into(),
-                risk_profile: name.into(),
+                risk_profile: if name == "last" {
+                    last_risk_profile.into()
+                } else {
+                    name.into()
+                },
                 runtime_profile: "agentic".into(),
                 delegates: next
                     .map(|next| vec![DelegateTargetConfig::bounded(next)])
@@ -20527,6 +20631,82 @@ mod tests {
         assert!(
             !prompt.contains(&fixture.caller_workspace.display().to_string()),
             "the prompt must not name the caller's workspace: {prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_cross_profile_prompt_loads_skills_where_the_inherited_reader_does() {
+        // The child inherits the caller's `read_skill`, which resolves the caller's skills,
+        // so the skills its prompt advertises must come from the same place as before the
+        // workspace tools were rebuilt; only the `## Workspace` line follows the target.
+        let fixture = bounded_workspace_fixture(
+            full_profile_allowing(&[], &["ls"]),
+            full_profile_allowing(&["file_read"], &["ls"]),
+            false,
+        );
+        crate::ports::skills::skill_probe::arm(fixture._tmp.path());
+        let provider = WorkspaceProbeModelProvider::new("file_read", json!({"path": "absent.txt"}));
+
+        run_bounded_workspace_probe(&fixture, &provider).await;
+
+        let prompts = provider.system_prompts.lock().unwrap();
+        let prompt = prompts.first().expect("the child received a system prompt");
+        let caller = fixture.caller_workspace.display().to_string();
+        let target = fixture.target_workspace.display().to_string();
+        assert!(
+            prompt.contains(&format!("probe-skills-from: `{caller}`")),
+            "the prompt's skills come from the caller's workspace: {prompt}"
+        );
+        assert!(
+            !prompt.contains(&format!("probe-skills-from: `{target}`")),
+            "the prompt's skills must not come from the target's workspace: {prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("Working directory: `{target}`")),
+            "the workspace line still names the target's workspace: {prompt}"
+        );
+        assert!(
+            !crate::ports::skills::skill_probe::loads().contains(&fixture.target_workspace),
+            "no skill load was made from the target's workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_same_profile_second_hop_prompt_names_the_workspace_its_tools_use() {
+        // mid runs under its own profile, so its workspace tools are rebuilt for it; last
+        // shares mid's profile and keeps them, so last's tools work in mid's workspace and
+        // its prompt has to name that one, not the root caller's.
+        let hops = scripted_hops_fixture_with_last_profile(
+            &[
+                chat_completion_tool_call(
+                    "delegate",
+                    "call_hop",
+                    json!({"agent": "last", "prompt": "do it"}),
+                ),
+                final_text(),
+                final_text(),
+            ],
+            full_profile_allowing(&[], &["ls"]),
+            full_profile_allowing(&["delegate", "file_read"], &["ls"]),
+            full_profile_allowing(&["file_read"], &["ls"]),
+            "mid",
+        )
+        .await;
+
+        run_second_hop(&hops).await;
+
+        let requests = hops.captured.lock().unwrap();
+        assert_eq!(requests.len(), 3, "mid, last, mid again: {requests:?}");
+        let last_request = &requests[1];
+        let names =
+            |dir: &Path| last_request.contains(&format!("Working directory: `{}`", dir.display()));
+        assert!(
+            names(&hops.mid_workspace),
+            "the second hop's prompt names the workspace its tools use: {last_request}"
+        );
+        assert!(
+            !names(&hops.caller_workspace),
+            "the second hop's prompt must not name the root caller's workspace: {last_request}"
         );
     }
 
