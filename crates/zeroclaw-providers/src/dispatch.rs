@@ -755,6 +755,18 @@ fn finish_provider_error(lease: &accounting::AttemptLease, error: &anyhow::Error
     }
 }
 
+/// Refuse a Goal tool stream before the provider constructs it.
+///
+/// This is an ordinary stream error because `StreamError::Terminal` is reserved
+/// for completed non-streaming calls. A caller that falls back reaches the
+/// non-streaming guard, which returns the typed refusal without dispatching.
+fn refused_goal_tool_stream<T: Send + 'static>()
+-> Option<stream::BoxStream<'static, StreamResult<T>>> {
+    let error = accounting::require_goal_tool_collector().err()?;
+    let refusal = zeroclaw_api::model_provider::StreamError::ModelProvider(error.to_string());
+    Some(stream::once(std::future::ready(Err(refusal))).boxed())
+}
+
 impl ProviderDispatch {
     /// Wrap an `Arc<dyn ModelProvider>` so its method calls open
     /// `attribution_span!(&*inner)` automatically.
@@ -957,13 +969,8 @@ where
         options: StreamOptions,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
-        if let Err(error) = accounting::require_goal_tool_collector() {
-            return stream::once(async move {
-                Err(zeroclaw_api::model_provider::StreamError::Terminal(
-                    Box::new(error),
-                ))
-            })
-            .boxed();
+        if let Some(refused) = refused_goal_tool_stream() {
+            return refused;
         }
         let attribution = zeroclaw_log::attribution_span!(&*self.inner);
         // Enter attribution synchronously so model_scope uses it as parent.
@@ -1030,13 +1037,8 @@ where
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
-        if let Err(error) = accounting::require_goal_tool_collector() {
-            return stream::once(async move {
-                Err(zeroclaw_api::model_provider::StreamError::Terminal(
-                    Box::new(error),
-                ))
-            })
-            .boxed();
+        if let Some(refused) = refused_goal_tool_stream() {
+            return refused;
         }
         let provider_ref = provider_reference(&*self.inner);
         let model_name = model.to_string();
@@ -1074,13 +1076,8 @@ where
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
-        if let Err(error) = accounting::require_goal_tool_collector() {
-            return stream::once(async move {
-                Err(zeroclaw_api::model_provider::StreamError::Terminal(
-                    Box::new(error),
-                ))
-            })
-            .boxed();
+        if let Some(refused) = refused_goal_tool_stream() {
+            return refused;
         }
         let provider_ref = provider_reference(&*self.inner);
         let model_name = model.to_string();
@@ -2221,6 +2218,20 @@ mod tests {
             ) -> anyhow::Result<String> {
                 Ok("ok".into())
             }
+            async fn chat(
+                &self,
+                _: ChatRequest<'_>,
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<ChatResponse> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(ChatResponse {
+                    text: Some("ok".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                })
+            }
             fn stream_chat_with_tool_round_policy(
                 &self,
                 _: ChatRequest<'_>,
@@ -2232,6 +2243,40 @@ mod tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 stream::empty().boxed()
             }
+            fn stream_chat_with_system(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+                _: Option<f64>,
+                _: StreamOptions,
+            ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                stream::empty().boxed()
+            }
+            fn stream_chat_with_history(
+                &self,
+                _: &[ChatMessage],
+                _: &str,
+                _: Option<f64>,
+                _: StreamOptions,
+            ) -> stream::BoxStream<'static, StreamResult<crate::traits::StreamChunk>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                stream::empty().boxed()
+            }
+        }
+
+        async fn assert_refused<T>(mut stream: stream::BoxStream<'static, StreamResult<T>>) {
+            let error = match stream.next().await {
+                Some(Err(error)) => error,
+                _ => panic!("expected a stream refusal"),
+            };
+            assert!(matches!(
+                error,
+                zeroclaw_api::model_provider::StreamError::ModelProvider(ref message)
+                    if message.contains("was not sent")
+            ));
+            assert!(stream.next().await.is_none());
         }
 
         let constructions = Arc::new(AtomicUsize::new(0));
@@ -2243,13 +2288,60 @@ mod tests {
             thinking_level: None,
             thinking: None,
         };
+        let history = [ChatMessage::user("hello")];
         scope_goal_tool_usage(async {
-            let mut stream = dispatch.stream_chat(request, "m", None, StreamOptions::new(true));
-            assert_eq!(constructions.load(Ordering::SeqCst), 0);
-            assert!(stream.next().await.unwrap().is_err());
+            assert_refused(dispatch.stream_chat(request, "m", None, StreamOptions::new(true)))
+                .await;
+            let error = dispatch.chat(request, "m", None).await.unwrap_err();
+            assert!(is_unaccounted_goal_tool_call(&error));
+            assert!(crate::reliable::is_non_retryable(&error));
+            assert_refused(dispatch.stream_chat_with_system(
+                None,
+                "hello",
+                "m",
+                None,
+                StreamOptions::new(true),
+            ))
+            .await;
+            let error = dispatch.chat(request, "m", None).await.unwrap_err();
+            assert!(is_unaccounted_goal_tool_call(&error));
+            assert!(crate::reliable::is_non_retryable(&error));
+            assert_refused(dispatch.stream_chat_with_history(
+                &history,
+                "m",
+                None,
+                StreamOptions::new(true),
+            ))
+            .await;
+            let error = dispatch.chat(request, "m", None).await.unwrap_err();
+            assert!(is_unaccounted_goal_tool_call(&error));
+            assert!(crate::reliable::is_non_retryable(&error));
         })
         .await;
         assert_eq!(constructions.load(Ordering::SeqCst), 0);
+
+        async fn exercise(
+            dispatch: &ProviderDispatchRef<'_>,
+            request: ChatRequest<'_>,
+            history: &[ChatMessage],
+        ) {
+            dispatch.chat(request, "m", None).await.unwrap();
+            drop(dispatch.stream_chat(request, "m", None, StreamOptions::new(true)));
+            drop(dispatch.stream_chat_with_system(
+                None,
+                "hello",
+                "m",
+                None,
+                StreamOptions::new(true),
+            ));
+            drop(dispatch.stream_chat_with_history(history, "m", None, StreamOptions::new(true)));
+        }
+        exercise(&dispatch, request, &history).await;
+        assert_eq!(constructions.load(Ordering::SeqCst), 4);
+        let scope = AccountedChatScope::new();
+        scope_goal_tool_usage(scope.scope(exercise(&dispatch, request, &history))).await;
+        assert_eq!(constructions.load(Ordering::SeqCst), 8);
+        assert!(AccountedChatScope::new().take().attempts().is_empty());
     }
 
     /// Runs one dispatcher call in its own accounting scope and summarises
