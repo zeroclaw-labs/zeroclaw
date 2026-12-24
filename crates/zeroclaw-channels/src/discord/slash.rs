@@ -310,14 +310,10 @@ fn map_options_cap(specs: &mut Vec<DiscordSlashCommandSpec>) {
     }
 }
 
-/// The desired global-command set: `/ask`, one command per skill spec (each
-/// taking a single required string `input` unless it declares typed
-/// options), then the built-in chat commands. Also the registration
-/// fingerprint input — its JSON string hashes into the skip-if-unchanged
-/// gate.
-pub(crate) fn slash_command_registration_body(
-    specs: &[DiscordSlashCommandSpec],
-) -> serde_json::Value {
+/// The built-in `/ask <prompt>` command exactly as we register it, including
+/// its compiled-in localizations. Also the ownership reference the reconcile
+/// compares against before reaping an `/ask`.
+pub(crate) fn builtin_ask_command() -> serde_json::Value {
     let mut ask = json!({
         "name": "ask",
         "description": "Ask the agent a question",
@@ -335,7 +331,22 @@ pub(crate) fn slash_command_registration_body(
     if let Some(loc) = localizations_object(builtin_localizations::ASK_PROMPT_OPTION) {
         ask["options"][0]["description_localizations"] = loc;
     }
-    let mut commands = vec![ask];
+    ask
+}
+
+/// The desired command set: the built-in `/ask` (unless the channel opted
+/// out via `slash_builtin_ask = false`), one command per skill spec, then the
+/// built-in chat commands. Also the registration fingerprint input: its JSON
+/// string hashes into the skip-if-unchanged gate, so toggling the built-in
+/// forces a reconcile.
+pub(crate) fn slash_command_registration_body(
+    specs: &[DiscordSlashCommandSpec],
+    include_builtin_ask: bool,
+) -> serde_json::Value {
+    let mut commands = Vec::with_capacity(specs.len() + 1);
+    if include_builtin_ask {
+        commands.push(builtin_ask_command());
+    }
     for spec in specs {
         // A skill that declares no typed options keeps the legacy single
         // required string `input` (backward-compatible + the ownership marker
@@ -548,9 +559,13 @@ pub(crate) async fn reconcile_slash_commands(
             vec![global_base],
         ),
     };
-    // The canonical `/ask` and built-in commands we would register, used to
-    // prove ownership before reaping one from the inactive scope: a foreign
-    // command of the same name whose projection differs is left untouched.
+    // Built-in chat commands and, when registered, `/ask` are owned by
+    // projection before reaping from the inactive scope: a foreign command of
+    // the same name whose projection differs is left untouched. When the
+    // channel opted out of `/ask`, it is absent from `desired`, so inactive
+    // cleanup recognizes our built-in signature instead. That still removes
+    // an `/ask` registered by an earlier build with different wording, while
+    // a differently shaped `/ask` is left alone.
     let projection_owned: Vec<&serde_json::Value> = desired
         .iter()
         .filter(|c| {
@@ -559,11 +574,12 @@ pub(crate) async fn reconcile_slash_commands(
                 .is_some_and(|name| name == "ask" || builtin_command_line(name, "").is_some())
         })
         .collect();
+    let ask_desired = desired_names.contains("ask");
     // Best-effort cleanup of the now-inactive scope first; a 429 surfaces the
     // cooldown like any active-scope pass would.
     for base in &inactive {
         if let ReconcileOutcome::RateLimited { until } =
-            reap_all_owned_commands(client, &auth, base, &projection_owned).await?
+            reap_all_owned_commands(client, &auth, base, &projection_owned, ask_desired).await?
         {
             return Ok(ReconcileOutcome::RateLimited { until });
         }
@@ -571,7 +587,8 @@ pub(crate) async fn reconcile_slash_commands(
     // Reconcile each active endpoint (one for Global; one per guild for Guild).
     for base in &active {
         if let ReconcileOutcome::RateLimited { until } =
-            reconcile_one_endpoint(client, &auth, base, desired, &desired_names).await?
+            reconcile_one_endpoint(client, &auth, base, desired, &desired_names, ask_desired)
+                .await?
         {
             return Ok(ReconcileOutcome::RateLimited { until });
         }
@@ -584,6 +601,7 @@ async fn reap_all_owned_commands(
     auth: &str,
     base: &str,
     projection_owned: &[&serde_json::Value],
+    ask_desired: bool,
 ) -> anyhow::Result<ReconcileOutcome> {
     // `with_localizations=true` so the listing echoes the full `*_localizations`
     // dictionaries; without it Discord returns them null and our `/ask`
@@ -626,16 +644,17 @@ async fn reap_all_owned_commands(
     };
     for cmd in &existing {
         let name = cmd.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        // Only reap a `/ask` or built-in that is *ours* - one whose projection
-        // matches the command we register. Deleting by name alone would reap a
-        // same-named command registered by other tooling that happens to share
-        // the inactive scope. Skill commands keep their own shape-based
-        // ownership marker.
+        // Enabled scope changes keep the exact-projection ownership rule for
+        // `/ask` and the built-in chat commands. Opting out recognizes older
+        // built-in `/ask` wording by signature, matching the active endpoint.
+        // Neither case deletes another tool's command by name alone. Skill
+        // commands keep their own shape-based ownership marker.
         let is_projection_owned = projection_owned.iter().any(|owned| {
             owned.get("name").and_then(|n| n.as_str()) == Some(name)
                 && command_projection(cmd) == command_projection(owned)
         });
-        if !is_projection_owned && !is_skill_command_shape(cmd) {
+        let reap_disabled_ask = !ask_desired && name == "ask" && is_builtin_ask_shape(cmd);
+        if !is_projection_owned && !reap_disabled_ask && !is_skill_command_shape(cmd) {
             continue;
         }
         let Some(id) = cmd.get("id").and_then(|i| i.as_str()) else {
@@ -670,15 +689,36 @@ async fn reap_all_owned_commands(
     Ok(ReconcileOutcome::Reconciled)
 }
 
+/// True when `cmd` has the built-in `/ask` signature: exactly one required
+/// string option named `prompt`. Used to reap a disabled `/ask` from the
+/// active or inactive endpoint. Deliberately shape-based rather than a full
+/// projection match: a `/ask` being disabled was typically registered by an
+/// earlier build whose description or localizations may differ from today's,
+/// and a projection match would leave it registered. A `/ask` with any other
+/// option set is someone else's and is left alone.
+fn is_builtin_ask_shape(cmd: &serde_json::Value) -> bool {
+    let Some(options) = cmd.get("options").and_then(|o| o.as_array()) else {
+        return false;
+    };
+    let [only] = options.as_slice() else {
+        return false;
+    };
+    only.get("name").and_then(|n| n.as_str()) == Some("prompt")
+        && only.get("type").and_then(serde_json::Value::as_u64) == Some(3)
+        && only.get("required").and_then(serde_json::Value::as_bool) == Some(true)
+}
+
 /// Reconcile the skill command set at a single endpoint (`base`): reap stale
-/// skill commands, then upsert each desired command whose projection differs
-/// from what's registered. Steady-state restarts converge to ~zero writes.
+/// skill commands (and our own `/ask` when the built-in is disabled), then
+/// upsert each desired command whose projection differs from what's
+/// registered. Steady-state restarts converge to ~zero writes.
 async fn reconcile_one_endpoint(
     client: &reqwest::Client,
     auth: &str,
     base: &str,
     desired: &[serde_json::Value],
     desired_names: &std::collections::HashSet<&str>,
+    ask_desired: bool,
 ) -> anyhow::Result<ReconcileOutcome> {
     // Reap stale skill commands first so the 100-command cap never blocks
     // the upserts that follow. Delete failures are counted, not fatal
@@ -707,7 +747,10 @@ async fn reconcile_one_endpoint(
         resp.json().await.map_err(reqwest::Error::without_url)?;
     for cmd in &existing {
         let name = cmd.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        if name == "ask" || desired_names.contains(name) || !is_skill_command_shape(cmd) {
+        let reap_disabled_ask = name == "ask" && !ask_desired && is_builtin_ask_shape(cmd);
+        if !reap_disabled_ask
+            && (name == "ask" || desired_names.contains(name) || !is_skill_command_shape(cmd))
+        {
             continue;
         }
         let Some(id) = cmd.get("id").and_then(|i| i.as_str()) else {
@@ -833,8 +876,63 @@ mod typed_option_tests {
     }
 
     #[test]
+    fn builtin_ask_is_first_when_enabled_and_absent_when_disabled() {
+        let specs = [spec_with(Vec::new())];
+        let on = slash_command_registration_body(&specs, true);
+        let off = slash_command_registration_body(&specs, false);
+        let names = |b: &serde_json::Value| -> Vec<String> {
+            b.as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let builtin_names: Vec<String> = builtin_slash_commands()
+            .map(|spec| spec.name.to_string())
+            .collect();
+        let mut expected_on = vec!["ask".to_string(), "s".to_string()];
+        expected_on.extend(builtin_names.iter().cloned());
+        let mut expected_off = vec!["s".to_string()];
+        expected_off.extend(builtin_names);
+        assert_eq!(names(&on), expected_on);
+        assert_eq!(names(&off), expected_off);
+        assert_eq!(on.as_array().unwrap()[0], builtin_ask_command());
+        // The body is the fingerprint input, so flipping the flag must change
+        // it and force a reconcile on the next READY.
+        assert_ne!(on.to_string(), off.to_string());
+        let disabled_only = slash_command_registration_body(&[], false);
+        let disabled_names = names(&disabled_only);
+        assert!(!disabled_names.iter().any(|name| name == "ask"));
+        assert_eq!(
+            disabled_names,
+            builtin_slash_commands()
+                .map(|spec| spec.name.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn builtin_ask_shape_matches_ours_and_older_wording_only() {
+        assert!(is_builtin_ask_shape(&builtin_ask_command()));
+        let older = json!({"name": "ask", "options": [
+            {"name": "prompt", "type": 3, "required": true, "description": "old"}
+        ]});
+        assert!(is_builtin_ask_shape(&older));
+        let foreign = json!({"name": "ask", "options": [
+            {"name": "query", "type": 3, "required": true}
+        ]});
+        assert!(!is_builtin_ask_shape(&foreign));
+        let extra = json!({"name": "ask", "options": [
+            {"name": "prompt", "type": 3, "required": true},
+            {"name": "model", "type": 3, "required": false}
+        ]});
+        assert!(!is_builtin_ask_shape(&extra));
+        assert!(!is_builtin_ask_shape(&json!({"name": "ask"})));
+    }
+
+    #[test]
     fn no_options_falls_back_to_the_legacy_input() {
-        let body = slash_command_registration_body(&[spec_with(Vec::new())]);
+        let body = slash_command_registration_body(&[spec_with(Vec::new())], true);
         let cmd = &body.as_array().unwrap()[1]; // [0] is /ask
         let opts = cmd["options"].as_array().unwrap();
         assert_eq!(opts.len(), 1);
@@ -848,7 +946,7 @@ mod typed_option_tests {
 
     #[test]
     fn builtin_commands_carry_compiled_in_localizations() {
-        let body = slash_command_registration_body(&[spec_with(Vec::new())]);
+        let body = slash_command_registration_body(&[spec_with(Vec::new())], true);
         let cmds = body.as_array().unwrap();
         // /ask command + its prompt option are localized.
         let ask = &cmds[0];
@@ -895,7 +993,7 @@ mod typed_option_tests {
         );
         assert!(!spec.description_localizations.contains_key("xx-INVALID"));
 
-        let body = slash_command_registration_body(&specs);
+        let body = slash_command_registration_body(&specs, true);
         let cmd = &body.as_array().unwrap()[1]; // [0] is /ask
         assert_eq!(
             cmd["description_localizations"]["fr"],
@@ -915,7 +1013,7 @@ mod typed_option_tests {
         limit.max = Some(50.0);
         let mut query = opt("query", OptKind::String, true);
         query.min_length = Some(1);
-        let body = slash_command_registration_body(&[spec_with(vec![query, limit])]);
+        let body = slash_command_registration_body(&[spec_with(vec![query, limit])], true);
         let opts = body.as_array().unwrap()[1]["options"].as_array().unwrap();
         assert_eq!(opts.len(), 2);
         assert_eq!(opts[0]["name"], json!("query"));
@@ -965,7 +1063,7 @@ Write it.
             "the slash-tagged MD skill yields one command"
         );
 
-        let body = slash_command_registration_body(&specs);
+        let body = slash_command_registration_body(&specs, true);
         let arr = body.as_array().unwrap();
         let draft = arr
             .iter()
