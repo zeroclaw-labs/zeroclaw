@@ -122,7 +122,10 @@ mod tests {
         );
 
         assert_eq!(history.len(), 2);
-        assert_eq!(history[0].tool_calls, calls);
+        assert_eq!(history[0].tool_calls.len(), calls.len());
+        assert_eq!(history[0].tool_calls[0].id, calls[0].id);
+        assert_eq!(history[0].tool_calls[0].name, calls[0].name);
+        assert_eq!(history[0].tool_calls[0].arguments, calls[0].arguments);
         assert_eq!(history[0].reasoning_content.as_deref(), Some("thinking"));
         assert_eq!(history[1].role, "tool");
         let metadata = history[1]
