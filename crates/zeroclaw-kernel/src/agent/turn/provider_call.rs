@@ -2946,6 +2946,8 @@ mod streaming_fallback_tests {
     #[derive(Clone, Copy)]
     enum LimitFixtureReply {
         Success,
+        JsonUsageMissingInput,
+        JsonUsageExplicitZero,
         FallbackChain,
         FallbackChainUnattributed,
         Cap(&'static str),
@@ -3001,6 +3003,13 @@ mod streaming_fallback_tests {
                                 "usage": {"input_tokens": 11, "output_tokens": 4},
                             }))
                             .into_response(),
+                            LimitFixtureReply::JsonUsageMissingInput | LimitFixtureReply::JsonUsageExplicitZero => {
+                                let mut usage = serde_json::json!({"cache_read_input_tokens":4,"output_tokens":2});
+                                if matches!(nonstream, LimitFixtureReply::JsonUsageExplicitZero) {
+                                    usage["input_tokens"] = serde_json::json!(0);
+                                }
+                                axum::Json(serde_json::json!({"model":"requested-model", "content":[{"type":"text", "text":"done"}], "stop_reason":"end_turn", "usage":usage})).into_response()
+                            }
                             LimitFixtureReply::FallbackChain | LimitFixtureReply::FallbackChainUnattributed => {
                                 let mut prior = serde_json::json!({
                                     "type": "message", "input_tokens": 7, "output_tokens": 2
@@ -4407,6 +4416,106 @@ mod streaming_fallback_tests {
                 accountant.release_unstarted().await.unwrap();
             } else {
                 assert!(next.unwrap_err().to_string().contains("incomplete"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_native_thinking_json_requires_complete_input_usage() {
+        use crate::goal_accounting::{
+            ModelProviderGoalUsagePricer, RuntimeGoalOperationAccountingFactory,
+        };
+        use std::collections::HashMap;
+        use zeroclaw_goal::{accounting::GoalOperationAccountingFactory, task::GoalTaskRegistry};
+
+        for (reply, expected_state) in [
+            (
+                LimitFixtureReply::JsonUsageMissingInput,
+                GoalAccountingState::OutcomeUnknown,
+            ),
+            (
+                LimitFixtureReply::JsonUsageExplicitZero,
+                GoalAccountingState::Complete,
+            ),
+        ] {
+            let (provider, calls, server) =
+                native_limit_provider_from_sse(String::new(), reply).await;
+            let (store, _, tracker, scope, _directory) =
+                crate::goal_accounting::tests::fixture().await;
+            let pricing = Arc::new(HashMap::from([(
+                "primary".to_owned(),
+                ["input", "output", "cached_input", "cache_write"]
+                    .into_iter()
+                    .map(|dimension| (format!("requested-model.{dimension}"), 1.0))
+                    .collect(),
+            )]));
+            let factory = RuntimeGoalOperationAccountingFactory::new(
+                store.clone() as Arc<dyn GoalTaskRegistry>,
+                Arc::clone(&tracker),
+                "main",
+                Arc::new(ModelProviderGoalUsagePricer::new(pricing)),
+            )
+            .unwrap();
+            let accountant = factory.for_scope(scope.clone());
+            accountant
+                .admit(GoalOperationRequest::new("primary", "requested-model"))
+                .await
+                .unwrap();
+            GOAL_OPERATION_ACCOUNTING
+                .scope(Some(accountant.clone()), async {
+                    let observer = NoopObserver;
+                    let pacing = PacingConfig::default();
+                    let ctx = recovery_test_ctx(&observer, &pacing);
+                    let messages = [ChatMessage::user("go")];
+                    let outcome = call_provider(
+                        &ctx,
+                        &provider,
+                        "primary",
+                        "requested-model",
+                        "requested-model",
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {
+                                budget_tokens: 1024,
+                                display: None,
+                            }),
+                            thinking_level: None,
+                        },
+                        None,
+                        true,
+                        ToolRoundPolicy::Batch,
+                        0,
+                        None,
+                        &std::collections::HashSet::new(),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(outcome.chat_result.unwrap().text.as_deref(), Some("done"));
+                    crate::agent::cost::settle_provider_attempts(&outcome.attempts, Some(1))
+                        .await
+                        .unwrap();
+                })
+                .await;
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            server.abort();
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, expected_state);
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap()
+                    .0,
+                6
+            );
+            let next = accountant
+                .admit(GoalOperationRequest::new("primary", "requested-model"))
+                .await;
+            if expected_state == GoalAccountingState::Complete {
+                next.unwrap();
+                accountant.release_unstarted().await.unwrap();
+            } else {
+                assert!(next.is_err());
             }
         }
     }

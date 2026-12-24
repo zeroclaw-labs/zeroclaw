@@ -1537,6 +1537,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn untrusted_stream_accounting_keeps_initial_lower_bound() {
+        for semantic_rejection in [false, true] {
+            let collector = CallAccountingCollector::default();
+            collector
+                .scope(async {
+                    let lease = AttemptLease::begin("provider".into(), "model".into()).unwrap();
+                    let observer = lease.poll_scope(NativeIncompleteObserver::current).unwrap();
+                    observer.record_untrusted_stream_usage(Some(chain_usage(8, 3)));
+                    lease.observe_stream_usage(chain_usage(20, 10));
+                    record_stream_interruption_usage(TokenUsage::default());
+                    lease.poll_scope(|| {
+                        finish_current_attempt_after_completed_response(Some(chain_usage(20, 10)))
+                    });
+                    lease.finish_stream();
+                    if semantic_rejection {
+                        record_stream_semantic_rejection_usage(TokenUsage::default());
+                    }
+                })
+                .await;
+            let (attempts, _) = collector.close();
+            assert!(matches!(attempts.as_slice(), [attempt]
+                if matches!(attempt.outcome(), AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                    if usage.input_tokens == Some(8) && usage.output_tokens == Some(3))));
+        }
+    }
+
+    #[tokio::test]
     async fn chain_chargeability_survives_close_and_rejected_projection() {
         use crate::dispatch::AccountedCallReport;
 
