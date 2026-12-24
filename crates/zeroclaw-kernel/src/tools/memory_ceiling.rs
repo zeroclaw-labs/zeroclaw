@@ -9,6 +9,7 @@
 use std::io;
 use tokio::process::Command;
 
+#[cfg(any(target_os = "linux", windows))]
 const BYTES_PER_MB: u64 = 1024 * 1024;
 
 pub(super) struct MemoryCeiling {
@@ -21,7 +22,7 @@ pub(super) struct MemoryCeiling {
 }
 
 impl MemoryCeiling {
-    pub(super) fn prepare(command: &mut Command, memory_mb: u64) -> io::Result<Option<Self>> {
+    pub(super) fn prepare(memory_mb: u64) -> io::Result<Option<Self>> {
         if memory_mb == 0 {
             return Ok(None);
         }
@@ -29,14 +30,10 @@ impl MemoryCeiling {
         {
             let limit_bytes = memory_mb.saturating_mul(BYTES_PER_MB);
             let linux = linux::LinuxCgroup::create(limit_bytes)?;
-            if let Some(cgroup) = linux.as_ref() {
-                cgroup.attach_pre_exec(command)?;
-            }
             Ok(Some(Self { linux }))
         }
         #[cfg(windows)]
         {
-            let _ = command;
             Ok(Some(Self {
                 limit_bytes: memory_mb.saturating_mul(BYTES_PER_MB),
                 windows: None,
@@ -44,19 +41,46 @@ impl MemoryCeiling {
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
-            let _ = (command, memory_mb);
+            let _ = memory_mb;
             Ok(None)
         }
     }
 
+    pub(super) fn attach_pre_exec(&self, command: &mut Command) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(cgroup) = self.linux.as_ref() {
+                cgroup.attach_pre_exec(command)?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (self, command);
+        }
+        Ok(())
+    }
+
     #[cfg(windows)]
-    pub(super) fn bind_windows_process(&mut self, pid: u32) {
-        self.windows = windows::WindowsJobMemory::assign(pid, self.limit_bytes).ok();
+    pub(super) fn bind_windows_process(&mut self, pid: u32) -> io::Result<()> {
+        self.windows = Some(windows::WindowsJobMemory::assign(pid, self.limit_bytes)?);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn poll_windows_limit(&self) {
+        if let Some(job) = self.windows.as_ref() {
+            job.poll_limit_notification();
+        }
     }
 
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn linux_installed(&self) -> bool {
         self.linux.is_some()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn linux_path(&self) -> Option<&std::path::Path> {
+        self.linux.as_ref().map(linux::LinuxCgroup::path)
     }
 
     pub(super) fn exceeded_rss_bytes(&self) -> Option<u64> {
@@ -87,9 +111,13 @@ mod linux {
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+    use std::time::Duration;
     use tokio::process::Command;
 
     static CGROUP_SEQ: AtomicU64 = AtomicU64::new(1);
+    const CGROUP_REMOVE_ATTEMPTS: u32 = 50;
+    const CGROUP_REMOVE_PAUSE: Duration = Duration::from_millis(10);
 
     pub(super) struct LinuxCgroup {
         path: PathBuf,
@@ -119,6 +147,8 @@ mod linux {
             let procs_path = self.procs_path.clone();
             // SAFETY: the child writes its pid to an already-created cgroup.procs
             // path with raw open/write/close and does not allocate after fork.
+            // This hook must be registered before any sandbox restrict hook so
+            // the join happens while the child can still open that path.
             unsafe {
                 command
                     .as_std_mut()
@@ -142,43 +172,61 @@ mod linux {
                 .and_then(|peak| peak.trim().parse().ok())
                 .or(Some(1))
         }
+
+        #[cfg(test)]
+        pub(super) fn path(&self) -> &Path {
+            &self.path
+        }
     }
 
     impl Drop for LinuxCgroup {
         fn drop(&mut self) {
             let _ = fs::write(self.path.join("cgroup.kill"), "1");
-            let _ = fs::remove_dir(&self.path);
+            for attempt in 0..CGROUP_REMOVE_ATTEMPTS {
+                match fs::remove_dir(&self.path) {
+                    Ok(()) => return,
+                    Err(error) if cgroup_busy(&error) && attempt + 1 < CGROUP_REMOVE_ATTEMPTS => {
+                        thread::sleep(CGROUP_REMOVE_PAUSE);
+                    }
+                    Err(_) => return,
+                }
+            }
         }
+    }
+
+    fn cgroup_busy(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::ResourceBusy
+            || error.raw_os_error() == Some(libc::EBUSY)
+            || error.raw_os_error() == Some(libc::ENOTEMPTY)
     }
 
     fn delegated_memory_parent() -> io::Result<Option<PathBuf>> {
-        let mut dir = current_cgroup_dir()?;
-        let root = Path::new("/sys/fs/cgroup");
-        loop {
-            if memory_leaf_supported(&dir) {
-                return Ok(Some(dir));
-            }
-            if dir == root {
-                return Ok(None);
-            }
-            match dir.parent() {
-                Some(parent) if parent.starts_with(root) || parent == root => {
-                    dir = parent.to_path_buf();
-                }
-                _ => return Ok(None),
-            }
+        let Some(dir) = current_cgroup_dir()? else {
+            return Ok(None);
+        };
+        if memory_leaf_supported(&dir) {
+            Ok(Some(dir))
+        } else {
+            Ok(None)
         }
     }
 
-    fn current_cgroup_dir() -> io::Result<PathBuf> {
-        let content = fs::read_to_string("/proc/self/cgroup")?;
+    fn current_cgroup_dir() -> io::Result<Option<PathBuf>> {
+        let content = match fs::read_to_string("/proc/self/cgroup") {
+            Ok(content) => content,
+            Err(_) => return Ok(None),
+        };
+        Ok(unified_cgroup_dir(&content))
+    }
+
+    pub(super) fn unified_cgroup_dir(content: &str) -> Option<PathBuf> {
         for line in content.lines() {
             if let Some(path) = line.strip_prefix("0::") {
                 let relative = path.trim_start_matches('/');
-                return Ok(Path::new("/sys/fs/cgroup").join(relative));
+                return Some(Path::new("/sys/fs/cgroup").join(relative));
             }
         }
-        Err(io::Error::other("cgroup v2 membership is unavailable"))
+        None
     }
 
     fn memory_leaf_supported(parent: &Path) -> bool {
@@ -235,6 +283,34 @@ mod linux {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::unified_cgroup_dir;
+        use std::path::Path;
+
+        #[test]
+        fn missing_unified_cgroup_line_is_unavailable() {
+            assert_eq!(
+                unified_cgroup_dir("2:cpu:/legacy\n1:memory:/legacy\n"),
+                None
+            );
+        }
+
+        #[test]
+        fn unified_cgroup_line_stays_inside_the_current_subtree() {
+            let dir = unified_cgroup_dir("0::/system.slice/zeroclaw.service\n").unwrap();
+            assert_eq!(
+                dir,
+                Path::new("/sys/fs/cgroup/system.slice/zeroclaw.service")
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn resume_suspended_process(pid: u32) -> io::Result<()> {
+    windows::resume_suspended_process(pid)
 }
 
 #[cfg(windows)]
@@ -242,16 +318,65 @@ mod windows {
     use super::io;
     use std::mem::size_of;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows::Win32::Foundation::HANDLE;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::System::IO::OVERLAPPED;
+    use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    };
+    use windows::Win32::System::SystemServices::{
+        JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT,
     };
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
+    const COMPLETION_KEY: usize = 1;
+
+    pub(super) fn resume_suspended_process(pid: u32) -> io::Result<()> {
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }
+            .map_err(|error| io::Error::other(format!("CreateToolhelp32Snapshot: {error}")))?;
+        // SAFETY: CreateToolhelp32Snapshot returned an owned, valid handle.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.0) };
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..THREADENTRY32::default()
+        };
+        let mut resumed = 0_u32;
+        let mut walk = unsafe { Thread32First(handle(&snapshot), &mut entry) };
+        while walk.is_ok() {
+            if entry.th32OwnerProcessID == pid {
+                let thread =
+                    unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) }
+                        .map_err(|error| io::Error::other(format!("OpenThread: {error}")))?;
+                // SAFETY: OpenThread returned an owned, valid handle.
+                let thread = unsafe { OwnedHandle::from_raw_handle(thread.0) };
+                if unsafe { ResumeThread(handle(&thread)) } == u32::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                resumed = resumed.saturating_add(1);
+            }
+            walk = unsafe { Thread32Next(handle(&snapshot), &mut entry) };
+        }
+        if resumed == 0 {
+            return Err(io::Error::other(
+                "suspended process had no resumable threads",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) struct WindowsJobMemory {
         job: OwnedHandle,
+        completion_port: OwnedHandle,
+        limit_hit: AtomicBool,
     }
 
     impl WindowsJobMemory {
@@ -264,6 +389,27 @@ mod windows {
                 .map_err(|error| io::Error::other(format!("CreateJobObjectW: {error}")))?;
             // SAFETY: CreateJobObjectW returned an owned, valid handle.
             let job = unsafe { OwnedHandle::from_raw_handle(job.0) };
+            let completion_port =
+                unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1) }.map_err(
+                    |error| io::Error::other(format!("CreateIoCompletionPort: {error}")),
+                )?;
+            // SAFETY: CreateIoCompletionPort returned an owned, valid handle.
+            let completion_port = unsafe { OwnedHandle::from_raw_handle(completion_port.0) };
+            let associate = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                CompletionKey: COMPLETION_KEY as _,
+                CompletionPort: handle(&completion_port),
+            };
+            unsafe {
+                SetInformationJobObject(
+                    handle(&job),
+                    JobObjectAssociateCompletionPortInformation,
+                    (&raw const associate).cast(),
+                    size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+                )
+            }
+            .map_err(|error| {
+                io::Error::other(format!("SetInformationJobObject completion port: {error}"))
+            })?;
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags =
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
@@ -279,12 +425,44 @@ mod windows {
             .map_err(|error| io::Error::other(format!("SetInformationJobObject: {error}")))?;
             unsafe { AssignProcessToJobObject(handle(&job), handle(&process)) }
                 .map_err(|error| io::Error::other(format!("AssignProcessToJobObject: {error}")))?;
-            Ok(Self { job })
+            Ok(Self {
+                job,
+                completion_port,
+                limit_hit: AtomicBool::new(false),
+            })
+        }
+
+        pub(super) fn poll_limit_notification(&self) {
+            loop {
+                let mut message = 0_u32;
+                let mut key = 0_usize;
+                let mut overlapped = OVERLAPPED::default();
+                let mut overlapped_ptr = &mut overlapped as *mut OVERLAPPED;
+                let result = unsafe {
+                    GetQueuedCompletionStatus(
+                        handle(&self.completion_port),
+                        &mut message,
+                        &mut key,
+                        &mut overlapped_ptr,
+                        0,
+                    )
+                };
+                if result.is_err() {
+                    break;
+                }
+                if matches!(
+                    message,
+                    JOB_OBJECT_MSG_JOB_MEMORY_LIMIT | JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT
+                ) {
+                    self.limit_hit.store(true, Ordering::Release);
+                }
+            }
         }
 
         pub(super) fn exceeded_rss_bytes(&self, limit_bytes: u64) -> Option<u64> {
+            self.poll_limit_notification();
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            unsafe {
+            let peak = unsafe {
                 QueryInformationJobObject(
                     Some(handle(&self.job)),
                     JobObjectExtendedLimitInformation,
@@ -293,9 +471,12 @@ mod windows {
                     None,
                 )
             }
-            .ok()?;
-            let peak = info.PeakJobMemoryUsed as u64;
-            (peak >= limit_bytes).then_some(peak)
+            .ok()
+            .map(|()| info.PeakJobMemoryUsed as u64);
+            if self.limit_hit.load(Ordering::Acquire) {
+                return Some(peak.unwrap_or(limit_bytes).max(limit_bytes));
+            }
+            peak.filter(|peak| *peak >= limit_bytes)
         }
     }
 

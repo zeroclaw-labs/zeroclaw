@@ -439,6 +439,19 @@ impl Tool for ShellTool {
         // environment has been rebuilt.
         let builder_env = command_env_snapshot(&cmd);
 
+        // Join the memory cgroup before a sandbox restrict hook. Landlock and
+        // similar backends deny opening cgroup.procs after they confine the child.
+        let memory_ceiling =
+            super::memory_ceiling::MemoryCeiling::prepare(self.security.shell_max_memory_mb)
+                .map_err(|error| {
+                    anyhow::Error::msg(format!("Failed to prepare memory limit: {error}"))
+                })?;
+        if let Some(ceiling) = memory_ceiling.as_ref() {
+            ceiling.attach_pre_exec(&mut cmd).map_err(|error| {
+                anyhow::Error::msg(format!("Failed to prepare memory limit: {error}"))
+            })?;
+        }
+
         // Apply sandbox wrapping before execution.
         // The Sandbox trait operates on std::process::Command, so use as_std_mut
         // to get a mutable reference to the underlying command.
@@ -544,6 +557,7 @@ impl Tool for ShellTool {
                 self.timeout_secs,
                 self.security.shell_max_memory_mb,
                 Some((command, target.dialect)),
+                Some(memory_ceiling),
             )
             .await
         };
@@ -571,7 +585,7 @@ pub async fn run_shell_command(
     timeout_secs: u64,
     memory_mb: u64,
 ) -> ToolResult {
-    capture_shell_command(cmd, timeout_secs, memory_mb, None).await
+    capture_shell_command(cmd, timeout_secs, memory_mb, None, None).await
 }
 
 /// Runner counts for SOP bindings. Never infer command success from output.
@@ -624,10 +638,15 @@ async fn capture_shell_command(
     timeout_secs: u64,
     memory_mb: u64,
     command: Option<(&str, ShellDialect)>,
+    prepared_ceiling: Option<Option<super::memory_ceiling::MemoryCeiling>>,
 ) -> ToolResult {
     prepare_shell_command(&mut cmd);
 
-    let mut child = match super::subprocess_memory::ManagedChild::spawn(cmd, memory_mb) {
+    let mut child = match super::subprocess_memory::ManagedChild::spawn_prepared(
+        cmd,
+        memory_mb,
+        prepared_ceiling,
+    ) {
         Ok(child) => child,
         Err(error) => {
             return ToolResult {
@@ -656,7 +675,20 @@ async fn capture_shell_command(
                 tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
             return completed_shell_result(status, stdout_capture, stderr_capture, command);
         }
-        Ok(Err(error)) => super::runtime_command_error::format_memory_wait_error(&error),
+        Ok(Err(error)) => {
+            let reaped = error.root_already_reaped();
+            let message = super::runtime_command_error::format_memory_wait_error(&error);
+            if reaped {
+                // The root is already reaped, so the saved process-group id may
+                // already belong to an unrelated group.
+                #[cfg(unix)]
+                group_guard.disarm();
+                let (stdout_capture, stderr_capture) =
+                    tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
+                return partial_shell_result(message, stdout_capture, stderr_capture);
+            }
+            message
+        }
         Err(_) => format!("Command timed out after {timeout_secs}s and was killed"),
     };
     // Kill the still-owned group before reaping its leader. The Windows child
@@ -1262,6 +1294,7 @@ mod tests {
             10,
             0,
             Some(("python -m unittest discover", ShellDialect::Posix)),
+            None,
         )
         .await;
         assert!(result.success);
@@ -1283,7 +1316,8 @@ mod tests {
 
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", "printf '1 failed in 0.10s\n'"]);
-        let result = capture_shell_command(cmd, 10, 0, Some(("pytest", ShellDialect::Posix))).await;
+        let result =
+            capture_shell_command(cmd, 10, 0, Some(("pytest", ShellDialect::Posix)), None).await;
         assert!(result.success);
         assert_eq!(
             result.output.data().unwrap()["verification"]["status"],
@@ -1389,6 +1423,7 @@ mod tests {
                 10,
                 0,
                 Some((r#"throng -p "fix A & B" --json"#, ShellDialect::Posix)),
+                None,
             )
             .await;
             assert_eq!(result.success, verified);
@@ -1543,7 +1578,7 @@ mod tests {
             let mut cmd = tokio::process::Command::new("sh");
             cmd.args(["-c", "echo '2 passed in 0.12s'"]);
             let result =
-                capture_shell_command(cmd, 10, 0, Some((command, ShellDialect::Posix))).await;
+                capture_shell_command(cmd, 10, 0, Some((command, ShellDialect::Posix)), None).await;
             assert!(result.success);
             assert_eq!(result.output.as_str(), "2 passed in 0.12s\n");
             let wire = serde_json::to_value(&result.output).unwrap();
@@ -1564,9 +1599,14 @@ mod tests {
             "-c",
             "echo '1 failed, 2 passed, 3 deselected in 0.12s'; exit 1",
         ]);
-        let result =
-            capture_shell_command(cmd, 10, 0, Some(("python -m pytest", ShellDialect::Posix)))
-                .await;
+        let result = capture_shell_command(
+            cmd,
+            10,
+            0,
+            Some(("python -m pytest", ShellDialect::Posix)),
+            None,
+        )
+        .await;
         assert!(!result.success);
         assert!(result.output.is_empty());
         assert!(result.error.unwrap().contains("1 failed, 2 passed"));
@@ -1691,6 +1731,42 @@ mod tests {
         let result = run_shell_command(command, 10, 128).await;
         assert!(!result.success);
         assert!(result.error.unwrap().contains("memory limit"));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "sandbox-landlock"))]
+    #[tokio::test]
+    async fn landlock_shell_starts_when_memory_limit_is_set() {
+        use crate::platform::NativeRuntime;
+        use crate::security::landlock::LandlockSandbox;
+        use crate::security::traits::Sandbox;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let sandbox = match LandlockSandbox::with_workspace(Some(workspace.path().to_path_buf())) {
+            Ok(sandbox) if sandbox.is_available() => sandbox,
+            _ => return,
+        };
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace.path().to_path_buf(),
+            allowed_commands: vec!["echo".into()],
+            shell_max_memory_mb: 128,
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new_with_sandbox(
+            security,
+            Arc::new(NativeRuntime::new()),
+            Arc::new(sandbox),
+        );
+        let result = tool
+            .execute(json!({"command": "echo landlock-memory"}))
+            .await
+            .unwrap();
+        assert!(
+            result.success,
+            "landlock command failed to start under a memory limit: {:?}",
+            result.error
+        );
+        assert!(result.output.as_str().contains("landlock-memory"));
     }
 
     #[tokio::test]
