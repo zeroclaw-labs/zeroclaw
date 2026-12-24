@@ -1649,6 +1649,72 @@ log_persistence_max_entries = 250
         assert_eq!(limits(&authority), (16, 6));
     }
 
+    #[tokio::test]
+    async fn disk_updates_refuse_an_older_copy_without_an_added_setting() {
+        // The file leaves out one setting. Another writer changes it, which adds
+        // it to the file, then an editor saves an older copy with its own edit.
+        for (left_out, theirs, [from, to]) in [
+            // Not set in the running configuration either.
+            (
+                "step_timeout_secs = 45\n",
+                "step_timeout_secs = 90\n",
+                ["max_tasks = 64", "max_tasks = 16"],
+            ),
+            (
+                "max_tasks = 64\n",
+                "max_tasks = 32\n",
+                ["max_concurrent = 4", "max_concurrent = 8"],
+            ),
+            (
+                "max_concurrent = 4\n",
+                "max_concurrent = 8\n",
+                ["max_tasks = 64", "max_tasks = 16"],
+            ),
+        ] {
+            for sampled in [false, true] {
+                let (_tmp, _, Observer { path, .. }) = fixture();
+                let load = |text: &str| Config {
+                    config_path: path.clone(),
+                    ..toml::from_str(text).unwrap()
+                };
+                let opened = CONFIG.replace(left_out, "");
+                std::fs::write(&path, &opened).unwrap();
+                let authority = LiveConfigAuthority::for_tests(load(&opened));
+                let mut watcher = Observer::arm(path.clone(), &authority).unwrap();
+
+                let newer = CONFIG.replace(left_out, theirs);
+                let active = authority.publish_for_test(load(&newer));
+                // Once that save has been read, a copy without the setting
+                // removes it, which needs a reload.
+                let mut refused = "concurrent edit";
+                if sampled {
+                    assert_eq!(save(&mut watcher, &authority, &newer).await, Ok(()));
+                    refused = "removed setting";
+                }
+                let older = opened.replace(from, to);
+                for _ in 0..2 {
+                    assert_eq!(
+                        save(&mut watcher, &authority, &older).await,
+                        Err(refused),
+                        "{theirs}"
+                    );
+                }
+                assert_eq!(authority.published_revision(), active);
+                if sampled {
+                    continue;
+                }
+
+                // The same file agrees once that writer puts the setting back.
+                authority.publish_for_test(load(&opened));
+                assert_eq!(save(&mut watcher, &authority, &older).await, Ok(()));
+                assert_eq!(
+                    running(&authority.snapshot_config()),
+                    running(&load(&older))
+                );
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn disk_updates_retry_a_file_that_could_not_be_read() {
         let (tmp, authority, watcher) = fixture();
