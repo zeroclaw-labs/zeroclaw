@@ -2,7 +2,7 @@
 
 A high-level inventory of selected ZeroClaw capability sets, compared against [OpenClaw](https://github.com/openclaw/openclaw) and [Hermes Agent](https://github.com/NousResearch/hermes-agent). It provides a quick starting point; feature-gated, non-default, and runtime-only capabilities may require the linked subsystem documentation.
 
-The generated **ZeroClaw** sections below each reflect a specific source: the curated `ChannelsConfig::channels()` metadata list, canonical provider slots, or the minimal default tool set. They stay aligned with those inputs, but they are not exhaustive inventories of every compile-time channel or conditionally registered tool. The **OpenClaw** and **Hermes** columns come from `docs/book/feature-matrix-parity.toml`, the reviewable source for parity facts the binary has no knowledge of. Because the rows come from ZeroClaw's own lists, those columns show which ZeroClaw channels, providers and tools each project also covers; they do not list integrations OpenClaw or Hermes Agent have that ZeroClaw lacks.
+The generated **ZeroClaw** sections below each reflect a specific source: the curated `ChannelsConfig::channels()` metadata list, canonical model-provider slots, TTS provider slots, transcription provider slots, or the minimal default tool set. They stay aligned with those inputs, but they are not exhaustive inventories of every compile-time channel or conditionally registered tool. The **OpenClaw** and **Hermes** columns come from `docs/book/feature-matrix-parity.toml`, the reviewable source for parity facts the binary has no knowledge of. Because the rows come from ZeroClaw's own lists, those columns show which ZeroClaw channels, providers and tools each project also covers; they do not list integrations OpenClaw or Hermes Agent have that ZeroClaw lacks.
 
 ## Status legend
 
@@ -45,6 +45,25 @@ Generated from the canonical model-provider slots
 
 {{#include ../_snippets/feature-matrix-providers.md}}
 
+## TTS provider slot support
+
+Generated from the canonical TTS family slots (`TtsProviders::slot_names()`).
+Voice channels such as Voice Call and Voice Wake stay in the channel table
+above. TTS is an output service those channels call; setup lives on
+[Voice & Telephony](../channels/voice.md) and the per-agent `tts_provider`
+wiring on the [Providers overview](../providers/overview.md).
+
+{{#include ../_snippets/feature-matrix-tts.md}}
+
+## Transcription provider slot support
+
+Generated from the canonical transcription family slots
+(`TranscriptionProviders::slot_names()`). See
+[Speech-to-text providers](../providers/transcription.md) for recorded-audio
+and live-stream configuration.
+
+{{#include ../_snippets/feature-matrix-transcription.md}}
+
 ## Default tool support
 
 Generated from the minimal default tool registry (`default_tools`). Conditional and full-runtime tools are outside this table; their canonical inventory and gating rules live in the [Tools overview](../tools/overview.md) and [built-in tool inventory](../developing/tool-inventory.md).
@@ -57,7 +76,7 @@ Generated from the minimal default tool registry (`default_tools`). Conditional 
 procedures run by the `SopEngine` with approval gates and auditable run state
 ([how they run](../sop/how-it-works.md), [syntax](../sop/syntax.md)). This row is
 hand-recorded rather than code-walked: SOP is not part of the channel, provider,
-or tool registries the tables above are generated from.
+TTS, transcription, or tool registries the tables above are generated from.
 
 | Capability | ZeroClaw | OpenClaw | Hermes |
 |---|---|---|---|
