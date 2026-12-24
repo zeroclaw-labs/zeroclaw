@@ -131,6 +131,13 @@ impl Acp {
         self.inner.on_pane_blur();
     }
 
+    pub(crate) fn arm_provider_confirmation(
+        &mut self,
+        discard_buffered_input: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.inner.arm_provider_confirmation(discard_buffered_input)
+    }
+
     pub(crate) async fn refresh_if_inactive(&mut self) {
         self.inner.refresh_if_inactive().await;
     }

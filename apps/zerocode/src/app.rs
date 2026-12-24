@@ -1257,7 +1257,7 @@ where
     Ok((input_event, PostPollDispatchState::new(connection_state())))
 }
 
-/// Drop type-ahead only after the new Config dialog has reached the terminal.
+/// Drop type-ahead only after a new confirmation has reached the terminal.
 /// The decoder can hold both complete events and an unfinished mouse sequence,
 /// independently of the events still buffered by crossterm.
 fn discard_buffered_input<P, R>(
@@ -2284,19 +2284,20 @@ pub async fn run(
             }
         })?;
 
-        if mode == Mode::Config
-            && help_overlay.is_none()
-            && !reload_confirm
-            && !quit_confirm
-            && !sidebar.picker_open()
-        {
-            config_app.arm_mutation_dialog_after_draw(|| {
+        if help_overlay.is_none() && !reload_confirm && !quit_confirm && !sidebar.picker_open() {
+            let discard = || {
                 discard_buffered_input(
                     &mut input_decoder,
                     |timeout| Ok(event::poll(timeout)?),
                     || Ok(event::read()?),
                 )
-            })?;
+            };
+            match mode {
+                Mode::Config => config_app.arm_mutation_dialog_after_draw(discard)?,
+                Mode::Acp => acp_pane.arm_provider_confirmation(discard)?,
+                Mode::Chat => chat_pane.arm_provider_confirmation(discard)?,
+                _ => {}
+            }
         }
 
         // Restore the base palette so the override never leaks into the next

@@ -4,7 +4,7 @@
 use crate::{
     display_width::display_width,
     i18n::{t, t_args},
-    keymap::{ConfigEditorAction, ModalAction, RebindableActions, action_key_labels},
+    keymap::{Chord, ConfigEditorAction, ModalAction, RebindableActions, action_key_labels},
     mouse, theme,
     widgets::{PickerState, render_scroll_track, truncate_to_width},
 };
@@ -53,11 +53,19 @@ impl Layout {
     }
 }
 
-fn action(id: &str, binding: impl RebindableActions, style: Style, hit: Hit) -> Action {
-    let mut key = action_key_labels(binding)
+/// The keys that save. A key the picker already uses never does, whatever the
+/// key bindings say: one of them opened this view and others cancel it.
+pub(super) fn save_chords() -> Vec<Chord> {
+    let used = ModalAction::resolved_bindings();
+    ConfigEditorAction::Save
+        .resolved()
         .into_iter()
-        .next()
-        .unwrap_or_default();
+        .filter(|chord| !used.iter().any(|(other, _)| other.same_key(chord)))
+        .collect()
+}
+
+fn action(id: &str, keys: Vec<String>, style: Style, hit: Hit) -> Action {
+    let mut key = keys.into_iter().next().unwrap_or_default();
     if key == " " {
         key = t("zc-chat-provider-space");
     }
@@ -106,7 +114,7 @@ pub(super) fn layout(
     let cancel = || {
         action(
             "zc-chat-provider-cancel",
-            ModalAction::Confirm,
+            action_key_labels(ModalAction::Confirm),
             theme::selected_style(),
             Hit::Cancel,
         )
@@ -115,7 +123,7 @@ pub(super) fn layout(
         vec![
             action(
                 "zc-chat-provider-save",
-                ConfigEditorAction::Save,
+                save_chords().iter().map(Chord::display).collect(),
                 theme::warn_style(),
                 Hit::Save,
             ),
@@ -125,13 +133,13 @@ pub(super) fn layout(
         vec![
             action(
                 "zc-chat-provider-session",
-                ModalAction::Confirm,
+                action_key_labels(ModalAction::Confirm),
                 theme::heading_style(),
                 Hit::Row(picker.cursor),
             ),
             action(
                 "zc-chat-provider-default",
-                ModalAction::Toggle,
+                action_key_labels(ModalAction::Toggle),
                 theme::accent_style(),
                 Hit::Save,
             ),
@@ -198,16 +206,15 @@ pub(super) fn layout(
     })
 }
 
+/// Draw the picker. Returns its panel, or `None` when the target does not fit.
 pub(super) fn draw(
     frame: &mut Frame,
     area: Rect,
     picker: &PickerState,
     agent: &str,
     confirm: bool,
-) -> bool {
-    let Some(view) = layout(area, picker, agent, confirm) else {
-        return false;
-    };
+) -> Option<Rect> {
+    let view = layout(area, picker, agent, confirm)?;
     frame.render_widget(Clear, view.panel);
     frame.render_widget(theme::outlined_popup_block(&view.title), view.panel);
     if let Some(message) = view.question {
@@ -231,7 +238,7 @@ pub(super) fn draw(
     for button in view.actions {
         frame.render_widget(button.text, button.rect);
     }
-    view.can_save
+    view.can_save.then_some(view.panel)
 }
 
 #[cfg(test)]
@@ -309,6 +316,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The button offers a key that works. With none left it still takes a click.
+    #[test]
+    fn save_button_offers_only_a_key_the_picker_does_not_use() {
+        use crate::config::keybindings::build_override_table;
+        use crate::keymap::overrides;
+        let _guard = overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let picker = PickerState::new(vec!["local.demo".into()], None);
+        let area = Rect::new(0, 0, 80, 14);
+        let ctrl_s = Chord::ctrl('s');
+        for (action, keys, offered) in [
+            (
+                "config_editor.save",
+                vec![Chord::char(' '), ctrl_s.clone()],
+                Some(&ctrl_s),
+            ),
+            ("modal.toggle", vec![ctrl_s.clone()], None),
+        ] {
+            overrides::reset();
+            let table = build_override_table([(action.to_string(), keys)].into()).unwrap();
+            overrides::set_active(table);
+            let key = offered.map(Chord::display).unwrap_or_default();
+            let label = t_args("zc-chat-provider-save", &[("key", &key)]);
+            let rendered = screen(area, &picker, "research", true);
+            assert!(rendered.contains(label.trim()), "{action}: {rendered}");
+            assert_eq!(rendered.contains(&ctrl_s.display()), offered.is_some());
+            let confirmation = layout(area, &picker, "research", true).unwrap();
+            let save = confirmation.actions[0].rect;
+            assert_eq!(confirmation.hit(save.x, save.y), Some(Hit::Save));
+        }
+        overrides::reset();
     }
 
     #[test]

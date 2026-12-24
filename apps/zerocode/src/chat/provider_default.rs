@@ -1,6 +1,6 @@
 //! Agent defaults go through the existing supervised config writer. A saved
 //! revision and a particular session's adoption are separate observations.
-use super::{Chat, ChatState, ModelPickerOverlay};
+use super::{Chat, ChatPhase, ChatState, ModelPickerOverlay};
 use crate::client::RpcClient;
 use crate::i18n::{t, t_args};
 use crate::wire::{
@@ -135,10 +135,35 @@ async fn publish(
     Feedback::Saved
 }
 
+impl Chat {
+    /// Called only after a successful terminal draw. Input sent before the
+    /// confirmation was on screen, or before it moved, was aimed at something
+    /// else, so discard it before Save can act.
+    pub(crate) fn arm_provider_confirmation(
+        &mut self,
+        discard_buffered_input: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let ChatPhase::Active(state) = &mut self.phase else {
+            return Ok(());
+        };
+        let drawn = state.provider_picker_drawn;
+        if let ModelPickerOverlay::ConfirmDefault { armed, .. } = &mut state.model_picker
+            && *armed != drawn
+        {
+            *armed = None;
+            if drawn.is_some() {
+                discard_buffered_input()?;
+            }
+            *armed = drawn;
+        }
+        Ok(())
+    }
+}
+
 impl ChatState {
     pub(super) fn close_provider_picker(&mut self) {
         self.model_picker = ModelPickerOverlay::None;
-        self.provider_picker_visible = false;
+        self.provider_picker_drawn = None;
         self.mark_dirty_full();
     }
 
@@ -149,7 +174,7 @@ impl ChatState {
     }
 
     pub(super) async fn confirm_provider_default(&mut self, rpc: &RpcClient) {
-        if !self.provider_picker_visible {
+        if self.provider_picker_drawn.is_none() {
             return;
         }
         let ModelPickerOverlay::ConfiguredProviderStage(picker) = &self.model_picker else {
@@ -178,16 +203,22 @@ impl ChatState {
         self.model_picker = ModelPickerOverlay::ConfirmDefault {
             picker: picker.clone(),
             revision,
+            armed: None,
         };
-        self.provider_picker_visible = false;
+        self.provider_picker_drawn = None;
         self.mark_dirty_full();
     }
 
     pub(super) fn save_provider_default(&mut self, rpc: &Arc<RpcClient>) {
-        if !self.provider_picker_visible || self.default_change.is_some() {
+        if self.default_change.is_some() {
             return;
         }
-        let ModelPickerOverlay::ConfirmDefault { picker, revision } = &self.model_picker else {
+        let ModelPickerOverlay::ConfirmDefault {
+            picker,
+            revision,
+            armed: Some(_),
+        } = &self.model_picker
+        else {
             return;
         };
         let Some(profile) = picker.selected().map(str::to_owned) else {

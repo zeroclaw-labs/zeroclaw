@@ -4861,11 +4861,12 @@ impl Chat {
                 state.model_picker,
                 ModelPickerOverlay::ConfirmDefault { .. }
             ) {
-                use crate::keymap::ConfigEditorAction;
                 if matches!(action, Some(ModalAction::Confirm | ModalAction::Cancel)) {
                     state.cancel_provider_confirmation();
-                } else if ConfigEditorAction::from_chord(&key) == Some(ConfigEditorAction::Save)
-                    && key.kind == crossterm::event::KeyEventKind::Press
+                } else if key.kind == crossterm::event::KeyEventKind::Press
+                    && provider_picker::save_chords()
+                        .iter()
+                        .any(|chord| chord.matches(&key))
                 {
                     state.save_provider_default(&self.rpc);
                 }
@@ -4911,7 +4912,7 @@ impl Chat {
                     if matches!(
                         state.model_picker,
                         ModelPickerOverlay::ConfiguredProviderStage(_)
-                    ) && !state.provider_picker_visible
+                    ) && state.provider_picker_drawn.is_none()
                     {
                         return false;
                     }
@@ -6124,7 +6125,7 @@ impl Chat {
                 }
                 let current = Self::picker_provider(rpc, state).await;
                 state.input_bar.set_provider_catalog(providers.clone());
-                state.provider_picker_visible = false;
+                state.provider_picker_drawn = None;
                 state.model_picker = ModelPickerOverlay::ConfiguredProviderStage(
                     crate::widgets::PickerState::new(providers, current.as_deref()),
                 );
@@ -7624,7 +7625,7 @@ fn render_with_plan_placement(
         ModelPickerOverlay::ConfiguredProviderStage(_)
         | ModelPickerOverlay::ConfirmDefault { .. } => {
             if let Some((picker, confirm)) = state.model_picker.provider_view() {
-                state.provider_picker_visible =
+                state.provider_picker_drawn =
                     provider_picker::draw(f, area, picker, &state.agent_alias, confirm);
             }
         }
@@ -11639,6 +11640,9 @@ enum ModelPickerOverlay {
     ConfirmDefault {
         picker: crate::widgets::PickerState,
         revision: crate::wire::PublishedConfigRevision,
+        /// Where the confirmation was when earlier input was discarded. Save
+        /// does nothing until then.
+        armed: Option<Rect>,
     },
 }
 
@@ -11792,7 +11796,8 @@ pub struct ChatState {
     session_provider_override: bool,
     session_model_override: bool,
     default_change: Option<provider_default::Change>,
-    provider_picker_visible: bool,
+    /// The panel in the last frame, or `None` when it did not fit.
+    provider_picker_drawn: Option<Rect>,
     /// Working directory for this session (shown above input bar).
     pub cwd: Option<String>,
     /// Cached git branch for `cwd`, refreshed by the daemon on a polling
@@ -12009,7 +12014,7 @@ impl ChatState {
             session_provider_override: false,
             session_model_override: false,
             default_change: None,
-            provider_picker_visible: false,
+            provider_picker_drawn: None,
             cwd: None,
             git_branch: None,
             first_message: None,
@@ -21509,6 +21514,7 @@ mod tests {
                 epoch: "test".into(),
                 sequence: 1,
             },
+            armed: Some(Rect::new(0, 0, 66, 9)),
         }
     }
 
@@ -21560,19 +21566,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_default_requires_a_visible_confirmation_and_cancels_on_blur() {
-        use crossterm::event::{KeyCode, KeyModifiers};
+    async fn provider_default_confirmation_is_cancelled_by_enter_and_blur() {
+        use crossterm::event::KeyCode;
         let (mut chat, mut requests) = test_chat();
         chat.phase = ChatPhase::Active(Box::new(state()));
         let mut term = key_term();
         active_state(&mut chat).model_picker = provider_default_dialog();
-        chat.handle_key(
-            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
-            &mut term,
-        )
-        .await;
-        assert!(active_state(&mut chat).default_change.is_none());
-        active_state(&mut chat).provider_picker_visible = true;
         chat.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
             .await;
         assert!(!active_state(&mut chat).model_picker.is_open());
@@ -21589,7 +21588,6 @@ mod tests {
         let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
         let mut s = state();
         s.model_picker = provider_default_dialog();
-        s.provider_picker_visible = true;
         s.save_provider_default(&client);
         let status = next_rpc_request(&mut rx, "check original revision").await;
         assert_eq!(status["method"], "config/status");
@@ -21622,7 +21620,6 @@ mod tests {
         let mut s = state();
         s.set_model_identity(Some("custom.current"), Some("current"));
         s.model_picker = provider_default_dialog();
-        s.provider_picker_visible = true;
         s.save_provider_default(&client);
         let status = next_rpc_request(&mut rx, "status before write").await;
         respond_ok(
@@ -21663,7 +21660,6 @@ mod tests {
         s.set_model_identity(Some("custom.pinned"), Some("pinned"));
         s.session_provider_override = true;
         s.model_picker = provider_default_dialog();
-        s.provider_picker_visible = true;
         s.save_provider_default(&client);
         let status = next_rpc_request(&mut rx, "status before write").await;
         assert_eq!(status["method"], "config/status");
@@ -21705,6 +21701,211 @@ mod tests {
         );
         assert_eq!(s.model_provider_ref.as_deref(), Some("custom.pinned"));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Stand-in daemon for the agent default. It answers by method, so a test
+    /// does not depend on how many reads the client makes or in which order.
+    struct DefaultDaemon {
+        sequence: u64,
+        value: String,
+        from_environment: bool,
+        refuse_writes: bool,
+        records: serde_json::Value,
+        writes: Vec<serde_json::Value>,
+    }
+
+    impl DefaultDaemon {
+        const PATH: &'static str = "agents.myagent.model_provider";
+
+        fn start() -> (Arc<RpcClient>, Arc<std::sync::Mutex<Self>>) {
+            let (tx, mut rx) = mpsc::channel::<String>(16);
+            let outbound = Arc::new(RpcOutbound::new(tx));
+            let client = Arc::new(RpcClient::with_rpc(Arc::clone(&outbound)));
+            let daemon = Arc::new(std::sync::Mutex::new(Self {
+                sequence: 1,
+                value: "custom.first".into(),
+                from_environment: false,
+                refuse_writes: false,
+                records: serde_json::json!([]),
+                writes: Vec::new(),
+            }));
+            let served = Arc::clone(&daemon);
+            tokio::spawn(async move {
+                while let Some(raw) = rx.recv().await {
+                    let request: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    let answer = served.lock().unwrap().answer(&request);
+                    match answer {
+                        Some(result) => respond_ok(&outbound, &request, result),
+                        None => respond_err(
+                            &outbound,
+                            &request,
+                            crate::jsonrpc::error_codes::SESSION_BUSY,
+                            "retry after the turn finishes",
+                        ),
+                    }
+                }
+            });
+            (client, daemon)
+        }
+
+        /// `None` refuses the request.
+        fn answer(&mut self, request: &serde_json::Value) -> Option<serde_json::Value> {
+            use serde_json::json;
+            let params = &request["params"];
+            Some(match request["method"].as_str().unwrap() {
+                "quickstart/state" => json!({
+                    "quickstart_completed": true, "agents": ["myagent"],
+                    "risk_profiles": [], "runtime_profiles": [], "channels": [], "storage": [],
+                    "model_providers": ["custom.first", "custom.second"]
+                }),
+                "config/status" => json!({"application": {
+                    "published_revision": {"epoch": "test", "sequence": self.sequence},
+                    "records": self.records, "record_limit": 8, "truncated": false
+                }}),
+                "config/list" if params["prefix"] == Self::PATH => json!({"entries": [{
+                    "path": Self::PATH, "category": "agents", "type_hint": "string",
+                    "kind": "string", "is_secret": false, "populated": true,
+                    "description": "", "value": self.value,
+                    "is_env_overridden": self.from_environment
+                }]}),
+                "config/list" => json!({"entries": []}),
+                "config/set" => {
+                    self.writes.push(params.clone());
+                    if self.refuse_writes {
+                        return None;
+                    }
+                    self.sequence += 1;
+                    self.value = params["value"].as_str().unwrap().into();
+                    json!({"revision": {"epoch": "test", "sequence": self.sequence}})
+                }
+                other => panic!("unexpected request {other}"),
+            })
+        }
+    }
+
+    fn draw_chat(chat: &mut Chat, area: Rect) {
+        let backend = ratatui::backend::TestBackend::new(area.width, area.height);
+        let mut screen = ratatui::Terminal::new(backend).unwrap();
+        screen.draw(|frame| chat.draw(frame, area)).unwrap();
+    }
+
+    /// Whether the event loop discards waiting input after the last frame.
+    fn discards_input(chat: &mut Chat) -> bool {
+        let mut discarded = false;
+        chat.arm_provider_confirmation(|| {
+            discarded = true;
+            Ok(())
+        })
+        .unwrap();
+        discarded
+    }
+
+    async fn finish_default_change(state: &mut ChatState) -> String {
+        tokio::time::timeout(Duration::from_secs(600), async {
+            while state.default_change.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                state.update_provider_feedback(true);
+            }
+        })
+        .await
+        .expect("the save should finish");
+        state.info_message.as_ref().unwrap().text.clone()
+    }
+
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn provider_default_ignores_input_sent_before_its_confirmation() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        async fn save(chat: &mut Chat, click: bool, area: Rect) {
+            if !click {
+                let key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+                chat.handle_key(key, &mut key_term()).await;
+                return;
+            }
+            let (picker, confirm) = active_state(chat).model_picker.provider_view().unwrap();
+            let view = provider_picker::layout(area, picker, "myagent", confirm).unwrap();
+            let (column, row) = (0..area.height)
+                .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+                .find(|(x, y)| view.hit(*x, *y) == Some(provider_picker::Hit::Save))
+                .unwrap();
+            let mouse = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            chat.handle_mouse(mouse, area).await;
+        }
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        for click in [false, true] {
+            let (client, daemon) = DefaultDaemon::start();
+            let mut chat = Chat::new(client.clone(), PaneKind::Chat);
+            chat.phase = ChatPhase::Active(Box::new(state()));
+            Chat::open_provider_picker(&client, active_state(&mut chat)).await;
+            let area = Rect::new(0, 0, 100, 30);
+            draw_chat(&mut chat, area);
+            assert!(!discards_input(&mut chat), "a list is not a confirmation");
+            for code in [KeyCode::Down, KeyCode::Char(' ')] {
+                chat.handle_key(KeyEvent::from(code), &mut key_term()).await;
+            }
+            save(&mut chat, false, area).await;
+            draw_chat(&mut chat, area);
+            save(&mut chat, click, area).await;
+            assert!(
+                active_state(&mut chat).default_change.is_none(),
+                "saved by earlier input (click: {click})"
+            );
+            assert!(discards_input(&mut chat));
+            draw_chat(&mut chat, area);
+            assert!(!discards_input(&mut chat), "nothing moved");
+            let smaller = Rect::new(0, 0, 80, 24);
+            draw_chat(&mut chat, smaller);
+            assert!(discards_input(&mut chat), "the buttons moved");
+            save(&mut chat, click, smaller).await;
+            finish_default_change(active_state(&mut chat)).await;
+            assert_eq!(
+                daemon.lock().unwrap().writes,
+                [serde_json::json!({"prop": DefaultDaemon::PATH, "value": "custom.second"})]
+            );
+        }
+    }
+
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
+    #[tokio::test]
+    async fn provider_default_is_never_saved_by_the_key_that_opens_it() {
+        use crate::keymap::{Chord, overrides};
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let _guard = overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        overrides::reset();
+        let save = vec![Chord::char(' '), Chord::ctrl('s')];
+        let keys = [("config_editor.save".to_string(), save)].into();
+        overrides::set_active(crate::config::keybindings::build_override_table(keys).unwrap());
+        let (client, _daemon) = DefaultDaemon::start();
+        let mut chat = Chat::new(client.clone(), PaneKind::Chat);
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        Chat::open_provider_picker(&client, active_state(&mut chat)).await;
+        let space = KeyEvent::from(KeyCode::Char(' '));
+        for _ in 0..2 {
+            draw_chat(&mut chat, Rect::new(0, 0, 100, 30));
+            discards_input(&mut chat);
+            chat.handle_key(space, &mut key_term()).await;
+        }
+        assert!(active_state(&mut chat).default_change.is_none());
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        chat.handle_key(ctrl_s, &mut key_term()).await;
+        overrides::reset();
+        assert!(active_state(&mut chat).default_change.is_some());
     }
 
     #[test]
