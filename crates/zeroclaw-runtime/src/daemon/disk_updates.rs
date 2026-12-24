@@ -635,7 +635,9 @@ mod tests {
         // The file can still be examined but not opened, and restoring access
         // to its directory leaves the file's own stamp alone.
         private(tmp.path(), 0o300);
-        std::fs::write(&watcher.path, CONFIG.replace("45", "90")).unwrap();
+        // A different length, because an edit this soon after the fixture's
+        // write can carry the same file times.
+        std::fs::write(&watcher.path, CONFIG.replace("45", "120")).unwrap();
         let blocked = std::fs::File::open(tmp.path()).is_err();
         tokio::time::sleep(Duration::from_secs(10)).await;
         if blocked {
@@ -643,7 +645,7 @@ mod tests {
         }
         private(tmp.path(), 0o700);
         tokio::time::sleep(Duration::from_secs(10)).await;
-        assert_eq!(timeout(), Some(90));
+        assert_eq!(timeout(), Some(120));
         cancel.cancel();
         task.await.unwrap();
     }
