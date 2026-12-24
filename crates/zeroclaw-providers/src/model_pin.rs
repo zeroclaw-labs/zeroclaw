@@ -82,6 +82,10 @@ impl ModelPinnedProvider {
 
 #[async_trait]
 impl ModelProvider for ModelPinnedProvider {
+    fn supports_forced_tool_choice(&self, _model: &str) -> bool {
+        self.inner.supports_forced_tool_choice(&self.pinned_model)
+    }
+
     fn supports_exact_request_replay(&self, request: ChatRequest<'_>, _model: &str) -> bool {
         self.inner
             .supports_exact_request_replay(request, &self.pinned_model)
@@ -221,6 +225,29 @@ impl ModelProvider for ModelPinnedProvider {
         .await
     }
 
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+        budget: &zeroclaw_api::model_provider::GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        mark_current_dispatch_composite();
+        let recovery = cap_forward(&self.cap_route_owner, model, &self.pinned_model, 0)?;
+        with_cap_recovery(
+            recovery,
+            ProviderDispatch::from_ref(&*self.inner).chat_with_attempt_budget(
+                request,
+                &self.pinned_model,
+                temperature,
+                policy,
+                budget,
+            ),
+        )
+        .await
+    }
+
     async fn chat_with_tools(
         &self,
         messages: &[ChatMessage],
@@ -344,6 +371,9 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for ModelAwareCapabilityProvider {
+        fn supports_forced_tool_choice(&self, model: &str) -> bool {
+            model == "pinned-model"
+        }
         fn supports_exact_request_replay(&self, request: ChatRequest<'_>, model: &str) -> bool {
             model == "pinned-model" && request.tools.is_none()
         }
@@ -380,6 +410,8 @@ mod tests {
             .pinned_model("pinned-model")
             .inner(Box::new(ModelAwareCapabilityProvider))
             .build();
+
+        assert!(provider.supports_forced_tool_choice("ignored-request-model"));
 
         assert!(
             provider
