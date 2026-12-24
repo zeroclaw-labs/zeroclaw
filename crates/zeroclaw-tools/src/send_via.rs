@@ -39,6 +39,10 @@ pub struct TurnReplyContext {
     pub thread_ts: Option<String>,
     /// Inbound message id the ordinary reply answers.
     pub in_reply_to: Option<String>,
+    /// Reply subject the ordinary email reply would carry, if any.
+    pub subject: Option<String>,
+    /// References chain the ordinary email reply would carry.
+    pub references: Vec<String>,
 }
 
 /// Return type of [`SendViaTool::resolve_target`]: resolved channel key, channel arc,
@@ -115,6 +119,10 @@ pub struct ImmediateSendRecord {
     pub thread_ts: Option<String>,
     /// Reply parent carried by the immediate send, if any.
     pub in_reply_to: Option<String>,
+    /// Subject carried by the immediate send, if any.
+    pub subject: Option<String>,
+    /// References chain carried by the immediate send.
+    pub references: Vec<String>,
 }
 
 /// One turn's routing state: routing instructions written in no-body mode and
@@ -639,6 +647,10 @@ impl Tool for SendViaTool {
                 message = message
                     .in_thread(ctx.thread_ts.clone())
                     .in_reply_to(ctx.in_reply_to.clone());
+                if let Some(subject) = ctx.subject.clone() {
+                    message = message.subject(subject);
+                }
+                message.references = ctx.references.clone();
             }
 
             return match channel.send_with_delivery(&message).await {
@@ -657,6 +669,8 @@ impl Tool for SendViaTool {
                                     body: body.clone(),
                                     thread_ts: message.thread_ts.clone(),
                                     in_reply_to: message.in_reply_to.clone(),
+                                    subject: message.subject.clone(),
+                                    references: message.references.clone(),
                                 });
                         }
                     });
@@ -1417,6 +1431,8 @@ mod tests {
                     recipient: "@amaury".to_string(),
                     thread_ts: Some("thread-9".to_string()),
                     in_reply_to: Some("msg-1".to_string()),
+                    subject: Some("Re: Status".to_string()),
+                    references: vec!["parent-1".to_string(), "msg-1".to_string()],
                 }),
                 tool.execute(json!({
                     "target": "telegram.default",
@@ -1429,6 +1445,11 @@ mod tests {
         assert!(result.success);
         assert_eq!(sent.read()[0].thread_ts.as_deref(), Some("thread-9"));
         assert_eq!(sent.read()[0].in_reply_to.as_deref(), Some("msg-1"));
+        assert_eq!(sent.read()[0].subject.as_deref(), Some("Re: Status"));
+        assert_eq!(
+            sent.read()[0].references,
+            ["parent-1".to_string(), "msg-1".to_string()]
+        );
         let state = routing.lock().unwrap();
         assert_eq!(
             state.immediate_sends[0].thread_ts.as_deref(),
@@ -1437,6 +1458,14 @@ mod tests {
         assert_eq!(
             state.immediate_sends[0].in_reply_to.as_deref(),
             Some("msg-1")
+        );
+        assert_eq!(
+            state.immediate_sends[0].subject.as_deref(),
+            Some("Re: Status")
+        );
+        assert_eq!(
+            state.immediate_sends[0].references,
+            ["parent-1".to_string(), "msg-1".to_string()]
         );
     }
 
