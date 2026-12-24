@@ -4623,7 +4623,8 @@ mod tests {
         .await;
         let tool = ModelRoutingConfigTool::new(saved, test_security());
 
-        let other_writer = async {
+        // Keep the config-loading writer out of join!'s inline future state.
+        let other_writer = Box::pin(async {
             wait_for_probe_request(&server).await;
             Box::pin(set_prop_as_another_writer(
                 &tmp,
@@ -4631,7 +4632,7 @@ mod tests {
                 "gpt-operator",
             ))
             .await;
-        };
+        });
         let (result, ()) = tokio::join!(
             tool.execute(json!({
                 "action": "set_default",

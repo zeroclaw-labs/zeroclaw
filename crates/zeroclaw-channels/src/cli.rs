@@ -116,6 +116,8 @@ mod tests {
                 inline_attachments: true,
                 error_notice: false,
                 unfurl: Default::default(),
+                allowed_mentions: None,
+                routed_peer: None,
             })
             .await;
         assert!(result.is_ok());
@@ -140,6 +142,8 @@ mod tests {
                 inline_attachments: true,
                 error_notice: false,
                 unfurl: Default::default(),
+                allowed_mentions: None,
+                routed_peer: None,
             })
             .await;
         assert!(result.is_ok());

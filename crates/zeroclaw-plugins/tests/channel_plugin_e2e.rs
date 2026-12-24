@@ -270,6 +270,8 @@ fn outbound(content: &str, recipient: &str) -> SendMessage {
         inline_attachments: true,
         error_notice: false,
         unfurl: Default::default(),
+        allowed_mentions: None,
+        routed_peer: None,
     }
 }
 
