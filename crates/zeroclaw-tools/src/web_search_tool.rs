@@ -358,6 +358,13 @@ pub struct WebSearchTool {
     /// applied by the config loader, with the same three states as
     /// `firecrawl_api_key_override`.
     exa_api_key_override: Option<Option<String>>,
+    /// Effective Exa search type when `ZEROCLAW_web_search__exa_search_type`
+    /// is applied by the config loader (`Some(None)` for a blank override,
+    /// which selects the default `"auto"`, as a blank Autom engine selects
+    /// Google), `None` when no override is active and
+    /// `[web_search] exa_search_type` is resolved from `config.toml` at use
+    /// time.
+    exa_search_type_override: Option<Option<String>>,
 }
 
 enum CodexConfig {
@@ -422,7 +429,8 @@ impl WebSearchTool {
         .with_sofya_api_key_override(Self::sofya_api_key_override(config))
         .with_searchapi_api_key_override(Self::searchapi_api_key_override(config))
         .with_perplexity_api_key_override(Self::perplexity_api_key_override(config))
-        .with_exa_api_key_override(Self::exa_api_key_override(config));
+        .with_exa_api_key_override(Self::exa_api_key_override(config))
+        .with_exa_search_type_override(Self::exa_search_type_override(config));
 
         tool.deepseek_api_key_override = config
             .prop_is_env_overridden("web_search.deepseek_api_key")
@@ -461,6 +469,7 @@ impl WebSearchTool {
             searchapi_api_key_override: None,
             perplexity_api_key_override: None,
             exa_api_key_override: None,
+            exa_search_type_override: None,
             deepseek_api_key_override: None,
         }
     }
@@ -560,6 +569,7 @@ impl WebSearchTool {
             searchapi_api_key_override: None,
             perplexity_api_key_override: None,
             exa_api_key_override: None,
+            exa_search_type_override: None,
             deepseek_api_key_override: None,
         }
     }

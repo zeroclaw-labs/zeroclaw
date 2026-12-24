@@ -367,7 +367,9 @@ exa_api_key = "..." # set via the CLI so it is stored encrypted
 # exa_search_type = "lite" # optional; default "auto"
 ```
 
-The key can also come from `ZEROCLAW_web_search__exa_api_key`. Search queries
+The key can also come from `ZEROCLAW_web_search__exa_api_key`, and the
+search type from `ZEROCLAW_web_search__exa_search_type`, which wins over
+the file value when set. Search queries
 and the configured result limit are sent to `https://api.exa.ai/search`, with
 the key only in the `x-api-key` header, and redirects are not followed. Each
 result is a title, URL, and highlights snippet like the other providers.

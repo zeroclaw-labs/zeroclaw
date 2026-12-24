@@ -15,6 +15,9 @@ const RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
 /// Config path of the key. Its env-var spelling is
 /// `ZEROCLAW_web_search__exa_api_key`.
 const API_KEY_PROP_PATH: &str = "web_search.exa_api_key";
+/// Config path of the search type. Its env-var spelling is
+/// `ZEROCLAW_web_search__exa_search_type`.
+const SEARCH_TYPE_PROP_PATH: &str = "web_search.exa_search_type";
 /// Stable code for a `config.toml` that fails to parse while the key is
 /// resolved. The parser's own message quotes the offending line, which for a
 /// broken `exa_api_key = "..."` line is the credential, so only this code
@@ -51,6 +54,40 @@ impl WebSearchTool {
         self
     }
 
+    /// Read the Exa search-type override state out of a loaded `Config`,
+    /// with the same states as [`Self::exa_api_key_override`]: `Some(_)`
+    /// only when the loader applied `ZEROCLAW_web_search__exa_search_type`,
+    /// `None` when `[web_search] exa_search_type` is resolved from
+    /// `config.toml` at use time.
+    pub fn exa_search_type_override(
+        config: &zeroclaw_config::schema::Config,
+    ) -> Option<Option<String>> {
+        config
+            .prop_is_env_overridden(SEARCH_TYPE_PROP_PATH)
+            .then(|| config.web_search.exa_search_type.clone())
+    }
+
+    /// Record the schema-mirror env override state for the Exa search type.
+    /// The runtime factory passes `Self::exa_search_type_override(config)`;
+    /// a blank override selects the default `"auto"` rather than the type
+    /// stored on disk, as a blank Autom engine selects Google.
+    pub fn with_exa_search_type_override(mut self, override_type: Option<Option<String>>) -> Self {
+        self.exa_search_type_override = override_type;
+        self
+    }
+
+    /// Resolve the effective search type: an active env override wins,
+    /// otherwise the value in `config.toml` at use time (`None` when there
+    /// is no file to read). A missing or blank value selects `"auto"`; an
+    /// unknown name is an error.
+    fn resolve_exa_search_type(&self, file_value: Option<&str>) -> anyhow::Result<String> {
+        let raw = match &self.exa_search_type_override {
+            Some(search_type) => search_type.as_deref(),
+            None => file_value,
+        };
+        resolve_search_type(raw)
+    }
+
     /// Build the "not configured" error, logging which lookup produced it
     /// (`env_override` or `config`).
     fn exa_api_key_not_configured(source: &'static str) -> anyhow::Error {
@@ -71,12 +108,13 @@ impl WebSearchTool {
     /// There is no boot-time snapshot: both fields are re-read (and the key
     /// decrypted) on every call, so adding, rotating or removing the key,
     /// or switching `exa_search_type`, takes effect without a restart. An
-    /// active env override wins outright for the key; the search type still
-    /// comes from `config.toml` when there is one to read.
+    /// active env override wins outright for both the key and the search
+    /// type; without one, each comes from `config.toml` when there is one
+    /// to read.
     pub(super) fn resolve_exa_settings(&self) -> anyhow::Result<(String, String)> {
         // `WebSearchTool::new` leaves the config path empty: there is
-        // nothing to read, so only an env override can configure the key
-        // and the search type stays at the default.
+        // nothing to read, so only env overrides can configure the key
+        // and the search type.
         if self.config_path.as_os_str().is_empty() {
             let key = match &self.exa_api_key_override {
                 Some(override_key) => override_key
@@ -84,7 +122,7 @@ impl WebSearchTool {
                     .ok_or_else(|| Self::exa_api_key_not_configured("env_override"))?,
                 None => return Err(Self::exa_api_key_not_configured("config")),
             };
-            return Ok((key, DEFAULT_SEARCH_TYPE.to_string()));
+            return Ok((key, self.resolve_exa_search_type(None)?));
         }
 
         let contents = std::fs::read_to_string(&self.config_path).map_err(|e| {
@@ -138,7 +176,8 @@ impl WebSearchTool {
                 ))
             })?;
 
-        let search_type = resolve_search_type(config.web_search.exa_search_type.as_deref())?;
+        let search_type =
+            self.resolve_exa_search_type(config.web_search.exa_search_type.as_deref())?;
 
         if let Some(override_key) = &self.exa_api_key_override {
             let key = override_key
@@ -750,5 +789,44 @@ mod tests {
             );
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// An env search-type override wins over the file value: the outgoing
+    /// JSON says `lite` even though `config.toml` says `auto`, so a
+    /// cache-only deployment is never silently billed at the `auto` rate.
+    /// A blank override selects the default `auto` rather than the file
+    /// value, as a blank Autom engine selects Google.
+    #[tokio::test]
+    async fn search_type_env_override_wins_over_disk() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(ENDPOINT_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(&server)
+            .await;
+        let url = format!("{}{ENDPOINT_PATH}", server.uri());
+
+        let (_tmp, tool) =
+            tool_with_config("[web_search]\nexa_api_key = \"k\"\nexa_search_type = \"auto\"\n");
+        let tool = tool.with_exa_search_type_override(Some(Some("lite".to_string())));
+        tool.search_exa_with_client(&test_client(), &url, "rust")
+            .await
+            .expect("env lite override should search");
+        let recorded = server.received_requests().await.unwrap();
+        assert_eq!(recorded.len(), 1);
+        let sent: Value = serde_json::from_slice(&recorded[0].body).unwrap();
+        assert_eq!(sent["type"], "lite");
+
+        // A blank override selects `auto` rather than the on-disk `lite`.
+        let (_tmp, tool) =
+            tool_with_config("[web_search]\nexa_api_key = \"k\"\nexa_search_type = \"lite\"\n");
+        let tool = tool.with_exa_search_type_override(Some(None));
+        assert_eq!(tool.resolve_exa_settings().unwrap().1, "auto");
+
+        // An unknown override value is refused by name, like a file value.
+        let tool = tool.with_exa_search_type_override(Some(Some("deep".to_string())));
+        let err = tool.resolve_exa_settings().unwrap_err().to_string();
+        assert!(err.contains("exa_search_type"), "{err}");
+        assert!(err.contains("deep"), "{err}");
     }
 }
