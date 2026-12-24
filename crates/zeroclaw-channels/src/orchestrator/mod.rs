@@ -63593,6 +63593,103 @@ This is an example JSON object for profile settings."#;
         assert_ne!(resolved, config.data_dir);
     }
 
+    /// `ChannelsConfig::is_live_delivery_path` keeps running listeners for an
+    /// edit to these settings, so the listener the daemon has already built must
+    /// use the new values.
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    async fn running_telegram_listener_uses_edited_delivery_settings() {
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let reply = |result: serde_json::Value| {
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"ok": true, "result": result}))
+        };
+        Mock::given(path_regex(r"/getUpdates$"))
+            .respond_with(reply(serde_json::json!([{
+                "update_id": 1,
+                "message": {
+                    "message_id": 5,
+                    "text": "hello",
+                    "from": {"id": 777, "username": "stranger"},
+                    "chat": {"id": 777, "type": "private"}
+                }
+            }])))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path_regex(r"/getUpdates$"))
+            .respond_with(reply(serde_json::json!([])).set_delay(Duration::from_millis(50)))
+            .mount(&server)
+            .await;
+        let (sent, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        Mock::given(path_regex(r"/sendMessage$"))
+            .respond_with(move |request: &Request| {
+                let _ = sent.send(request.body_json::<serde_json::Value>().unwrap());
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true, "result": {"message_id": 6}
+                }))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(path_regex(r"/(set|delete)MyCommands$"))
+            .respond_with(reply(serde_json::json!(true)))
+            .mount(&server)
+            .await;
+
+        let mut config = Config::default();
+        config.channels.telegram.insert(
+            "ops".into(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "fixture-only".into(),
+                api_base_url: server.uri(),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "owner".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                channels: vec!["telegram.ops".into()],
+                ..Default::default()
+            },
+        );
+        let authority = zeroclaw_runtime::LiveConfigAuthority::for_tests(config);
+        let listener = collect_configured_channels_with_authority(
+            &authority.live_handle(),
+            &authority,
+            #[cfg(feature = "channel-mattermost")]
+            None,
+            "test",
+            &[],
+            None,
+            None,
+            None,
+        )
+        .into_iter()
+        .find(|configured| configured.channel.name() == "telegram")
+        .unwrap()
+        .channel;
+
+        let mut edited = authority.snapshot_config();
+        let telegram = edited.channels.telegram.get_mut("ops").unwrap();
+        telegram.multi_message_delay_ms = 25;
+        telegram.unauthorized_message = Some("Contact support".into());
+        authority.publish_for_test(edited);
+
+        assert_eq!(listener.multi_message_delay_ms(), 25);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let notice = tokio::select! {
+            result = listener.listen(tx) => panic!("listener exited: {result:?}"),
+            notice = tokio::time::timeout(Duration::from_secs(10), notices.recv()) => {
+                notice.unwrap().unwrap()
+            }
+        };
+        assert_eq!(notice["text"], "Contact support");
+    }
+
     #[cfg(feature = "channel-slack")]
     #[test]
     fn slack_thread_context_resolver_tracks_live_alias_config() {
