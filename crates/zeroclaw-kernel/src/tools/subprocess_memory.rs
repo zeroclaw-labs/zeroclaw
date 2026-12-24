@@ -45,37 +45,93 @@ impl Drop for ManagedChild {
 #[derive(Debug)]
 pub(super) enum MemoryWaitError {
     Io(io::Error),
-    Exceeded { limit_mb: u64, rss_bytes: u64 },
-    Unavailable { diagnostic: String },
+    Exceeded {
+        limit_mb: u64,
+        rss_bytes: u64,
+        reaped: bool,
+    },
+    Unavailable {
+        diagnostic: String,
+    },
+}
+
+impl MemoryWaitError {
+    pub(super) fn root_already_reaped(&self) -> bool {
+        matches!(self, Self::Exceeded { reaped: true, .. })
+    }
 }
 
 impl ManagedChild {
-    pub(super) fn spawn(mut command: Command, memory_mb: u64) -> io::Result<Self> {
+    pub(super) fn spawn_prepared(
+        mut command: Command,
+        memory_mb: u64,
+        prepared: Option<Option<super::memory_ceiling::MemoryCeiling>>,
+    ) -> io::Result<Self> {
         command.kill_on_drop(true);
         #[cfg(windows)]
-        let mut ceiling = super::memory_ceiling::MemoryCeiling::prepare(&mut command, memory_mb)?;
+        let mut ceiling = match prepared {
+            Some(ceiling) => ceiling,
+            None => {
+                let ceiling = super::memory_ceiling::MemoryCeiling::prepare(memory_mb)?;
+                if let Some(ceiling) = ceiling.as_ref() {
+                    ceiling.attach_pre_exec(&mut command)?;
+                }
+                ceiling
+            }
+        };
         #[cfg(not(windows))]
-        let ceiling = super::memory_ceiling::MemoryCeiling::prepare(&mut command, memory_mb)?;
+        let ceiling = match prepared {
+            Some(ceiling) => ceiling,
+            None => {
+                let ceiling = super::memory_ceiling::MemoryCeiling::prepare(memory_mb)?;
+                if let Some(ceiling) = ceiling.as_ref() {
+                    ceiling.attach_pre_exec(&mut command)?;
+                }
+                ceiling
+            }
+        };
         #[cfg(windows)]
         {
-            use process_wrap::tokio::{CommandWrap, JobObject, KillOnDrop};
+            use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
+            use windows::Win32::System::Threading::CREATE_SUSPENDED;
             let child = if memory_mb == 0 {
                 WindowsChild::Ordinary(command.spawn()?)
             } else {
                 let mut command = CommandWrap::from(command);
                 command
+                    .wrap(CreationFlags(CREATE_SUSPENDED))
                     .wrap(KillOnDrop)
                     .wrap(crate::service::WindowsSpawnFailureGuard)
                     .wrap(JobObject);
                 WindowsChild::Job(command.spawn()?)
             };
-            if let (Some(ceiling), Some(pid)) = (ceiling.as_mut(), child_id(&child)) {
-                ceiling.bind_windows_process(pid);
+            if memory_mb != 0 {
+                let pid = child_id(&child)
+                    .ok_or_else(|| io::Error::other("spawned Windows command has no process id"))?;
+                if let Some(ceiling) = ceiling.as_mut() {
+                    if let Err(error) = ceiling.bind_windows_process(pid) {
+                        let mut child = child;
+                        let _ = match &mut child {
+                            WindowsChild::Ordinary(child) => child.start_kill(),
+                            WindowsChild::Job(child) => child.start_kill(),
+                        };
+                        return Err(error);
+                    }
+                }
+                if let Err(error) = super::memory_ceiling::resume_suspended_process(pid) {
+                    let mut child = child;
+                    let _ = match &mut child {
+                        WindowsChild::Ordinary(child) => child.start_kill(),
+                        WindowsChild::Job(child) => child.start_kill(),
+                    };
+                    return Err(error);
+                }
             }
             Ok(Self { child, ceiling })
         }
         #[cfg(not(windows))]
         {
+            let _ = memory_mb;
             Ok(Self {
                 child: command.spawn()?,
                 ceiling,
@@ -183,6 +239,10 @@ impl ManagedChild {
             if self.try_wait().map_err(MemoryWaitError::Io)?.is_some() {
                 return self.finish_memory_wait(memory_mb).await;
             }
+            #[cfg(windows)]
+            if let Some(ceiling) = self.ceiling.as_ref() {
+                ceiling.poll_windows_limit();
+            }
             let cancelled = Arc::clone(&cancellation.0);
             // Do not poll/reap the root while sampling. On Unix its unreaped PID cannot
             // be recycled, including when it exits during this blocking observation.
@@ -211,20 +271,22 @@ impl ManagedChild {
                         let cancelled = Arc::clone(&cancellation.0);
                         move || sample_memory(root, Some(start_time), &cancelled)
                     })
-                    .await
-                    .map_err(|error| MemoryWaitError::Unavailable {
-                        diagnostic: format!("memory sampler failed: {error}"),
-                    })?
-                    .map_err(|diagnostic| MemoryWaitError::Unavailable {
-                        diagnostic: diagnostic.into(),
-                    })?;
+                    .await;
                     if self.try_wait().map_err(MemoryWaitError::Io)?.is_some() {
                         return self.finish_memory_wait(memory_mb).await;
                     }
+                    let confirmed = confirmed
+                        .map_err(|error| MemoryWaitError::Unavailable {
+                            diagnostic: format!("memory sampler failed: {error}"),
+                        })?
+                        .map_err(|diagnostic| MemoryWaitError::Unavailable {
+                            diagnostic: diagnostic.into(),
+                        })?;
                     if confirmed.0 > limit_bytes {
                         return Err(MemoryWaitError::Exceeded {
                             limit_mb: memory_mb,
                             rss_bytes: confirmed.0,
+                            reaped: false,
                         });
                     }
                     tokio::time::sleep(SAMPLE_INTERVAL).await;
@@ -234,6 +296,7 @@ impl ManagedChild {
                 return Err(MemoryWaitError::Exceeded {
                     limit_mb: memory_mb,
                     rss_bytes,
+                    reaped: false,
                 });
             }
             tokio::time::sleep(SAMPLE_INTERVAL).await;
@@ -242,6 +305,10 @@ impl ManagedChild {
 
     async fn finish_memory_wait(&mut self, memory_mb: u64) -> Result<ExitStatus, MemoryWaitError> {
         let status = self.wait().await.map_err(MemoryWaitError::Io)?;
+        #[cfg(windows)]
+        if let Some(ceiling) = self.ceiling.as_ref() {
+            ceiling.poll_windows_limit();
+        }
         if let Some(rss_bytes) = self
             .ceiling
             .as_ref()
@@ -250,6 +317,7 @@ impl ManagedChild {
             return Err(MemoryWaitError::Exceeded {
                 limit_mb: memory_mb,
                 rss_bytes,
+                reaped: true,
             });
         }
         Ok(status)
@@ -929,7 +997,8 @@ mod tests {
 
     async fn run_fixture(case: &str, memory_mb: u64) -> Result<ExitStatus, MemoryWaitError> {
         let _fixture_lock = FIXTURE_LOCK.lock().await;
-        let mut child = ManagedChild::spawn(fixture_command(case), memory_mb).unwrap();
+        let mut child =
+            ManagedChild::spawn_prepared(fixture_command(case), memory_mb, None).unwrap();
         #[cfg(unix)]
         let mut group = OwnedFixtureGroup(child.id());
         let stdout = child.stdout().take().unwrap();
@@ -971,6 +1040,7 @@ mod tests {
             Err(MemoryWaitError::Exceeded {
                 limit_mb: 128,
                 rss_bytes,
+                ..
             }) if rss_bytes >= 128 * BYTES_PER_MB
         ));
     }
@@ -983,6 +1053,7 @@ mod tests {
             Err(MemoryWaitError::Exceeded {
                 limit_mb: 224,
                 rss_bytes,
+                ..
             }) if rss_bytes >= 224 * BYTES_PER_MB
         ));
     }
@@ -1023,11 +1094,39 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn linux_cgroup_ceiling_available() -> bool {
-        let mut command = Command::new("true");
         matches!(
-            super::super::memory_ceiling::MemoryCeiling::prepare(&mut command, 128),
+            super::super::memory_ceiling::MemoryCeiling::prepare(128),
             Ok(Some(ceiling)) if ceiling.linux_installed()
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installed_ceiling_stays_inside_the_current_cgroup() {
+        let Ok(Some(ceiling)) = super::super::memory_ceiling::MemoryCeiling::prepare(128) else {
+            return;
+        };
+        if !ceiling.linux_installed() {
+            return;
+        }
+        let path = ceiling.linux_path().expect("installed ceiling has a path");
+        let current = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|content| {
+                content.lines().find_map(|line| {
+                    line.strip_prefix("0::").map(|relative| {
+                        std::path::Path::new("/sys/fs/cgroup")
+                            .join(relative.trim_start_matches('/'))
+                    })
+                })
+            })
+            .expect("current unified cgroup");
+        assert!(
+            path.starts_with(&current),
+            "command cgroup {} left the current subtree {}",
+            path.display(),
+            current.display()
+        );
     }
 
     #[cfg(windows)]
@@ -1038,7 +1137,8 @@ mod tests {
             OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
         };
 
-        let mut child = ManagedChild::spawn(fixture_command("root-first"), 512).unwrap();
+        let mut child =
+            ManagedChild::spawn_prepared(fixture_command("root-first"), 512, None).unwrap();
         let mut lines = BufReader::new(child.stdout().take().unwrap()).lines();
         let pid = tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(line) = lines.next_line().await.unwrap() {

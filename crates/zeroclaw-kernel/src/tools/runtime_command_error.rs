@@ -47,6 +47,7 @@ pub(super) fn format_memory_wait_error(
         MemoryWaitError::Exceeded {
             limit_mb,
             rss_bytes,
+            ..
         } => {
             let limit = limit_mb.to_string();
             let rss = rss_bytes.div_ceil(1024 * 1024).to_string();
