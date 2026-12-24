@@ -332,6 +332,16 @@ impl LiveConfigReadGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     #[tokio::test]
     async fn changed_since_wakes_all_readers_and_coalesces_without_missing_a_publication() {
@@ -340,13 +350,25 @@ mod tests {
         let initial = reader.revision();
         let mut waiting = std::pin::pin!(reader.changed_since(initial));
         let mut second_reader = std::pin::pin!(reader.changed_since(initial));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        // Each reader has its own waker, because polling by hand would find a
+        // publication that woke nobody.
+        let wakes: [Arc<Wakes>; 2] = Default::default();
+        let wakers = wakes.clone().map(std::task::Waker::from);
+        let woken = || {
+            wakes
+                .each_ref()
+                .map(|count| count.0.load(Ordering::Relaxed) > 0)
+        };
+        let mut cx = std::task::Context::from_waker(&wakers[0]);
+        let mut second_cx = std::task::Context::from_waker(&wakers[1]);
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
-        assert!(second_reader.as_mut().poll(&mut cx).is_pending());
+        assert!(second_reader.as_mut().poll(&mut second_cx).is_pending());
         assert!(live.publish(initial, Config::default()).is_err());
+        assert_eq!(woken(), [false, false], "a refused publication is silent");
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
         live.publish(live.next_revision().unwrap(), config_with_agent("alpha"))
             .unwrap();
+        assert_eq!(woken(), [true, true]);
         let last = live.next_revision().unwrap();
         live.publish(last, config_with_agent("beta")).unwrap();
         assert_eq!(
@@ -354,7 +376,7 @@ mod tests {
             std::task::Poll::Ready(Some(last))
         );
         assert_eq!(
-            second_reader.as_mut().poll(&mut cx),
+            second_reader.as_mut().poll(&mut second_cx),
             std::task::Poll::Ready(Some(last))
         );
         assert_eq!(reader.changed_since(initial).await, Some(last));
