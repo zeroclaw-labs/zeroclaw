@@ -1693,6 +1693,7 @@ impl LarkChannel {
                     }
 
                     // Decode content by type (mirrors clawdbot-feishu parsing)
+                    let mut group_gate_checked = false;
                     let (text, post_mentioned_open_ids) = match lark_msg.message_type.as_str() {
                         "text" => {
                             let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
@@ -1705,33 +1706,21 @@ impl LarkChannel {
                             }
                         }
                         "post" => {
-                            let Some(ParsedPostContent {
-                                text,
-                                mentioned_open_ids,
-                                attachments,
-                            }) = parse_post_content_details(&lark_msg.content)
-                            else {
-                                continue;
-                            };
-                            let bot_open_id = self.resolved_bot_open_id();
-                            if lark_msg.chat_type == "group"
-                                && !should_respond_in_group(
-                                    self.mention_only,
-                                    bot_open_id.as_deref(),
-                                    &lark_msg.mentions,
-                                    &mentioned_open_ids,
-                                )
-                            {
-                                continue;
-                            }
-                            let text = self
-                                .resolve_post_content(
+                            match self
+                                .prepare_post_content(
                                     &lark_msg.message_id,
-                                    text,
-                                    attachments,
+                                    &lark_msg.content,
+                                    &lark_msg.chat_type,
+                                    &lark_msg.mentions,
                                 )
-                                .await;
-                            (text, mentioned_open_ids)
+                                .await
+                            {
+                                Some((text, mentioned_open_ids)) => {
+                                    group_gate_checked = true;
+                                    (text, mentioned_open_ids)
+                                }
+                                None => continue,
+                            }
                         }
                         "image" => {
                             let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
@@ -1742,13 +1731,10 @@ impl LarkChannel {
                                 Some(k) => k.to_string(),
                                 None => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: image message missing image_key"); continue; }
                             };
-                            match self.download_image_as_marker(&lark_msg.message_id, &image_key).await {
-                                Some(marker) => (marker, Vec::new()),
-                                None => {
-                                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"image_key": image_key})), "WS: failed to download image");
-                                    (format!("[IMAGE:{image_key} | download failed]"), Vec::new())
-                                }
-                            }
+                            let marker = self
+                                .resolve_image_marker(&lark_msg.message_id, &image_key)
+                                .await;
+                            (marker, Vec::new())
                         }
                         "file" => {
                             let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
@@ -1763,13 +1749,14 @@ impl LarkChannel {
                                 .and_then(|n| n.as_str())
                                 .unwrap_or("unknown_file")
                                 .to_string();
-                            match self.download_file_as_content(&lark_msg.message_id, &file_key, &file_name).await {
-                                Some(content) => (content, Vec::new()),
-                                None => {
-                                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"file_key": file_key})), "WS: failed to download file");
-                                    (format!("[ATTACHMENT:{file_name} | download failed]"), Vec::new())
-                                }
-                            }
+                            let content = self
+                                .resolve_file_content(
+                                    &lark_msg.message_id,
+                                    &file_key,
+                                    &file_name,
+                                )
+                                .await;
+                            (content, Vec::new())
                         }
                         "audio" => {
                             let Some(manager) = self.transcription_manager.as_deref() else {
@@ -1796,7 +1783,8 @@ impl LarkChannel {
 
                     // Group-chat: only respond when explicitly @-mentioned
                     let bot_open_id = self.resolved_bot_open_id();
-                    if lark_msg.chat_type == "group"
+                    if !group_gate_checked
+                        && lark_msg.chat_type == "group"
                         && !should_respond_in_group(
                             self.mention_only,
                             bot_open_id.as_deref(),
@@ -1941,6 +1929,81 @@ impl LarkChannel {
         *cached = None;
     }
 
+    /// Parse a post, apply the group mention gate before any network work, then
+    /// download embedded attachments and append their markers to the caption.
+    async fn prepare_post_content(
+        &self,
+        message_id: &str,
+        content: &str,
+        chat_type: &str,
+        mentions: &[serde_json::Value],
+    ) -> Option<(String, Vec<String>)> {
+        let ParsedPostContent {
+            text,
+            mentioned_open_ids,
+            attachments,
+        } = parse_post_content_details(content)?;
+        let bot_open_id = self.resolved_bot_open_id();
+        if chat_type == "group"
+            && !should_respond_in_group(
+                self.mention_only,
+                bot_open_id.as_deref(),
+                mentions,
+                &mentioned_open_ids,
+            )
+        {
+            return None;
+        }
+        let text = self
+            .resolve_post_content(message_id, text, attachments)
+            .await;
+        Some((text, mentioned_open_ids))
+    }
+
+    /// Download an image, returning the same fallback marker as standalone
+    /// image messages when the download fails.
+    async fn resolve_image_marker(&self, message_id: &str, image_key: &str) -> String {
+        match self.download_image_as_marker(message_id, image_key).await {
+            Some(marker) => marker,
+            None => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"image_key": image_key})),
+                    "failed to download image"
+                );
+                format!("[IMAGE:{image_key} | download failed]")
+            }
+        }
+    }
+
+    /// Download a file, returning the same fallback marker as standalone
+    /// file messages when the download fails.
+    async fn resolve_file_content(
+        &self,
+        message_id: &str,
+        file_key: &str,
+        file_name: &str,
+    ) -> String {
+        match self
+            .download_file_as_content(message_id, file_key, file_name)
+            .await
+        {
+            Some(content) => content,
+            None => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"file_key": file_key})),
+                    "failed to download file"
+                );
+                format!("[ATTACHMENT:{file_name} | download failed]")
+            }
+        }
+    }
+
     /// Download any embedded image/file elements and append the same markers
     /// used by standalone image/file messages to the caption text.
     async fn resolve_post_content(
@@ -1952,45 +2015,15 @@ impl LarkChannel {
         for attachment in attachments {
             let marker = match attachment {
                 PostAttachment::Image { image_key } => {
-                    match self.download_image_as_marker(message_id, &image_key).await {
-                        Some(marker) => marker,
-                        None => {
-                            ::zeroclaw_log::record!(
-                                WARN,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                )
-                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"image_key": image_key})),
-                                "failed to download image embedded in post"
-                            );
-                            format!("[IMAGE:{image_key} | download failed]")
-                        }
-                    }
+                    self.resolve_image_marker(message_id, &image_key).await
                 }
                 PostAttachment::File {
                     file_key,
                     file_name,
-                } => match self
-                    .download_file_as_content(message_id, &file_key, &file_name)
-                    .await
-                {
-                    Some(content) => content,
-                    None => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"file_key": file_key})),
-                            "failed to download file embedded in post"
-                        );
-                        format!("[ATTACHMENT:{file_name} | download failed]")
-                    }
-                },
+                } => {
+                    self.resolve_file_content(message_id, &file_key, &file_name)
+                        .await
+                }
             };
             if !text.is_empty() {
                 text.push('\n');
@@ -2838,6 +2871,7 @@ impl LarkChannel {
             .and_then(|m| m.as_str())
             .unwrap_or("");
 
+        let mut group_gate_checked = false;
         let (text, post_mentioned_open_ids): (String, Vec<String>) = match msg_type {
             "text" => {
                 let extracted = serde_json::from_str::<serde_json::Value>(content_str)
@@ -2854,29 +2888,16 @@ impl LarkChannel {
                 }
             }
             "post" => {
-                let Some(ParsedPostContent {
-                    text,
-                    mentioned_open_ids,
-                    attachments,
-                }) = parse_post_content_details(content_str)
-                else {
-                    return messages;
-                };
-                let bot_open_id = self.resolved_bot_open_id();
-                if chat_type == "group"
-                    && !should_respond_in_group(
-                        self.mention_only,
-                        bot_open_id.as_deref(),
-                        &mentions,
-                        &mentioned_open_ids,
-                    )
+                match self
+                    .prepare_post_content(evt_message_id, content_str, chat_type, &mentions)
+                    .await
                 {
-                    return messages;
+                    Some((text, mentioned_open_ids)) => {
+                        group_gate_checked = true;
+                        (text, mentioned_open_ids)
+                    }
+                    None => return messages,
                 }
-                let text = self
-                    .resolve_post_content(evt_message_id, text, attachments)
-                    .await;
-                (text, mentioned_open_ids)
             }
             "image" => {
                 let image_key = serde_json::from_str::<serde_json::Value>(content_str)
@@ -2888,23 +2909,7 @@ impl LarkChannel {
                     });
                 match image_key {
                     Some(key) => {
-                        let marker = match self.download_image_as_marker(evt_message_id, &key).await
-                        {
-                            Some(m) => m,
-                            None => {
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                    .with_attrs(::serde_json::json!({"key": key})),
-                                    "failed to download image"
-                                );
-                                format!("[IMAGE:{key} | download failed]")
-                            }
-                        };
+                        let marker = self.resolve_image_marker(evt_message_id, &key).await;
                         (marker, Vec::new())
                     }
                     None => {
@@ -2933,25 +2938,9 @@ impl LarkChannel {
                     .to_string();
                 match file_key {
                     Some(key) => {
-                        let content = match self
-                            .download_file_as_content(evt_message_id, &key, &file_name)
-                            .await
-                        {
-                            Some(c) => c,
-                            None => {
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                    .with_attrs(::serde_json::json!({"key": key})),
-                                    "failed to download file"
-                                );
-                                format!("[ATTACHMENT:{file_name} | download failed]")
-                            }
-                        };
+                        let content = self
+                            .resolve_file_content(evt_message_id, &key, &file_name)
+                            .await;
                         (content, Vec::new())
                     }
                     None => {
@@ -2990,7 +2979,8 @@ impl LarkChannel {
         };
 
         let bot_open_id = self.resolved_bot_open_id();
-        if chat_type == "group"
+        if !group_gate_checked
+            && chat_type == "group"
             && !should_respond_in_group(
                 self.mention_only,
                 bot_open_id.as_deref(),
@@ -4266,12 +4256,10 @@ fn post_attachment_from_element(el: &serde_json::Value) -> Option<PostAttachment
         .map(str::trim)
         .filter(|k| !k.is_empty());
 
-    if tag == "img" || tag == "image" {
-        return image_key.map(|image_key| PostAttachment::Image {
-            image_key: image_key.to_string(),
-        });
-    }
-    if let Some(file_key) = file_key {
+    if tag != "img"
+        && tag != "image"
+        && let Some(file_key) = file_key
+    {
         let file_name = el
             .get("file_name")
             .or_else(|| el.get("name"))
@@ -4379,6 +4367,41 @@ fn parse_post_content_details(content: &str) -> Option<ParsedPostContent> {
                 }
                 text.push('\n');
             }
+        }
+    }
+
+    let top_level_files = locale
+        .get("files")
+        .or_else(|| parsed.get("files"))
+        .and_then(|files| files.as_array());
+    if let Some(files) = top_level_files {
+        for file in files {
+            if file
+                .get("is_folder")
+                .and_then(|is_folder| is_folder.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(file_key) = file
+                .get("file_key")
+                .and_then(|k| k.as_str())
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            else {
+                continue;
+            };
+            let file_name = file
+                .get("file_name")
+                .or_else(|| file.get("name"))
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .unwrap_or("unknown_file");
+            attachments.push(PostAttachment::File {
+                file_key: file_key.to_string(),
+                file_name: file_name.to_string(),
+            });
         }
     }
 
@@ -6065,6 +6088,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lark_parse_post_collects_top_level_files_and_skips_folders() {
+        let content = r#"{"title":"","content":[[{"tag":"text","text":"see attached"}]],"files":[{"file_key":"file_v3_notice","file_name":"notice.pdf","is_folder":false},{"file_key":"folder_v3_key","file_name":"Folder","is_folder":true}]}"#;
+        let details = parse_post_content_details(content).expect("post with files should parse");
+        assert_eq!(details.text, "see attached");
+        assert_eq!(
+            details.attachments,
+            vec![PostAttachment::File {
+                file_key: "file_v3_notice".to_string(),
+                file_name: "notice.pdf".to_string()
+            }]
+        );
+
+        let files_only = r#"{"title":"","content":[],"files":[{"file_key":"file_v3_only","file_name":"only.pdf"}]}"#;
+        let details = parse_post_content_details(files_only).expect("files-only post should parse");
+        assert_eq!(details.text, "");
+        assert_eq!(
+            details.attachments,
+            vec![PostAttachment::File {
+                file_key: "file_v3_only".to_string(),
+                file_name: "only.pdf".to_string()
+            }]
+        );
+    }
+
     #[tokio::test]
     async fn lark_parse_post_message_downloads_image_and_keeps_caption() {
         use wiremock::matchers::{method, path};
@@ -6156,7 +6204,7 @@ mod tests {
                     "chat_type": "p2p",
                     "chat_id": "oc_chat",
                     "mentions": [],
-                    "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"text\",\"text\":\"summarize this\",\"style\":[]}],[{\"tag\":\"media\",\"file_key\":\"file_v2_post\",\"file_name\":\"notes.txt\"}]]}"
+                    "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"text\",\"text\":\"summarize this\",\"style\":[]}]],\"files\":[{\"file_key\":\"file_v2_post\",\"file_name\":\"notes.txt\",\"is_folder\":false}]}"
                 }
             }
         });
@@ -6166,6 +6214,75 @@ mod tests {
         assert_eq!(
             msgs[0].content,
             "summarize this\n[FILE:notes.txt]\n```txt\nhello from file\n```"
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_post_attachments_over_size_caps_use_existing_fallbacks() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "test-tenant-token",
+                "expire": 7200
+            })))
+            .mount(&mock_server)
+            .await;
+        let oversized_image = LARK_IMAGE_MAX_BYTES + 1;
+        let oversized_file = LARK_FILE_MAX_BYTES + 1;
+        Mock::given(method("GET"))
+            .and(path(
+                "/im/v1/messages/om_post_oversize/resources/img_post_big",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![0u8; oversized_image]),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/im/v1/messages/om_post_oversize/resources/file_post_big",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/pdf")
+                    .set_body_bytes(vec![0u8; oversized_file]),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(mock_server.uri());
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_id": "om_post_oversize",
+                    "message_type": "post",
+                    "chat_type": "p2p",
+                    "chat_id": "oc_chat",
+                    "mentions": [],
+                    "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"text\",\"text\":\"check sizes\",\"style\":[]}],[{\"tag\":\"img\",\"image_key\":\"img_post_big\"}]],\"files\":[{\"file_key\":\"file_post_big\",\"file_name\":\"huge.pdf\",\"is_folder\":false}]}"
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0].content,
+            format!(
+                "check sizes\n[IMAGE:img_post_big | download failed]\n[ATTACHMENT:huge.pdf | size={oversized_file} bytes | too large to inline]"
+            )
         );
     }
 
@@ -6186,7 +6303,7 @@ mod tests {
                     "chat_type": "group",
                     "chat_id": "oc_group_chat",
                     "mentions": [],
-                    "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"text\",\"text\":\"no bot mention\",\"style\":[]}],[{\"tag\":\"img\",\"image_key\":\"img_v3_group_post\",\"width\":156,\"height\":84}]]}"
+                    "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"text\",\"text\":\"no bot mention\",\"style\":[]}],[{\"tag\":\"img\",\"image_key\":\"img_v3_group_post\",\"width\":156,\"height\":84}]],\"files\":[{\"file_key\":\"file_v3_group_post\",\"file_name\":\"ignored.pdf\",\"is_folder\":false}]}"
                 }
             }
         });
@@ -6200,6 +6317,29 @@ mod tests {
         assert!(
             requests.is_empty(),
             "ignored group post must not download attachments or fetch a token: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_prepare_post_content_skips_ignored_group_before_file_download() {
+        use wiremock::MockServer;
+
+        let mock_server = MockServer::start().await;
+        let mut ch = make_channel_with_peers(vec!["ou_testuser123".into()]);
+        ch.api_base_override = Some(mock_server.uri());
+        let content = "{\"title\":\"\",\"content\":[[{\"tag\":\"text\",\"text\":\"no bot mention\",\"style\":[]}]],\"files\":[{\"file_key\":\"file_v3_group_post\",\"file_name\":\"ignored.pdf\",\"is_folder\":false}]}";
+
+        let result = ch
+            .prepare_post_content("om_group_post_file", content, "group", &[])
+            .await;
+        assert!(result.is_none());
+        let requests = mock_server
+            .received_requests()
+            .await
+            .expect("mock server should record requests");
+        assert!(
+            requests.is_empty(),
+            "shared post preparation must gate before downloading files: {requests:?}"
         );
     }
 
