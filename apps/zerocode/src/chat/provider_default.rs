@@ -19,7 +19,7 @@ pub(super) struct Change {
 }
 
 #[derive(Debug, PartialEq)]
-enum Feedback {
+pub(super) enum Feedback {
     Pending,
     Applied(Option<String>),
     Saved,
@@ -90,7 +90,7 @@ pub(super) async fn current_revision(rpc: &RpcClient) -> Option<Revision> {
     )
 }
 
-async fn publish(
+pub(super) async fn publish(
     rpc: &RpcClient,
     agent: &str,
     session: &str,

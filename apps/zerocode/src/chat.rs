@@ -21654,47 +21654,6 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    /// A daemon can refuse the save, for example while the agent is replying.
-    /// Report it, keep the current selection, and leave the retry to the user.
-    #[tokio::test]
-    async fn provider_default_reports_a_refused_save_without_retrying() {
-        use serde_json::json;
-        let (tx, mut rx) = mpsc::channel(16);
-        let rpc = Arc::new(RpcOutbound::new(tx));
-        let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
-        let mut s = state();
-        s.set_model_identity(Some("custom.current"), Some("current"));
-        s.model_picker = provider_default_dialog();
-        s.save_provider_default(&client);
-        let status = next_rpc_request(&mut rx, "status before write").await;
-        respond_ok(
-            &rpc,
-            &status,
-            json!({"application":{
-                "published_revision":{"epoch":"test","sequence":1},
-                "records":[],"record_limit":8,"truncated":false
-            }}),
-        );
-        let write = next_rpc_request(&mut rx, "single config edit").await;
-        assert_eq!(write["method"], "config/set");
-        respond_err(
-            &rpc,
-            &write,
-            crate::jsonrpc::error_codes::SESSION_BUSY,
-            "retry after the turn finishes",
-        );
-        tokio::task::yield_now().await;
-        s.update_provider_feedback(true);
-        assert_eq!(
-            s.info_message.as_ref().unwrap().text,
-            crate::i18n::t("zc-chat-provider-failed")
-        );
-        assert_eq!(s.model_provider_ref.as_deref(), Some("custom.current"));
-        assert_eq!(s.model.as_deref(), Some("current"));
-        assert!(s.default_change.is_none(), "the user can try again");
-        assert!(rx.try_recv().is_err(), "a refused save is not repeated");
-    }
-
     #[tokio::test(start_paused = true)]
     async fn provider_default_tracks_only_its_session_and_retains_an_explicit_override() {
         use serde_json::json;
@@ -21984,6 +21943,42 @@ mod tests {
             assert_eq!(shown, notice, "{case}");
             assert_eq!(daemon.lock().unwrap().writes.len(), 1, "{case}");
         }
+    }
+
+    /// A daemon can refuse the save, for example while the agent is replying.
+    /// Report it, keep the current selection, and leave the retry to the user.
+    #[tokio::test(start_paused = true)]
+    async fn provider_default_reports_a_refused_save_without_retrying() {
+        let (client, daemon) = DefaultDaemon::start();
+        daemon.lock().unwrap().refuse_writes = true;
+        // The pane shows the same notice when a worker disappears, so check
+        // that this one reports the refusal itself.
+        let (updates, _receiver) = mpsc::channel(2);
+        let revision = provider_default::current_revision(&client).await.unwrap();
+        let result = provider_default::publish(
+            &client,
+            "myagent",
+            "sess-1",
+            "custom.chosen",
+            revision,
+            &updates,
+        )
+        .await;
+        assert_eq!(result, provider_default::Feedback::Failed);
+        assert_eq!(daemon.lock().unwrap().writes.len(), 1);
+
+        let mut s = state();
+        s.set_model_identity(Some("custom.current"), Some("current"));
+        s.model_picker = provider_default_dialog();
+        s.save_provider_default(&client);
+        assert_eq!(
+            finish_default_change(&mut s).await,
+            crate::i18n::t("zc-chat-provider-failed")
+        );
+        assert_eq!(s.model_provider_ref.as_deref(), Some("custom.current"));
+        assert_eq!(s.model.as_deref(), Some("current"));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(daemon.lock().unwrap().writes.len(), 2, "one for each save");
     }
 
     /// The daemon switches only a session that follows its agent, so a receipt
