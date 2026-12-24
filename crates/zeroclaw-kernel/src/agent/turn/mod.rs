@@ -2802,6 +2802,11 @@ async fn run_tool_call_loop_scoped<'a>(
             excluded_tools,
             activated_tools,
         )?;
+        // The initial request projection below needs the provider's actual
+        // protocol mode. `build_iteration_tool_specs` is intentionally lazy
+        // about model-specific native support, so resolve the active route
+        // before converting typed history to a text carrier.
+        iteration_tool_specs.refresh_native_tool_mode(active_model_provider, active_model);
 
         // The request is built from a population in which turns older than
         // the newest `keep_tool_context_turns + 1` have lost their tool rows.
