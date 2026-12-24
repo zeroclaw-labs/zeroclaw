@@ -8359,6 +8359,10 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for OneToolThenFinalModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -8431,6 +8435,10 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for EchoToolResultThenFinalModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -10386,6 +10394,10 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for MemoryStoreRecallThenFinalModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -12010,6 +12022,10 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for DuplicateEchoCallsModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -19884,6 +19900,10 @@ mod tests {
 
     #[async_trait]
     impl ModelProvider for DelegateCallThenFinalModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -26635,6 +26655,10 @@ command = "rm independent-delegate-marker"
 
     #[async_trait]
     impl ModelProvider for ToolCallThenFinalModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,
@@ -26757,6 +26781,10 @@ command = "rm independent-delegate-marker"
 
     #[async_trait]
     impl ModelProvider for ToolCallsThenFinalModelProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,

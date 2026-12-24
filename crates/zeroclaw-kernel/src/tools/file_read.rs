@@ -1261,6 +1261,10 @@ mod tests {
 
         #[async_trait::async_trait]
         impl ModelProvider for RecordingModelProvider {
+            fn supports_native_tools(&self) -> bool {
+                true
+            }
+
             async fn chat_with_system(
                 &self,
                 _system_prompt: Option<&str>,
