@@ -576,7 +576,7 @@ mod tests {
             } else {
                 error
             };
-            let mut crumb = false;
+            let mut crumb = true;
             let result = scope_provider_capture(
                 std::sync::Arc::new(RecoveryAdmission(capture.clone())),
                 super::try_recover_context_overflow(

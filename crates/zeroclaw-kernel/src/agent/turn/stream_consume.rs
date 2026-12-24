@@ -420,8 +420,17 @@ async fn consume_provider_streaming_response_inner(
                     let trailing = marker_stripper.push(&think_stripper.finish());
                     !trailing.trim().is_empty() || !marker_stripper.finish().trim().is_empty()
                 };
-                let replay_safe =
-                    recovery_eligible && !replay_blocking_activity && !delivered_draft && !had_text;
+                let output_limit = matches!(
+                    &err,
+                    StreamError::AnthropicIncomplete(incomplete)
+                        if incomplete.reason
+                            == zeroclaw_api::model_provider::AnthropicIncompleteReason::OutputLimit
+                );
+                let replay_safe = recovery_eligible
+                    && !output_limit
+                    && !replay_blocking_activity
+                    && !delivered_draft
+                    && !had_text;
                 let preview = (!delivered_draft && released_text)
                     .then(|| {
                         safe_incomplete_text(&outcome.response_text, guard_tools, known_tool_names)
