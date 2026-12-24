@@ -2160,3 +2160,11 @@ cli-history-restored = Restored. List versions to undo this change.
 cli-history-purge = Permanently remove all saved versions for both files and disable capture?
 cli-history-purged = History purged. Capture is off.
 cli-history-prune-error = Could not prune identity history. Check private storage permissions and integrity.
+
+# A scoped tool process must report its result before an independent operator
+# terminates the daemon. This is an accident guard, not an authorization boundary.
+service-control-active-turn-refused = Service stop, restart, or uninstall was not performed because this command is running inside an active agent turn. Finish and report the current result first, then have an independent operator run the service command. Do not unset the session marker or use another termination command to bypass this guard.
+
+# Durable transcript recovery record only; hydration does not send a message or
+# automatically replay tools. The preceding durable user row owns the request.
+channel-runtime-interrupted-request = [Request interrupted before a final result was recorded. Your preceding request is preserved. Some actions may already have completed; their outcomes are unverified here. Ask to continue from that request, first checking current state and operation receipts before repeating any external action. No automatic retry was started.]
