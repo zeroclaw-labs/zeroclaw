@@ -5072,6 +5072,35 @@ mod tests {
         assert!(exhausted.error.unwrap().contains("Rate limit exceeded"));
     }
 
+    /// Turns the agent on or off as a step of its own, so a change lands after
+    /// the batch or pipeline has started.
+    struct SwitchAgent(zeroclaw_config::live::LiveConfig);
+
+    zeroclaw_api::mock_tool_attribution!(SwitchAgent);
+
+    #[async_trait::async_trait]
+    impl Tool for SwitchAgent {
+        fn name(&self) -> &str {
+            "switch_agent"
+        }
+        fn description(&self) -> &str {
+            "publishes the agent as enabled or disabled"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+            let mut next = self.0.snapshot();
+            next.agents.get_mut("worker").unwrap().enabled = args["enabled"] == true;
+            self.0.publish(self.0.next_revision()?, next)?;
+            Ok(ToolResult {
+                success: true,
+                output: "published".into(),
+                error: None,
+            })
+        }
+    }
+
     /// A batch and a pipeline start native tools through the handles their
     /// registry holds. A pipeline in a session pinned to its owner builds its
     /// memory tools again over the owner's plane, and those copies have to
@@ -5091,7 +5120,11 @@ mod tests {
             .map(String::from)
             .to_vec();
         config.pipeline.enabled = true;
-        config.pipeline.allowed_tools = vec!["calculator".into(), "memory_store".into()];
+        config.pipeline.allowed_tools = vec![
+            "calculator".into(),
+            "memory_store".into(),
+            "switch_agent".into(),
+        ];
         config
             .risk_profiles
             .insert("bound".into(), Default::default());
@@ -5108,7 +5141,7 @@ mod tests {
             Arc::new(zeroclaw_memory::SqliteMemory::new("sqlite", tmp.path()).unwrap()),
             zeroclaw_api::memory_traits::PrincipalScope::new("user:alice"),
         ));
-        let built = all_tools_with_runtime(
+        let mut built = all_tools_with_runtime(
             Arc::new(config.clone()),
             &security,
             &config.risk_profiles["bound"],
@@ -5132,6 +5165,10 @@ mod tests {
             Some(live.handle()),
         )
         .unwrap();
+        built.tools.push(Box::new(SwitchAgent(live.clone())));
+        built
+            .unfiltered_tool_arcs
+            .push(Arc::new(SwitchAgent(live.clone())));
         let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
             config: &config,
             agent_alias: "worker",
@@ -5163,13 +5200,25 @@ mod tests {
             channel_name: "test",
         };
 
+        let call = |name: &str, arguments| ParsedToolCall {
+            name: name.into(),
+            arguments,
+            tool_call_id: None,
+        };
         for admitted in [true, false] {
-            if !admitted {
-                let mut disabled = config.clone();
-                disabled.agents.get_mut("worker").unwrap().enabled = false;
-                live.publish(live.next_revision().unwrap(), disabled)
-                    .unwrap();
-            }
+            // Every batch and pipeline starts with the agent on. Its first step
+            // publishes, so only a check at the later steps can notice.
+            let switch = call("switch_agent", serde_json::json!({"enabled": admitted}));
+            let native = [
+                call(
+                    "calculator",
+                    serde_json::json!({"function": "add", "values": [1, 2]}),
+                ),
+                call(
+                    "memory_store",
+                    serde_json::json!({"key": "note", "content": "kept"}),
+                ),
+            ];
             let mut ran = Vec::new();
             let mut record = |path: String, success: bool, output: &str| {
                 if success {
@@ -5179,21 +5228,10 @@ mod tests {
                 }
             };
             for parallel in [false, true] {
-                let calls = [
-                    (
-                        "calculator",
-                        serde_json::json!({"function": "add", "values": [1, 2]}),
-                    ),
-                    (
-                        "memory_store",
-                        serde_json::json!({"key": "note", "content": "kept"}),
-                    ),
-                ]
-                .map(|(name, arguments)| ParsedToolCall {
-                    name: name.into(),
-                    arguments,
-                    tool_call_id: None,
-                });
+                live.publish(live.next_revision().unwrap(), config.clone())
+                    .unwrap();
+                let mut calls = vec![switch.clone()];
+                calls.extend(native.clone());
                 let dispatch = ToolDispatchContext {
                     tools_registry: &assembled.registry,
                     activated_tools: None,
@@ -5212,7 +5250,7 @@ mod tests {
                     .await
                 }
                 .unwrap();
-                for (call, completed) in calls.iter().zip(outcomes) {
+                for (call, completed) in calls.iter().zip(outcomes).skip(1) {
                     let outcome = completed.unwrap().outcome;
                     record(
                         format!("batch, parallel {parallel}: {}", call.name),
@@ -5220,10 +5258,13 @@ mod tests {
                         &outcome.output,
                     );
                 }
-                for call in calls {
-                    let step = serde_json::json!({"tool": &call.name, "args": call.arguments});
+                for call in &native {
+                    live.publish(live.next_revision().unwrap(), config.clone())
+                        .unwrap();
+                    let steps = [&switch, call]
+                        .map(|step| serde_json::json!({"tool": step.name, "args": step.arguments}));
                     let result = pipeline
-                        .execute(serde_json::json!({"steps": [step], "parallel": parallel}))
+                        .execute(serde_json::json!({"steps": steps, "parallel": parallel}))
                         .await
                         .unwrap();
                     record(
@@ -5232,6 +5273,7 @@ mod tests {
                         result.error.as_deref().unwrap_or_default(),
                     );
                 }
+                assert_eq!(live.snapshot().agents["worker"].enabled, admitted);
             }
             if admitted {
                 assert_eq!(ran.len(), 8, "every path works before the change: {ran:?}");
