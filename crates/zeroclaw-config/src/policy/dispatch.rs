@@ -48,8 +48,11 @@ pub struct NativeToolPolicy {
     session_prompt_approval: crate::schema::SessionPromptApproval,
     // Only bounded children carry this. Share their existing registration
     // config and keep the actual aliases traversed, never a second policy.
-    bounded: Option<(Arc<Config>, Vec<String>)>,
+    bounded: Option<(Arc<Config>, Vec<Hop>)>,
 }
+
+/// An agent of a bounded chain and the config its grants are held to.
+type Hop = (String, Arc<Config>);
 
 #[derive(Clone, Copy)]
 enum RegisteredWorkspace {
@@ -124,20 +127,39 @@ impl NativeToolPolicy {
 
     /// A bounded child borrows the original objects. Every later invocation
     /// must still satisfy the owner's ceiling and every intervening grant.
+    /// `admitted` is the config the target was admitted from.
     pub fn bounded_child(
         &self,
         original: &Arc<Config>,
         caller: &str,
         target: &str,
+        admitted: Option<&Config>,
     ) -> Result<Arc<Self>, DispatchPolicyError> {
         self.require_caller(original, caller)?;
+        let grants = match Self::later_admission(original, target, admitted) {
+            Some(admitted) => Arc::new(admitted.clone()),
+            None => Arc::clone(original),
+        };
         let mut child = self.clone();
-        let (_, lineage) = child
-            .bounded
-            .get_or_insert_with(|| (Arc::clone(original), vec![self.agent.clone()]));
-        lineage.push(target.to_owned());
+        let (_, lineage) = child.bounded.get_or_insert_with(|| {
+            let owner = (self.agent.clone(), Arc::clone(original));
+            (Arc::clone(original), vec![owner])
+        });
+        lineage.push((target.to_owned(), grants));
         child.require_installed()?;
         Ok(Arc::new(child))
+    }
+
+    /// The admission of a target the registration has no enabled agent for.
+    /// There is no earlier grant to hold such an agent to, so its admission
+    /// is the one it keeps. A registered target never adopts a newer config
+    /// this way.
+    fn later_admission<'a>(
+        original: &Config,
+        target: &str,
+        admitted: Option<&'a Config>,
+    ) -> Option<&'a Config> {
+        admitted.filter(|_| !original.agent(target).is_some_and(|agent| agent.enabled))
     }
 
     fn require_caller(&self, original: &Config, caller: &str) -> Result<(), DispatchPolicyError> {
@@ -145,7 +167,7 @@ impl NativeToolPolicy {
             None => self.agent == caller,
             Some((registration, lineage)) => {
                 std::ptr::eq(registration.as_ref(), original)
-                    && lineage.last().is_some_and(|owner| owner == caller)
+                    && lineage.last().is_some_and(|(owner, _)| owner == caller)
             }
         };
         if !matches {
@@ -174,12 +196,14 @@ impl NativeToolPolicy {
 
     /// Recheck both owners on one publication before a queued delegation
     /// runs. A changed target is refused while its registered grants differ.
+    /// `admitted` is the config the target was admitted from.
     pub fn require_delegate(
         &self,
         live: &LiveConfigHandle,
         original: &Config,
         caller: &str,
         target: &str,
+        admitted: Option<&Config>,
     ) -> Result<(), DispatchPolicyError> {
         if !self.live.same_storage(live) {
             return Err(DispatchPolicyError::MismatchedScope);
@@ -192,7 +216,8 @@ impl NativeToolPolicy {
         if self.bounded.is_none() {
             Self::require_same_grants(original, &current, caller)?;
         }
-        Self::require_same_grants(original, &current, target)
+        let grants = Self::later_admission(original, target, admitted).unwrap_or(original);
+        Self::require_same_grants(grants, &current, target)
     }
 
     fn require_same_grants(
@@ -309,9 +334,9 @@ impl DispatchPolicy {
         installed: &Arc<SecurityPolicy>,
         registration: Option<&NativeToolPolicy>,
     ) -> Result<Self, DispatchPolicyError> {
-        if let Some((original, lineage)) = registration.and_then(|r| r.bounded.as_ref()) {
-            for alias in lineage {
-                NativeToolPolicy::require_same_grants(original, config, alias)?;
+        if let Some((_, lineage)) = registration.and_then(|r| r.bounded.as_ref()) {
+            for (alias, grants) in lineage {
+                NativeToolPolicy::require_same_grants(grants, config, alias)?;
             }
         }
         let binding = config
@@ -513,23 +538,25 @@ mod tests {
             .unwrap();
         let original = Arc::new(config);
         let root = super::NativeToolPolicy::new(handle.clone(), "worker", &original, installed);
-        root.require_delegate(&handle, &original, "worker", "middle")
+        root.require_delegate(&handle, &original, "worker", "middle", None)
             .unwrap();
         assert_eq!(
-            root.require_delegate(&handle, &original, "middle", "leaf"),
+            root.require_delegate(&handle, &original, "middle", "leaf", None),
             Err(Refusal::MismatchedScope)
         );
-        let middle = root.bounded_child(&original, "worker", "middle").unwrap();
+        let middle = root
+            .bounded_child(&original, "worker", "middle", None)
+            .unwrap();
         middle
-            .require_delegate(&handle, &original, "middle", "leaf")
+            .require_delegate(&handle, &original, "middle", "leaf", None)
             .unwrap();
         assert_eq!(
-            middle.require_delegate(&handle, &original, "worker", "leaf"),
+            middle.require_delegate(&handle, &original, "worker", "leaf", None),
             Err(Refusal::MismatchedScope)
         );
         let other = original.as_ref().clone();
         assert_eq!(
-            middle.require_delegate(&handle, &other, "middle", "leaf"),
+            middle.require_delegate(&handle, &other, "middle", "leaf", None),
             Err(Refusal::MismatchedScope)
         );
     }
@@ -556,7 +583,7 @@ mod tests {
             });
             ready.wait();
             for _ in 0..64 {
-                root.require_delegate(&handle, &original, "worker", "leaf")
+                root.require_delegate(&handle, &original, "worker", "leaf", None)
                     .unwrap();
             }
             writer.join().unwrap();
@@ -583,7 +610,9 @@ mod tests {
             .unwrap();
         let original = Arc::new(config);
         let root = super::NativeToolPolicy::new(handle.clone(), "worker", &original, installed);
-        let middle = root.bounded_child(&original, "worker", "middle").unwrap();
+        let middle = root
+            .bounded_child(&original, "worker", "middle", None)
+            .unwrap();
         let publish = |setting: &str, value: &str| {
             let mut next = original.as_ref().clone();
             next.set_prop(setting, value).unwrap();
@@ -615,7 +644,7 @@ mod tests {
         ] {
             publish(setting, value);
             // A new delegation, and a tool a running child already holds.
-            root.require_delegate(&handle, &original, "worker", "leaf")
+            root.require_delegate(&handle, &original, "worker", "leaf", None)
                 .unwrap_or_else(|error| panic!("{setting}: {error}"));
             middle
                 .require_installed()
@@ -647,11 +676,77 @@ mod tests {
             publish(setting, value);
             assert_eq!(
                 [
-                    root.require_delegate(&handle, &original, "worker", "leaf"),
+                    root.require_delegate(&handle, &original, "worker", "leaf", None),
                     middle.require_installed(),
                 ],
                 [Err(Refusal::BindingChanged), Err(Refusal::BindingChanged)],
                 "{setting}"
+            );
+        }
+    }
+
+    /// An agent created after the registration has no earlier grant to be held
+    /// to, so its admission stands in for one. An agent the registration knows
+    /// keeps its own.
+    #[test]
+    fn only_a_later_agent_is_held_to_its_admission() {
+        let (_tmp, live, installed) = fixture();
+        let handle = live.handle();
+        let publish = |config: &Config| {
+            live.publish(live.next_revision().unwrap(), config.clone())
+                .unwrap();
+        };
+        let mut config = handle.snapshot();
+        let mut peer = config.agents["worker"].clone();
+        config.agents.insert("known".into(), peer.clone());
+        let off = AliasedAgentConfig {
+            enabled: false,
+            ..peer.clone()
+        };
+        config.agents.insert("off".into(), off);
+        publish(&config);
+        let original = Arc::new(config);
+        let root = super::NativeToolPolicy::new(handle.clone(), "worker", &original, installed);
+
+        let mut grown = original.as_ref().clone();
+        peer.skill_bundles.push("added".into());
+        for alias in ["known", "off", "later"] {
+            grown.agents.insert(alias.into(), peer.clone());
+        }
+        let require = |target, admitted| {
+            root.require_delegate(&handle, &original, "worker", target, admitted)
+        };
+        for (target, admitted) in [
+            ("known", None),
+            ("known", Some(&grown)),
+            ("off", None),
+            ("later", None),
+        ] {
+            publish(&grown);
+            assert_eq!(require(target, admitted), Err(Refusal::BindingChanged));
+            let child = root.bounded_child(&original, "worker", target, admitted);
+            assert!(matches!(child, Err(Refusal::BindingChanged)), "{target}");
+        }
+        for target in ["off", "later"] {
+            publish(&grown);
+            require(target, Some(&grown)).unwrap();
+            let child = root
+                .bounded_child(&original, "worker", target, Some(&grown))
+                .unwrap();
+            child.require_installed().unwrap();
+
+            let mut changed = grown.clone();
+            changed
+                .agents
+                .get_mut(target)
+                .unwrap()
+                .skill_bundles
+                .clear();
+            publish(&changed);
+            assert_eq!(
+                [require(target, Some(&grown)), child.require_installed()],
+                [Err(Refusal::BindingChanged), Err(Refusal::BindingChanged)],
+                "{target}"
             );
         }
     }

@@ -4919,7 +4919,9 @@ mod tests {
             .unwrap();
         let sum = serde_json::json!({"function": "add", "values": [1, 2]});
         assert!(other.execute(sum).await.unwrap().success);
-        delegate.require_current_native_target("child").unwrap();
+        delegate
+            .require_current_native_target("child", None)
+            .unwrap();
         let mut reordered = config.clone();
         let commands = &mut reordered
             .risk_profiles
@@ -4930,7 +4932,9 @@ mod tests {
         commands.reverse();
         live.publish(live.next_revision().unwrap(), reordered)
             .unwrap();
-        delegate.require_current_native_target("child").unwrap();
+        delegate
+            .require_current_native_target("child", None)
+            .unwrap();
         for key in [
             "tools",
             "workspace",
@@ -4983,7 +4987,9 @@ mod tests {
             live.publish(live.next_revision().unwrap(), changed)
                 .unwrap();
             assert!(
-                delegate.require_current_native_target("child").is_err(),
+                delegate
+                    .require_current_native_target("child", None)
+                    .is_err(),
                 "{key}"
             );
         }
@@ -4991,7 +4997,11 @@ mod tests {
         disabled.agents.get_mut("child").unwrap().enabled = false;
         live.publish(live.next_revision().unwrap(), disabled)
             .unwrap();
-        assert!(delegate.require_current_native_target("child").is_err());
+        assert!(
+            delegate
+                .require_current_native_target("child", None)
+                .is_err()
+        );
         let mut narrowed = config.clone();
         narrowed
             .risk_profiles
@@ -5001,10 +5011,16 @@ mod tests {
             .clear();
         live.publish(live.next_revision().unwrap(), narrowed)
             .unwrap();
-        assert!(delegate.require_current_native_target("child").is_err());
+        assert!(
+            delegate
+                .require_current_native_target("child", None)
+                .is_err()
+        );
         live.publish(live.next_revision().unwrap(), config.clone())
             .unwrap();
-        delegate.require_current_native_target("child").unwrap();
+        delegate
+            .require_current_native_target("child", None)
+            .unwrap();
         // No operands. Distinguish normal validation from a policy
         // refusal before and after publication without starting any work.
         for (name, missing) in [
