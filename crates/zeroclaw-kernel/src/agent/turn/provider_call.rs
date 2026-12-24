@@ -2629,6 +2629,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
             )
             .await
             .expect("pre-output refusal is recovered by the next candidate");

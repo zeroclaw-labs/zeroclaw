@@ -15385,7 +15385,9 @@ mod tests {
                 agent.prompt_builder =
                     SystemPromptBuilder::default().add_section(Box::new(FailingPromptSection));
             }
-            let result = agent.compact_native_context(Arc::clone(&native)).await;
+            let native_port: Arc<dyn zeroclaw_api::session_events::capture::SessionContextPort> =
+                native.clone();
+            let result = agent.compact_native_context(native_port).await;
             if fail_prompt {
                 assert!(
                     result
@@ -24155,6 +24157,7 @@ model_provider = "custom.only"
         let response = agent
             .model_provider
             .chat_with_system(None, "hello", "edge-model", None)
+            .await
             .expect("switched target provider should answer");
         assert_eq!(response, "target");
         assert_eq!(current_capture.requests.load(Ordering::SeqCst), 0);

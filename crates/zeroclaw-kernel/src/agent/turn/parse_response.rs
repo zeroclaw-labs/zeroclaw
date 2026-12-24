@@ -3,8 +3,6 @@
 //! history construction. Accepted-only telemetry is emitted by the caller
 //! after it commits the classification.
 
-use crate::agent::prompt::redact_session_prompt_text_protocol_for_export;
-
 use super::context::TurnCtx;
 use super::protocol_detect::{
     detect_internal_protocol_without_tools, detect_tool_call_parse_issue_for_known_tools,
@@ -879,7 +877,10 @@ mod argument_preservation_tests {
                 .expect("the production parser must emit its parse-issue event");
                 assert_eq!(
                     logged["attributes"]["response"],
-                    redact_session_prompt_text_protocol_for_export(&malformed).as_ref()
+                    crate::agent::prompt::redact_session_prompt_text_protocol_for_export(
+                        &malformed,
+                    )
+                    .as_ref()
                 );
                 assert!(!logged.to_string().contains(marker));
             }
@@ -913,7 +914,8 @@ mod argument_preservation_tests {
             .expect("the production response recorder must emit its INFO event");
             assert_eq!(
                 response_logged["attributes"]["raw_response"],
-                redact_session_prompt_text_protocol_for_export(&malformed).as_ref()
+                crate::agent::prompt::redact_session_prompt_text_protocol_for_export(&malformed)
+                    .as_ref()
             );
             assert!(!response_logged.to_string().contains(marker));
         }
