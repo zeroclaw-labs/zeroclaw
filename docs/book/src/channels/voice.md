@@ -1,6 +1,6 @@
 # Voice & Telephony
 
-Real-time voice input and output. Four channels cover the matrix: inbound calls, local microphone wake, outbound speech synthesis, and SIP-grade real-time conversation.
+Real-time voice input and output. ClawdTalk covers supported phone calls. Voice Wake covers local microphone wake, and TTS covers outbound speech synthesis. Voice Call remains a configuration scaffold until production send and listen exist.
 
 ## ClawdTalk (real-time SIP)
 

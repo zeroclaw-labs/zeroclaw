@@ -1,4 +1,8 @@
-//! Real-time voice call channel for Twilio, Telnyx, and Plivo.
+//! Voice Call scaffold for Twilio, Telnyx, and Plivo.
+//!
+//! Production `send` and `listen` are not implemented. Helper methods such as
+//! inbound bookkeeping and `place_call` remain for later wiring or the public
+//! facade cleanup in issue 9670.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -89,7 +93,20 @@ pub struct TranscriptEntry {
 
 // ── Channel implementation ────────────────────────────────────────
 
-/// Voice call channel — handles telephony via Twilio, Telnyx, or Plivo.
+/// Distinguishes why a Voice Call health probe failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VoiceCallHealth {
+    /// Required credentials are missing, so the provider was not contacted.
+    ConfigurationIncomplete,
+    /// Credentials are present, but the provider API could not be reached.
+    ProviderUnreachable,
+    /// Credentials and provider reachability were checked, but production
+    /// send/listen are still unimplemented.
+    Unimplemented,
+}
+
+/// Voice Call scaffold for Twilio, Telnyx, or Plivo. Production send and listen
+/// are not implemented.
 pub struct VoiceCallChannel {
     config: VoiceCallConfig,
     /// The alias key under `[channels.voice_call.<alias>]` this handle is
@@ -97,6 +114,8 @@ pub struct VoiceCallChannel {
     alias: String,
     active_calls: Arc<Mutex<HashMap<String, CallRecord>>>,
     client: reqwest::Client,
+    #[cfg(test)]
+    api_base_override: Option<String>,
 }
 
 impl VoiceCallChannel {
@@ -106,15 +125,102 @@ impl VoiceCallChannel {
             alias: alias.into(),
             active_calls: Arc::new(Mutex::new(HashMap::new())),
             client: zeroclaw_config::schema::build_runtime_proxy_client("channel.voice_call"),
+            #[cfg(test)]
+            api_base_override: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        self.api_base_override = Some(api_base.into());
+        self
     }
 
     /// Get the provider-specific API base URL.
     fn api_base_url(&self) -> &str {
+        #[cfg(test)]
+        if let Some(base) = self.api_base_override.as_deref() {
+            return base;
+        }
         match self.config.model_provider {
             VoiceProvider::Twilio => "https://api.twilio.com/2010-04-01",
             VoiceProvider::Telnyx => "https://api.telnyx.com/v2",
             VoiceProvider::Plivo => "https://api.plivo.com/v1",
+        }
+    }
+
+    /// Probe configuration and provider reachability without treating the
+    /// unimplemented channel as healthy.
+    pub(crate) async fn health_status(&self) -> VoiceCallHealth {
+        if !self.config.has_required_credentials() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "reason": "configuration",
+                        "model_provider": self.config.model_provider
+                    })),
+                "voice call health check failed: configuration incomplete"
+            );
+            return VoiceCallHealth::ConfigurationIncomplete;
+        }
+
+        let test_url = match self.config.model_provider {
+            VoiceProvider::Twilio => {
+                format!(
+                    "{}/Accounts/{}.json",
+                    self.api_base_url(),
+                    self.config.account_id
+                )
+            }
+            VoiceProvider::Telnyx => format!("{}/connections", self.api_base_url()),
+            VoiceProvider::Plivo => {
+                format!(
+                    "{}/Account/{}/",
+                    self.api_base_url(),
+                    self.config.account_id
+                )
+            }
+        };
+
+        match self.client.get(&test_url).send().await {
+            Ok(resp) => {
+                // 401 is expected without valid auth — it means the API is reachable
+                let reachable = resp.status().is_success() || resp.status().as_u16() == 401;
+                if reachable {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "reason": "unimplemented",
+                                "model_provider": self.config.model_provider,
+                                "provider_reachable": true
+                            })),
+                        "voice call health check failed: send/listen not implemented"
+                    );
+                    VoiceCallHealth::Unimplemented
+                } else {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "reason": "provider",
+                                "model_provider": self.config.model_provider,
+                                "provider_reachable": false,
+                                "status": resp.status().as_u16()
+                            })),
+                        "voice call health check failed: provider unreachable"
+                    );
+                    VoiceCallHealth::ProviderUnreachable
+                }
+            }
+            Err(e) => {
+                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"reason": "provider", "error": format!("{}", e), "model_provider": self.config.model_provider})), "voice call health check failed: provider unreachable");
+                VoiceCallHealth::ProviderUnreachable
+            }
         }
     }
 
@@ -422,62 +528,11 @@ impl Channel for VoiceCallChannel {
     }
 
     async fn health_check(&self) -> bool {
-        if !self.config.has_required_credentials() {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({
-                        "reason": "configuration",
-                        "model_provider": self.config.model_provider
-                    })),
-                "voice call health check failed: configuration incomplete"
-            );
-            return false;
-        }
-
-        // Production send/listen are not implemented, so a reachable provider
-        // API must not be reported as a healthy Voice Call channel.
-        let test_url = match self.config.model_provider {
-            VoiceProvider::Twilio => {
-                format!(
-                    "{}/Accounts/{}.json",
-                    self.api_base_url(),
-                    self.config.account_id
-                )
-            }
-            VoiceProvider::Telnyx => format!("{}/connections", self.api_base_url()),
-            VoiceProvider::Plivo => {
-                format!(
-                    "{}/Account/{}/",
-                    self.api_base_url(),
-                    self.config.account_id
-                )
-            }
-        };
-
-        match self.client.get(&test_url).send().await {
-            Ok(resp) => {
-                // 401 is expected without valid auth — it means the API is reachable
-                let reachable = resp.status().is_success() || resp.status().as_u16() == 401;
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({
-                            "reason": if reachable { "unimplemented" } else { "provider" },
-                            "model_provider": self.config.model_provider,
-                            "provider_reachable": reachable
-                        })),
-                    "voice call health check failed: send/listen not implemented"
-                );
-                false
-            }
-            Err(e) => {
-                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"reason": "provider", "error": format!("{}", e), "model_provider": self.config.model_provider})), "voice call health check failed: provider unreachable");
-                false
-            }
-        }
+        // Voice Call remains unimplemented, so every health outcome is unhealthy.
+        // `health_status` still records whether the failure was configuration,
+        // provider reachability, or the missing send/listen implementation.
+        let _ = self.health_status().await;
+        false
     }
 
     async fn start_typing(&self, _recipient: &str) -> Result<()> {
@@ -825,10 +880,44 @@ mod tests {
     async fn health_check_fails_when_configuration_is_incomplete() {
         let mut config = test_config();
         config.account_id.clear();
-        let channel = VoiceCallChannel::new("testbot", config);
+        let channel = VoiceCallChannel::new("testbot", config).with_api_base("http://127.0.0.1:1");
+        assert_eq!(
+            channel.health_status().await,
+            VoiceCallHealth::ConfigurationIncomplete
+        );
         assert!(
             !channel.health_check().await,
             "missing credentials must fail health without treating the channel as live"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_status_reports_provider_unreachable_separately_from_configuration() {
+        let channel =
+            VoiceCallChannel::new("testbot", test_config()).with_api_base("http://127.0.0.1:1");
+        assert_eq!(
+            channel.health_status().await,
+            VoiceCallHealth::ProviderUnreachable
+        );
+        assert!(!channel.health_check().await);
+    }
+
+    #[tokio::test]
+    async fn health_status_reports_unimplemented_when_provider_is_reachable() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let channel = VoiceCallChannel::new("testbot", test_config()).with_api_base(server.uri());
+        assert_eq!(
+            channel.health_status().await,
+            VoiceCallHealth::Unimplemented
+        );
+        assert!(
+            !channel.health_check().await,
+            "a reachable provider must not make unimplemented Voice Call healthy"
         );
     }
 
