@@ -20,11 +20,11 @@ trims, and the dashboard's Logs page works without further configuration.
 
 On a running supervised daemon, a published edit to
 `observability.log_persistence_max_entries` takes effect when the rolling
-writer next processes a row. If publication is in progress, the writer
-retries on the next row. The same 25% trim margin applies. Lowering the
-limit can discard earlier rows, and raising it cannot restore them. The
-installed mode and path must stay the same. Changing the destination or
-switching persistence modes still requires a reload.
+writer next appends a row. If an edit is being published at that moment, the
+row trims nothing and a later one applies the limit. The same 25% trim margin
+applies. Lowering the limit can discard earlier rows, and raising it cannot
+restore them. Changing the destination or switching persistence modes still
+requires a reload. Until then the open log keeps the last limit read for it.
 
 `log_persistence = "none"` disables persistence entirely but does not gate the broadcast stream used by dashboard SSE or native OTLP export. The optional typed `Observer` bridge is also independent of persistence, but it receives canonical log events only when explicitly bound; the current production bootstrap does not install that binding.
 
