@@ -449,6 +449,7 @@ impl Agent {
                 runtime: source.runtime.clone(),
                 caller_allowed: None,
                 connect_mcp: false,
+                interactive: false,
                 connect_peripherals: false,
                 exclude_memory: false,
                 acp_delivery: false,

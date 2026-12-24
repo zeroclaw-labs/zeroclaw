@@ -73,6 +73,7 @@ async fn assemble_pipeline(
     config.pipeline.max_steps = 20;
     config.pipeline.allowed_tools = vec!["shell".to_string(), "file_write".to_string()];
     ScopedToolRegistry::assemble(ScopedAssembly {
+        interactive: false,
         config: &config,
         agent_alias: "default",
         security: &security,
@@ -270,6 +271,7 @@ async fn assert_principal_binding_actual_captures(acp_delivery: bool) {
         .prove_native_memory_routed_for_test(&actual_store)
         .unwrap();
     let mut assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+        interactive: false,
         config: &config,
         agent_alias: "default",
         security: &security,
@@ -418,6 +420,7 @@ async fn scoped_assembly_threads_configured_nat64_prefixes_to_skill_http() {
     };
     let security = Arc::new(SecurityPolicy::default());
     let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+        interactive: false,
         config: &config,
         agent_alias: "default",
         security: &security,
