@@ -26225,7 +26225,7 @@ command = "rm independent-delegate-marker"
     #[tokio::test]
     async fn dispatch_binding_rechecks_a_target_without_tools() {
         let (server, wire) =
-            start_scripted_chat_server(&[heavy_usage_completion("answered")]).await;
+            start_scripted_chat_server(&vec![heavy_usage_completion("answered"); 2]).await;
         let (config, _tmp) =
             fallback_delegate_config(server.uri.clone(), server.uri.clone(), false);
         let live = zeroclaw_config::live::LiveConfig::new((*config).clone());
@@ -26233,13 +26233,23 @@ command = "rm independent-delegate-marker"
             .with_live_config(Some(live.handle()))
             .with_native_dispatch_for_test();
         let request = json!({"agent":"target", "prompt":"check"});
-        let answered = tool.execute(request.clone()).await.unwrap();
-        assert!(
-            answered.success && answered.output.contains("answered"),
-            "{answered:?}"
-        );
-
         let mut changed = (*config).clone();
+        for edited in [false, true] {
+            if edited {
+                // Neither edit grants or takes away anything.
+                let profile = changed.risk_profiles.get_mut("delegating").unwrap();
+                profile.approval_preview_chars = 100;
+                changed.tools.optional.push("calculator".into());
+                live.publish(live.next_revision().unwrap(), changed.clone())
+                    .unwrap();
+            }
+            let answered = tool.execute(request.clone()).await.unwrap();
+            assert!(
+                answered.success && answered.output.contains("answered"),
+                "{answered:?}"
+            );
+        }
+
         changed
             .agents
             .get_mut("target")
@@ -26253,7 +26263,7 @@ command = "rm independent-delegate-marker"
             refused.downcast_ref(),
             Some(&DispatchPolicyError::BindingChanged)
         );
-        assert_eq!(wire.lock().unwrap().len(), 1, "the target was asked again");
+        assert_eq!(wire.lock().unwrap().len(), 2, "the target was asked again");
     }
 
     #[tokio::test]

@@ -63,6 +63,17 @@ impl BuiltinToolsConfig {
                 .iter()
                 .any(|entry| entry == name || entry == "*")
     }
+
+    /// The entries that decide [`Self::is_enabled`], whatever their order.
+    /// `"*"` makes every other entry redundant, and core tools need none.
+    pub(crate) fn selection(&self) -> std::collections::BTreeSet<&str> {
+        let all = self.optional.iter().any(|entry| entry == "*");
+        self.optional
+            .iter()
+            .map(String::as_str)
+            .filter(|entry| *entry == "*" || !(all || CORE_TOOL_NAMES.contains(entry)))
+            .collect()
+    }
 }
 
 #[cfg(test)]

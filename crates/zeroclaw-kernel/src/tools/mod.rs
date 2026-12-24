@@ -4838,9 +4838,10 @@ mod tests {
             "memory_store".to_string(),
         ];
         config.scheduler.enabled = false;
-        config
-            .risk_profiles
-            .insert("bound".into(), Default::default());
+        // The command parser skips a blank entry, so it must not stop a tool.
+        let mut bound = zeroclaw_config::schema::RiskProfileConfig::default();
+        bound.allowed_commands.push(String::new());
+        config.risk_profiles.insert("bound".into(), bound);
         config
             .risk_profiles
             .insert("child-role".into(), Default::default());
@@ -4920,12 +4921,13 @@ mod tests {
         assert!(other.execute(sum).await.unwrap().success);
         delegate.require_current_native_target("child").unwrap();
         let mut reordered = config.clone();
-        reordered
+        let commands = &mut reordered
             .risk_profiles
             .get_mut("bound")
             .unwrap()
-            .allowed_commands
-            .reverse();
+            .allowed_commands;
+        commands.retain(|command| !command.is_empty());
+        commands.reverse();
         live.publish(live.next_revision().unwrap(), reordered)
             .unwrap();
         delegate.require_current_native_target("child").unwrap();

@@ -5,8 +5,9 @@
 //! a replacement for the published config or a daemon-wide acknowledgement.
 //! Pass it explicitly to participating tasks. Detached work must call
 //! [`DispatchPolicy::pin`] again when admitted.
-use super::{SecurityPolicy, allowlist_covers};
+use super::{SecurityPolicy, allowlist_covers, parse_allowlist_entry};
 use crate::live::{ConfigRevision, LiveConfigHandle, LiveConfigReadGuard};
+use crate::schema::{Config, RuntimeProfileConfig};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -47,7 +48,7 @@ pub struct NativeToolPolicy {
     session_prompt_approval: crate::schema::SessionPromptApproval,
     // Only bounded children carry this. Share their existing registration
     // config and keep the actual aliases traversed, never a second policy.
-    bounded: Option<(Arc<crate::schema::Config>, Vec<String>)>,
+    bounded: Option<(Arc<Config>, Vec<String>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -125,7 +126,7 @@ impl NativeToolPolicy {
     /// must still satisfy the owner's ceiling and every intervening grant.
     pub fn bounded_child(
         &self,
-        original: &Arc<crate::schema::Config>,
+        original: &Arc<Config>,
         caller: &str,
         target: &str,
     ) -> Result<Arc<Self>, DispatchPolicyError> {
@@ -139,11 +140,7 @@ impl NativeToolPolicy {
         Ok(Arc::new(child))
     }
 
-    fn require_caller(
-        &self,
-        original: &crate::schema::Config,
-        caller: &str,
-    ) -> Result<(), DispatchPolicyError> {
+    fn require_caller(&self, original: &Config, caller: &str) -> Result<(), DispatchPolicyError> {
         let matches = match &self.bounded {
             None => self.agent == caller,
             Some((registration, lineage)) => {
@@ -180,7 +177,7 @@ impl NativeToolPolicy {
     pub fn require_delegate(
         &self,
         live: &LiveConfigHandle,
-        original: &crate::schema::Config,
+        original: &Config,
         caller: &str,
         target: &str,
     ) -> Result<(), DispatchPolicyError> {
@@ -192,28 +189,31 @@ impl NativeToolPolicy {
         self.require_installed_at(&current)?;
         // Bounded registrations already checked the entire lineage under
         // this guard. A root registration still needs its own grants checked.
-        for alias in self
-            .bounded
-            .is_none()
-            .then_some(caller)
-            .into_iter()
-            .chain([target])
-        {
-            if Self::delegation_inputs(original, alias)?
-                != Self::delegation_inputs(&current, alias)?
-            {
-                return Err(DispatchPolicyError::BindingChanged);
-            }
+        if self.bounded.is_none() {
+            Self::require_same_grants(original, &current, caller)?;
+        }
+        Self::require_same_grants(original, &current, target)
+    }
+
+    fn require_same_grants(
+        registered: &Config,
+        current: &Config,
+        alias: &str,
+    ) -> Result<(), DispatchPolicyError> {
+        if Self::delegation_inputs(registered, alias)? != Self::delegation_inputs(current, alias)? {
+            return Err(DispatchPolicyError::BindingChanged);
         }
         Ok(())
     }
 
-    // Compare the registered bindings, grants and entire risk/runtime
-    // profiles without retaining, publishing or logging the serialized
-    // view. Provider selection has its own turn boundary. Command order
-    // does not alter the set of grants.
+    // Compare the registered bindings and whatever the risk/runtime profiles
+    // grant or limit, without retaining, publishing or logging the serialized
+    // view. Provider selection has its own turn boundary. Neither the order of
+    // the commands nor a blank among them alters the set of grants. A profile
+    // setting is compared unless it is reset below, so a new one stops
+    // delegation until someone has judged it.
     fn delegation_inputs(
-        config: &crate::schema::Config,
+        config: &Config,
         alias: &str,
     ) -> Result<serde_json::Value, DispatchPolicyError> {
         fn bundles<'a, T>(
@@ -230,7 +230,33 @@ impl NativeToolPolicy {
             .risk_profile_for_agent(alias)
             .ok_or(DispatchPolicyError::BindingChanged)?
             .clone();
+        risk.allowed_commands
+            .retain(|entry| parse_allowlist_entry(entry).is_some());
         risk.allowed_commands.sort_unstable();
+        // How much of an argument the approval prompt shows, not when it asks.
+        risk.approval_preview_chars = 0;
+        // How the target's own loop builds its requests and keeps its history.
+        // None of these decides whether a call may run.
+        let runtime = config
+            .runtime_profile_for_agent(alias)
+            .map(|profile| RuntimeProfileConfig {
+                max_history_messages: None,
+                max_context_tokens: None,
+                context_compact_ratio: None,
+                compact_context: None,
+                parallel_tools: None,
+                single_tool_rounds: None,
+                tool_elicitation: None,
+                deferred_builtin_tools: false,
+                max_system_prompt_chars: None,
+                max_tool_result_chars: None,
+                keep_tool_context_turns: None,
+                memory_recall_limit: None,
+                thinking: Default::default(),
+                history_pruning: Default::default(),
+                eval: Default::default(),
+                ..profile.clone()
+            });
         serde_json::to_value((
             &config.config_path,
             &config.data_dir,
@@ -246,8 +272,8 @@ impl NativeToolPolicy {
             agent.delegate_same_risk_profile,
             &agent.delegates,
             &risk,
-            config.runtime_profile_for_agent(alias),
-            (&config.delegate, &config.tools),
+            &runtime,
+            (&config.delegate, config.tools.selection()),
         ))
         .map_err(|_| DispatchPolicyError::BindingChanged)
     }
@@ -285,11 +311,7 @@ impl DispatchPolicy {
     ) -> Result<Self, DispatchPolicyError> {
         if let Some((original, lineage)) = registration.and_then(|r| r.bounded.as_ref()) {
             for alias in lineage {
-                if NativeToolPolicy::delegation_inputs(original, alias)?
-                    != NativeToolPolicy::delegation_inputs(config, alias)?
-                {
-                    return Err(DispatchPolicyError::BindingChanged);
-                }
+                NativeToolPolicy::require_same_grants(original, config, alias)?;
             }
         }
         let binding = config
@@ -539,6 +561,99 @@ mod tests {
             }
             writer.join().unwrap();
         });
+    }
+
+    #[test]
+    fn delegation_compares_what_grants_or_restricts_and_nothing_else() {
+        let (_tmp, live, installed) = fixture();
+        let handle = live.handle();
+        let mut config = handle.snapshot();
+        let role = config.risk_profiles["bounded"].clone();
+        config.risk_profiles.insert("peer".into(), role);
+        config
+            .runtime_profiles
+            .insert("peer".into(), Default::default());
+        for alias in ["middle", "leaf"] {
+            let mut agent = config.agents["worker"].clone();
+            agent.risk_profile = "peer".into();
+            agent.runtime_profile = "peer".into();
+            config.agents.insert(alias.into(), agent);
+        }
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        let original = Arc::new(config);
+        let root = super::NativeToolPolicy::new(handle.clone(), "worker", &original, installed);
+        let middle = root.bounded_child(&original, "worker", "middle").unwrap();
+        let publish = |setting: &str, value: &str| {
+            let mut next = original.as_ref().clone();
+            next.set_prop(setting, value).unwrap();
+            live.publish(live.next_revision().unwrap(), next).unwrap();
+        };
+
+        for (setting, value) in [
+            (
+                "risk_profiles.peer.allowed_commands",
+                r#"["pwd", "", "echo"]"#,
+            ),
+            ("risk_profiles.peer.approval_preview_chars", "100"),
+            ("runtime_profiles.peer.compact_context", "true"),
+            ("runtime_profiles.peer.context_compact_ratio", "0.9"),
+            ("runtime_profiles.peer.deferred_builtin_tools", "true"),
+            ("runtime_profiles.peer.eval.max_retries", "9"),
+            ("runtime_profiles.peer.history_pruning.enabled", "true"),
+            ("runtime_profiles.peer.keep_tool_context_turns", "0"),
+            ("runtime_profiles.peer.max_context_tokens", "9000"),
+            ("runtime_profiles.peer.max_history_messages", "9"),
+            ("runtime_profiles.peer.max_system_prompt_chars", "9000"),
+            ("runtime_profiles.peer.max_tool_result_chars", "9000"),
+            ("runtime_profiles.peer.memory_recall_limit", "1"),
+            ("runtime_profiles.peer.parallel_tools", "true"),
+            ("runtime_profiles.peer.single_tool_rounds", "true"),
+            ("runtime_profiles.peer.thinking.native_thinking", "true"),
+            ("runtime_profiles.peer.tool_elicitation", "true"),
+            ("tools.optional", r#"["*", "calculator"]"#),
+        ] {
+            publish(setting, value);
+            // A new delegation, and a tool a running child already holds.
+            root.require_delegate(&handle, &original, "worker", "leaf")
+                .unwrap_or_else(|error| panic!("{setting}: {error}"));
+            middle
+                .require_installed()
+                .unwrap_or_else(|error| panic!("{setting}: {error}"));
+        }
+
+        // Grants, limits and tool selection, whichever way they move.
+        for (setting, value) in [
+            ("risk_profiles.peer.allowed_commands", r#"["echo"]"#),
+            ("risk_profiles.peer.always_ask", r#"["shell"]"#),
+            ("risk_profiles.peer.auto_approve", r#"["shell"]"#),
+            ("risk_profiles.peer.excluded_tools", r#"["shell"]"#),
+            ("risk_profiles.peer.sandbox_enabled", "true"),
+            ("runtime_profiles.peer.agentic", "true"),
+            ("runtime_profiles.peer.agentic_timeout_secs", "900"),
+            ("runtime_profiles.peer.builtin_skills", "true"),
+            ("runtime_profiles.peer.delegation_timeout_secs", "900"),
+            ("runtime_profiles.peer.max_actions_per_hour", "900"),
+            ("runtime_profiles.peer.max_cost_per_day_cents", "900"),
+            ("runtime_profiles.peer.max_delegation_depth", "9"),
+            ("runtime_profiles.peer.max_execution_tree_iterations", "9"),
+            ("runtime_profiles.peer.max_tool_iterations", "9"),
+            ("runtime_profiles.peer.shell_max_memory_mb", "900"),
+            ("runtime_profiles.peer.shell_timeout_secs", "900"),
+            ("runtime_profiles.peer.strict_tool_parsing", "true"),
+            ("delegate.timeout_secs", "900"),
+            ("tools.optional", "[]"),
+        ] {
+            publish(setting, value);
+            assert_eq!(
+                [
+                    root.require_delegate(&handle, &original, "worker", "leaf"),
+                    middle.require_installed(),
+                ],
+                [Err(Refusal::BindingChanged), Err(Refusal::BindingChanged)],
+                "{setting}"
+            );
+        }
     }
 
     #[test]
