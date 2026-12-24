@@ -25,6 +25,10 @@ const FFMPEG_BIN: &str = "ffmpeg";
 /// Maximum time allowed for ffmpeg audio normalization.
 const FFMPEG_NORMALIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Maximum ffmpeg stderr bytes retained for error messages. The rest of the
+/// pipe is still drained so ffmpeg never blocks on a full pipe.
+const MAX_FFMPEG_STDERR_BYTES: usize = 8 * 1024;
+
 const GOOGLE_STT_ENDPOINT: &str = "https://speech.googleapis.com/v1/speech:recognize";
 const GOOGLE_API_KEY_HEADER: &str = "x-goog-api-key";
 
@@ -167,6 +171,35 @@ async fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Drain `reader` to EOF, retaining at most `max_bytes` and reporting whether
+/// any bytes were dropped.
+async fn read_capped_stderr<R>(mut reader: R, max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut retained = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let count = reader.read(&mut chunk).await?;
+        if count == 0 {
+            return Ok((retained, truncated));
+        }
+        let remaining = max_bytes.saturating_sub(retained.len());
+        if remaining > 0 {
+            let keep = count.min(remaining);
+            retained.extend_from_slice(&chunk[..keep]);
+            if keep < count {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+}
+
 impl AudioNormalizer {
     /// Normalize audio to 16 kHz mono PCM WAV with EBU R128 loudness
     /// normalization.
@@ -211,7 +244,7 @@ impl AudioNormalizer {
         // on a write chunk boundary.
         let output_limit = max_audio_bytes.saturating_add(1);
 
-        let child = tokio::process::Command::new(&self.ffmpeg_bin)
+        let mut child = tokio::process::Command::new(&self.ffmpeg_bin)
             .arg("-hide_banner")
             .arg("-nostdin")
             .arg("-loglevel")
@@ -247,19 +280,39 @@ impl AudioNormalizer {
                 )
             })?;
 
-        let output = tokio::time::timeout(self.timeout, child.wait_with_output())
-            .await
-            .with_context(|| {
-                format!(
-                    "ffmpeg audio normalization timed out after {:?}",
-                    self.timeout
-                )
-            })?
-            .context("ffmpeg audio normalization process error")?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .context("failed to capture ffmpeg stderr")?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("ffmpeg audio normalization failed: {}", stderr.trim());
+        let (status, stderr, stderr_truncated) = tokio::time::timeout(self.timeout, async {
+            let wait = child.wait();
+            let read_stderr = read_capped_stderr(stderr_pipe, MAX_FFMPEG_STDERR_BYTES);
+            let (status, stderr_result) = tokio::join!(wait, read_stderr);
+            let status = status.context("ffmpeg audio normalization process error")?;
+            let (stderr, truncated) = stderr_result.context("failed to read ffmpeg stderr")?;
+            Ok::<_, anyhow::Error>((status, stderr, truncated))
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "ffmpeg audio normalization timed out after {:?}",
+                self.timeout
+            )
+        })??;
+
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr);
+            let suffix = if stderr_truncated {
+                " [stderr truncated]"
+            } else {
+                ""
+            };
+            bail!(
+                "ffmpeg audio normalization failed: {}{}",
+                stderr.trim(),
+                suffix
+            );
         }
 
         let output_size = tokio::fs::metadata(&output_path)
@@ -3410,6 +3463,38 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&path, permissions).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn normalize_audio_caps_and_drains_ffmpeg_stderr() {
+        let script_dir = tempfile::TempDir::new().unwrap();
+        // Emit more than the pipe buffer so the child blocks unless stderr is
+        // drained continuously after the retained buffer is full.
+        let script = write_fake_ffmpeg(
+            &script_dir,
+            r#"head -c 2097152 /dev/zero | tr '\0' x >&2
+exit 1"#,
+        );
+        let normalizer = AudioNormalizer {
+            ffmpeg_bin: script,
+            timeout: std::time::Duration::from_secs(10),
+        };
+
+        let error = match normalizer.normalize(b"input", "voice.ogg", 1024).await {
+            Ok(_) => panic!("failing ffmpeg must return an error"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("[stderr truncated]"),
+            "truncated stderr must be marked, got: {message}"
+        );
+        assert!(
+            message.len() <= MAX_FFMPEG_STDERR_BYTES + 256,
+            "error message must stay capped, got {} bytes",
+            message.len()
+        );
     }
 
     #[cfg(unix)]
