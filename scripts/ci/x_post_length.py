@@ -23,12 +23,17 @@ WEIGHT_ONE_RANGES = (
     (8242, 8247),
 )
 
-# twitter-text extracts http(s) URLs and protocol-less domains. Release posts
-# use http(s) links; protocol-less www. hosts are included so a second URL in
-# the body still counts as 23.
-URL_RE = re.compile(
-    r"(?i)(?:https?://|www\.)[^\s<>\"']+"
+# twitter-text extracts http(s) URLs and protocol-less domains with a valid
+# TLD. Bare hosts such as zeroclaw.com count as 23, same as a shortened link.
+HTTP_URL_RE = re.compile(r"(?i)https?://[^\s<>\"']+")
+BARE_URL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9@/])"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z]{2,24}"
+    r"(?::\d{2,5})?"
+    r"(?:/[^\s<>\"']*)?"
 )
+INVALID_BARE_PRECEDING = frozenset("-_./")
 TRAILING_URL_PUNCT = ".,;:!?)]}'\""
 
 ZWJ = 0x200D
@@ -302,14 +307,30 @@ def emoji_cluster_end(text: str, start: int) -> int:
     return index if index > start else start
 
 
+def _trim_url_span(text: str, start: int, end: int) -> tuple[int, int]:
+    while end > start and text[end - 1] in TRAILING_URL_PUNCT:
+        end -= 1
+    return start, end
+
+
+def _overlaps(spans: list[tuple[int, int]], start: int, end: int) -> bool:
+    return any(not (end <= span_start or start >= span_end) for span_start, span_end in spans)
+
+
 def iter_url_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
-    for match in URL_RE.finditer(text):
-        start, end = match.span()
-        while end > start and text[end - 1] in TRAILING_URL_PUNCT:
-            end -= 1
+    for match in HTTP_URL_RE.finditer(text):
+        start, end = _trim_url_span(text, *match.span())
         if end > start:
             spans.append((start, end))
+    for match in BARE_URL_RE.finditer(text):
+        start, end = _trim_url_span(text, *match.span())
+        if end <= start or _overlaps(spans, start, end):
+            continue
+        if start > 0 and text[start - 1] in INVALID_BARE_PRECEDING:
+            continue
+        spans.append((start, end))
+    spans.sort()
     return spans
 
 
@@ -373,54 +394,58 @@ def _prefix_fitting(text: str, budget: int) -> str:
     return text[:last_fit]
 
 
-def _split_trailing_url(text: str) -> tuple[str, str]:
-    stripped = text.rstrip()
-    spans = iter_url_spans(stripped)
+def _word_cut(text: str, budget: int) -> str:
+    cut = _prefix_fitting(text, budget)
+    space = max(cut.rfind(" "), cut.rfind("\n"))
+    if space > 0:
+        cut = cut[:space]
+    return cut.rstrip()
+
+
+def _preserved_url_parts(text: str) -> tuple[str, str, str, str]:
+    """Return body, separator, last URL, and any text after that URL."""
+    spans = iter_url_spans(text)
     if not spans:
-        return text, ""
+        return text, "", "", ""
     start, end = spans[-1]
-    if end != len(stripped):
-        return text, ""
-    prefix = stripped[:start]
-    url = stripped[start:end]
-    return prefix, url
+    prefix = text[:start]
+    url = text[start:end]
+    after = text[end:]
+    separator = ""
+    body = prefix
+    if prefix.endswith("\n\n"):
+        separator = "\n\n"
+        body = prefix[:-2]
+    elif prefix.endswith("\n"):
+        separator = "\n"
+        body = prefix[:-1]
+    elif prefix and not prefix[-1].isspace():
+        separator = " "
+    return body, separator, url, after
 
 
 def fit_payload(text: str, limit: int = MAX_WEIGHTED_LENGTH) -> tuple[str, bool]:
-    """Shorten text to the weighted limit, keeping a trailing URL intact."""
+    """Shorten text to the weighted limit, keeping the last URL intact."""
     original = text
     text = nfc(text)
     if weighted_length(text) <= limit:
         return original, False
 
-    prefix, url = _split_trailing_url(text)
+    body, separator, url, after = _preserved_url_parts(text)
     if url:
-        separator = ""
-        body = prefix
-        if prefix.endswith("\n\n"):
-            separator = "\n\n"
-            body = prefix[:-2]
-        elif prefix.endswith("\n"):
-            separator = "\n"
-            body = prefix[:-1]
-        suffix = f"…{separator}{url}"
-        budget = limit - weighted_length(suffix)
-        cut = _prefix_fitting(body, budget)
-        space = max(cut.rfind(" "), cut.rfind("\n"))
-        if space > 0:
-            cut = cut[:space]
-        fitted = cut.rstrip() + suffix
+        trailing = after.rstrip()
+        suffix = f"…{separator}{url}{trailing}"
+        if weighted_length(suffix) > limit:
+            suffix = f"…{separator}{url}"
+        if weighted_length(suffix) > limit:
+            fitted = url
+        else:
+            fitted = _word_cut(body, limit - weighted_length(suffix)) + suffix
     else:
         suffix = "…"
-        budget = limit - weighted_length(suffix)
-        cut = _prefix_fitting(text, budget)
-        space = max(cut.rfind(" "), cut.rfind("\n"))
-        if space > 0:
-            cut = cut[:space]
-        fitted = cut.rstrip() + suffix
+        fitted = _word_cut(text, limit - weighted_length(suffix)) + suffix
 
     if weighted_length(fitted) > limit:
-        # Pathological suffix: keep the URL and drop the body.
         fitted = url if url else "…"
     return fitted, True
 

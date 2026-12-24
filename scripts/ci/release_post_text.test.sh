@@ -240,4 +240,20 @@ grep -Fq 'truncating at a word boundary' "$work/stderr" || fail "manual 281-weig
 [ "$(x_weight "$fitted")" -le 280 ] || fail "fitted manual text is $(x_weight "$fitted"), over 280"
 grep -Fq 'https://www.example.com/p' <<<"$fitted" || fail "manual truncation must keep the release link"
 
+# 15. Bare domains count as 23-weight URLs, including protocol-less hosts.
+[ "$(x_weight 'zeroclaw.com')" -eq 23 ] || fail "bare domain must weigh 23, got $(x_weight 'zeroclaw.com')"
+bare_payload="$(python3 -c "print(('word ' * 47) + 'zeroclaw.com\n\nhttps://www.example.com/p', end='')")"
+[ "$(x_weight "$bare_payload")" -eq 283 ] || fail "bare-domain fixture must weigh 283, got $(x_weight "$bare_payload")"
+fitted="$(printf '%s' "$bare_payload" | python3 "$weight_tool" fit --limit 280 2>"$work/stderr")"
+grep -Fq 'truncating at a word boundary' "$work/stderr" || fail "283-weight bare-domain payload must truncate"
+[ "$(x_weight "$fitted")" -le 280 ] || fail "fitted bare-domain payload is $(x_weight "$fitted"), over 280"
+grep -Fq 'https://www.example.com/p' <<<"$fitted" || fail "bare-domain truncation must keep the release link"
+
+# 16. fit_payload must keep a URL that is not last.
+manual_mid_url="$(python3 -c "print(('word ' * 60) + 'https://www.example.com/p details', end='')")"
+fitted="$(printf '%s' "$manual_mid_url" | python3 "$weight_tool" fit --limit 280 2>"$work/stderr")"
+grep -Fq 'truncating at a word boundary' "$work/stderr" || fail "overlong manual text with a middle URL must truncate"
+[ "$(x_weight "$fitted")" -le 280 ] || fail "fitted middle-URL text is $(x_weight "$fitted"), over 280"
+grep -Fq 'https://www.example.com/p' <<<"$fitted" || fail "truncation must keep a URL that is not last"
+
 echo "release_post_text.test.sh: all checks passed"
