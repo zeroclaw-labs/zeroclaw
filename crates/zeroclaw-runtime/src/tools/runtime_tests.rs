@@ -911,8 +911,9 @@ async fn every_registered_builtin_rechecks_its_agent_before_running() {
         .iter()
         .find(|tool| tool.name() == "calculator")
         .unwrap();
+    let sum = serde_json::json!({"function": "add", "values": [1, 2]});
     assert!(
-        calculator.execute(serde_json::json!({})).await.is_ok(),
+        calculator.execute(sum).await.unwrap().success,
         "positive control: an unchanged agent keeps its tools"
     );
 

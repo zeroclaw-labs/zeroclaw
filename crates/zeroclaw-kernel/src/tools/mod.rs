@@ -4741,10 +4741,8 @@ mod tests {
             .iter()
             .find(|tool| tool.name() == "shell")
             .unwrap();
-        let validation = shell.execute(serde_json::json!({})).await;
-        assert!(!validation.is_err_and(|error| {
-            error.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>()
-        }));
+        let validation = shell.execute(serde_json::json!({})).await.unwrap_err();
+        assert_eq!(validation.to_string(), "Missing 'command' parameter");
         for drift in ["workspace", "roots", "exclusions"] {
             let mut changed = config.clone();
             let profile = changed.risk_profiles.get_mut("role").unwrap();
@@ -4918,7 +4916,8 @@ mod tests {
             .iter()
             .find(|tool| tool.name() == "calculator")
             .unwrap();
-        assert!(other.execute(serde_json::json!({})).await.is_ok());
+        let sum = serde_json::json!({"function": "add", "values": [1, 2]});
+        assert!(other.execute(sum).await.unwrap().success);
         delegate.require_current_native_target("child").unwrap();
         let mut reordered = config.clone();
         reordered
@@ -5006,12 +5005,17 @@ mod tests {
         delegate.require_current_native_target("child").unwrap();
         // No operands. Distinguish normal validation from a policy
         // refusal before and after publication without starting any work.
-        for name in ["shell", "delegate", "memory_store"] {
+        for (name, missing) in [
+            ("shell", "command"),
+            ("delegate", "agent"),
+            ("memory_store", "key"),
+        ] {
             let held = tools.iter().find(|tool| tool.name() == name).unwrap();
-            let result = held.execute(serde_json::json!({})).await;
-            assert!(!result.is_err_and(|error| {
-                error.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>()
-            }));
+            let validation = held.execute(serde_json::json!({})).await.unwrap_err();
+            assert_eq!(
+                validation.to_string(),
+                format!("Missing '{missing}' parameter")
+            );
         }
         let file = serde_json::json!({"path": "restricted.txt"});
         let public = serde_json::json!({"path": "public.txt"});
@@ -5052,11 +5056,15 @@ mod tests {
         assert!(refusal.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>());
         let registered = tools.iter().find(|tool| tool.name() == "delegate").unwrap();
         for entry in [delegate.as_ref() as &dyn Tool, registered.as_ref()] {
-            for action in ["cancel_task", "await_sessions"] {
-                let management = entry.execute(serde_json::json!({"action":action})).await;
-                assert!(!management.is_err_and(|error| {
-                    error.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>()
-                }));
+            for (action, missing) in [("cancel_task", "task_id"), ("await_sessions", "task_ids")] {
+                let management = entry
+                    .execute(serde_json::json!({"action":action}))
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    management.to_string(),
+                    format!("Missing '{missing}' parameter for {action}")
+                );
             }
         }
         let refusal = other.execute(serde_json::json!({})).await.unwrap_err();
