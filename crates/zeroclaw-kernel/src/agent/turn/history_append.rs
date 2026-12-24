@@ -8,14 +8,9 @@
 //! none) and a `[Tool attachments: N]` count line plus N marker lines in the
 //! prompt-mode carrier (N aggregated across the round's tools).
 
-use zeroclaw_api::tool_carrier::{
-    marker_line, parse_marker_line, render_native_attachments, render_prompt_tool_carrier,
-};
-use zeroclaw_providers::{ChatMessage, ToolCall};
+use zeroclaw_providers::{ChatMessage, ToolCall, ToolResultMessage};
 
 use super::results_collect::ToolRoundResult;
-use crate::agent::prompt::{SESSION_PROMPT_HISTORY_RESULT_KEY, SESSION_PROMPT_TEXT_RESULT_MARKER};
-
 pub(crate) trait AssistantHistoryInput {
     fn into_assistant_history(self) -> ChatMessage;
 }
@@ -37,7 +32,7 @@ pub(crate) fn append_tool_round_to_history(
     assistant_history: impl AssistantHistoryInput,
     native_tool_calls: &[ToolCall],
     individual_results: &[ToolRoundResult],
-    tool_results: &str,
+    _tool_results: &str,
     use_native_tools: bool,
 ) {
     history.push(assistant_history.into_assistant_history());
@@ -55,40 +50,12 @@ pub(crate) fn append_tool_round_to_history(
                 ));
             }
         } else {
-            let sensitive = individual_results
-                .iter()
-                .any(|result| result.sensitive_session_prompt);
-            // Keep the attachment declaration at its fixed header position.
-            // Sensitivity travels in the body, which media rewrites preserve,
-            // so sliced exports remain private without breaking media parsing.
-            let marker = if sensitive {
-                SESSION_PROMPT_TEXT_RESULT_MARKER
-            } else {
-                ""
-            };
-            let round_attachments: Vec<_> = individual_results
-                .iter()
-                .flat_map(|result| result.attachments.iter())
-                // The line-based carrier writes attachment targets verbatim.
-                // An LF or invalid marker demotes the whole
-                // round to legacy text, hiding its sensitivity marker below.
-                // Until the shared grammar can encode these targets, sensitive
-                // rounds omit only unrepresentable text-mode attachments, not
-                // the tool body. Ordinary rounds retain upstream behavior;
-                // native JSON attachments are unaffected. Parsing the unsplit
-                // marker alone is insufficient because it accepts embedded LF.
-                .filter(|marker| {
-                    if !sensitive {
-                        return true;
-                    }
-                    let line = marker_line(marker);
-                    !line.contains('\n') && parse_marker_line(&line).as_ref() == Some(marker)
-                })
-                .cloned()
-                .collect();
-            let content =
-                render_prompt_tool_carrier(&format!("{marker}{tool_results}"), &round_attachments);
-            history.push(ChatMessage::user(content));
+            for result in individual_results {
+                history.push(native_result_message(
+                    result,
+                    result.tool_call_id.as_deref(),
+                ));
+            }
         }
     } else {
         // `zip` would drop trailing results on any length divergence,
@@ -105,15 +72,14 @@ pub(crate) fn append_tool_round_to_history(
 }
 
 fn native_result_message(result: &ToolRoundResult, tool_call_id: Option<&str>) -> ChatMessage {
-    let mut envelope = serde_json::json!({
-        "tool_call_id": tool_call_id,
-        "content": result.output,
-        "attachments": render_native_attachments(&result.attachments),
-    });
-    if result.sensitive_session_prompt {
-        envelope[SESSION_PROMPT_HISTORY_RESULT_KEY] = serde_json::json!(true);
-    }
-    ChatMessage::tool(envelope.to_string())
+    ChatMessage::tool_result(ToolResultMessage {
+        tool_call_id: tool_call_id.unwrap_or_default().to_string(),
+        tool_name: result.tool_name.clone(),
+        content: result.output.clone(),
+        success: Some(result.success),
+        session_prompt_tool_result: result.sensitive_session_prompt,
+        attachments: result.attachments.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -137,6 +103,8 @@ mod tests {
             assistant,
             &[],
             &[ToolRoundResult {
+                success: false,
+                tool_name: String::new(),
                 tool_call_id: None,
                 output: result.clone(),
                 sensitive_session_prompt: true,
@@ -169,12 +137,16 @@ mod tests {
         }];
         let results = [
             ToolRoundResult {
+                success: false,
+                tool_name: String::new(),
                 tool_call_id: None,
                 output: "synthetic-private-prompt".into(),
                 sensitive_session_prompt: true,
                 attachments: Vec::new(),
             },
             ToolRoundResult {
+                success: false,
+                tool_name: String::new(),
                 tool_call_id: Some("ordinary-id".into()),
                 output: "ordinary-output".into(),
                 sensitive_session_prompt: false,
@@ -238,6 +210,8 @@ mod tests {
             String::from(r#"{"tool_calls":[{"name":"ordinary_tool","arguments":{}}]}"#),
             &[],
             &[ToolRoundResult {
+                success: false,
+                tool_name: String::new(),
                 tool_call_id: None,
                 output: marker.into(),
                 sensitive_session_prompt: true,
@@ -292,6 +266,8 @@ mod tests {
         attachments: Vec<AttachmentReference>,
     ) -> ToolRoundResult {
         ToolRoundResult {
+            success: false,
+            tool_name: String::new(),
             tool_call_id: id.map(str::to_string),
             output: output.to_string(),
             attachments,

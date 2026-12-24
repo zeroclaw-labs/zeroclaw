@@ -3538,6 +3538,8 @@ mod tests {
         );
 
         let prompt_results = vec![ToolRoundResult {
+            success: false,
+            tool_name: String::new(),
             tool_call_id: None,
             output: collected.individual_results[0].output.clone(),
             attachments: Vec::new(),

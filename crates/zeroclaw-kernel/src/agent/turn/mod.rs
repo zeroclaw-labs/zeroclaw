@@ -10029,6 +10029,8 @@ mod sop_step_reassembly_tests {
             String::from("listing complete"),
             &[],
             &[results_collect::ToolRoundResult {
+                success: false,
+                tool_name: String::new(),
                 tool_call_id: None,
                 output: "LIST_CANARY".into(),
                 attachments: Vec::new(),
@@ -10087,6 +10089,8 @@ mod sop_step_reassembly_tests {
             .to_string(),
             &[],
             &[results_collect::ToolRoundResult {
+                success: false,
+                tool_name: String::new(),
                 tool_call_id: Some("old-list".into()),
                 output: "RETENTION_LIST_CANARY".into(),
                 attachments: Vec::new(),
