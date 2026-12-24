@@ -73,7 +73,7 @@ impl BubblewrapSandbox {
             ),
             // Which options it has is unknown then, and a command wrapped
             // without them would run with less protection than it should.
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            Err(error) if super::launcher::unheard(&error) => {
                 return Err(Self::unprobed(launcher, &error));
             }
             Err(_) => BubblewrapHardeningSupport::default(),

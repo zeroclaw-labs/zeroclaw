@@ -42,7 +42,7 @@ When nothing on the list is available, selection ends at `none` on the native ru
 
 Naming a backend explicitly does not walk this list. If the requested backend is not compiled in, does not work on the platform, is not compatible with the runtime kind, or fails its availability probe, selection goes straight to `none` (native) or `docker-runtime` (Docker runtime), not to the next backend.
 
-ZeroClaw looks for Firejail, Bubblewrap and Docker by running their launcher with `--version`, and it asks Firejail and Bubblewrap which options they have with `--help` before each command. A launcher that does not answer within 10 seconds is stopped. It still counts as available, so selection does not move on to another backend or to `none`. Commands are refused instead, with an error that names the launcher, until it answers.
+ZeroClaw looks for Firejail, Bubblewrap and Docker by running their launcher with `--version`, and it asks Firejail and Bubblewrap which options they have with `--help` before each command. A launcher that does not answer within 10 seconds is stopped. It still counts as available, and so does one that ZeroClaw finds but cannot start or read, for example because too many files are open. Selection does not move on to another backend or to `none` then. Commands are refused instead, with an error that names the launcher, until it answers.
 
 To force a specific backend, set `sandbox_backend` to a backend name: `landlock`, `firejail`, `bubblewrap`, `docker`, `sandbox-exec`, or `none`.
 
