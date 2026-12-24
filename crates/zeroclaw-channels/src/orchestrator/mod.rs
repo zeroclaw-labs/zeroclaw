@@ -12378,10 +12378,13 @@ async fn process_channel_message_body(
             } else {
                 followup_thread_id(&msg)
             };
+            let reply_identity = SendMessage::reply_to(&msg, "");
             let reply_context = tools::TurnReplyContext {
                 recipient: msg.reply_target.clone(),
                 thread_ts: reply_thread_ts,
                 in_reply_to: Some(msg.id.clone()),
+                subject: reply_identity.subject,
+                references: reply_identity.references,
             };
             let tool_loop =
                 tools::TURN_ROUTING.scope(Some(std::sync::Arc::clone(&turn_routing)), tool_loop);
@@ -13115,12 +13118,23 @@ async fn process_channel_message_body(
                 } else {
                     Some(msg.id.clone())
                 };
+                // Email subject and References are part of equivalence: an
+                // immediate send that omitted them is not the same message as
+                // the ordinary `reply_to` email, even when the body matches.
+                let (reply_subject, reply_references) = if is_redirect {
+                    (None, Vec::new())
+                } else {
+                    let reply = SendMessage::reply_to(&msg, &delivered_response);
+                    (reply.subject, reply.references)
+                };
                 let duplicate_of_immediate_send = immediate_sends.iter().any(|s| {
                     Some(s.channel_key.as_str()) == delivery_channel_key.as_deref()
                         && s.recipient == delivery_recipient
                         && s.body == delivered_response.trim()
                         && s.thread_ts == reply_thread_ts
                         && s.in_reply_to == reply_in_reply_to
+                        && s.subject == reply_subject
+                        && s.references == reply_references
                 });
                 // Preserve the transport result until delivery logging and hooks
                 // distinguish complete, partial, and failed delivery.
@@ -33992,6 +34006,50 @@ runtime_profile = "hinted"
             .collect();
         assert_eq!(sent.len(), 1, "unthreaded duplicate must deliver once");
         assert_eq!(sent[0].thread_ts.as_deref(), Some("msg-1"));
+        assert_eq!(sent[0].in_reply_to.as_deref(), Some("msg-1"));
+    }
+
+    /// An email-shaped turn must keep the ordinary reply's subject and
+    /// References. A matching immediate `send_via` body is equivalent only
+    /// when it carried those same reply fields.
+    #[tokio::test]
+    async fn email_duplicate_send_via_keeps_reply_subject_and_references() {
+        let channel_impl = Arc::new(SendMessageRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: "Hello there!",
+                final_text: "Hello there!",
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        let mut msg = message_sent_hook_test_message();
+        msg.subject = Some("Status".to_string());
+        msg.references = vec!["parent-1".to_string()];
+        process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
+
+        let sent: Vec<_> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(sent.len(), 1, "email duplicate must deliver once");
+        assert_eq!(sent[0].content, "Hello there!");
+        assert_eq!(sent[0].subject.as_deref(), Some("Re: Status"));
+        assert_eq!(
+            sent[0].references,
+            ["parent-1".to_string(), "msg-1".to_string()]
+        );
         assert_eq!(sent[0].in_reply_to.as_deref(), Some("msg-1"));
     }
 

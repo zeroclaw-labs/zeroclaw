@@ -2928,6 +2928,22 @@ fn normalize_telegram_api_base(api_base: &str) -> String {
     api_base.trim_end_matches('/').to_string()
 }
 
+/// Owned inputs for one TTS synthesis and Telegram voice upload.
+struct VoiceReplyWork {
+    tts_manager: Arc<crate::tts::TtsManager>,
+    job: crate::tts::SpeechJob,
+    had_prepared_job: bool,
+    text: String,
+    chat_id: String,
+    thread_id: Option<String>,
+    recipient: String,
+    voice_chats: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    voice_peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    api_base: String,
+    bot_token: String,
+    proxy_url: Option<String>,
+}
+
 impl TelegramChannel {
     fn is_safe_model_picker_field(value: &str) -> bool {
         // Hints are interpolated into `/model <hint>` command syntax, which
@@ -6138,55 +6154,108 @@ impl TelegramChannel {
         }
         let had_prepared_job = job.is_some();
         let job = job.unwrap_or_else(|| crate::tts::SpeechJob::start(tts_manager.clone()));
-        let text = content.to_owned();
-        let (chat_id, thread_id) = Self::parse_reply_target(recipient);
-        let recipient = recipient.to_owned();
-        let voice_chats = self.voice_chats.clone();
-        let voice_peer_resolver = self.voice_peer_resolver.clone();
-        let api_base = self.api_base.clone();
-        let bot_token = self.bot_token.clone();
-        let proxy_url = self.proxy_url.clone();
+        let work = self.voice_reply_work(tts_manager, job, had_prepared_job, recipient, content);
         zeroclaw_spawn::spawn!(async move {
-            let mut result = job.finish(&text).await;
-            if had_prepared_job && let Err(error) = &result {
+            let _ = Self::complete_voice_reply(work).await;
+        });
+    }
+
+    /// Synthesize and upload one voice note, returning only after Telegram
+    /// accepts the audio or the attempt fails.
+    async fn deliver_voice_reply_now(
+        &self,
+        recipient: &str,
+        content: &str,
+        force: bool,
+    ) -> anyhow::Result<()> {
+        if !force && !self.is_voice_chat(recipient) {
+            anyhow::bail!("voice reply is not enabled for this destination");
+        }
+        let Some(tts_manager) = self.tts_manager.clone() else {
+            anyhow::bail!("TTS is not configured");
+        };
+        if let Some(reason) = crate::util::voice_reply_skip_reason(content) {
+            anyhow::bail!("voice reply skipped: {reason}");
+        }
+        let job = crate::tts::SpeechJob::start(tts_manager.clone());
+        Self::complete_voice_reply(self.voice_reply_work(
+            tts_manager,
+            job,
+            false,
+            recipient,
+            content,
+        ))
+        .await
+    }
+
+    fn voice_reply_work(
+        &self,
+        tts_manager: Arc<crate::tts::TtsManager>,
+        job: crate::tts::SpeechJob,
+        had_prepared_job: bool,
+        recipient: &str,
+        content: &str,
+    ) -> VoiceReplyWork {
+        let (chat_id, thread_id) = Self::parse_reply_target(recipient);
+        VoiceReplyWork {
+            tts_manager,
+            job,
+            had_prepared_job,
+            text: content.to_owned(),
+            chat_id,
+            thread_id,
+            recipient: recipient.to_owned(),
+            voice_chats: self.voice_chats.clone(),
+            voice_peer_resolver: self.voice_peer_resolver.clone(),
+            api_base: self.api_base.clone(),
+            bot_token: self.bot_token.clone(),
+            proxy_url: self.proxy_url.clone(),
+        }
+    }
+
+    async fn complete_voice_reply(work: VoiceReplyWork) -> anyhow::Result<()> {
+        let mut result = work.job.finish(&work.text).await;
+        if work.had_prepared_job
+            && let Err(error) = &result
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&error.to_string())})),
+                "Speculative TTS failed; synthesizing approved final response"
+            );
+            // At most one fresh final attempt, using the approved text only.
+            // Failed speculative clips never become a partial voice upload.
+            result = crate::tts::SpeechJob::start(work.tts_manager.clone())
+                .finish(&work.text)
+                .await;
+        }
+        match result {
+            Ok(parts) => {
+                Self::deliver_voice_parts(
+                    &work.api_base,
+                    &work.bot_token,
+                    work.proxy_url.as_deref(),
+                    &work.chat_id,
+                    work.thread_id.as_deref(),
+                    &work.recipient,
+                    &work.voice_chats,
+                    &work.voice_peer_resolver,
+                    parts,
+                    &work.tts_manager,
+                )
+                .await
+            }
+            Err(error) => {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&error.to_string())})),
-                    "Speculative TTS failed; synthesizing approved final response"
+                    "TTS voice reply failed"
                 );
-                // At most one fresh final attempt, using the approved text only.
-                // Failed speculative clips never become a partial voice upload.
-                result = crate::tts::SpeechJob::start(tts_manager.clone())
-                    .finish(&text)
-                    .await;
+                Err(error)
             }
-            match result {
-                Ok(parts) => {
-                    Self::deliver_voice_parts(
-                        &api_base,
-                        &bot_token,
-                        proxy_url.as_deref(),
-                        &chat_id,
-                        thread_id.as_deref(),
-                        &recipient,
-                        &voice_chats,
-                        &voice_peer_resolver,
-                        parts,
-                        &tts_manager,
-                    )
-                    .await
-                }
-                Err(error) => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&error.to_string())})),
-                        "TTS voice reply failed"
-                    );
-                }
-            }
-        });
+        }
     }
 
     /// Discard the ephemeral voice-chat registration and upload one turn's
@@ -6202,9 +6271,9 @@ impl TelegramChannel {
         voice_peer_resolver: &Arc<dyn Fn() -> Vec<String> + Send + Sync>,
         parts: Vec<Vec<u8>>,
         tts_manager: &crate::tts::TtsManager,
-    ) {
+    ) -> anyhow::Result<()> {
         if parts.is_empty() {
-            return;
+            anyhow::bail!("TTS returned no audio parts");
         }
 
         // A one-off voice note must not leave the chat stuck in voice-reply
@@ -6236,6 +6305,7 @@ impl TelegramChannel {
                         })),
                     "voice reply sent"
                 );
+                Ok(())
             }
             Err(e) => {
                 ::zeroclaw_log::record!(
@@ -6245,6 +6315,7 @@ impl TelegramChannel {
                         .with_attrs(::serde_json::json!({"error": zeroclaw_runtime::security::scrub(&format!("{}", e))})),
                     "TTS voice reply failed"
                 );
+                Err(e)
             }
         }
     }
@@ -11754,14 +11825,24 @@ impl Channel for TelegramChannel {
         let content = strip_tool_call_tags(&message.content);
         let voice_only = !message.suppress_voice
             && (self.destination_is_voice_peer(&message.recipient) || message.force_voice);
-        let voice_would_queue =
-            self.voice_reply_would_queue(&message.recipient, &content, message.force_voice);
-        self.send(message).await?;
-        if voice_only && !voice_would_queue {
-            Ok(SendDelivery::NotDelivered)
-        } else {
-            Ok(SendDelivery::Delivered)
+        if voice_only {
+            if !self.voice_reply_would_queue(&message.recipient, &content, message.force_voice) {
+                self.send(message).await?;
+                return Ok(SendDelivery::NotDelivered);
+            }
+            // Voice-only `send` returns after queueing TTS. Confirmed delivery
+            // waits until Telegram accepts the note, so a later synthesis or
+            // upload failure cannot suppress the ordinary text reply.
+            return match self
+                .deliver_voice_reply_now(&message.recipient, &content, message.force_voice)
+                .await
+            {
+                Ok(()) => Ok(SendDelivery::Delivered),
+                Err(_) => Ok(SendDelivery::NotDelivered),
+            };
         }
+        self.send(message).await?;
+        Ok(SendDelivery::Delivered)
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
@@ -17360,6 +17441,92 @@ mod tests {
                 .map(|r| r.url.path().to_string())
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// Confirmed voice delivery must wait for TTS. A synthesis failure is
+    /// `NotDelivered`, so a later ordinary text reply is not suppressed.
+    #[tokio::test]
+    async fn send_with_delivery_reports_not_delivered_when_forced_voice_tts_fails() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, Config, OpenAITtsProviderConfig, TtsProviderConfig,
+        };
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/v1/audio/speech$"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("tts failed"))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/send(Message|Voice)$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "ok": true, "result": { "message_id": 1 } }),
+                ),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let mut config = Config::default();
+        config.tts.enabled = true;
+        config.agents.insert(
+            "abac".to_string(),
+            AliasedAgentConfig {
+                tts_provider: "openai.default".into(),
+                channels: vec!["telegram.telegram_test_alias".into()],
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config.providers.tts.openai.insert(
+            "default".to_string(),
+            OpenAITtsProviderConfig {
+                base: TtsProviderConfig {
+                    api_key: Some("k".to_string()),
+                    model: Some("tts-1".to_string()),
+                    uri: Some(format!("{}/v1/audio/speech", mock_server.uri())),
+                    voice: Some("alloy".to_string()),
+                    ..TtsProviderConfig::default()
+                },
+            },
+        );
+
+        let ch = multi_message_test_channel("telegram_test_alias", 0)
+            .with_api_base(mock_server.uri())
+            .with_tts(&config);
+        let text = "Сбросьте питание контроллера и проверьте терминаторы шины Profibus DP на обоих концах.";
+        assert!(text.len() > 40, "voice path requires substantive text");
+
+        let delivery = ch
+            .send_with_delivery(&SendMessage::new(text, "123").force_voice())
+            .await
+            .expect("send_with_delivery");
+        assert_eq!(
+            delivery,
+            SendDelivery::NotDelivered,
+            "a failed voice note must not count as confirmed delivery"
+        );
+
+        let tts_hits = mock_server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path().ends_with("/v1/audio/speech"))
+            .count();
+        assert!(
+            tts_hits >= 1,
+            "confirmed voice delivery must wait for the TTS attempt"
+        );
+        let send_voice = mock_server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.url.path().ends_with("/sendVoice"))
+            .count();
+        assert_eq!(send_voice, 0, "failed TTS must not upload a voice note");
     }
 
     /// Contract proof for the other direction: when the agent routes a reply to
