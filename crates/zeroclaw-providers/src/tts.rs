@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail};
+use regex::Regex;
 use reqwest::header::HeaderValue;
 
 use zeroclaw_config::schema::{Config, TtsProviderConfig};
@@ -1226,6 +1228,13 @@ impl TtsManager {
             );
         }
 
+        // Spoken copy only. Callers that also deliver a chat message keep the
+        // original Markdown and emoji on that path.
+        let spoken = prepare_spoken_text(text);
+        if spoken.is_empty() {
+            bail!("TTS text must not be empty");
+        }
+
         let Some(tts) = self.tts_providers.get(provider_alias) else {
             if let Some(error) = self.provider_errors.get(provider_alias) {
                 ::zeroclaw_log::record!(
@@ -1262,7 +1271,7 @@ impl TtsManager {
 
         use ::zeroclaw_log::Instrument;
         let span = ::zeroclaw_log::attribution_span!(tts.as_ref());
-        ::zeroclaw_log::scope!(voice: voice, => tts.synthesize(text, voice))
+        ::zeroclaw_log::scope!(voice: voice, => tts.synthesize(&spoken, voice))
             .instrument(span)
             .await
     }
@@ -1286,6 +1295,238 @@ impl TtsManager {
     pub fn max_text_length(&self) -> usize {
         self.max_text_length
     }
+}
+
+/// Conservative Markdown and emoji cleanup for the string sent to TTS.
+///
+/// Default-on for every backend. This is not a chat sanitizer: the returned
+/// string is only for synthesis.
+fn prepare_spoken_text(text: &str) -> String {
+    let without_fences = strip_fenced_code_markers(text);
+    let without_images = SPOKEN_IMAGE_RE
+        .replace_all(&without_fences, "$1")
+        .into_owned();
+    let without_links = SPOKEN_LINK_RE
+        .replace_all(&without_images, "$1")
+        .into_owned();
+    let without_code = SPOKEN_INLINE_CODE_RE
+        .replace_all(&without_links, "$1")
+        .into_owned();
+    let without_blocks = strip_block_markdown(&without_code);
+    let without_emphasis = strip_spoken_emphasis(&without_blocks);
+    let without_emoji = SPOKEN_EMOJI_RE.replace_all(&without_emphasis, "");
+    collapse_spoken_whitespace(&without_emoji)
+}
+
+static SPOKEN_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"!\[([^\]]*)\]\([^)]+\)").expect("spoken image regex must compile")
+});
+static SPOKEN_LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\([^)]+\)").expect("spoken link regex must compile"));
+static SPOKEN_INLINE_CODE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"`([^`]+)`").expect("spoken inline-code regex must compile"));
+static SPOKEN_EMOJI_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)
+        (?:
+            \p{Regional_Indicator}{2}
+          | [0-9\#*]\u{FE0F}?\u{20E3}
+          | \p{Extended_Pictographic}
+            (?:\u{FE0F}|\u{FE0E})?
+            [\u{1F3FB}-\u{1F3FF}]?
+            (?:
+                \u{200D}
+                \p{Extended_Pictographic}
+                (?:\u{FE0F}|\u{FE0E})?
+                [\u{1F3FB}-\u{1F3FF}]?
+            )*
+          | [\u{FE0F}\u{FE0E}\u{200D}\u{20E3}]
+          | [\u{1F3FB}-\u{1F3FF}]
+        )
+        ",
+    )
+    .expect("spoken emoji regex must compile")
+});
+
+fn strip_fenced_code_markers(text: &str) -> String {
+    let mut out = String::new();
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        if line.trim_start().starts_with("```") {
+            continue;
+        }
+        out.push_str(line);
+    }
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn strip_block_markdown(text: &str) -> String {
+    let mut out = String::new();
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim();
+        if is_markdown_rule(trimmed) {
+            continue;
+        }
+        out.push_str(&strip_line_markdown_prefix(line));
+    }
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn is_markdown_rule(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+    compact.len() >= 3
+        && (compact.chars().all(|ch| ch == '-')
+            || compact.chars().all(|ch| ch == '*')
+            || compact.chars().all(|ch| ch == '_'))
+}
+
+fn strip_line_markdown_prefix(line: &str) -> String {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start();
+        if let Some(after) = trimmed.strip_prefix('>') {
+            rest = after;
+            continue;
+        }
+        break;
+    }
+
+    let trimmed = rest.trim_start();
+    if let Some(after) = strip_heading_prefix(trimmed) {
+        return after.to_string();
+    }
+    if let Some(after) = strip_list_prefix(trimmed) {
+        return after.to_string();
+    }
+    rest.to_string()
+}
+
+fn strip_heading_prefix(line: &str) -> Option<&str> {
+    let hashes = line.chars().take_while(|ch| *ch == '#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let after_hashes = line.get(hashes..)?;
+    after_hashes.strip_prefix(' ')
+}
+
+fn strip_list_prefix(line: &str) -> Option<&str> {
+    if let Some(after) = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("+ "))
+    {
+        return Some(after);
+    }
+
+    let digits = line.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let after_digits = line.get(digits..)?;
+    after_digits.strip_prefix(". ")
+}
+
+fn strip_spoken_emphasis(text: &str) -> String {
+    let without_strong = strip_delimited_runs(text, '*', 2, false);
+    let without_strong = strip_delimited_runs(&without_strong, '_', 2, false);
+    let without_em = strip_delimited_runs(&without_strong, '*', 1, true);
+    strip_delimited_runs(&without_em, '_', 1, true)
+}
+
+fn strip_delimited_runs(
+    text: &str,
+    delimiter: char,
+    width: usize,
+    require_boundary: bool,
+) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if is_delimiter_run(&chars, index, delimiter, width)
+            && (!require_boundary || has_open_boundary(&chars, index))
+            && let Some(close) = find_closing_run(&chars, index + width, delimiter, width)
+            && close > index + width
+            && (!require_boundary || has_close_boundary(&chars, close + width))
+        {
+            out.extend(chars[index + width..close].iter().copied());
+            index = close + width;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn is_delimiter_run(chars: &[char], index: usize, delimiter: char, width: usize) -> bool {
+    index + width <= chars.len()
+        && chars[index..index + width]
+            .iter()
+            .all(|ch| *ch == delimiter)
+}
+
+fn find_closing_run(chars: &[char], start: usize, delimiter: char, width: usize) -> Option<usize> {
+    let mut index = start;
+    while index + width <= chars.len() {
+        if is_delimiter_run(chars, index, delimiter, width) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn has_open_boundary(chars: &[char], index: usize) -> bool {
+    index == 0 || !chars[index - 1].is_alphanumeric()
+}
+
+fn has_close_boundary(chars: &[char], index: usize) -> bool {
+    index >= chars.len() || !chars[index].is_alphanumeric()
+}
+
+fn collapse_spoken_whitespace(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let collapsed = collapse_line_spaces(line);
+        if collapsed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&collapsed);
+    }
+    out
+}
+
+fn collapse_line_spaces(line: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 // ── Tests ────────────────────────────────────────────────────────
@@ -1348,6 +1589,143 @@ impl ::zeroclaw_api::attribution::Attributable for PiperTtsProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CapturingTtsProvider {
+        alias: String,
+        last_text: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TtsProvider for CapturingTtsProvider {
+        fn name(&self) -> &str {
+            "capturing"
+        }
+
+        async fn synthesize(&self, text: &str, _voice: &str) -> Result<Vec<u8>> {
+            *self.last_text.lock().expect("capturing TTS mutex") = Some(text.to_string());
+            Ok(b"audio".to_vec())
+        }
+
+        fn output_format(&self) -> &str {
+            "mp3"
+        }
+
+        fn supported_voices(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn supported_formats(&self) -> Vec<String> {
+            vec!["mp3".to_string()]
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for CapturingTtsProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Tts(
+                    ::zeroclaw_api::attribution::TtsProviderKind::OpenAi,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            &self.alias
+        }
+    }
+
+    fn manager_with_capturing_provider()
+    -> (TtsManager, std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+        let last_text = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut tts_providers: HashMap<String, Box<dyn TtsProvider>> = HashMap::new();
+        tts_providers.insert(
+            "capturing.default".to_string(),
+            Box::new(CapturingTtsProvider {
+                alias: "default".to_string(),
+                last_text: last_text.clone(),
+            }),
+        );
+        let manager = TtsManager {
+            tts_providers,
+            provider_errors: HashMap::new(),
+            voice_by_alias: HashMap::new(),
+            agent_tts_provider: "capturing.default".to_string(),
+            default_voice: "alloy".to_string(),
+            max_text_length: DEFAULT_MAX_TEXT_LENGTH,
+        };
+        (manager, last_text)
+    }
+
+    #[test]
+    fn prepare_spoken_text_strips_markdown_and_emoji() {
+        assert_eq!(
+            prepare_spoken_text("**Done!** Everything looks good ✨"),
+            "Done! Everything looks good"
+        );
+        assert_eq!(prepare_spoken_text("*hello* and `code`"), "hello and code");
+        assert_eq!(
+            prepare_spoken_text("See [docs](https://example.invalid/path) please"),
+            "See docs please"
+        );
+        assert_eq!(prepare_spoken_text("# Title\n\nBody"), "Title\nBody");
+        assert_eq!(prepare_spoken_text("- one\n- two"), "one\ntwo");
+    }
+
+    #[test]
+    fn prepare_spoken_text_keeps_plain_speech_and_audio_tags() {
+        assert_eq!(
+            prepare_spoken_text("Everything looks good."),
+            "Everything looks good."
+        );
+        assert_eq!(
+            prepare_spoken_text("[whispers] keep this quiet"),
+            "[whispers] keep this quiet"
+        );
+        assert_eq!(
+            prepare_spoken_text("set max_text_length to 2 * 3"),
+            "set max_text_length to 2 * 3"
+        );
+        assert_eq!(
+            prepare_spoken_text("plain ASCII :) stays"),
+            "plain ASCII :) stays"
+        );
+    }
+
+    #[test]
+    fn prepare_spoken_text_does_not_mutate_the_source_string() {
+        let source = String::from("**Done!** Everything looks good ✨");
+        let spoken = prepare_spoken_text(&source);
+        assert_eq!(source, "**Done!** Everything looks good ✨");
+        assert_eq!(spoken, "Done! Everything looks good");
+    }
+
+    #[tokio::test]
+    async fn synthesize_dispatches_prepared_spoken_text_only() {
+        let (manager, last_text) = manager_with_capturing_provider();
+        let original = "**Done!** Everything looks good ✨";
+        manager
+            .synthesize_with_provider(original, "capturing.default", "alloy")
+            .await
+            .expect("capturing provider should accept prepared speech");
+        assert_eq!(
+            last_text.lock().expect("capturing TTS mutex").as_deref(),
+            Some("Done! Everything looks good")
+        );
+        assert_eq!(original, "**Done!** Everything looks good ✨");
+    }
+
+    #[tokio::test]
+    async fn synthesize_rejects_text_that_is_empty_after_spoken_cleanup() {
+        let (manager, last_text) = manager_with_capturing_provider();
+        let err = manager
+            .synthesize_with_provider("✨✨", "capturing.default", "alloy")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("must not be empty"),
+            "expected empty-text error, got: {err}"
+        );
+        assert!(last_text.lock().expect("capturing TTS mutex").is_none());
+    }
 
     #[test]
     fn cloud_tts_constructors_share_trimmed_key_requirements() {

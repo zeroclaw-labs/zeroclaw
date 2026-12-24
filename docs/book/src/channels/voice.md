@@ -46,6 +46,8 @@ The agent doesn't send audio anywhere; wake detection is local. Only post-wake s
 
  TTS is an output service channels call into, not its own inbound channel. Global defaults live under `tts`. TTS provider instances are configured under `providers.tts.<type>.<alias>` (OpenAI, ElevenLabs, Google, Edge, Piper) and selected per agent via the agent's `tts_provider`. See [Model Providers](../providers/overview.md) for the provider entries and per-agent wiring. Provider API keys are secrets; set them through the gateway, zerocode, or `zeroclaw config set`, never in plaintext.
 
+Before a backend synthesizes audio, ZeroClaw prepares a spoken copy of the reply: presentation Markdown is reduced to the words it wraps, and emoji are removed. The chat message itself keeps its original Markdown and emoji. This cleanup is always on; there is no `tts.sanitize_input` toggle.
+
 > **OpenAI-compatible TTS requires `model`.** OpenAI retires its legacy Speech API models (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`) on **2027-01-06**, and the provider no longer falls back to `tts-1`. Set `providers.tts.openai.<alias>.model` explicitly for an OpenAI-compatible endpoint (for example a self-hosted Kokoro-FastAPI, openedai-speech, or Groq endpoint); entries without it are skipped and reported by `zeroclaw doctor`.
 
 ---
