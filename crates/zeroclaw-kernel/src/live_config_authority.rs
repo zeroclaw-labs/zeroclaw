@@ -2350,7 +2350,7 @@ mod tests {
             .get_mut("refused_listener")
             .unwrap()
             .enabled = true;
-        let authority = LiveConfigAuthority::new(config.clone());
+        let authority = LiveConfigAuthority::for_tests(config.clone());
         let owner = Arc::new(Refusing);
         authority.register_listener_owner(owner.clone());
         let mut commit = authority.begin_config_commit().await.unwrap();
