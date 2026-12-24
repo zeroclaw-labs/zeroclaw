@@ -2,7 +2,7 @@
 
 A high-level inventory of selected ZeroClaw capability sets, compared against [OpenClaw](https://github.com/openclaw/openclaw) and [Hermes Agent](https://github.com/NousResearch/hermes-agent). It provides a quick starting point; feature-gated, non-default, and runtime-only capabilities may require the linked subsystem documentation.
 
-The generated **ZeroClaw** sections below each reflect a specific source: the curated `ChannelsConfig::channels()` metadata list, canonical model-provider slots, TTS provider slots, transcription provider slots, or the minimal default tool set. They stay aligned with those inputs, but they are not exhaustive inventories of every compile-time channel or conditionally registered tool. The **OpenClaw** and **Hermes** columns come from `docs/book/feature-matrix-parity.toml`, the reviewable source for parity facts the binary has no knowledge of. Because the rows come from ZeroClaw's own lists, those columns show which ZeroClaw channels, providers and tools each project also covers; they do not list integrations OpenClaw or Hermes Agent have that ZeroClaw lacks.
+The generated **ZeroClaw** sections below each reflect a specific source: the curated `ChannelsConfig::channels()` metadata list, canonical model-provider slots, TTS provider slots, transcription provider slots, the minimal default tool set, the built-in tool inventory, hardware board/transport/tool registries, `AutonomyLevel`, or `SandboxBackend`. They stay aligned with those inputs, but they are not exhaustive inventories of every compile-time channel or conditionally registered tool. The **OpenClaw** and **Hermes** columns come from `docs/book/feature-matrix-parity.toml`, the reviewable source for parity facts the binary has no knowledge of. Because the rows come from ZeroClaw's own lists, those columns show which ZeroClaw channels, providers and tools each project also covers; they do not list integrations OpenClaw or Hermes Agent have that ZeroClaw lacks.
 
 ## Status legend
 
@@ -70,13 +70,67 @@ Generated from the minimal default tool registry (`default_tools`). Conditional 
 
 {{#include ../_snippets/feature-matrix-tools.md}}
 
+## Built-in tool inventory
+
+Generated from [`BUILTIN_TOOLS`](../developing/tool-inventory.md), skipping the
+names already listed in the default tool table. Always-compiled tools are
+**supported**. Tools behind `tools-external` or an opt-in `tool-*` feature are
+**partial**, because a default source build does not compile them.
+
+{{#include ../_snippets/feature-matrix-builtin-tools.md}}
+
+## Hardware boards
+
+Generated from unique board names in [`known_boards()`](../hardware/subsystem.md).
+The hardware subsystem is compiled only with `--features hardware`, so ZeroClaw
+marks these rows **partial**. USB-UART bridge names in the same registry
+(`cp2102`, `cp2102n`) are identification entries, not controllable boards.
+
+{{#include ../_snippets/feature-matrix-hardware-boards.md}}
+
+## Hardware transports
+
+Generated from [`TransportKind`](../hardware/subsystem.md). Serial needs the
+`hardware` feature, SWD needs `probe`, and native GPIO needs `peripheral-rpi`.
+None of those features is in the default set, so ZeroClaw marks these rows
+**partial**. The Uno Q `bridge` transport is a config string outside
+`TransportKind` and is not a row here.
+
+{{#include ../_snippets/feature-matrix-hardware-transports.md}}
+
+## Peripheral tools
+
+Generated from [`BASE_TOOLS`](../hardware/subsystem.md). These GPIO tools are
+registered only when the hardware subsystem is compiled and a board is
+configured, so ZeroClaw marks them **partial**.
+
+{{#include ../_snippets/feature-matrix-hardware-tools.md}}
+
+## Autonomy levels
+
+Generated from [`AutonomyLevel`](../security/autonomy.md): `readonly`,
+`supervised`, and `full`. See that page for approval, path, and unattended-run
+behavior.
+
+{{#include ../_snippets/feature-matrix-autonomy.md}}
+
+## Sandbox backends
+
+Generated from [`SandboxBackend`](../security/sandboxing.md). Landlock and
+Bubblewrap are compile-time features outside the default and dist sets, so
+ZeroClaw marks those two rows **partial**. The other backends ship in a stock
+build.
+
+{{#include ../_snippets/feature-matrix-sandbox.md}}
+
 ## SOP support
 
 [Standard Operating Procedures](../sop/index.md) are deterministic, trigger-matched
 procedures run by the `SopEngine` with approval gates and auditable run state
 ([how they run](../sop/how-it-works.md), [syntax](../sop/syntax.md)). This row is
 hand-recorded rather than code-walked: SOP is not part of the channel, provider,
-TTS, transcription, or tool registries the tables above are generated from.
+TTS, transcription, tool, hardware, autonomy, or sandbox registries the tables
+above are generated from.
 
 | Capability | ZeroClaw | OpenClaw | Hermes |
 |---|---|---|---|
