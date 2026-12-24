@@ -1,7 +1,7 @@
 //! Observe bounded scalar edits in a supervised installation. The authority
 //! owns the only runtime configuration. File identity, the values loaded at
-//! startup, the last eligible inputs and a digest of other settings
-//! distinguish new edits from drift.
+//! startup and those now in force, the last eligible inputs and a digest of
+//! other settings distinguish new edits from drift.
 
 use crate::LiveConfigAuthority;
 use sha2::{Digest, Sha256};
@@ -168,6 +168,7 @@ impl Sample {
     }
 
     fn load(path: &Path, root: Directory, expected: Stamp) -> Check<Self> {
+        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
         use cap_std::fs::OpenOptionsExt as _;
         use std::io::Read;
         let parent = std::fs::OpenOptions::new()
@@ -182,7 +183,8 @@ impl Sample {
         let mut options = cap_std::fs::OpenOptions::new();
         options
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            .follow(FollowSymlinks::No)
+            .custom_flags(libc::O_NONBLOCK);
         let file = cap_std::fs::Dir::from_std_file(parent)
             .open_with(path.file_name().ok_or("missing config file")?, &options)
             .map_err(|_| UNREADABLE)?
@@ -271,6 +273,9 @@ struct Observer {
     seen: Stamp,
     revision: ConfigRevision,
     loaded: BTreeMap<String, String>,
+    /// The values in force at `revision`. A refused file moves `prior` but not
+    /// these, so they alone show which settings another writer has changed.
+    live: BTreeMap<String, String>,
     prior: Sample,
 }
 
@@ -278,9 +283,8 @@ struct Observer {
 // before taking the writer. Only a changed candidate needs to travel with it.
 enum Observation {
     Unchanged,
-    /// The file disagrees with the running config. Holds its readings of the
-    /// settings another writer has moved.
-    Stale(BTreeMap<String, String>),
+    /// The file disagrees with the running config.
+    Stale,
     Update(Box<Config>),
 }
 
@@ -300,6 +304,7 @@ impl Observer {
             root,
             seen,
             revision: current.revision(),
+            live: loaded.clone(),
             loaded,
             prior: sample,
         })
@@ -333,21 +338,12 @@ impl Observer {
             return Err("removed setting");
         }
         let (config, revision) = authority.live_handle().snapshot_with_revision();
+        let mut live = running(&config);
         let mut candidate = Box::new(config);
         let mut changed = false;
-        let mut moved = BTreeMap::new();
         let mut check_intervals = false;
         for (key, value) in &sample.values {
-            let prior = self.prior.values.get(key);
-            let active = candidate.get_prop(key).ok();
-            // Once another writer has moved a setting, an older file cannot
-            // replace that value. Edits to the other settings still count.
-            let superseded =
-                revision != self.revision && active.as_ref() != prior.or(self.loaded.get(key));
-            if superseded {
-                moved.insert(key.clone(), value.clone());
-            }
-            if prior == Some(value) {
+            if self.prior.values.get(key) == Some(value) {
                 continue;
             }
             // Ignore unchanged environment injections, but always report
@@ -355,13 +351,15 @@ impl Observer {
             if candidate.prop_is_env_overridden(key) {
                 return Err("environment owns setting");
             }
-            if superseded {
+            // Once another writer has moved a setting, an older file cannot
+            // replace that value. Edits to the other settings still count.
+            if live.get(key) != self.live.get(key) {
                 continue;
             }
             // Exact lookup before the setter also requires the profile to
             // exist in the running config. Never materialize a new alias.
-            let active = active.ok_or("missing setting")?;
-            if active == *value {
+            let active = live.get(key).ok_or("missing setting")?;
+            if active == value {
                 continue;
             }
             if active == "0"
@@ -386,7 +384,7 @@ impl Observer {
         // reading with another writer's value, so the whole file has to agree.
         // Settle that first, because a mix of both writers is nobody's range.
         let observation = if !sample.matches_live(&candidate, &self.loaded) {
-            Observation::Stale(moved)
+            Observation::Stale
         } else if changed {
             let hb = &candidate.heartbeat;
             if check_intervals
@@ -396,14 +394,17 @@ impl Observer {
                 return Err("invalid heartbeat interval range");
             }
             candidate.validate().map_err(|_| "validation failed")?;
+            live = running(&candidate);
             Observation::Update(candidate)
         } else {
             Observation::Unchanged
         };
-        if self.stamp().await? != expected {
+        // A failed check here also means "look again". Reported as a refusal,
+        // it would be tied to a stamp that is unchanged once the cause clears.
+        if self.stamp().await != Ok(expected) {
             return Err("unstable config");
         }
-        self.finish(authority, expected, sample, revision, observation)
+        self.finish(authority, expected, sample, revision, live, observation)
     }
 
     fn finish(
@@ -412,6 +413,7 @@ impl Observer {
         expected: Stamp,
         sample: Sample,
         revision: ConfigRevision,
+        live: BTreeMap<String, String>,
         observation: Observation,
     ) -> Check<()> {
         use futures_util::FutureExt;
@@ -426,13 +428,18 @@ impl Observer {
             return Err("writer busy");
         }
         match observation {
-            Observation::Stale(moved) => {
+            Observation::Stale => {
                 // Quarantine the readings which lost to a concurrent writer,
                 // once. A later deliberate edit may proceed without replaying
                 // them. An edit to a setting no writer moved stays pending
                 // until the file agrees.
                 if self.revision != revision {
-                    self.prior.values.extend(moved);
+                    for (key, value) in sample.values {
+                        if live.get(&key) != self.live.get(&key) {
+                            self.prior.values.insert(key, value);
+                        }
+                    }
+                    self.live = live;
                     self.revision = revision;
                     self.seen = expected;
                 }
@@ -449,6 +456,7 @@ impl Observer {
             Observation::Unchanged => {}
         }
         self.revision = commit.published_revision();
+        self.live = live;
         self.prior = sample;
         self.seen = expected;
         Ok(())
@@ -521,11 +529,12 @@ pub(super) async fn start(
                 Err("generation closing") => return,
                 Err("writer busy" | "unstable config") => {}
                 Err(reason) => {
-                    let refusal = Some((stamp, authority.published_revision(), reason));
-                    if refused != refusal {
+                    // Another writer's publication is worth a second look at
+                    // the file, but not a second line in the log.
+                    if refused.is_none_or(|(file, _, logged)| (file, logged) != (stamp, reason)) {
                         warn(reason);
                     }
-                    refused = refusal;
+                    refused = Some((stamp, authority.published_revision(), reason));
                 }
             }
         }
@@ -950,6 +959,7 @@ log_persistence_max_entries = 250
                 observed,
                 sample,
                 prior,
+                watcher.live.clone(),
                 Observation::Update(candidate)
             ),
             Err("writer busy")
@@ -1539,6 +1549,58 @@ log_persistence_max_entries = 250
         }
     }
 
+    #[tokio::test]
+    async fn disk_updates_accept_a_correction_after_another_setting_moves() {
+        let (_tmp, authority, mut watcher) = fixture();
+        let save = |watcher: &Observer, tasks: usize, concurrent: usize| {
+            let text = CONFIG
+                .replace("max_tasks = 64", &format!("max_tasks = {tasks}"))
+                .replace(
+                    "max_concurrent = 4",
+                    &format!("max_concurrent = {concurrent}"),
+                );
+            std::fs::write(&watcher.path, text).unwrap();
+            identity(&watcher.path, watcher.root).unwrap()
+        };
+        let limits = |authority: &LiveConfigAuthority| {
+            let scheduler = authority.snapshot_config().scheduler;
+            (scheduler.max_tasks, scheduler.max_concurrent)
+        };
+        let publish = |tasks: usize, concurrent: usize| {
+            let mut newer = authority.snapshot_config();
+            newer.scheduler.max_tasks = tasks;
+            newer.scheduler.max_concurrent = concurrent;
+            authority.publish_for_test(newer)
+        };
+
+        // Another writer raises concurrency and a stale save is refused.
+        let raised = publish(64, 8);
+        let saved = save(&watcher, 64, 4);
+        assert_eq!(
+            watcher.refresh(&authority, saved).await,
+            Err("concurrent edit")
+        );
+        // Saving that writer's value settles it. Nothing changed, so nothing
+        // is published.
+        let saved = save(&watcher, 64, 8);
+        assert_eq!(watcher.refresh(&authority, saved).await, Ok(()));
+        assert_eq!(authority.published_revision(), raised);
+
+        // The same conflict again, then the other writer moves the task limit
+        // only. The next save corrects concurrency, which nobody else touched
+        // since the refusal, so it counts.
+        publish(64, 9);
+        let saved = save(&watcher, 64, 8);
+        assert_eq!(
+            watcher.refresh(&authority, saved).await,
+            Err("concurrent edit")
+        );
+        publish(16, 9);
+        let saved = save(&watcher, 16, 6);
+        assert_eq!(watcher.refresh(&authority, saved).await, Ok(()));
+        assert_eq!(limits(&authority), (16, 6));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn disk_updates_retry_a_file_that_could_not_be_read() {
         let (tmp, authority, watcher) = fixture();
@@ -1553,7 +1615,9 @@ log_persistence_max_entries = 250
         // The file can still be examined but not opened, and restoring access
         // to its directory leaves the file's own stamp alone.
         private(tmp.path(), 0o300);
-        let edit = CONFIG.replace("45", "90") + "[knowledge]\nmax_nodes = 620\n";
+        // A different length, because an edit this soon after the fixture's
+        // write can carry the same file times.
+        let edit = CONFIG.replace("45", "120") + "[knowledge]\nmax_nodes = 620\n";
         std::fs::write(&watcher.path, edit).unwrap();
         let blocked = std::fs::File::open(tmp.path()).is_err();
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1562,7 +1626,7 @@ log_persistence_max_entries = 250
         }
         private(tmp.path(), 0o700);
         tokio::time::sleep(Duration::from_secs(10)).await;
-        assert_eq!(timeout(), Some(90));
+        assert_eq!(timeout(), Some(120));
         assert_eq!(authority.snapshot_config().knowledge.max_nodes, 620);
         cancel.cancel();
         task.await.unwrap();
@@ -1636,6 +1700,36 @@ log_persistence_max_entries = 250
         task.await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn disk_updates_log_a_refused_file_once() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let (_tmp, authority, watcher) = fixture();
+        let mut config = authority.snapshot_config();
+        config.loaded_from = Some(watcher.path.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = start(authority.clone(), &config, cancel.clone())
+            .await
+            .unwrap();
+
+        // The second publication changes nothing about the file, as when a
+        // writer's own save is seen just before that writer publishes it.
+        let mut logged = 0;
+        std::fs::write(&watcher.path, format!("{CONFIG}enabled = true\n")).unwrap();
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            while let Ok(event) = events.try_recv() {
+                logged += usize::from(event["attributes"]["reason"] == "unsupported or mixed edit");
+            }
+            authority.publish_for_test(authority.snapshot_config());
+        }
+        cancel.cancel();
+        task.await.unwrap();
+        assert_eq!(logged, 1);
+    }
+
     #[test]
     fn disk_updates_refuse_unsafe_inputs() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1668,6 +1762,7 @@ log_persistence_max_entries = 250
             .unwrap()
             .set_len(MAX_BYTES + 1)
             .unwrap();
-        assert!(identity(&large, watcher.root).is_err());
+        private(&large, 0o600);
+        assert_eq!(identity(&large, watcher.root), Err("oversized config file"));
     }
 }

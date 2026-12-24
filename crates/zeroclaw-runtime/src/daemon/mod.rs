@@ -5110,7 +5110,7 @@ mod tests {
             false,
             false,
         ));
-        let reload = tokio::time::timeout(Duration::from_secs(5), started.recv())
+        let reload = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, started.recv())
             .await
             .unwrap()
             .unwrap();
@@ -5119,7 +5119,7 @@ mod tests {
         std::fs::write(&temp, updated).unwrap();
         private(&temp, 0o600);
         std::fs::rename(temp, &path).unwrap();
-        let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        let observed = tokio::time::timeout(DAEMON_DEADLOCK_GUARD, async {
             while live.read().pacing.step_timeout_secs != Some(90) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }

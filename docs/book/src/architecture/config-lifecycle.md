@@ -179,7 +179,9 @@ For a non-ephemeral Unix daemon using its original V4 file, the observer
 checks `config.toml` about once a second and waits another 250 ms for a
 stable edit. It accepts regular files up to 1 MiB owned by the daemon user
 in a directory owned by that user. Symlinks, hard-linked files and files or
-directories writable by a group or other users are ineligible.
+directories writable by a group or other users are ineligible. If the daemon
+can't use the file when it starts, it logs the reason and direct edits need a
+reload.
 
 You can set an omitted field to an eligible value, including a previously
 unset optional limit. You can edit several of these fields together in one
@@ -215,12 +217,16 @@ can change it too.
 
 An edit is published only when every eligible field in the file agrees with
 the running configuration. A field the file leaves out counts as the value
-the daemon started with. If another writer has changed one of these fields in
-the meantime, an older value in the file is refused together with the rest of
-that save. RPC `config/get` shows the running values. Save the file again with
-the other writer's value, or with a new one, to publish the whole edit. Saving
-the refused value again does not publish it. Use the supervised writer to
-request that exact value.
+the daemon started with. If another writer has just changed one of these
+fields and the file still holds the older value, the daemon refuses that whole
+save. RPC `config/get` shows the running values. Save the file again with the
+other writer's value, or with a new one, to publish the whole edit. Saving the
+refused value again does not publish it. Use the supervised writer to request
+that exact value.
+
+The daemon reads another writer's save within a few seconds. From then on it
+can't tell an old editor buffer from a deliberate change back, so reopen the
+file before you edit it.
 
 A refused edit stays on disk and the running values stay in place. The daemon
 logs `Disk config change not applied` with the reason, once, and leaves that
