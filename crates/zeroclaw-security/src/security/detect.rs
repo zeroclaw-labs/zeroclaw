@@ -1122,12 +1122,17 @@ mod tests {
     #[cfg(unix)]
     impl TestLaunchers {
         const VAR: &str = "ZEROCLAW_TEST_SANDBOX_LAUNCHERS";
+        /// How long a launcher that is meant to answer has for it. macOS checks
+        /// a new script before it first runs, and on a busy machine that has
+        /// taken longer than the limit outside of tests.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
         /// The launchers, each running `script`, in the child process. `None`
         /// in the calling test, once the child has run the same test and
         /// passed.
         fn on_path(script: &str) -> Option<Self> {
             if let Some(bin) = std::env::var_os(Self::VAR) {
+                super::super::launcher::TEST_LIMIT.set(Some(Self::PATIENCE));
                 return Some(Self(bin.into()));
             }
             let test_name = std::thread::current()
@@ -1233,7 +1238,7 @@ mod tests {
                 assert_eq!(command.get_program(), "/bin/echo");
                 std::fs::write(answer(question), "").unwrap();
             }
-            limit.set(None);
+            limit.set(Some(TestLaunchers::PATIENCE));
             sandbox.wrap_command(&mut command).unwrap();
             assert_eq!(
                 Path::new(command.get_program()).file_name(),
