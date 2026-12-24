@@ -102,14 +102,6 @@ impl Default for MemoryInjectConfig {
 }
 
 impl MemoryInjectConfig {
-    /// Refresh the bounded recall size without changing the installed
-    /// backend's query policy or any per-session rendering budgets.
-    pub(super) fn set_recall_limit(&mut self, requested: usize) {
-        self.limit = rerank::bounded_final_limit(requested);
-        self.rerank.final_limit = self.limit;
-        self.rerank.candidate_pool_cap = candidate_pool_cap(self.limit, self.candidate_multiplier);
-    }
-
     /// Build the injection config from the agent's resolved memory config
     /// plus the effective recall limit. Threads the relevance floor and the
     /// rerank stage settings; budgets stay at the renderer defaults.
@@ -199,7 +191,14 @@ fn build_rerank_config(
         }
     };
 
+    // Cap the candidate pool at the requested over-fetch (limit * multiplier),
+    // bounded so a mis-sized config or an over-returning backend cannot feed an
+    // unbounded pool into the rerank scans. `candidate_multiplier` is validated
+    // to `1..=MAX_MEMORY_RERANK_CANDIDATE_MULTIPLIER` at config load.
     let final_limit = rerank::bounded_final_limit(final_limit);
+    let candidate_pool_cap = final_limit
+        .max(1)
+        .saturating_mul(memory.candidate_multiplier.max(1));
 
     rerank::RerankConfig {
         strategy,
@@ -208,13 +207,8 @@ fn build_rerank_config(
         recency_weight: memory.recency_weight,
         min_relevance_score: memory.min_relevance_score,
         final_limit,
-        candidate_pool_cap: candidate_pool_cap(final_limit, memory.candidate_multiplier),
+        candidate_pool_cap: rerank::bounded_pool_cap(final_limit, candidate_pool_cap),
     }
-}
-
-fn candidate_pool_cap(final_limit: usize, multiplier: usize) -> usize {
-    // Bound over-fetch even when a backend returns more candidates than requested.
-    rerank::bounded_pool_cap(final_limit, final_limit.saturating_mul(multiplier.max(1)))
 }
 
 /// The per-turn memory half carried on `ToolLoop`: the handle plus the

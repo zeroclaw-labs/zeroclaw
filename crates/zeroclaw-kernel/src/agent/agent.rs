@@ -1961,8 +1961,8 @@ impl Agent {
     }
 
     /// Refresh only values read by the structured turn. Rebinding a profile
-    /// or replacing the memory backend requires a separate transition. Keep
-    /// the installed execution-tree ceiling, tool registry and policy intact.
+    /// requires a separate transition. Keep the installed execution-tree
+    /// ceiling, tool registry and policy intact.
     fn refresh_turn_limits(&mut self, config: &Config) {
         let alias = &self.agent_alias;
         if config
@@ -1977,10 +1977,6 @@ impl Agent {
         limits.max_tool_iterations = config.effective_max_tool_iterations(alias);
         limits.max_tool_result_chars = config.effective_max_tool_result_chars(alias);
         limits.keep_tool_context_turns = config.effective_keep_tool_context_turns(alias);
-        if self.inject_memory {
-            self.memory_inject_cfg
-                .set_recall_limit(config.effective_memory_recall_limit(alias));
-        }
     }
 
     /// Resolve capacity and proactive budget for a route selected for the
@@ -13202,9 +13198,6 @@ mod tests {
             profile.max_tool_result_chars = Some(512);
             profile.keep_tool_context_turns = Some(1);
             profile.memory_recall_limit = Some(7);
-            let installed_memory = agent.memory_inject_cfg;
-            cfg.memory.min_relevance_score = 0.87;
-            cfg.memory.candidate_multiplier = 2;
             live.publish(live.next_revision().unwrap(), cfg.clone())
                 .unwrap();
             assert_eq!(agent.config.resolved.max_system_prompt_chars, 4_000);
@@ -13240,20 +13233,7 @@ mod tests {
             assert_eq!(agent.config.resolved.max_tool_iterations, 3);
             assert_eq!(agent.config.resolved.max_tool_result_chars, 512);
             assert_eq!(agent.config.resolved.keep_tool_context_turns, 1);
-            assert_eq!(agent.memory_inject_cfg.limit, 7);
-            assert_eq!(agent.memory_inject_cfg.rerank.final_limit, 7);
-            assert_eq!(
-                agent.memory_inject_cfg.rerank.candidate_pool_cap,
-                7 * installed_memory.candidate_multiplier
-            );
-            assert_eq!(
-                agent.memory_inject_cfg.min_relevance_score,
-                installed_memory.min_relevance_score
-            );
-            assert_eq!(
-                agent.memory_inject_cfg.candidate_multiplier,
-                installed_memory.candidate_multiplier
-            );
+            assert_eq!(agent.memory_inject_cfg_for_turn().limit, 7);
         }
 
         #[test]
@@ -13273,12 +13253,9 @@ mod tests {
             agent.agent_alias = "direct".into();
             agent.config = cfg.resolved_agent_config("direct").unwrap();
             agent.config.resolved.max_execution_tree_iterations = Some(2);
-            agent.inject_memory = false;
-            let previous_memory = agent.memory_inject_cfg;
             let profile = cfg.runtime_profiles.get_mut("default").unwrap();
             profile.max_execution_tree_iterations = Some(80);
             profile.max_tool_iterations = 4;
-            profile.memory_recall_limit = Some(29);
             cfg.memory.auto_save = true;
             live.publish(live.next_revision().unwrap(), cfg.clone())
                 .unwrap();
@@ -13286,7 +13263,6 @@ mod tests {
             assert_eq!(agent.config.resolved.max_tool_iterations, 4);
             assert_eq!(agent.config.resolved.max_execution_tree_iterations, Some(2));
             assert!(!agent.auto_save);
-            let memory_preserved = agent.memory_inject_cfg == previous_memory;
 
             let mut other = cfg.clone();
             other
@@ -13300,13 +13276,9 @@ mod tests {
             live.publish(live.next_revision().unwrap(), cfg).unwrap();
             agent.sync_config_generation();
             assert_eq!(
-                (
-                    memory_preserved,
-                    after_rebind,
-                    agent.config.resolved.max_tool_iterations
-                ),
-                (true, 4, 4),
-                "exclude_memory, profile reassignment and profile removal must retain installed state"
+                (after_rebind, agent.config.resolved.max_tool_iterations),
+                (4, 4),
+                "profile reassignment and profile removal must retain installed state"
             );
         }
 
