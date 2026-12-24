@@ -1813,6 +1813,12 @@ cli-daemon-started-stop = Ctrl+C or SIGTERM to stop
 # port it cannot take. The daemon log has the cause, in English.
 gateway-port-unavailable = The gateway could not move to port {$port}, so nothing was saved. The daemon log has the cause.
 
+# ── channel change in a running daemon ──
+# Returned over RPC and HTTP when a running channel cannot take over an edit.
+# $channel is its name in the config, such as telegram.news. The daemon log has
+# the cause, in English.
+channel-update-refused = Channel {$channel} could not take over this change, so nothing was saved. The daemon log has the cause.
+
 # ── daemon mTLS and enrollment operator output ──
 cli-relay-rotation-requested = Requested a relay node-id rotation. A running daemon will rotate within ~{$secs}s; the new id reaches clients in-band on their next certificate renewal.
 cli-relay-claim-ok = Daemon claimed as node-id {$node_id} on relay {$relay}. Wrote [relay] to your config; start (or restart) the daemon to register against the relay.
