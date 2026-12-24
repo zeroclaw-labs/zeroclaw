@@ -449,6 +449,7 @@ pub(crate) struct FocusedRuntimeContext<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SidebarSessionSummary {
     pub session_id: String,
+    pub session_name: Option<String>,
     pub agent_alias: String,
     /// Durable projected conversation-entry count, not visible bubbles.
     pub message_count: usize,
@@ -456,6 +457,15 @@ pub(crate) struct SidebarSessionSummary {
     pub pane_kind: PaneKind,
     /// Whether this session is the pane's focused (rendered) session.
     pub focused: bool,
+}
+
+impl SidebarSessionSummary {
+    pub(crate) fn label(&self) -> &str {
+        self.session_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&self.agent_alias)
+    }
 }
 
 /// One session to re-attach after a reconnect rebuild, captured from the
@@ -1274,6 +1284,7 @@ impl Chat {
         let summarize = |out: &mut Vec<SidebarSessionSummary>, state: &ChatState, focused: bool| {
             out.push(SidebarSessionSummary {
                 session_id: state.session_id.clone(),
+                session_name: state.session_name.clone(),
                 agent_alias: state.agent_alias.clone(),
                 message_count: state.message_count,
                 status: state.sidebar_status(),
@@ -1294,6 +1305,7 @@ impl Chat {
             {
                 out.push(SidebarSessionSummary {
                     session_id: entry.session_id.clone(),
+                    session_name: None,
                     agent_alias: entry.agent_alias.clone(),
                     message_count: entry.message_count,
                     status: SidebarStatus::Errored,
@@ -1573,6 +1585,7 @@ impl Chat {
                     // terminal frames can no longer be matched by generation.
                     self.begin_session_resync(resumed_id, SessionResyncMode::Cancel);
                 }
+                self.restore_chat_session_names().await;
                 self.pump_all_queues();
                 true
             }
@@ -1964,6 +1977,9 @@ impl Chat {
             if agents.iter().any(|a| a == &prior) {
                 self.pick_or_start_session_inner(&prior, cancellation, phase)
                     .await;
+                if !is_cancelled(cancellation) {
+                    self.restore_chat_session_names().await;
+                }
                 return Ok(ChatInitOutcome::Other);
             }
             self.phase = ChatPhase::Error(crate::i18n::t_args(
@@ -2004,6 +2020,34 @@ impl Chat {
 
         self.show_agent_picker(agents);
         Ok(ChatInitOutcome::Other)
+    }
+
+    // session/new and session/messages do not return display names. Fetch
+    // the authoritative list once for the entire rebuilt pane, never once
+    // per background session. Listing is optional metadata on older daemons.
+    async fn restore_chat_session_names(&mut self) {
+        if self.pane_kind != PaneKind::Chat
+            || (self.background.is_empty() && !matches!(self.phase, ChatPhase::Active(_)))
+        {
+            return;
+        }
+        let Ok(Ok(list)) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            self.rpc.session_list(None),
+        )
+        .await
+        else {
+            return;
+        };
+        for entry in list.sessions {
+            // Gateway rows can have the same stripped ID as an RPC chat.
+            if entry.channel_id.is_none()
+                && entry.session_key.strip_prefix("rpc_") == Some(entry.session_id.as_str())
+                && let Some(state) = self.state_for_session_mut(&entry.session_id)
+            {
+                state.session_name = entry.name;
+            }
+        }
     }
 
     /// When the focused resume's agent is no longer enabled, focus the first
@@ -5295,6 +5339,10 @@ impl Chat {
                     Self::open_pane_session_picker(&self.rpc, self.pane_kind, state).await;
                     return false;
                 }
+                InputBarAction::RenameSession(name) => {
+                    Self::rename_session(&self.rpc, self.pane_kind, state, &name).await;
+                    return false;
+                }
                 InputBarAction::LoadSession(query) => {
                     self.load_session_by_query(&query).await;
                     return false;
@@ -5629,6 +5677,47 @@ impl Chat {
                 }
             }
             _ => {}
+        }
+    }
+
+    async fn rename_session(rpc: &RpcClient, pane: PaneKind, state: &mut ChatState, name: &str) {
+        use zeroclaw_api::session_keys::MAX_SESSION_NAME_CHARS;
+
+        // The daemon's session/rename only owns the Chat store.
+        if pane != PaneKind::Chat {
+            state.set_info_notice(crate::i18n::t("zc-chat-rename-chat-only"));
+            return;
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            let current = state.session_name.as_deref().unwrap_or_default();
+            state
+                .input_bar
+                .insert_text(&format!("/rename-session {current}"));
+            state.set_info_notice(crate::i18n::t("zc-chat-help-rename-session"));
+            return;
+        }
+        if name.chars().count() > MAX_SESSION_NAME_CHARS || name.chars().any(char::is_control) {
+            state.set_info_notice(crate::i18n::t_args(
+                "zc-chat-rename-invalid",
+                &[("limit", &MAX_SESSION_NAME_CHARS.to_string())],
+            ));
+            return;
+        }
+        if state.session_name.as_deref() == Some(name) {
+            state.set_info_notice(crate::i18n::t("zc-chat-rename-unchanged"));
+            return;
+        }
+
+        // The active state is borrowed throughout the request. Only publish
+        // the confirmed name for this exact session.
+        match rpc.session_rename(&state.session_id, name).await {
+            Ok(reply) if reply.session_id == state.session_id && reply.name == name => {
+                state.session_name = Some(reply.name);
+                state.mark_dirty_full();
+                state.set_info_notice(crate::i18n::t("zc-chat-rename-done"));
+            }
+            _ => state.set_info_notice(crate::i18n::t("zc-chat-rename-failed")),
         }
     }
 
@@ -7115,6 +7204,9 @@ impl crate::widgets::HelpContext for Chat {
                 ];
                 pane_entries.extend(queue_sidebar_help_entries());
                 pane_entries.push(E::desc(crate::i18n::t("zc-chat-help-load-session")));
+                if self.pane_kind == PaneKind::Chat {
+                    pane_entries.push(E::desc(crate::i18n::t("zc-chat-help-rename-session")));
+                }
                 // Code owns a session root the user can re-select; Chat
                 // sessions keep the root they started with, so the hint is
                 // scoped to this pane.
@@ -23109,6 +23201,9 @@ mod tests {
                                     "total": 2
                                 }),
                             ),
+                            Some(method::SESSION_LIST) => respond_err(
+                                &reconnect_rpc, &frame, -32601, "listing unavailable",
+                            ),
                             other => panic!("unexpected reconnect frame: {other:?}"),
                         }
                     }
@@ -26177,6 +26272,7 @@ mod tests {
         assert_eq!(request["method"], method::SESSION_MESSAGES);
         respond_ok(&rpc, &request, serde_json::json!({ "messages": [] }));
 
+        respond_to_name_refresh(&rpc, &mut rx).await;
         let (chat, focused) = tokio::time::timeout(Duration::from_secs(2), retry)
             .await
             .expect("explicit retry should finish")
@@ -26646,6 +26742,12 @@ mod tests {
         chat
     }
 
+    async fn respond_to_name_refresh(rpc: &RpcOutbound, rx: &mut mpsc::Receiver<String>) {
+        let list = next_rpc_request(rx, "restore refreshes saved Chat names once").await;
+        assert_eq!(list["method"], method::SESSION_LIST);
+        respond_ok(rpc, &list, serde_json::json!({"sessions": []}));
+    }
+
     fn listed_session(id: &str, name: Option<&str>, channel: Option<&str>) -> serde_json::Value {
         serde_json::json!({
             "session_id": id,
@@ -27082,6 +27184,178 @@ mod tests {
                 )]
             )
         );
+    }
+
+    #[tokio::test]
+    async fn rename_session_updates_the_confirmed_chat_only() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        chat.session_order = vec!["session-a".into(), "session-b".into()];
+        chat.background.push(state_for("session-b", "alpha"));
+        chat.phase = ChatPhase::Active(Box::new(state_for("session-a", "alpha")));
+        let state = active_state(&mut chat);
+        state.session_name = Some("Previous".into());
+        state.input_bar.insert_text("/rename-session");
+        chat.handle_key(
+            KeyEvent::from(crossterm::event::KeyCode::Enter),
+            &mut headless_term(),
+        )
+        .await;
+        let state = active_state(&mut chat);
+        assert_eq!(state.input_bar.take_input(), "/rename-session Previous");
+        state.input_bar.insert_text("/rename-session Release audit");
+
+        let task = tokio::spawn(async move {
+            chat.handle_key(
+                KeyEvent::from(crossterm::event::KeyCode::Enter),
+                &mut headless_term(),
+            )
+            .await;
+            chat
+        });
+        let request = next_rpc_request(&mut rx, "rename the active chat").await;
+        assert_eq!(request["method"], "session/rename");
+        assert_eq!(
+            request["params"],
+            serde_json::json!({"session_id":"session-a","name":"Release audit"})
+        );
+        respond_ok(&rpc, &request, request["params"].clone());
+        let mut chat = task.await.unwrap();
+        let rows = chat.session_summaries();
+        assert_eq!(rows[0].label(), "Release audit");
+        assert_eq!(rows[0].agent_alias, "alpha");
+        assert_eq!(rows[1].label(), "alpha");
+        assert_eq!(chat.current_session_id(), Some("session-a"));
+        assert_eq!(
+            active_info_notice(&chat),
+            crate::i18n::t("zc-chat-rename-done")
+        );
+
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let mut sidebar = crate::agent_sidebar::AgentSidebar::new();
+        let ctx = crate::agent_sidebar::SidebarCtx {
+            active_pane: Some(PaneKind::Chat),
+            quickstart_active: false,
+            connected: true,
+        };
+        term.draw(|frame| {
+            sidebar.draw(frame, Rect::new(0, 0, 26, 24), &rows, &ctx);
+            chat.draw(frame, Rect::new(26, 0, 74, 24));
+        })
+        .unwrap();
+        let cells = term
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert_eq!(
+            cells.matches("Release audit").count(),
+            2,
+            "sidebar and title"
+        );
+        assert!(cells.contains("alpha"));
+        assert!(chat.focus_session("session-b").await);
+        assert_eq!(chat.session_summaries()[0].label(), "Release audit");
+        assert_eq!(active_state(&mut chat).session_name, None);
+
+        // Rebuild after changing focus. A fresh process has only IDs and
+        // aliases, while reconnect carries queue state but no name cache.
+        for entries in [
+            chat.resume_entries(),
+            vec![
+                ResumeEntry::saved("session-a".into(), "alpha".into(), false),
+                ResumeEntry::saved("session-b".into(), "alpha".into(), true),
+            ],
+        ] {
+            let (tx, mut rx) = mpsc::channel::<String>(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+            let mut rebuilt = Chat::new(client, PaneKind::Chat);
+            rebuilt.set_resume_sessions(entries);
+            let task = tokio::spawn(async move {
+                rebuilt.init().await.unwrap();
+                rebuilt
+            });
+            let agents = next_rpc_request(&mut rx, "agents").await;
+            respond_ok(
+                &rpc,
+                &agents,
+                serde_json::json!({"agents":[{"alias":"alpha","enabled":true}]}),
+            );
+            for id in ["session-b", "session-a"] {
+                let attach = next_rpc_request(&mut rx, "reattach").await;
+                assert_eq!(attach["params"]["session_id"], id);
+                respond_ok(&rpc, &attach, serde_json::json!({"session_id":id}));
+                let config = next_rpc_request(&mut rx, "config").await;
+                respond_ok(&rpc, &config, serde_json::json!([]));
+                let history = next_rpc_request(&mut rx, "messages").await;
+                respond_ok(&rpc, &history, serde_json::json!({"messages":[],"total":0}));
+            }
+            let list = next_rpc_request(&mut rx, "reload both names").await;
+            assert_eq!(list["method"], method::SESSION_LIST);
+            let mut a = listed_session("session-a", Some("Release audit"), None);
+            a["session_key"] = serde_json::json!("rpc_session-a");
+            let mut b = listed_session("session-b", Some("Second"), None);
+            b["session_key"] = serde_json::json!("rpc_session-b");
+            let mut other = listed_session("session-a", Some("Unrelated"), None);
+            other["session_key"] = serde_json::json!("gw_session-a");
+            respond_ok(&rpc, &list, serde_json::json!({"sessions":[b,a,other]}));
+            let mut rebuilt = task.await.unwrap();
+            assert_eq!(
+                active_state(&mut rebuilt).session_name.as_deref(),
+                Some("Second")
+            );
+            assert_eq!(rebuilt.session_summaries()[0].label(), "Release audit");
+            assert!(rebuilt.focus_session("session-a").await);
+            assert_eq!(
+                active_state(&mut rebuilt).session_name.as_deref(),
+                Some("Release audit")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_session_rejects_invalid_input_and_unconfirmed_changes() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+        let mut state = state_for("session-a", "alpha");
+        state.session_name = Some("Old".into());
+        for name in ["Old", "one\ntwo", &"x".repeat(201)] {
+            Chat::rename_session(&client, PaneKind::Chat, &mut state, name).await;
+        }
+        Chat::rename_session(&client, PaneKind::Acp, &mut state, "Other").await;
+        assert!(rx.try_recv().is_err());
+
+        for failed in [false, true] {
+            let client = client.clone();
+            let task = tokio::spawn(async move {
+                Chat::rename_session(&client, PaneKind::Chat, &mut state, "New").await;
+                state
+            });
+            let request = next_rpc_request(&mut rx, "rename request").await;
+            if failed {
+                respond_err(&rpc, &request, -32603, "unavailable");
+            } else {
+                respond_ok(
+                    &rpc,
+                    &request,
+                    serde_json::json!({"session_id":"session-b","name":"New"}),
+                );
+            }
+            state = task.await.unwrap();
+            assert_eq!(state.session_name.as_deref(), Some("Old"));
+        }
     }
 
     #[tokio::test]
@@ -28761,6 +29035,7 @@ mod tests {
                 let rows: Vec<_> = (0..=cap)
                     .map(|i| SidebarSessionSummary {
                         session_id: format!("saved-{i}"),
+                        session_name: None,
                         agent_alias: "alpha".into(),
                         message_count: 0,
                         status: SidebarStatus::Ready,
@@ -28810,6 +29085,9 @@ mod tests {
                     let request = next_rpc_request(&mut rx, "restore reloads the transcript").await;
                     assert_eq!(request["method"], method::SESSION_MESSAGES);
                     respond_ok(&rpc, &request, serde_json::json!({ "messages": [] }));
+                }
+                if pane == PaneKind::Chat {
+                    respond_to_name_refresh(&rpc, &mut rx).await;
                 }
                 let chat = tokio::time::timeout(Duration::from_secs(2), task)
                     .await
@@ -28879,6 +29157,7 @@ mod tests {
         let rows = [
             SidebarSessionSummary {
                 session_id: "saved-bg".into(),
+                session_name: None,
                 agent_alias: "beta".into(),
                 message_count: 2,
                 status: SidebarStatus::Ready,
@@ -28887,6 +29166,7 @@ mod tests {
             },
             SidebarSessionSummary {
                 session_id: "saved-focused".into(),
+                session_name: None,
                 agent_alias: "alpha".into(),
                 message_count: 3,
                 status: SidebarStatus::Ready,
@@ -28942,6 +29222,9 @@ mod tests {
                 assert_eq!(request["method"], method::SESSION_MESSAGES);
                 respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
             }
+        }
+        if pane == PaneKind::Chat {
+            respond_to_name_refresh(&rpc, &mut rx).await;
         }
         let chat = tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -29189,6 +29472,7 @@ mod tests {
                 };
                 let other_row = SidebarSessionSummary {
                     session_id: "other-pane".into(),
+                    session_name: None,
                     agent_alias: "gamma".into(),
                     message_count: 0,
                     status: SidebarStatus::Ready,
@@ -31852,6 +32136,8 @@ mod tests {
         assert_eq!(request["method"], method::SESSION_MESSAGES);
         respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
 
+        respond_to_name_refresh(&rpc, &mut rx).await;
+
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 chat.drain_entry_retry_results();
@@ -31967,6 +32253,7 @@ mod tests {
             assert_eq!(request["method"], method::SESSION_MESSAGES);
             respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
 
+            respond_to_name_refresh(&rpc, &mut rx).await;
             tokio::time::timeout(Duration::from_secs(2), async {
                 while !chat
                     .entry_retry_attempt
