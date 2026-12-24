@@ -2302,6 +2302,7 @@ fn all_tools_with_runtime_on_thread(
     // Guard before the first Arc is captured, including by nested tools.
     // Projected tools carry a typed dispatch policy themselves. Memory
     // constructors install the guard before minting their origin witness.
+    // A subsystem port hands over plain tools, so each one is guarded here.
     let guard_static = |tool: Arc<dyn Tool>| match &dispatch {
         Some(source) => ArcDelegatingTool::guarded(tool, source),
         None => tool,
@@ -2400,7 +2401,7 @@ fn all_tools_with_runtime_on_thread(
     cron_port.register_cron_tools(
         &cron_request,
         &mut |name| select_tool!(name),
-        &mut |tool| tool_arcs.push(tool),
+        &mut |tool| tool_arcs.push(guard_static(tool)),
         &mut |slot| capability_slots.push(slot),
     );
     register_tool!(
@@ -2429,7 +2430,7 @@ fn all_tools_with_runtime_on_thread(
         policy_bound
     );
     cron_port.register_schedule_tool(&cron_request, &mut |name| select_tool!(name), &mut |tool| {
-        tool_arcs.push(tool)
+        tool_arcs.push(guard_static(tool))
     });
     register_tool!("spawn_subagent", {
         let tool = SpawnSubagentTool::new(
@@ -3409,7 +3410,7 @@ fn all_tools_with_runtime_on_thread(
                 root_config,
             },
             &mut |name| select_tool!(name),
-            &mut |tool| tool_arcs.push(tool),
+            &mut |tool| tool_arcs.push(guard_static(tool)),
         );
     }
 

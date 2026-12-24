@@ -785,19 +785,15 @@ fn maximal_config(tmp: &TempDir) -> Config {
     cfg
 }
 
-/// Names in the scoped registry assembled from [`maximal_config`], with the
-/// workspace under `tmp` as well. Nothing reaches the network: tool
-/// construction only records endpoints and placeholder credentials, and the
-/// MCP registry is a test stub whose one server is never contacted.
-async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
-    crate::install_default_ports();
-    let cfg = maximal_config(tmp);
-    let workspace = tmp.path().join("workspace");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let security = Arc::new(SecurityPolicy {
-        workspace_dir: workspace.clone(),
-        ..SecurityPolicy::default()
-    });
+/// The tool factory's output for [`maximal_config`]. Nothing reaches the
+/// network: tool construction only records endpoints and placeholder
+/// credentials.
+fn maximal_tools(
+    tmp: &TempDir,
+    cfg: &Config,
+    security: &Arc<SecurityPolicy>,
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+) -> AllToolsResult {
     let mem_cfg = MemoryConfig {
         backend: "markdown".into(),
         ..MemoryConfig::default()
@@ -823,9 +819,9 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
     let sop_engine = Arc::new(Mutex::new(SopEngine::new(cfg.sop.clone())));
     let sop_audit = Arc::new(crate::sop::SopAuditLogger::new(Arc::clone(&mem)));
 
-    let built = all_tools_with_runtime(
+    all_tools_with_runtime(
         Arc::new(cfg.clone()),
-        &security,
+        security,
         &zeroclaw_config::schema::RiskProfileConfig::default(),
         "test-agent",
         Arc::new(NativeRuntime::new()),
@@ -835,18 +831,33 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
         &cfg.browser,
         &http,
         &web_fetch,
-        &workspace,
+        &security.workspace_dir,
         &delegate_targets,
         None,
-        &cfg,
+        cfg,
         None,
         false,
         None,
         Some(sop_engine.into()),
         Some(sop_audit.into()),
-        None,
+        live_config,
     )
-    .expect("tool registry builds");
+    .expect("tool registry builds")
+}
+
+/// Names in the scoped registry assembled from [`maximal_config`], with the
+/// workspace under `tmp` as well. The MCP registry is a test stub whose one
+/// server is never contacted.
+async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
+    crate::install_default_ports();
+    let cfg = maximal_config(tmp);
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let security = Arc::new(SecurityPolicy {
+        workspace_dir: workspace,
+        ..SecurityPolicy::default()
+    });
+    let built = maximal_tools(tmp, &cfg, &security, None);
 
     // The scoped assembly mints `execute_pipeline` and the MCP capability
     // tools. `acp_delivery` keeps `deliver_file`, which only ACP turns admit.
@@ -872,6 +883,61 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
         .iter()
         .map(|tool| tool.name().to_string())
         .collect()
+}
+
+/// A tool stays in a session's registry after the agent it was built for is
+/// disabled or bound to another policy. Every tool the factory hands out has
+/// to notice, including the ones a subsystem registers for itself, so this
+/// walks the whole maximal registry instead of a list of names.
+#[tokio::test]
+async fn every_registered_builtin_rechecks_its_agent_before_running() {
+    use zeroclaw_config::policy::dispatch::DispatchPolicyError;
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = maximal_config(&tmp);
+    cfg.risk_profiles.insert("bound".into(), Default::default());
+    cfg.agents.get_mut("test-agent").unwrap().risk_profile = "bound".into();
+    let security = Arc::new(SecurityPolicy::for_agent(&cfg, "test-agent").unwrap());
+    let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+    let built = maximal_tools(&tmp, &cfg, &security, Some(live.handle()));
+
+    let names: std::collections::BTreeSet<&str> =
+        built.tools.iter().map(|tool| tool.name()).collect();
+    for family in ["shell", "cron_list", "schedule", "sop_list", "delegate"] {
+        assert!(names.contains(family), "the registry must hold {family}");
+    }
+    let calculator = built
+        .tools
+        .iter()
+        .find(|tool| tool.name() == "calculator")
+        .unwrap();
+    assert!(
+        calculator.execute(serde_json::json!({})).await.is_ok(),
+        "positive control: an unchanged agent keeps its tools"
+    );
+
+    cfg.agents.get_mut("test-agent").unwrap().enabled = false;
+    live.publish(live.next_revision().unwrap(), cfg).unwrap();
+
+    let mut unchecked = std::collections::BTreeSet::new();
+    // Skill aliases and pipelines call the second set directly.
+    let registered = built.tools.iter().map(|tool| tool.as_ref());
+    for tool in registered.chain(built.unfiltered_tool_arcs.iter().map(|tool| tool.as_ref())) {
+        let context = Default::default();
+        for result in [
+            tool.execute(serde_json::json!({})).await,
+            tool.execute_with_context(serde_json::json!({}), &context)
+                .await,
+        ] {
+            if !result.is_err_and(|error| error.is::<DispatchPolicyError>()) {
+                unchecked.insert(tool.name().to_string());
+            }
+        }
+    }
+    assert!(
+        unchecked.is_empty(),
+        "these tools still run for a disabled agent: {unchecked:?}"
+    );
 }
 
 /// The names `register_plugin_tools` refuses to a plugin under `config`: the
