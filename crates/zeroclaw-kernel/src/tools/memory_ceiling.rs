@@ -3,8 +3,8 @@
 //! Linux uses a cgroup v2 `memory.max` leaf when a delegated parent can create
 //! one. Windows uses a Job Object job-memory limit. These ceilings count
 //! committed physical memory, not virtual reservations, and they do not use
-//! `RLIMIT_AS`. When a platform cannot install a ceiling, the resident-memory
-//! watchdog remains the enforcement path.
+//! `RLIMIT_AS`. macOS has no unprivileged tree-wide hard limit, so that
+//! platform keeps the sampled watchdog only.
 
 use std::io;
 use tokio::process::Command;
@@ -34,11 +34,6 @@ impl MemoryCeiling {
             }
             Ok(Some(Self { linux }))
         }
-        #[cfg(target_os = "macos")]
-        {
-            macos::attach_pre_exec(command, memory_mb);
-            Ok(Some(Self {}))
-        }
         #[cfg(windows)]
         {
             let _ = command;
@@ -47,7 +42,7 @@ impl MemoryCeiling {
                 windows: None,
             }))
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (command, memory_mb);
             Ok(None)
@@ -242,62 +237,12 @@ mod linux {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod macos {
-    use super::io;
-    use tokio::process::Command;
-
-    const MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT: u32 = 6;
-
-    pub(super) fn attach_pre_exec(command: &mut Command, memory_mb: u64) {
-        use std::os::unix::process::CommandExt;
-
-        let Ok(limit_mb) = i32::try_from(memory_mb) else {
-            return;
-        };
-        // SAFETY: the child applies a best-effort fatal jetsam limit to itself
-        // before exec. Failure leaves the resident-memory watchdog in place.
-        unsafe {
-            command.as_std_mut().pre_exec(move || {
-                let _ = set_task_limit(limit_mb);
-                Ok(())
-            });
-        }
-    }
-
-    fn set_task_limit(limit_mb: i32) -> io::Result<()> {
-        unsafe extern "C" {
-            fn memorystatus_control(
-                command: u32,
-                pid: i32,
-                flags: u32,
-                buffer: *mut libc::c_void,
-                buffersize: libc::size_t,
-            ) -> i32;
-        }
-        let pid = unsafe { libc::getpid() };
-        let result = unsafe {
-            memorystatus_control(
-                MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT,
-                pid,
-                limit_mb as u32,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-}
-
 #[cfg(windows)]
 mod windows {
     use super::io;
     use std::mem::size_of;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -306,44 +251,42 @@ mod windows {
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
     pub(super) struct WindowsJobMemory {
-        job: HANDLE,
-        process: HANDLE,
+        job: OwnedHandle,
     }
 
     impl WindowsJobMemory {
         pub(super) fn assign(pid: u32, limit_bytes: u64) -> io::Result<Self> {
             let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) }
                 .map_err(|error| io::Error::other(format!("OpenProcess: {error}")))?;
+            // SAFETY: OpenProcess returned an owned, valid handle.
+            let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
             let job = unsafe { CreateJobObjectW(None, None) }
                 .map_err(|error| io::Error::other(format!("CreateJobObjectW: {error}")))?;
+            // SAFETY: CreateJobObjectW returned an owned, valid handle.
+            let job = unsafe { OwnedHandle::from_raw_handle(job.0) };
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags =
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
             limits.JobMemoryLimit = limit_bytes as usize;
             unsafe {
                 SetInformationJobObject(
-                    job,
+                    handle(&job),
                     JobObjectExtendedLimitInformation,
                     (&raw const limits).cast(),
                     size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 )
             }
             .map_err(|error| io::Error::other(format!("SetInformationJobObject: {error}")))?;
-            unsafe { AssignProcessToJobObject(job, process) }.map_err(|error| {
-                unsafe {
-                    let _ = CloseHandle(job);
-                    let _ = CloseHandle(process);
-                }
-                io::Error::other(format!("AssignProcessToJobObject: {error}"))
-            })?;
-            Ok(Self { job, process })
+            unsafe { AssignProcessToJobObject(handle(&job), handle(&process)) }
+                .map_err(|error| io::Error::other(format!("AssignProcessToJobObject: {error}")))?;
+            Ok(Self { job })
         }
 
         pub(super) fn exceeded_rss_bytes(&self, limit_bytes: u64) -> Option<u64> {
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             unsafe {
                 QueryInformationJobObject(
-                    Some(self.job),
+                    Some(handle(&self.job)),
                     JobObjectExtendedLimitInformation,
                     (&raw mut info).cast(),
                     size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -352,16 +295,11 @@ mod windows {
             }
             .ok()?;
             let peak = info.PeakJobMemoryUsed as u64;
-            (peak > limit_bytes).then_some(peak)
+            (peak >= limit_bytes).then_some(peak)
         }
     }
 
-    impl Drop for WindowsJobMemory {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseHandle(self.job);
-                let _ = CloseHandle(self.process);
-            }
-        }
+    fn handle(owned: &OwnedHandle) -> HANDLE {
+        HANDLE(owned.as_raw_handle())
     }
 }

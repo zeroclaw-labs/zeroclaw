@@ -9,7 +9,10 @@ use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 
+#[cfg(not(target_os = "macos"))]
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+#[cfg(target_os = "macos")]
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(25);
 const BYTES_PER_MB: u64 = 1024 * 1024;
 
 /// The caller owns Unix process-group cleanup, including cancellation and monitor failures.
@@ -200,6 +203,34 @@ impl ManagedChild {
                 })?;
             root_start_time = Some(start_time);
             if rss_bytes > limit_bytes {
+                #[cfg(target_os = "macos")]
+                {
+                    // A single pass can double-count memory that moves between
+                    // processes while they are read one after another.
+                    let confirmed = tokio::task::spawn_blocking({
+                        let cancelled = Arc::clone(&cancellation.0);
+                        move || sample_memory(root, Some(start_time), &cancelled)
+                    })
+                    .await
+                    .map_err(|error| MemoryWaitError::Unavailable {
+                        diagnostic: format!("memory sampler failed: {error}"),
+                    })?
+                    .map_err(|diagnostic| MemoryWaitError::Unavailable {
+                        diagnostic: diagnostic.into(),
+                    })?;
+                    if self.try_wait().map_err(MemoryWaitError::Io)?.is_some() {
+                        return self.finish_memory_wait(memory_mb).await;
+                    }
+                    if confirmed.0 > limit_bytes {
+                        return Err(MemoryWaitError::Exceeded {
+                            limit_mb: memory_mb,
+                            rss_bytes: confirmed.0,
+                        });
+                    }
+                    tokio::time::sleep(SAMPLE_INTERVAL).await;
+                    continue;
+                }
+                #[cfg(not(target_os = "macos"))]
                 return Err(MemoryWaitError::Exceeded {
                     limit_mb: memory_mb,
                     rss_bytes,
@@ -296,7 +327,34 @@ fn native_resident_memory(
     if returned == 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
         return Ok(None);
     }
-    macos_memory_response(&info, returned).map(Some)
+    let mut memory = macos_memory_response(&info, returned)?;
+    let Some(footprint) = macos_phys_footprint(pid)? else {
+        return Ok(None);
+    };
+    memory.rss_bytes = footprint;
+    Ok(Some(memory))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_phys_footprint(pid: Pid) -> Result<Option<u64>, &'static str> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    // SAFETY: info is writable for rusage_info_v4, the record RUSAGE_INFO_V4 fills.
+    let status = unsafe {
+        libc::proc_pid_rusage(
+            pid.as_u32() as libc::c_int,
+            libc::RUSAGE_INFO_V4,
+            info.as_mut_ptr().cast(),
+        )
+    };
+    if status != 0 {
+        return if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            Ok(None)
+        } else {
+            Err("native physical footprint read failed")
+        };
+    }
+    // SAFETY: proc_pid_rusage returned success, so the kernel initialized the record.
+    Ok(Some(unsafe { info.assume_init() }.ri_phys_footprint))
 }
 
 #[cfg(target_os = "macos")]
@@ -482,7 +540,16 @@ fn sample_memory(
         root_start_time,
         cancelled,
         |pid, identity, rss_bytes| {
-            resident_memory_with_fallback(pid, identity, rss_bytes, native_resident_memory)
+            #[cfg(target_os = "macos")]
+            {
+                // sysinfo RSS omits compressed memory, which jetsam still charges.
+                let _ = rss_bytes;
+                resident_memory_with_fallback(pid, identity, 0, native_resident_memory)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                resident_memory_with_fallback(pid, identity, rss_bytes, native_resident_memory)
+            }
         },
     )
 }
