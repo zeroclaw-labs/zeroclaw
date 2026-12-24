@@ -355,6 +355,7 @@ pub(crate) async fn prepare_tool_calls(
                 excluded_tools,
                 approval: None,
                 model_switch_callback: None,
+                interactive_authorization: false,
             };
             // One id for the observer events and the stream pair, as the
             // executor uses for an id-less text-protocol call.
@@ -532,6 +533,7 @@ pub(crate) async fn prepare_tool_calls(
                 excluded_tools,
                 model_switch_callback: None,
                 approval: ctx.approval,
+                interactive_authorization: false,
             },
         );
         // Discovery can admit a later call that splits an apparent repeat run.
@@ -2714,6 +2716,7 @@ mod tests {
                 excluded_tools: excluded,
                 approval: None,
                 model_switch_callback: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,

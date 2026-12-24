@@ -2516,7 +2516,7 @@ mod client {
 // ─── inbound ───────────────────────────────────────────────────────────────
 mod inbound {
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -2529,9 +2529,10 @@ mod inbound {
         config::SyncSettings,
         event_handler::RawEvent,
         ruma::{
-            OwnedEventId, OwnedUserId, UserId,
+            OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
             events::{
                 AnySyncTimelineEvent,
+                direct::DirectEventContent,
                 reaction::{OriginalSyncReactionEvent, ReactionEventContent},
                 relation::Annotation,
                 room::{
@@ -2573,6 +2574,16 @@ mod inbound {
         /// could not be decrypted. Tracked so the bot reacts ❓ exactly once
         /// per event across sync catchup deliveries.
         pub undecryptable_seen: Arc<TokioMutex<HashSet<OwnedEventId>>>,
+        /// SDK client for outbound side-effects that must bypass the
+        /// orchestrator (the owner notice DM). `None` in unit tests that
+        /// drive `handle_message` without a logged-in client.
+        pub client: Option<Client>,
+        /// Shared with [`super::MatrixChannel`]: DM room cache for the owner
+        /// notice, keyed by the configured owner user ID.
+        pub owner_notice_room: Arc<TokioMutex<Option<(String, OwnedRoomId)>>>,
+        /// Shared with [`super::MatrixChannel`]: owner-notice throttle map.
+        pub owner_notice_throttle:
+            Arc<std::sync::Mutex<HashMap<(String, String), std::time::Instant>>>,
     }
 
     /// Register the inbound event handlers on `client`. The returned guards
@@ -2959,6 +2970,266 @@ mod inbound {
         }
     }
 
+    /// Minimum interval between owner notices for the same (sender, room)
+    /// pair. Matrix has no transport-level flood gate (unlike Telegram's Bot
+    /// API), so the channel throttles its own notices — without this a
+    /// determined spammer could turn the operator's DM into a firehose.
+    const OWNER_NOTICE_THROTTLE: Duration = Duration::from_secs(300);
+
+    /// Sliding-window throttle admission: returns true (and records `now`)
+    /// when both the (sender, room) pair and the per-alias aggregate are
+    /// outside the [`OWNER_NOTICE_THROTTLE`] window, false otherwise.
+    ///
+    /// The per-pair slot alone cannot bound the operator's DM: a spammer
+    /// rotating senders (or rooms) would keep every pair inside its own
+    /// budget while the total flow to the owner stays a firehose. The
+    /// aggregate slot caps the whole alias at one notice per window. It
+    /// lives in the same map under `(alias, "")` — a real pair can never
+    /// collide with it because a room id is never empty. The map stays
+    /// bounded in practice because every admission rewrites its slot and
+    /// keys are only created by real turn-away events.
+    pub(super) fn owner_notice_throttle_admits(
+        throttle: &mut HashMap<(String, String), std::time::Instant>,
+        alias: &str,
+        sender: &str,
+        room_id: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        let pair = (sender.to_string(), room_id.to_string());
+        let aggregate = (alias.to_string(), String::new());
+        let pair_ready = match throttle.get(&pair) {
+            Some(last) => now.duration_since(*last) >= OWNER_NOTICE_THROTTLE,
+            None => true,
+        };
+        let aggregate_ready = match throttle.get(&aggregate) {
+            Some(last) => now.duration_since(*last) >= OWNER_NOTICE_THROTTLE,
+            None => true,
+        };
+        if !pair_ready || !aggregate_ready {
+            return false;
+        }
+        throttle.insert(pair, now);
+        throttle.insert(aggregate, now);
+        true
+    }
+
+    /// Bounded single-line preview of the turned-away message for the owner
+    /// notice: whitespace-collapsed, `PREVIEW_MAX_CHARS` cap with an
+    /// ellipsis — the same contract as the Telegram owner notice.
+    pub(super) fn owner_notice_preview(body: &str) -> String {
+        const PREVIEW_MAX_CHARS: usize = 160;
+        let collapsed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut preview: String = collapsed.chars().take(PREVIEW_MAX_CHARS).collect();
+        if collapsed.chars().count() > PREVIEW_MAX_CHARS {
+            preview.push('…');
+        }
+        preview
+    }
+
+    /// Compose the operator-facing heads-up for a message the sender
+    /// allowlist turned away. The authorization hint is static copy: Matrix
+    /// admits users through `peer_groups` configuration, so unlike the
+    /// Telegram notice there is no bind command to name.
+    pub(super) fn compose_owner_notice(
+        sender: &str,
+        room_id: &str,
+        preview: &str,
+        alias: &str,
+    ) -> String {
+        zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+            "channel-matrix-unauthorized-owner-notice",
+            &[
+                ("sender", sender),
+                ("room", room_id),
+                ("preview", preview),
+                ("alias", alias),
+            ],
+        )
+    }
+
+    /// Gate and compose an owner notice for a turned-away sender. Returns
+    /// `(notice, owner, client)` when the alias configures `owner_user_id`
+    /// (non-blank), the (sender, room) pair is outside the throttle window,
+    /// and a logged-in client is available; `None` otherwise, in which case
+    /// the drop stays exactly as silent as before this feature.
+    pub(super) fn prepare_owner_notice(
+        ctx: &HandlerCtx,
+        sender: &str,
+        room_id: &str,
+        body: &str,
+    ) -> Option<(String, String, Client)> {
+        let owner = ctx.config.owner_user_id.as_deref()?.trim();
+        if owner.is_empty() {
+            return None;
+        }
+        {
+            let mut throttle = ctx.owner_notice_throttle.lock().ok()?;
+            if !owner_notice_throttle_admits(
+                &mut throttle,
+                &ctx.alias,
+                sender,
+                room_id,
+                std::time::Instant::now(),
+            ) {
+                return None;
+            }
+        }
+        let notice = compose_owner_notice(sender, room_id, &owner_notice_preview(body), &ctx.alias);
+        let client = ctx.client.clone()?;
+        Some((notice, owner.to_string(), client))
+    }
+
+    /// Prepare a replacement for the account's direct-room mapping only
+    /// when the existing account data can be read and decoded. A successful
+    /// lookup with no event is the only case that starts with an empty map.
+    pub(super) fn owner_notice_direct_mapping(
+        current: matrix_sdk::Result<Option<Raw<DirectEventContent>>>,
+        user_id: &UserId,
+        room_id: &RoomId,
+    ) -> anyhow::Result<DirectEventContent> {
+        let mut direct = current?
+            .map(|raw| raw.deserialize())
+            .transpose()?
+            .unwrap_or_default();
+        // Replace only the owner's entry: it may hold a stale room the
+        // owner left. Keep every other user's DM classification intact.
+        direct.insert(user_id.to_owned().into(), vec![room_id.to_owned()]);
+        Ok(direct)
+    }
+
+    /// Resolve the persisted owner DM when its delivery is still appropriate.
+    async fn reusable_owner_dm(client: &Client, owner: &UserId) -> Option<Room> {
+        use matrix_sdk::{RoomMemberships, ruma::events::room::member::MembershipState};
+
+        let room = client.get_dm_room(owner)?;
+        let member = room.get_member(owner).await.ok()??;
+        match member.membership() {
+            MembershipState::Join => Some(room),
+            MembershipState::Invite => {
+                // The owner cannot read the room yet. Only reuse a pending
+                // DM containing the bot and the owner as its active participants.
+                let bot = client.user_id()?;
+                let members = room.members(RoomMemberships::ACTIVE).await.ok()?;
+                let private = members.len() == 2
+                    && members
+                        .iter()
+                        .all(|member| member.user_id() == bot || member.user_id() == owner);
+                private.then_some(room)
+            }
+            _ => None,
+        }
+    }
+
+    /// Deliver the owner heads-up DM off the serial inbound loop. Reuses the
+    /// cached DM room while it still belongs to the configured owner, falls
+    /// back to an existing DM with that user, and creates one (`is_direct`,
+    /// encrypted when the SDK's e2e feature is on) as a last resort. Any
+    /// failure is logged as a failure event — never silently dropped — and
+    /// never re-fires anything at the turned-away sender, who by design
+    /// receives no public stub.
+    async fn deliver_owner_notice(
+        client: Client,
+        room_cache: Arc<TokioMutex<Option<(String, OwnedRoomId)>>>,
+        owner: String,
+        notice: String,
+        alias: String,
+    ) {
+        let result = async {
+            let user_id: OwnedUserId = owner.parse().map_err(|e| {
+                anyhow::Error::msg(format!(
+                    "matrix: owner_user_id {owner:?} is not a valid MXID: {e}"
+                ))
+            })?;
+            let room = {
+                let mut cache = room_cache.lock().await;
+                let cached = cache
+                    .as_ref()
+                    .filter(|(cached_owner, _)| cached_owner == &owner)
+                    .and_then(|(_, room_id)| client.get_room(room_id));
+                match cached {
+                    Some(room) => room,
+                    None => {
+                        // `get_dm_room` resolves through the persisted
+                        // `m.direct` account data, which can point at a room
+                        // the owner already left (typical after a bot
+                        // restart): a notice sent there would land in a room
+                        // the owner no longer reads, with no error. Reuse a
+                        // DM with a joined owner or a safe pending invitation.
+                        let existing = reusable_owner_dm(&client, &user_id).await;
+                        let room =
+                            match existing {
+                                Some(room) => room,
+                                None => {
+                                    let room = client.create_dm(&user_id).await.map_err(|e| {
+                                        anyhow::Error::msg(format!(
+                                            "matrix: failed to create owner DM: {e}"
+                                        ))
+                                    })?;
+                                    // Classify the fresh room as a DM in the
+                                    // bot's account data: the homeserver does
+                                    // not manage `m.direct`, so without this
+                                    // clients (Element) render the owner notice
+                                    // room as an ordinary room instead of under
+                                    // People. Best-effort — a failure here only
+                                    // degrades presentation, never the notice.
+                                    let account = client.account();
+                                    let result: anyhow::Result<()> = async {
+                                        let direct = owner_notice_direct_mapping(
+                                            account.account_data::<DirectEventContent>().await,
+                                            &user_id,
+                                            room.room_id(),
+                                        )?;
+                                        account.set_account_data(direct).await?;
+                                        Ok(())
+                                    }
+                                    .await;
+                                    if let Err(e) = result {
+                                        ::zeroclaw_log::record!(
+                                            WARN,
+                                            ::zeroclaw_log::Event::new(
+                                                module_path!(),
+                                                ::zeroclaw_log::Action::Note
+                                            )
+                                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                            .with_attrs(::serde_json::json!({
+                                                "error": e.to_string(),
+                                            })),
+                                            "matrix: failed to mark owner DM as direct"
+                                        );
+                                    }
+                                    room
+                                }
+                            };
+                        *cache = Some((owner.clone(), room.room_id().to_owned()));
+                        room
+                    }
+                }
+            };
+            room.send(
+                matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
+                    &notice,
+                ),
+            )
+            .await
+            .map_err(|e| anyhow::Error::msg(format!("matrix: owner notice send failed: {e}")))?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(err) = result {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "alias": alias,
+                        "owner": owner,
+                        "error": err.to_string(),
+                    })),
+                "matrix: owner notice delivery failed; owner was not notified"
+            );
+        }
+    }
+
     async fn handle_message(
         ctx: HandlerCtx,
         ev: OriginalSyncRoomMessageEvent,
@@ -2994,6 +3265,29 @@ mod inbound {
             // Isolation-gate drops are security-relevant: they must be
             // visible at the default log level, or a misconfigured gate is
             // indistinguishable from a dead channel.
+            //
+            // Owner heads-up: unlike Telegram's public stub, a Matrix
+            // turn-away is invisible to everyone, so when the alias
+            // configures `owner_user_id` the operator gets a throttled DM
+            // naming the sender, the room, and a bounded preview. Composed
+            // inline (deterministic for tests); the DM round-trips off the
+            // serial inbound loop so a slow homeserver cannot head-of-line
+            // block authorized traffic behind a rejected one.
+            if let Some((notice, owner, client)) =
+                prepare_owner_notice(&ctx, sender, room_id, &body)
+            {
+                let delivery = deliver_owner_notice(
+                    client,
+                    ctx.owner_notice_room.clone(),
+                    owner,
+                    notice,
+                    ctx.alias.clone(),
+                );
+                #[cfg(test)]
+                delivery.await;
+                #[cfg(not(test))]
+                let _delivery_task = ::zeroclaw_spawn::spawn!(delivery);
+            }
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -3748,6 +4042,89 @@ mod inbound {
             anyhow::Error::msg(format!("read {}: {e}", path.display()))
         })?;
         manager.transcribe(&bytes, file_name).await.map(Some)
+    }
+
+    #[cfg(test)]
+    mod owner_notice_delivery_tests {
+        use super::*;
+        use matrix_sdk::ruma::{event_id, events::room::member::MembershipState};
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, User, event_factory::EventFactory};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        #[tokio::test]
+        async fn cold_cache_reuses_joined_or_private_pending_owner_dm() {
+            let owner = User::Carol;
+            let user_id: &UserId = owner.into();
+            let room_id: &RoomId = TestRoom::Default.into();
+            for (membership, other_member, reuse) in [
+                (MembershipState::Join, None, true),
+                (MembershipState::Invite, None, true),
+                (MembershipState::Leave, None, false),
+                (MembershipState::Invite, Some(MembershipState::Join), false),
+                (
+                    MembershipState::Invite,
+                    Some(MembershipState::Invite),
+                    false,
+                ),
+            ] {
+                let matrix = MatrixMockServer::new().await;
+                let client = matrix.client_builder().build().await;
+                let event = EventFactory::new().room(room_id).sender(User::Default);
+                let mut room = JoinedRoomBuilder::new(room_id)
+                    .add_state_event(event.member(User::Default))
+                    .add_state_event(event.member(owner).membership(membership.clone()));
+                let mut members = vec![
+                    event.member(User::Default).into_raw(),
+                    event.member(owner).membership(membership).into_raw(),
+                ];
+                if let Some(state) = other_member {
+                    room = room.add_state_event(event.member(User::Bob).membership(state.clone()));
+                    members.push(event.member(User::Bob).membership(state).into_raw());
+                }
+                matrix
+                    .mock_sync()
+                    .ok_and_run(&client, |builder| {
+                        builder.add_joined_room(room).add_global_account_data(
+                            event.direct().add_user(owner, TestRoom::Default),
+                        );
+                    })
+                    .await;
+                assert_eq!(client.get_dm_room(user_id).unwrap().room_id(), room_id);
+                matrix.mock_get_members().ok(members).mount().await;
+                matrix.mock_room_state_encryption().plain().mount().await;
+                matrix
+                    .mock_room_send()
+                    .for_room(room_id)
+                    .ok(event_id!("$owner-notice"))
+                    .expect(if reuse { 1 } else { 0 })
+                    .mount()
+                    .await;
+                Mock::given(method("POST"))
+                    .and(path("/_matrix/client/v3/createRoom"))
+                    .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                        "errcode": "M_FORBIDDEN", "error": "test prevents actual room creation"
+                    })))
+                    .expect(if reuse { 0 } else { 1 })
+                    .mount(matrix.server())
+                    .await;
+
+                let cache = Arc::new(TokioMutex::new(None));
+                deliver_owner_notice(
+                    client,
+                    Arc::clone(&cache),
+                    user_id.to_string(),
+                    "owner notice".to_owned(),
+                    "matrix.test".to_owned(),
+                )
+                .await;
+                assert_eq!(
+                    cache.lock().await.as_ref().map(|(_, id)| id.as_str()),
+                    reuse.then(|| room_id.as_str())
+                );
+            }
+        }
     }
 }
 
@@ -5137,6 +5514,17 @@ pub struct MatrixChannel {
     bot_display_name: Arc<TokioRwLock<Option<String>>>,
     initial_sync_done: Arc<AtomicBool>,
     undecryptable_seen: Arc<TokioMutex<HashSet<OwnedEventId>>>,
+    /// Cached DM room for the configured owner-notice target: `(owner_user_id,
+    /// room_id)`. Refreshed when the configured owner changes, so switching
+    /// `owner_user_id` re-targets the notice instead of writing into the
+    /// previous owner's DM.
+    owner_notice_room: Arc<TokioMutex<Option<(String, OwnedRoomId)>>>,
+    /// Sliding-window throttle timestamps for owner notices, keyed by
+    /// `(sender, room_id)`: at most one notice per pair per
+    /// [`inbound::OWNER_NOTICE_THROTTLE`]. Matrix has no transport-level
+    /// flood gate like Telegram's, so without this a determined spammer
+    /// would turn the operator's DM into a firehose.
+    owner_notice_throttle: Arc<std::sync::Mutex<HashMap<(String, String), std::time::Instant>>>,
     /// Resolved `ack_reactions` for this Matrix instance — the
     /// per-channel `MatrixConfig.ack_reactions` override falls back to
     /// `[channels].ack_reactions` here at construction time, so the
@@ -5278,6 +5666,10 @@ impl MatrixChannel {
             bot_display_name: Arc::new(TokioRwLock::new(None)),
             initial_sync_done: Arc::new(AtomicBool::new(false)),
             undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+            owner_notice_room: Arc::new(TokioMutex::new(None)),
+            owner_notice_throttle: Arc::new(
+                std::sync::Mutex::new(std::collections::HashMap::new()),
+            ),
             ack_reactions,
         })
     }
@@ -5807,6 +6199,9 @@ impl Channel for MatrixChannel {
             bot_display_name: self.bot_display_name.clone(),
             initial_sync_done: self.initial_sync_done.clone(),
             undecryptable_seen: self.undecryptable_seen.clone(),
+            client: Some(client.clone()),
+            owner_notice_room: self.owner_notice_room.clone(),
+            owner_notice_throttle: self.owner_notice_throttle.clone(),
         };
         inbound::run_sync_loop(client, ctx).await
     }
@@ -8117,6 +8512,11 @@ mod tests {
                 bot_display_name: Arc::new(TokioRwLock::new(None)),
                 initial_sync_done: Arc::new(AtomicBool::new(true)),
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             }
         }
 
@@ -9336,6 +9736,11 @@ mod tests {
                 bot_display_name: Arc::new(TokioRwLock::new(None)),
                 initial_sync_done: Arc::new(AtomicBool::new(true)),
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             };
             let (approved_tx, approved_rx) = oneshot::channel();
             let (wrong_tx, _wrong_rx) = oneshot::channel();
@@ -9551,6 +9956,11 @@ mod tests {
                 bot_display_name: Arc::new(TokioRwLock::new(None)),
                 initial_sync_done: Arc::new(AtomicBool::new(true)),
                 undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             }
         }
 
@@ -11737,6 +12147,9 @@ mod tests {
                 bot_display_name: Arc::clone(&channel.bot_display_name),
                 initial_sync_done: Arc::clone(&channel.initial_sync_done),
                 undecryptable_seen: Arc::clone(&channel.undecryptable_seen),
+                client: None,
+                owner_notice_room: Arc::clone(&channel.owner_notice_room),
+                owner_notice_throttle: Arc::clone(&channel.owner_notice_throttle),
             };
             inbound::handle_message_for_test(handler_ctx, event, room, RawEvent(raw.into_json()))
                 .await
@@ -13680,6 +14093,7 @@ mod tests {
                 device_id: None,
                 allowed_rooms: vec![],
                 interrupt_on_new_message: false,
+                owner_user_id: None,
                 stream_mode: Default::default(),
                 stream_tool_arguments: vec![],
                 draft_update_interval_ms: 1500,
@@ -15188,6 +15602,212 @@ mod tests {
             assert_eq!(
                 info_size(info),
                 UInt::try_from(image_marker_with_file_mime.data.len()).ok()
+            );
+        }
+    }
+
+    /// Gate, throttle, and composition behavior for the owner notice a
+    /// sender-allowlist drop can trigger. Delivery itself (DM creation,
+    /// send) needs a logged-in client and is exercised by the live test on
+    /// the NB stand; here the pure decision layer is pinned.
+    mod owner_notice_gates {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        use matrix_sdk::ruma::{room_id, serde::Raw, user_id};
+        use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, mpsc};
+        use zeroclaw_config::schema::MatrixConfig;
+
+        use super::super::inbound::{
+            HandlerCtx, compose_owner_notice, owner_notice_direct_mapping, owner_notice_preview,
+            owner_notice_throttle_admits, prepare_owner_notice,
+        };
+
+        fn ctx_with_owner(owner: Option<&str>) -> HandlerCtx {
+            let (tx, _rx) = mpsc::channel(1);
+            HandlerCtx {
+                config: Arc::new(MatrixConfig {
+                    owner_user_id: owner.map(str::to_string),
+                    ..MatrixConfig::default()
+                }),
+                alias: "test".to_string(),
+                peer_resolver: Arc::new(|| vec!["*".to_string()]),
+                transcription: None,
+                workspace_dir: None,
+                tx,
+                pending_approvals: Arc::new(TokioMutex::new(
+                    crate::matrix::approval::State::default(),
+                )),
+                threads_seen: Arc::new(TokioRwLock::new(HashSet::new())),
+                bot_user_id: user_id!("@bot:localhost").to_owned(),
+                bot_display_name: Arc::new(TokioRwLock::new(None)),
+                initial_sync_done: Arc::new(AtomicBool::new(true)),
+                undecryptable_seen: Arc::new(TokioMutex::new(HashSet::new())),
+                client: None,
+                owner_notice_room: Arc::new(TokioMutex::new(None)),
+                owner_notice_throttle: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
+            }
+        }
+
+        #[test]
+        fn preview_collapses_whitespace_and_truncates_with_ellipsis() {
+            let collapsed = owner_notice_preview("a\n\n b\t\tc ");
+            assert_eq!(collapsed, "a b c");
+            let long = "word ".repeat(60);
+            let preview = owner_notice_preview(&long);
+            assert!(preview.ends_with('…'));
+            assert!(preview.chars().count() <= 161);
+            assert_eq!(owner_notice_preview("short"), "short");
+        }
+
+        #[test]
+        fn throttle_admits_first_suppresses_within_window_readmits_after() {
+            let mut map = HashMap::new();
+            let t0 = Instant::now();
+            assert!(owner_notice_throttle_admits(
+                &mut map, "bot", "@a:s", "!r:s", t0
+            ));
+            assert!(!owner_notice_throttle_admits(
+                &mut map,
+                "bot",
+                "@a:s",
+                "!r:s",
+                t0 + Duration::from_secs(10)
+            ));
+            // A different (sender, room) pair has its own budget — but the
+            // per-alias aggregate caps the total flow to the owner, so a
+            // spammer rotating pairs cannot turn the DM into a firehose.
+            assert!(!owner_notice_throttle_admits(
+                &mut map,
+                "bot",
+                "@b:s",
+                "!r:s",
+                t0 + Duration::from_secs(10)
+            ));
+            assert!(!owner_notice_throttle_admits(
+                &mut map,
+                "bot",
+                "@a:s",
+                "!other:s",
+                t0 + Duration::from_secs(20)
+            ));
+            // Past the window the pair is admitted again.
+            assert!(owner_notice_throttle_admits(
+                &mut map,
+                "bot",
+                "@a:s",
+                "!r:s",
+                t0 + Duration::from_secs(301)
+            ));
+        }
+
+        #[test]
+        fn throttle_aggregate_is_per_alias() {
+            // Each channel instance owns its throttle map (see HandlerCtx),
+            // so aliases never share one — model production with two maps.
+            let mut map_a = HashMap::new();
+            let mut map_b = HashMap::new();
+            let t0 = Instant::now();
+            assert!(owner_notice_throttle_admits(
+                &mut map_a, "bot-a", "@a:s", "!r:s", t0
+            ));
+            // A different alias has its own aggregate budget.
+            assert!(owner_notice_throttle_admits(
+                &mut map_b, "bot-b", "@a:s", "!r:s", t0
+            ));
+            // ...and each alias's aggregate is still suppressed within the
+            // window regardless of which pair rotates in.
+            assert!(!owner_notice_throttle_admits(
+                &mut map_a,
+                "bot-a",
+                "@b:s",
+                "!r:s",
+                t0 + Duration::from_secs(10)
+            ));
+            assert!(!owner_notice_throttle_admits(
+                &mut map_b,
+                "bot-b",
+                "@b:s",
+                "!r:s",
+                t0 + Duration::from_secs(10)
+            ));
+        }
+
+        #[test]
+        fn compose_names_sender_room_preview_and_alias() {
+            let notice = compose_owner_notice(
+                "@alice:example.org",
+                "!room:example.org",
+                "hi there",
+                "mybot",
+            );
+            assert!(notice.contains("@alice:example.org"));
+            assert!(notice.contains("!room:example.org"));
+            assert!(notice.contains("hi there"));
+            assert!(notice.contains("mybot"));
+        }
+
+        #[test]
+        fn owner_notice_direct_mapping_preserves_other_dms_and_rejects_unreadable_data() {
+            let owner = user_id!("@owner:example.org");
+            let room = room_id!("!new:example.org");
+            let existing = ::serde_json::json!({
+                "@owner:example.org": ["!old:example.org"],
+                "@other:example.org": ["!a:example.org", "!b:example.org"],
+            });
+            let raw = Raw::new(&existing).unwrap().cast_unchecked();
+            let updated = owner_notice_direct_mapping(Ok(Some(raw)), owner, room).unwrap();
+            assert_eq!(
+                ::serde_json::to_value(updated).unwrap(),
+                ::serde_json::json!({
+                    "@owner:example.org": ["!new:example.org"],
+                    "@other:example.org": ["!a:example.org", "!b:example.org"],
+                })
+            );
+
+            let absent = owner_notice_direct_mapping(Ok(None), owner, room).unwrap();
+            assert_eq!(
+                ::serde_json::to_value(absent).unwrap(),
+                ::serde_json::json!({"@owner:example.org": ["!new:example.org"]})
+            );
+
+            // Neither failure may produce a replacement mapping the caller
+            // could send to set_account_data.
+            let read_error = matrix_sdk::Error::Io(std::io::Error::other("store read failed"));
+            assert!(owner_notice_direct_mapping(Err(read_error), owner, room).is_err());
+
+            let malformed = Raw::new(&::serde_json::json!({"@other:example.org": false}))
+                .unwrap()
+                .cast_unchecked();
+            assert!(owner_notice_direct_mapping(Ok(Some(malformed)), owner, room).is_err());
+        }
+
+        #[test]
+        fn prepare_returns_none_without_owner_or_client() {
+            // No owner configured: nothing to send.
+            assert!(
+                prepare_owner_notice(&ctx_with_owner(None), "@mallory:s", "!r:s", "hello")
+                    .is_none()
+            );
+            // Owner configured but no logged-in client (unit-test ctx): the
+            // gate must not pretend a notice was deliverable.
+            assert!(
+                prepare_owner_notice(
+                    &ctx_with_owner(Some("@op:s")),
+                    "@mallory:s",
+                    "!r:s",
+                    "hello"
+                )
+                .is_none()
+            );
+            // Blank owner behaves as unset.
+            assert!(
+                prepare_owner_notice(&ctx_with_owner(Some("   ")), "@mallory:s", "!r:s", "hello")
+                    .is_none()
             );
         }
     }
