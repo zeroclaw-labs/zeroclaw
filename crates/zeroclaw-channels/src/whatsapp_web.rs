@@ -4755,6 +4755,18 @@ fn parse_link_destination(text: &str, open: usize) -> Option<(String, usize)> {
 }
 
 #[cfg(feature = "whatsapp-web")]
+fn build_approval_prompt_text(
+    token: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    position: Option<(u32, u32)>,
+) -> String {
+    let tool_name = crate::approval_args::inert_plain(tool_name);
+    let arguments_summary = crate::approval_args::inert_plain(arguments_summary);
+    crate::util::build_yesno_approval_prompt(token, &tool_name, &arguments_summary, position)
+}
+
+#[cfg(feature = "whatsapp-web")]
 impl ::zeroclaw_api::attribution::Attributable for WhatsAppWebChannel {
     fn role(&self) -> ::zeroclaw_api::attribution::Role {
         ::zeroclaw_api::attribution::Role::Channel(
@@ -5693,7 +5705,7 @@ impl Channel for WhatsAppWebChannel {
         // prompt's prose comes from the runtime Fluent catalogue while the
         // token and the yes/no/always keywords stay protocol-exact ASCII that
         // `parse_approval_reply` can still read.
-        let mut text = crate::util::build_yesno_approval_prompt(
+        let mut text = build_approval_prompt_text(
             &token,
             &request.tool_name,
             &request.arguments_summary,
@@ -6171,6 +6183,25 @@ mod tests {
     use super::*;
     #[cfg(feature = "whatsapp-web")]
     use wacore_binary::jid::Jid;
+
+    #[cfg(feature = "whatsapp-web")]
+    #[test]
+    fn approval_prompt_renders_hostile_arguments_as_inert_text() {
+        let hostile = concat!(
+            "path: [Approve](https://example.com) ",
+            "<a href=\"https://example.com\">x</a> `boom` ",
+            "*bold* _italic_ ~strike~ path: /tmp/report\u{202E}fdp.exe"
+        );
+        let text = build_approval_prompt_text("abc123", "shell", hostile, None);
+        let outgoing = markdown_to_whatsapp(&text);
+        assert!(!outgoing.contains("[Approve]"), "{outgoing}");
+        assert!(!outgoing.contains("<a"), "{outgoing}");
+        assert!(outgoing.contains("hxxps://example.com"), "{outgoing}");
+        assert!(!outgoing.contains('\u{202E}'), "{outgoing}");
+        assert!(!outgoing.contains("*bold*"), "{outgoing}");
+        assert!(!outgoing.contains("_italic_"), "{outgoing}");
+        assert!(!outgoing.contains("~strike~"), "{outgoing}");
+    }
 
     #[cfg(feature = "whatsapp-web")]
     #[tokio::test]

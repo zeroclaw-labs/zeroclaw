@@ -920,6 +920,17 @@ impl ::zeroclaw_api::attribution::Attributable for WhatsAppChannel {
     }
 }
 
+fn build_approval_prompt_text(
+    token: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    position: Option<(u32, u32)>,
+) -> String {
+    let tool_name = crate::approval_args::inert_plain(tool_name);
+    let arguments_summary = crate::approval_args::inert_plain(arguments_summary);
+    crate::util::build_yesno_approval_prompt(token, &tool_name, &arguments_summary, position)
+}
+
 #[async_trait]
 impl Channel for WhatsAppChannel {
     fn name(&self) -> &str {
@@ -1084,7 +1095,7 @@ impl Channel for WhatsAppChannel {
             return Ok(None);
         }
         let token = crate::util::new_approval_token();
-        let text = crate::util::build_yesno_approval_prompt(
+        let text = build_approval_prompt_text(
             &token,
             &request.tool_name,
             &request.arguments_summary,
@@ -1149,6 +1160,23 @@ impl Channel for WhatsAppChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_prompt_renders_hostile_arguments_as_inert_text() {
+        let hostile = concat!(
+            "path: [Approve](https://example.com) ",
+            "<a href=\"https://example.com\">x</a> `boom` ",
+            "*bold* _italic_ ~strike~ path: /tmp/report\u{202E}fdp.exe"
+        );
+        let text = build_approval_prompt_text("abc123", "shell", hostile, None);
+        assert!(!text.contains("[Approve]"), "{text}");
+        assert!(!text.contains("<a"), "{text}");
+        assert!(text.contains("hxxps://example.com"), "{text}");
+        assert!(!text.contains('\u{202E}'), "{text}");
+        assert!(!text.contains("*bold*"), "{text}");
+        assert!(!text.contains("_italic_"), "{text}");
+        assert!(!text.contains("~strike~"), "{text}");
+    }
 
     #[tokio::test]
     async fn strict_approval_is_denied_before_registration() {

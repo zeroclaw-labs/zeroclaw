@@ -6,6 +6,16 @@
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub mod allowlist;
+#[cfg(any(
+    feature = "channel-slack",
+    feature = "channel-lark",
+    feature = "channel-mattermost",
+    feature = "channel-signal",
+    feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web",
+    test
+))]
+pub(crate) mod approval_args;
 // Ungated: the reader-aligned paired-identity writer is now shared by every
 // writer of an `external_peers` grant, including the CLI/API bind core and the
 // Telegram and LINE pairing paths, none of which are wechat/whatsapp-web.

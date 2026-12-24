@@ -1099,6 +1099,17 @@ impl ::zeroclaw_api::attribution::Attributable for MattermostChannel {
     }
 }
 
+fn build_approval_prompt_text(
+    token: &str,
+    tool_name: &str,
+    arguments_summary: &str,
+    position: Option<(u32, u32)>,
+) -> String {
+    let tool_name = crate::approval_args::inert_code(tool_name);
+    let arguments_summary = crate::approval_args::inert_code(arguments_summary);
+    crate::util::build_yesno_approval_prompt(token, &tool_name, &arguments_summary, position)
+}
+
 #[async_trait]
 impl Channel for MattermostChannel {
     fn name(&self) -> &str {
@@ -1282,7 +1293,7 @@ impl Channel for MattermostChannel {
             (token, generation)
         };
 
-        let text = crate::util::build_yesno_approval_prompt(
+        let text = build_approval_prompt_text(
             &token,
             &request.tool_name,
             &request.arguments_summary,
@@ -2501,6 +2512,19 @@ fn normalize_mattermost_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_prompt_renders_hostile_arguments_as_inert_code() {
+        let hostile = concat!(
+            "path: [Approve](https://example.com) ",
+            "<a href=\"https://example.com\">x</a> `boom` path: /tmp/report\u{202E}fdp.exe"
+        );
+        let text = build_approval_prompt_text("abc123", "shell", hostile, None);
+        assert!(!text.contains("[Approve]"), "{text}");
+        assert!(!text.contains("<a"), "{text}");
+        assert!(text.contains("hxxps://example.com"), "{text}");
+        assert!(!text.contains('\u{202E}'), "{text}");
+    }
     use serde_json::json;
 
     #[tokio::test]

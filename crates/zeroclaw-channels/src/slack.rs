@@ -5355,6 +5355,29 @@ fn escape_strict_approval_text(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Split already-escaped approval text into Block Kit sections no longer than
+/// Slack's 3,000-character section limit. `inert_code` bounds each span before
+/// escaping, so every line fits on its own and packing never cuts a code span
+/// or an entity.
+fn pack_approval_sections(text: &str, max_chars: usize) -> Vec<String> {
+    let mut sections = Vec::new();
+    let mut current = String::new();
+    for line in text.split('\n') {
+        let needed = current.len() + usize::from(!current.is_empty()) + line.len();
+        if !current.is_empty() && needed > max_chars {
+            sections.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(line);
+    }
+    if !current.is_empty() {
+        sections.push(current);
+    }
+    sections
+}
+
 /// `chat.postMessage` body for a Socket Mode approval card.
 ///
 /// Split out from the send so the rendered card can be asserted directly.
@@ -5404,19 +5427,37 @@ fn build_socket_mode_approval_body(
             }, {"type": "actions", "elements": elements}]
         });
     }
+    let plain_tool = crate::approval_args::inert_plain(tool_name);
+    let plain_args = crate::approval_args::inert_plain(arguments_summary);
+    let md_tool = crate::approval_args::inert_code(tool_name);
+    let md_args = crate::approval_args::inert_code(arguments_summary);
+    let fallback = escape_strict_approval_text(&format!(
+        "{heading} [{token}]\n{position_line}{tool_label}: {plain_tool}\n{args_label}: {plain_args}"
+    ));
+    let section = escape_strict_approval_text(&format!(
+        "*{heading}* [`{token}`]\n{position_line}*{tool_label}:* {md_tool}\n*{args_label}:* {md_args}"
+    ));
+    let mut blocks: Vec<serde_json::Value> =
+        pack_approval_sections(&section, SLACK_BLOCK_TEXT_MAX_CHARS)
+            .into_iter()
+            .map(|chunk| {
+                serde_json::json!({
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": chunk,
+                    }
+                })
+            })
+            .collect();
+    blocks.push(serde_json::json!({
+        "type": "actions",
+        "elements": elements
+    }));
     serde_json::json!({
         "channel": recipient,
-        "text": format!("{heading} [{token}]\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"),
-        "blocks": [{
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": format!("*{heading}* [`{token}`]\n{position_line}*{tool_label}:* `{tool_name}`\n*{args_label}:* {arguments_summary}"),
-            }
-        }, {
-            "type": "actions",
-            "elements": elements
-        }]
+        "text": fallback,
+        "blocks": blocks
     })
 }
 
@@ -6620,13 +6661,15 @@ impl Channel for SlackChannel {
                 .map(|_| ())
                 .map_err(anyhow::Error::from)
         } else {
+            let tool_name = crate::approval_args::inert_code(&request.tool_name);
+            let arguments_summary = crate::approval_args::inert_code(&request.arguments_summary);
             self.send(&SendMessage::new(
                 crate::util::build_yesno_approval_prompt_with_policy(
                     &token,
-                    &request.tool_name,
-                    &request.arguments_summary,
+                    &tool_name,
+                    &arguments_summary,
                     request.position_counter(),
-                    zeroclaw_api::is_strict_session_prompt_approval(request),
+                    false,
                 ),
                 recipient,
             ))
@@ -11274,6 +11317,56 @@ mod tests {
             .expect("authorized operator command enqueued");
         assert_eq!(msg.sender, "U_OPERATOR");
         assert_eq!(msg.content, "/model good-model");
+    }
+
+    #[test]
+    fn socket_mode_approval_card_splits_long_escaped_arguments_into_bounded_sections() {
+        let args = (0..8)
+            .map(|i| format!("k{i}: {}", "&".repeat(80)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body =
+            super::build_socket_mode_approval_body("C123", "ab12cd", "shell", &args, None, false);
+        let blocks = body["blocks"].as_array().expect("blocks array");
+        let sections: Vec<&serde_json::Value> = blocks
+            .iter()
+            .filter(|block| block["type"] == "section")
+            .collect();
+        assert!(
+            sections.len() > 1,
+            "long escaped arguments need multiple sections"
+        );
+        for section in &sections {
+            let text = section["text"]["text"].as_str().expect("section text");
+            assert!(
+                text.len() <= super::SLACK_BLOCK_TEXT_MAX_CHARS,
+                "got {} bytes",
+                text.len()
+            );
+            assert_eq!(
+                text.matches('`').count() % 2,
+                0,
+                "unbalanced code span: {text}"
+            );
+        }
+        assert_eq!(blocks.last().unwrap()["type"], "actions");
+    }
+
+    #[test]
+    fn socket_mode_approval_card_renders_hostile_arguments_as_inert_text() {
+        let hostile = concat!(
+            "path: [Approve](https://example.com) ",
+            "<https://example.com|secret> `boom` path: /tmp/report\u{202E}fdp.exe"
+        );
+        let body =
+            super::build_socket_mode_approval_body("C123", "ab12cd", "shell", hostile, None, false);
+        for field in [&body["text"], &body["blocks"][0]["text"]["text"]] {
+            let shown = field.as_str().expect("rendered text");
+            assert!(!shown.contains("[Approve]"), "{shown}");
+            assert!(!shown.contains("|secret>"), "{shown}");
+            assert!(shown.contains("hxxps://example.com"), "{shown}");
+            assert!(!shown.contains('\u{202E}'), "{shown}");
+        }
     }
 
     #[test]
