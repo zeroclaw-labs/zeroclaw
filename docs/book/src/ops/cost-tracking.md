@@ -278,6 +278,9 @@ not admit those requests until their usage is accounted for or safely refused.
 External reranking and embedding requests can also bypass the Goal accounting
 path. Their inclusion, accounting, or refusal needs a decision and verified
 implementation before enabling them for Goal work.
+Receiving hosts must also reject recursive Goal-owned child work and durably
+cancel affected nonterminal Goals when Goal permission is revoked, so that
+re-enabling it cannot silently revive a revoked Goal.
 
 The execution contracts described here do not by themselves enable a Goal
 host. Before enabling one, the host must ensure that a committed Start or
