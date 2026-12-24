@@ -82,6 +82,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "channel.lark",
     "channel.matrix",
     "channel.mattermost",
+    "channel.msteams",
     "channel.zulip",
     "channel.nextcloud_talk",
     "channel.qq",
@@ -1015,6 +1016,16 @@ pub struct ModelProviderConfig {
     #[tab(Connection)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
+    /// Override the wire field name for reasoning content on chat-completions
+    /// requests. Unset (default) sends the canonical `reasoning_content`;
+    /// set to `"reasoning"` for backends that only accept that alias (some
+    /// vLLM builds). Honored by compatible adapters sending Chat Completions.
+    /// Actual Responses adapters and branded clients ignore it. Choose a key
+    /// dedicated to reasoning: reusing an existing message field overwrites
+    /// that field. Stored assistant history stays under `reasoning_content`.
+    #[tab(Connection)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_key: Option<String>,
     /// Model identifier to send with each request: the ID string from the model_provider's catalog (e.g. `gpt-4o`, `claude-sonnet-4-5`, `llama-3.3-70b`). Must match a model the model_provider actually serves on this account.
     #[tab(Model)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3126,6 +3137,78 @@ pub struct ObscurifyModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── TrustedRouter ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TrustedRouterEndpoint {
+    #[default]
+    Default,
+}
+
+impl TrustedRouterEndpoint {
+    /// Canonical TrustedRouter endpoint. Single source of truth:
+    /// `CompatFamilySpec::DEFAULT_URL` for `TrustedRouterModelProviderConfig`
+    /// references this const so the schema and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.trustedrouter.com/v1";
+}
+
+impl ModelEndpoint for TrustedRouterEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.trustedrouter"]
+pub struct TrustedRouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod trustedrouter_tests {
+    use super::*;
+
+    #[test]
+    fn trustedrouter_endpoint_uri() {
+        assert_eq!(
+            TrustedRouterEndpoint::Default.uri(),
+            "https://api.trustedrouter.com/v1"
+        );
+    }
+
+    #[test]
+    fn trustedrouter_config_defaults_empty() {
+        let cfg = TrustedRouterModelProviderConfig::default();
+        assert!(cfg.base.api_key.is_none());
+        assert!(cfg.base.model.is_none());
+    }
+
+    #[test]
+    fn trustedrouter_alias_round_trips_through_config() {
+        let toml = r#"
+[providers.models.trustedrouter.default]
+model = "trustedrouter/auto"
+"#;
+        let config: Config = toml::from_str(toml).expect("trustedrouter alias deserializes");
+        let alias = config
+            .providers
+            .models
+            .trustedrouter
+            .get("default")
+            .expect("trustedrouter.default present");
+        assert_eq!(alias.base.model.as_deref(), Some("trustedrouter/auto"));
+    }
+}
+
 // ── Inference.net ──
 
 #[derive(
@@ -3229,6 +3312,78 @@ impl ModelEndpoint for AtmorouterEndpoint {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "providers.models.atmorouter"]
 pub struct AtmorouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── AIGROW ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AigrowEndpoint {
+    #[default]
+    Default,
+}
+
+impl AigrowEndpoint {
+    /// Canonical AIGROW endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `AigrowModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://aigrow.gg/v1";
+}
+
+impl ModelEndpoint for AigrowEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.aigrow"]
+pub struct AigrowModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── Synap ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Synap402Endpoint {
+    #[default]
+    Default,
+}
+
+impl Synap402Endpoint {
+    /// Canonical Synap endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `Synap402ModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://synap402.com/v1";
+}
+
+impl ModelEndpoint for Synap402Endpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.synap402"]
+pub struct Synap402ModelProviderConfig {
     #[nested]
     #[serde(flatten)]
     pub base: ModelProviderConfig,
@@ -4545,9 +4700,12 @@ impl_default_family_endpoint! {
     LowRefusalModelProviderConfig,
     HopscotchModelProviderConfig,
     ObscurifyModelProviderConfig,
+    TrustedRouterModelProviderConfig,
     InferenceNetModelProviderConfig,
     MartllmModelProviderConfig,
     AtmorouterModelProviderConfig,
+    AigrowModelProviderConfig,
+    Synap402ModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -7909,8 +8067,8 @@ pub struct PacingConfig {
     #[serde(default = "default_loop_detection_enabled")]
     pub loop_detection_enabled: bool,
 
-    /// Sliding window size for the pattern-based loop detector.
-    /// Defaults to 20.
+    /// Recent-call lookback for exact-repeat and no-progress loop detection.
+    /// Defaults to 20. Ping-pong detection may retain more calls for escalation.
     #[serde(default = "default_loop_detection_window_size")]
     pub loop_detection_window_size: usize,
 
@@ -7924,6 +8082,14 @@ pub struct PacingConfig {
     /// caps at Block — it never terminates the turn. Defaults to 5.
     #[serde(default = "default_loop_detection_no_progress_min_calls")]
     pub loop_detection_no_progress_min_calls: usize,
+
+    /// Full A↔B tool-name cycles before the first ping-pong Warning. Block
+    /// escalates at `min + 1`, Break at `min + 2`. Defaults to 8 so ordinary
+    /// multi-file read/write workflows are not aborted at six cycles.
+    /// Runtime retains at least `2 * (min + 2)` calls so Break stays reachable,
+    /// without widening the other detectors' `loop_detection_window_size`.
+    #[serde(default = "default_loop_detection_ping_pong_min_cycles")]
+    pub loop_detection_ping_pong_min_cycles: usize,
 }
 
 fn default_loop_detection_enabled() -> bool {
@@ -7942,6 +8108,10 @@ fn default_loop_detection_no_progress_min_calls() -> usize {
     5
 }
 
+fn default_loop_detection_ping_pong_min_cycles() -> usize {
+    8
+}
+
 impl Default for PacingConfig {
     fn default() -> Self {
         Self {
@@ -7953,6 +8123,7 @@ impl Default for PacingConfig {
             loop_detection_window_size: default_loop_detection_window_size(),
             loop_detection_max_repeats: default_loop_detection_max_repeats(),
             loop_detection_no_progress_min_calls: default_loop_detection_no_progress_min_calls(),
+            loop_detection_ping_pong_min_cycles: default_loop_detection_ping_pong_min_cycles(),
         }
     }
 }
@@ -18131,6 +18302,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub mattermost: HashMap<String, MattermostConfig>,
+    /// Microsoft Teams bot channel instances (`[channels.msteams.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub msteams: HashMap<String, MSTeamsConfig>,
     /// Zulip bot channel instances (`[channels.zulip.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -18401,6 +18576,13 @@ impl ChannelsConfig {
                 name: "Mattermost",
                 desc: "connect to your bot",
                 configured: !self.mattermost.is_empty(),
+            },
+            ChannelInfo {
+                kind: "msteams",
+                config_key: "msteams",
+                name: "Microsoft Teams",
+                desc: "Azure Bot Service bot",
+                configured: !self.msteams.is_empty(),
             },
             ChannelInfo {
                 kind: "zulip",
@@ -18675,6 +18857,7 @@ impl ChannelsConfig {
             "discord" => excluded!(discord),
             "slack" => excluded!(slack),
             "mattermost" => excluded!(mattermost),
+            "msteams" => excluded!(msteams),
             "zulip" => excluded!(zulip),
             "webhook" => excluded!(webhook),
             "imessage" => excluded!(imessage),
@@ -18721,6 +18904,7 @@ impl ChannelsConfig {
             || self.discord.values().any(|c| c.enabled)
             || self.slack.values().any(|c| c.enabled)
             || self.mattermost.values().any(|c| c.enabled)
+            || self.msteams.values().any(|c| c.enabled)
             || self.zulip.values().any(|c| c.enabled)
             || self.webhook.values().any(|c| c.enabled)
             || self.imessage.values().any(|c| c.enabled)
@@ -18761,12 +18945,13 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 35] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 36] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
             ("slack", !self.slack.is_empty(), true),
             ("mattermost", !self.mattermost.is_empty(), true),
+            ("msteams", !self.msteams.is_empty(), true),
             ("zulip", !self.zulip.is_empty(), true),
             ("webhook", !self.webhook.is_empty(), true),
             ("imessage", !self.imessage.is_empty(), true),
@@ -18865,6 +19050,7 @@ impl Default for ChannelsConfig {
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            msteams: HashMap::new(),
             zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::new(),
@@ -19399,6 +19585,16 @@ pub struct TelegramConfig {
     /// Recording passive messages requires `mention_only = true`: with the
     /// default `mention_only = false` the bot already answers every
     /// authorized group message, so no unaddressed message is left to record.
+    ///
+    /// With transcription enabled, eligible unaddressed Telegram voice notes
+    /// and audio file messages are downloaded and sent to the configured
+    /// transcription service, which may be remote. Their transcripts enter
+    /// the shared group/topic history and can inform later addressed turns.
+    /// Existing configurations with both settings enabled will process these
+    /// recordings without another config change. Sender/chat authorization
+    /// and transcription limits still apply. Passive recordings never trigger
+    /// a reply, transcript echo, or failure notice. Unaddressed photos,
+    /// documents, and media groups remain skipped.
     ///
     /// Shared history is not gated that way. Enabling this flag puts every
     /// group/topic message on one shared session, the way
@@ -20190,6 +20386,128 @@ impl ChannelConfig for MattermostConfig {
     }
     fn desc() -> &'static str {
         "connect to your bot"
+    }
+}
+
+fn default_msteams_port() -> u16 {
+    3978
+}
+
+fn default_msteams_path() -> String {
+    "/api/messages".to_string()
+}
+
+/// Microsoft Teams bot channel configuration (Azure Bot Service /
+/// Bot Framework). Inbound activities arrive on a channel-hosted HTTP
+/// listener whose public URL is registered as the Azure Bot messaging
+/// endpoint; outbound replies go to the Bot Connector API.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.msteams"]
+pub struct MSTeamsConfig {
+    /// Whether this channel is active. The runtime only loads channels whose
+    /// `enabled = true`. Default: `false` so an operator who pastes a partial
+    /// `[channels.<type>.<alias>]` block doesn't accidentally bring a channel
+    /// live before the rest of its config is filled in.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub enabled: bool,
+    /// Azure Bot application (client) ID from the Entra app registration.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub app_id: String,
+    /// Azure Bot client secret for the Entra app registration.
+    #[secret]
+    #[tab(Connection)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[serde(default)]
+    pub app_password: String,
+    /// Entra (Azure AD) tenant ID. Single-tenant bots only.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub tenant_id: String,
+    /// Port the inbound activity listener binds to. The operator points a
+    /// public HTTPS domain/reverse proxy at this port and registers
+    /// `https://<domain><path>` as the Azure Bot messaging endpoint.
+    /// Default: `3978`.
+    #[tab(Connection)]
+    #[serde(default = "default_msteams_port")]
+    pub port: u16,
+    /// URL path for the inbound activity route. Default: `/api/messages`.
+    #[tab(Advanced)]
+    #[serde(default = "default_msteams_path")]
+    pub path: String,
+    /// Whether the bot responds in personal (1:1) chats. When `false`,
+    /// inbound personal-chat activities are dropped. Default: `true`.
+    #[tab(Behavior)]
+    #[serde(default = "default_true")]
+    pub allow_dms: bool,
+    /// When true (default when unset), only respond to team-channel and
+    /// group-chat messages that @-mention the bot. Personal chats always
+    /// bypass this filter (a DM is definitionally addressed to the bot)
+    /// and are gated by `allow_dms` instead.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub mention_only: Option<bool>,
+    /// When true, a newer Teams message from the same sender in the same
+    /// conversation cancels the in-flight request and starts a fresh
+    /// response with preserved history. Resolved per alias: only messages
+    /// arriving through an alias that enables it are interrupted.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub interrupt_on_new_message: bool,
+    /// Per-channel proxy URL (http, https, socks5, socks5h).
+    /// Overrides the global `[proxy]` setting for this channel only.
+    #[tab(Advanced)]
+    #[serde(default)]
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub proxy_url: Option<String>,
+
+    /// Tools excluded from this channel's tool spec. When set, these tools
+    /// are not exposed to the model when responding via this channel.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
+    /// Per-(channel, recipient) outbound pacing floor in seconds.
+    /// Range: `0..=REPLY_MIN_INTERVAL_MAX_SECS` (0 disables).
+    #[serde(default)]
+    pub reply_min_interval_secs: u64,
+    /// Per-(channel, recipient) outbound pacing queue depth.
+    /// Range: `0..=REPLY_QUEUE_DEPTH_CEILING`. When `reply_min_interval_secs > 0`
+    /// and this value is `0`, the pacing wrapper substitutes
+    /// `DEFAULT_REPLY_QUEUE_DEPTH` (16). When the queue is full, the
+    /// newest send is dropped and a `WARN` is logged.
+    #[serde(default)]
+    pub reply_queue_depth_max: u16,
+}
+
+impl Default for MSTeamsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            app_id: String::new(),
+            app_password: String::new(),
+            tenant_id: String::new(),
+            port: default_msteams_port(),
+            path: default_msteams_path(),
+            allow_dms: true,
+            mention_only: None,
+            interrupt_on_new_message: false,
+            proxy_url: None,
+            excluded_tools: Vec::new(),
+            reply_min_interval_secs: 0,
+            reply_queue_depth_max: 0,
+        }
+    }
+}
+
+impl ChannelConfig for MSTeamsConfig {
+    fn name() -> &'static str {
+        "Microsoft Teams"
+    }
+    fn desc() -> &'static str {
+        "Azure Bot Service bot"
     }
 }
 
@@ -21187,6 +21505,7 @@ impl_reply_pacing!(
     DiscordConfig,
     SlackConfig,
     MattermostConfig,
+    MSTeamsConfig,
     ZulipConfig,
     WebhookConfig,
     IMessageConfig,
@@ -22361,6 +22680,25 @@ pub struct LarkConfig {
     #[tab(Behavior)]
     #[serde(default = "default_draft_update_interval_ms")]
     pub draft_update_interval_ms: u64,
+
+    /// Optional maximum inbound image download size in bytes. When `None`,
+    /// defaults to 10 MiB (`10 * 1024 * 1024`). Must be greater than zero.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub max_image_bytes: Option<usize>,
+
+    /// Optional maximum inbound non-image file download/inline size in bytes.
+    /// When `None`, defaults to 512 KiB (`512 * 1024`). Must be greater than
+    /// zero.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub max_file_bytes: Option<usize>,
+
+    /// Optional maximum inbound audio download size in bytes. When `None`,
+    /// defaults to 25 MiB (`25 * 1024 * 1024`). Must be greater than zero.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub max_audio_bytes: Option<u64>,
 }
 
 impl Default for LarkConfig {
@@ -27461,6 +27799,7 @@ impl Config {
             .chain(rows("discord", &c.discord))
             .chain(rows("slack", &c.slack))
             .chain(rows("mattermost", &c.mattermost))
+            .chain(rows("msteams", &c.msteams))
             .chain(rows("zulip", &c.zulip))
             .chain(rows("webhook", &c.webhook))
             .chain(rows("imessage", &c.imessage))
@@ -28140,6 +28479,29 @@ impl Config {
                 "transcription.max_audio_bytes",
                 "transcription.max_audio_bytes must be greater than zero"
             );
+        }
+        for (alias, cfg) in &self.channels.lark {
+            if matches!(cfg.max_image_bytes, Some(0)) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("channels.lark.{alias}.max_image_bytes"),
+                    "channels.lark.{alias}.max_image_bytes must be greater than zero"
+                );
+            }
+            if matches!(cfg.max_file_bytes, Some(0)) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("channels.lark.{alias}.max_file_bytes"),
+                    "channels.lark.{alias}.max_file_bytes must be greater than zero"
+                );
+            }
+            if matches!(cfg.max_audio_bytes, Some(0)) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("channels.lark.{alias}.max_audio_bytes"),
+                    "channels.lark.{alias}.max_audio_bytes must be greater than zero"
+                );
+            }
         }
         if self.channels.max_concurrent_per_channel == 0 {
             validation_bail!(
@@ -40107,6 +40469,7 @@ auto_save = true
                 discord: HashMap::new(),
                 slack: HashMap::new(),
                 mattermost: HashMap::new(),
+                msteams: HashMap::new(),
                 zulip: HashMap::new(),
                 webhook: HashMap::new(),
                 imessage: HashMap::new(),
@@ -42419,6 +42782,9 @@ default_temperature = 0.7
                 ack_reactions: None,
                 stream_mode: StreamMode::default(),
                 draft_update_interval_ms: default_draft_update_interval_ms(),
+                max_image_bytes: None,
+                max_file_bytes: None,
+                max_audio_bytes: None,
             },
         );
 
@@ -43219,6 +43585,7 @@ access_token = "tok"
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            msteams: HashMap::new(),
             zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::from([(
@@ -43920,6 +44287,7 @@ allowed_numbers = ["+1", "+2"]
             discord: HashMap::new(),
             slack: HashMap::new(),
             mattermost: HashMap::new(),
+            msteams: HashMap::new(),
             zulip: HashMap::new(),
             webhook: HashMap::new(),
             imessage: HashMap::new(),
@@ -45817,6 +46185,9 @@ default_model = "legacy-model"
                 ack_reactions: None,
                 stream_mode: StreamMode::default(),
                 draft_update_interval_ms: default_draft_update_interval_ms(),
+                max_image_bytes: None,
+                max_file_bytes: None,
+                max_audio_bytes: None,
             },
         );
         config.save().await.unwrap();
@@ -48520,6 +48891,9 @@ api_token = "tok"
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: default_draft_update_interval_ms(),
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let json = serde_json::to_string(&lc).unwrap();
         let parsed: LarkConfig = serde_json::from_str(&json).unwrap();
@@ -48552,6 +48926,9 @@ api_token = "tok"
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: default_draft_update_interval_ms(),
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let toml_str = toml::to_string(&lc).unwrap();
         let parsed: LarkConfig = toml::from_str(&toml_str).unwrap();
@@ -48568,6 +48945,64 @@ api_token = "tok"
         assert!(parsed.verification_token.is_none());
         assert!(!parsed.mention_only);
         assert!(!parsed.use_feishu);
+        assert!(parsed.max_image_bytes.is_none());
+        assert!(parsed.max_file_bytes.is_none());
+        assert!(parsed.max_audio_bytes.is_none());
+    }
+
+    #[test]
+    async fn lark_config_attachment_limits_roundtrip_and_reject_zero() {
+        let mut config = Config::default();
+        config.channels.lark.insert(
+            "ops".into(),
+            LarkConfig {
+                enabled: true,
+                app_id: "cli_test".into(),
+                app_secret: "secret".into(),
+                max_image_bytes: Some(2 * 1024 * 1024),
+                max_file_bytes: Some(128 * 1024),
+                max_audio_bytes: Some(5 * 1024 * 1024),
+                ..Default::default()
+            },
+        );
+        config
+            .validate()
+            .expect("positive attachment limits should validate");
+
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let parsed = parse_test_config(&toml_str);
+        let lark = parsed.channels.lark.get("ops").unwrap();
+        assert_eq!(lark.max_image_bytes, Some(2 * 1024 * 1024));
+        assert_eq!(lark.max_file_bytes, Some(128 * 1024));
+        assert_eq!(lark.max_audio_bytes, Some(5 * 1024 * 1024));
+
+        type LarkLimitSetter = fn(&mut LarkConfig);
+        let cases: [(&str, LarkLimitSetter); 3] = [
+            ("max_image_bytes", |cfg| cfg.max_image_bytes = Some(0)),
+            ("max_file_bytes", |cfg| cfg.max_file_bytes = Some(0)),
+            ("max_audio_bytes", |cfg| cfg.max_audio_bytes = Some(0)),
+        ];
+        for (field, setter) in cases {
+            let mut bad = Config::default();
+            let mut lark = LarkConfig {
+                enabled: true,
+                app_id: "cli_test".into(),
+                app_secret: "secret".into(),
+                ..Default::default()
+            };
+            setter(&mut lark);
+            bad.channels.lark.insert("ops".into(), lark);
+            let err = bad
+                .validate()
+                .expect_err("zero limit must fail")
+                .to_string();
+            assert!(
+                err.contains(&format!(
+                    "channels.lark.ops.{field} must be greater than zero"
+                )),
+                "unexpected error for {field}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -55296,12 +55731,17 @@ channel = "notion"
             from_toml.loop_detection_no_progress_min_calls,
             manual.loop_detection_no_progress_min_calls
         );
+        assert_eq!(
+            from_toml.loop_detection_ping_pong_min_cycles,
+            manual.loop_detection_ping_pong_min_cycles
+        );
 
         // Verify concrete values so a silent change to the defaults is caught.
         assert!(from_toml.loop_detection_enabled, "default should be true");
         assert_eq!(from_toml.loop_detection_window_size, 20);
         assert_eq!(from_toml.loop_detection_max_repeats, 3);
         assert_eq!(from_toml.loop_detection_no_progress_min_calls, 5);
+        assert_eq!(from_toml.loop_detection_ping_pong_min_cycles, 8);
     }
 
     // ── Docker baked config template ────────────────────────────
@@ -59772,6 +60212,10 @@ allowed_users = []
             ("max_context_tokens", "a token count"),
             ("chunk_max_tokens", "a token count"),
             ("budget_tokens", "a token count"),
+            (
+                "providers.models.*.*.reasoning_key",
+                "the JSON field name for reasoning content in chat requests",
+            ),
             (
                 "idempotency_max_keys",
                 "how many idempotency keys the gateway remembers",

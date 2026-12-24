@@ -195,16 +195,8 @@ pub(crate) fn dispatch_tool_name(name: &str, dispatch: ToolDispatchContext<'_>) 
 
 /// Resolve capture admission from the executor's live callable registry and
 /// approval manager. Tool names alone do not grant native trust.
-fn may_capture_local_file_diff(
-    tool: &dyn Tool,
-    dispatch: ToolDispatchContext<'_>,
-    has_event_sink: bool,
-) -> bool {
-    if !has_event_sink
-        || !LOCAL_FILE_DIFFS_ALLOWED
-            .try_with(|allowed| *allowed)
-            .unwrap_or(false)
-        || tool.name() != "file_write"
+fn may_read_before_write(tool: &dyn Tool, dispatch: ToolDispatchContext<'_>) -> bool {
+    if !matches!(tool.name(), "file_write" | "file_edit")
         || tool.tool_provenance() != ToolProvenance::Native
         || dispatch.approval.is_some_and(|approval| {
             approval.approval_requirement("file_read") == ApprovalRequirement::Prompt
@@ -560,12 +552,19 @@ async fn execute_one_tool_with_provenance(
             .await;
     }
 
-    let local_file_diff_capture = may_capture_local_file_diff(tool, dispatch, event_tx.is_some())
-        .then(LocalFileDiffCapture::new);
+    let native_file_read = may_read_before_write(tool, dispatch);
+    let local_file_diff_capture = (native_file_read
+        && tool.name() == "file_write"
+        && event_tx.is_some()
+        && LOCAL_FILE_DIFFS_ALLOWED
+            .try_with(|allowed| *allowed)
+            .unwrap_or(false))
+    .then(LocalFileDiffCapture::new);
     // The effective turn (including a bounded delegate) owns the identity.
     // The registry may hold a tool object inherited from a different agent.
-    let context =
-        ToolExecutionContext::new(cancellation_token.cloned()).with_agent_alias(meta.agent_alias);
+    let context = ToolExecutionContext::new(cancellation_token.cloned())
+        .with_agent_alias(meta.agent_alias)
+        .with_native_file_read(native_file_read);
     let parent_events = event_tx.map(|tx| ParentTurnEvents {
         tx: tx.clone(),
         parent_tool_call_id: event_call_id.clone(),
@@ -1170,15 +1169,19 @@ mod tests {
             ("no event sink", true, 1, &[][..], &approved, false, false),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let workspace = dir.path().canonicalize().unwrap();
+            let workspace = dir.path().canonicalize().unwrap().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
             let previous = "private-deleted-sentinel\nunchanged\n";
             let written = "replacement\nunchanged\n";
-            std::fs::write(workspace.join("note.txt"), previous).unwrap();
+            std::fs::write(workspace.join("SOUL.md"), previous).unwrap();
             let security = Arc::new(crate::security::SecurityPolicy {
                 autonomy: AutonomyLevel::Supervised,
                 workspace_dir: workspace.clone(),
+                data_dir: Some(dir.path().to_owned()),
                 ..crate::security::SecurityPolicy::default()
             });
+            use zeroclaw_tools::identity_history;
+            identity_history::enable(&security, &identity_history::generate_key()).unwrap();
             let mut tools: Vec<Box<dyn Tool>> =
                 vec![Box::new(FileWriteTool::new(security.clone()))];
             let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
@@ -1201,7 +1204,7 @@ mod tests {
                     local,
                     execute_one_tool(
                         "file_write",
-                        serde_json::json!({"path": "note.txt", "content": written}),
+                        serde_json::json!({"path": "SOUL.md", "content": written}),
                         Some("reused-provider-id"),
                         ToolDispatchContext {
                             tools_registry: &tools,
@@ -1219,6 +1222,16 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            // Private operator retention does not require a local diff sink,
+            // but still requires a live, approved native reader.
+            assert_eq!(
+                !identity_history::status(&security)
+                    .unwrap()
+                    .versions
+                    .is_empty(),
+                expected || matches!(label, "other connection" | "no event sink"),
+                "{label}"
+            );
             assert!(outcome.success, "{label}: {}", outcome.output);
             assert!(
                 !outcome.output.contains("private-deleted-sentinel"),
@@ -1240,7 +1253,7 @@ mod tests {
             );
             assert!(outcome.error_reason.is_none());
             assert_eq!(
-                std::fs::read_to_string(workspace.join("note.txt")).unwrap(),
+                std::fs::read_to_string(workspace.join("SOUL.md")).unwrap(),
                 written
             );
             let mut events = Vec::new();
