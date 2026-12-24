@@ -1704,8 +1704,11 @@ impl LarkChannel {
                                 None => continue,
                             }
                         }
-                        "post" => match parse_post_content_details(&lark_msg.content) {
-                            Some(details) => (details.text, details.mentioned_open_ids),
+                        "post" => match self
+                            .resolve_post_content(&lark_msg.message_id, &lark_msg.content)
+                            .await
+                        {
+                            Some((text, mentioned_open_ids)) => (text, mentioned_open_ids),
                             None => continue,
                         },
                         "image" => {
@@ -1914,6 +1917,72 @@ impl LarkChannel {
     async fn invalidate_token(&self) {
         let mut cached = self.tenant_token.write().await;
         *cached = None;
+    }
+
+    /// Parse a rich-text (`post`) message, download any embedded image/file
+    /// elements, and append the same markers used by standalone image/file
+    /// messages to the caption text.
+    async fn resolve_post_content(
+        &self,
+        message_id: &str,
+        content: &str,
+    ) -> Option<(String, Vec<String>)> {
+        let ParsedPostContent {
+            mut text,
+            mentioned_open_ids,
+            attachments,
+        } = parse_post_content_details(content)?;
+
+        for attachment in attachments {
+            let marker = match attachment {
+                PostAttachment::Image { image_key } => {
+                    match self.download_image_as_marker(message_id, &image_key).await {
+                        Some(marker) => marker,
+                        None => {
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"image_key": image_key})),
+                                "failed to download image embedded in post"
+                            );
+                            format!("[IMAGE:{image_key} | download failed]")
+                        }
+                    }
+                }
+                PostAttachment::File {
+                    file_key,
+                    file_name,
+                } => match self
+                    .download_file_as_content(message_id, &file_key, &file_name)
+                    .await
+                {
+                    Some(content) => content,
+                    None => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"file_key": file_key})),
+                            "failed to download file embedded in post"
+                        );
+                        format!("[ATTACHMENT:{file_name} | download failed]")
+                    }
+                },
+            };
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&marker);
+        }
+
+        Some((text, mentioned_open_ids))
     }
 
     /// Download an image from the Lark API and return an `[IMAGE:data:...]` marker string.
@@ -2768,8 +2837,8 @@ impl LarkChannel {
                     None => return messages,
                 }
             }
-            "post" => match parse_post_content_details(content_str) {
-                Some(details) => (details.text, details.mentioned_open_ids),
+            "post" => match self.resolve_post_content(evt_message_id, content_str).await {
+                Some((text, mentioned_open_ids)) => (text, mentioned_open_ids),
                 None => return messages,
             },
             "image" => {
@@ -4138,6 +4207,49 @@ fn lark_inline_text_file_preview(text: Cow<'_, str>) -> String {
 struct ParsedPostContent {
     text: String,
     mentioned_open_ids: Vec<String>,
+    attachments: Vec<PostAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PostAttachment {
+    Image { image_key: String },
+    File { file_key: String, file_name: String },
+}
+
+fn post_attachment_from_element(el: &serde_json::Value) -> Option<PostAttachment> {
+    let tag = el.get("tag").and_then(|t| t.as_str()).unwrap_or("");
+    let image_key = el
+        .get("image_key")
+        .and_then(|k| k.as_str())
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+    let file_key = el
+        .get("file_key")
+        .and_then(|k| k.as_str())
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+
+    if tag == "img" || tag == "image" {
+        return image_key.map(|image_key| PostAttachment::Image {
+            image_key: image_key.to_string(),
+        });
+    }
+    if let Some(file_key) = file_key {
+        let file_name = el
+            .get("file_name")
+            .or_else(|| el.get("name"))
+            .and_then(|n| n.as_str())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or("unknown_file");
+        return Some(PostAttachment::File {
+            file_key: file_key.to_string(),
+            file_name: file_name.to_string(),
+        });
+    }
+    image_key.map(|image_key| PostAttachment::Image {
+        image_key: image_key.to_string(),
+    })
 }
 
 fn parse_post_content_details(content: &str) -> Option<ParsedPostContent> {
@@ -4165,6 +4277,7 @@ fn parse_post_content_details(content: &str) -> Option<ParsedPostContent> {
 
     let mut text = String::new();
     let mut mentioned_open_ids = Vec::new();
+    let mut attachments = Vec::new();
 
     if let Some(title) = locale
         .get("title")
@@ -4216,10 +4329,12 @@ fn parse_post_content_details(content: &str) -> Option<ParsedPostContent> {
                             }
                         }
                         _ => {
-                            // Some Feishu rich-text tags (for example `md`) still carry useful
-                            // human text in a `text` field. Keep that text instead of dropping
-                            // the whole message as empty.
-                            if let Some(t) = el.get("text").and_then(|t| t.as_str()) {
+                            if let Some(attachment) = post_attachment_from_element(el) {
+                                attachments.push(attachment);
+                            } else if let Some(t) = el.get("text").and_then(|t| t.as_str()) {
+                                // Some Feishu rich-text tags (for example `md`) still carry
+                                // useful human text in a `text` field. Keep that text instead
+                                // of dropping the whole message as empty.
                                 text.push_str(t);
                             }
                         }
@@ -4231,12 +4346,13 @@ fn parse_post_content_details(content: &str) -> Option<ParsedPostContent> {
     }
 
     let result = text.trim().to_string();
-    if result.is_empty() {
+    if result.is_empty() && attachments.is_empty() {
         None
     } else {
         Some(ParsedPostContent {
             text: result,
             mentioned_open_ids,
+            attachments,
         })
     }
 }
@@ -5875,6 +5991,145 @@ mod tests {
         let msgs = ch.parse_event_payload(&payload).await;
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].content, "- 你好");
+    }
+
+    #[test]
+    fn lark_parse_post_collects_image_and_file_attachments_in_order() {
+        let content = r#"{"title":"Caption","content":[[{"tag":"text","text":"look"}],[{"tag":"img","image_key":"img_v3_post","width":156,"height":84}],[{"tag":"media","file_key":"file_v2_post","file_name":"report.txt"}]],"content_v2":[[{"tag":"text","text":"look"}],[{"tag":"img","image_key":"img_v3_post","width":156,"height":84}],[{"tag":"media","file_key":"file_v2_post","file_name":"report.txt"}]]}"#;
+
+        let details = parse_post_content_details(content).expect("post should parse");
+        assert_eq!(details.text, "Caption\n\nlook");
+        assert_eq!(
+            details.attachments,
+            vec![
+                PostAttachment::Image {
+                    image_key: "img_v3_post".to_string()
+                },
+                PostAttachment::File {
+                    file_key: "file_v2_post".to_string(),
+                    file_name: "report.txt".to_string()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn lark_parse_post_file_element_and_image_only_body() {
+        let content = r#"{"title":"","content":[[{"tag":"file","file_key":"file_v2_key","file_name":"notes.md"}]]}"#;
+        let details =
+            parse_post_content_details(content).expect("image/file-only post should parse");
+        assert_eq!(details.text, "");
+        assert_eq!(
+            details.attachments,
+            vec![PostAttachment::File {
+                file_key: "file_v2_key".to_string(),
+                file_name: "notes.md".to_string()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_parse_post_message_downloads_image_and_keeps_caption() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "test-tenant-token",
+                "expire": 7200
+            })))
+            .mount(&mock_server)
+            .await;
+        let png = b"\x89PNG\r\n\x1a\npost-image".to_vec();
+        Mock::given(method("GET"))
+            .and(path("/im/v1/messages/om_post_image/resources/img_v3_post"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(png.clone()),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(mock_server.uri());
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_id": "om_post_image",
+                    "message_type": "post",
+                    "chat_type": "p2p",
+                    "chat_id": "oc_chat",
+                    "mentions": [],
+                    "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"text\",\"text\":\"what is in this?\",\"style\":[]}],[{\"tag\":\"img\",\"image_key\":\"img_v3_post\",\"width\":156,\"height\":84}]],\"content_v2\":[[{\"tag\":\"text\",\"text\":\"what is in this?\",\"style\":[]}],[{\"tag\":\"img\",\"image_key\":\"img_v3_post\",\"width\":156,\"height\":84}]]}"
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert_eq!(msgs.len(), 1);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+        assert_eq!(
+            msgs[0].content,
+            format!("what is in this?\n[IMAGE:data:image/png;base64,{encoded}]")
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_parse_post_message_downloads_file_and_keeps_caption() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "test-tenant-token",
+                "expire": 7200
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/im/v1/messages/om_post_file/resources/file_v2_post"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/plain")
+                    .set_body_bytes(b"hello from file".to_vec()),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(mock_server.uri());
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_id": "om_post_file",
+                    "message_type": "post",
+                    "chat_type": "p2p",
+                    "chat_id": "oc_chat",
+                    "mentions": [],
+                    "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"text\",\"text\":\"summarize this\",\"style\":[]}],[{\"tag\":\"media\",\"file_key\":\"file_v2_post\",\"file_name\":\"notes.txt\"}]]}"
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            msgs[0].content,
+            "summarize this\n[FILE:notes.txt]\n```txt\nhello from file\n```"
+        );
     }
 
     #[tokio::test]
