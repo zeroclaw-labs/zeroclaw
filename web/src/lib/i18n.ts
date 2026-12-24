@@ -160,6 +160,12 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.approval_deny': '拒绝',
     'agent.approval_always': '始终批准',
     'agent.approval_always_hint': '本会话内自动批准此工具',
+    'agent.ask_title': '智能体在提问',
+    'agent.ask_timeout_in': '超时未回复',
+    'agent.ask_placeholder': '输入回复',
+    'agent.ask_send': '发送回复',
+    'agent.ask_dismiss': '忽略',
+    'agent.ask_invalid': '这条回复未被接受。问题仍在等待有效答复。',
 
     // Slash commands
     'agent.cmd_unknown': '未知命令：{cmd}。输入 /help 查看可用命令。',
@@ -1656,6 +1662,13 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.approval_deny': 'Deny',
     'agent.approval_always': 'Always approve',
     'agent.approval_always_hint': 'Approve this tool automatically for the rest of this session',
+    // Free-form ask_user / escalate questions on the chat socket
+    'agent.ask_title': 'The agent is asking',
+    'agent.ask_timeout_in': 'Times out in',
+    'agent.ask_placeholder': 'Type a reply',
+    'agent.ask_send': 'Send reply',
+    'agent.ask_dismiss': 'Dismiss',
+    'agent.ask_invalid': 'That reply was not accepted. The question is still waiting for a valid answer.',
     'agent.stop': 'Stop',
 
     // Agent drawer / card

@@ -143,6 +143,9 @@ export class WebSocketClient {
 
     this.ws.onopen = () => {
       this.currentDelay = this.reconnectDelay;
+      // Opt in before any chat frame: the gateway reads `ask_user` from this
+      // first `connect` and otherwise keeps failing `ask_user` / escalate.
+      socket.send(JSON.stringify({ type: 'connect', capabilities: ['ask_user'] }));
       this.onOpen?.();
     };
 
@@ -226,6 +229,20 @@ export class WebSocketClient {
     this.ws.send(
       JSON.stringify({ type: 'approval_response', request_id: requestId, decision }),
     );
+  }
+
+  /**
+   * Reply to an `ask_request`. The backend matches `request_id` and resolves
+   * the parked question. A closed socket fails the waiting tool on the
+   * gateway, so a late click is a no-op.
+   */
+  sendAskResponse(requestId: string, reply: { answer: string } | { dismissed: true }): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify(
+      'dismissed' in reply
+        ? { type: 'ask_response', request_id: requestId, dismissed: true }
+        : { type: 'ask_response', request_id: requestId, answer: reply.answer },
+    ));
   }
 
   /** Close the connection without auto-reconnecting. */
