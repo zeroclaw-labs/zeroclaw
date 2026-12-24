@@ -189,64 +189,46 @@ mod tests {
     fn existing_rolling_writer_follows_published_limit_only_for_its_own_file() {
         let _writer = zeroclaw_log::__private_test_writer_lock();
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config {
-            data_dir: dir.path().to_owned(),
-            ..Default::default()
-        };
-        config.observability.log_persistence_max_entries = 12;
-        config.observability.log_persistence_path.clear();
+        let config = rolling_config(dir.path(), 12);
         init_from_config(&config.observability, dir.path());
-        let live = LiveConfig::new(config);
+        let live = LiveConfig::new(config.clone());
         bind_rolling_limit(live.handle()).unwrap();
         let path = zeroclaw_log::active_log_path().unwrap();
-        let append = |number: usize| {
-            let mut event = LogEvent::new(
-                zeroclaw_log::Severity::Info,
-                "fixture",
-                zeroclaw_log::EventCategory::Agent,
-            );
-            event.message = Some(number.to_string());
-            zeroclaw_log::record_event(event);
-            zeroclaw_log::flush().unwrap();
-            std::fs::read_to_string(&path).unwrap().lines().count()
+        let publish = |limit, change: fn(&mut Config)| {
+            let mut next = config.clone();
+            next.observability.log_persistence_max_entries = limit;
+            change(&mut next);
+            live.publish(live.next_revision().unwrap(), next).unwrap();
         };
-        let publish = |limit, target: &str| {
-            let mut config = live.handle().snapshot();
-            config.observability.log_persistence_max_entries = limit;
-            config.observability.log_persistence_path = target.to_owned();
-            live.publish(live.next_revision().unwrap(), config).unwrap();
-        };
-        for n in 1..=5 {
-            assert_eq!(append(n), n);
+        for n in 1..=4 {
+            assert_eq!(append(n).len(), n);
         }
-        publish(2, "");
-        assert_eq!(append(6), 2);
-        publish(15, "");
-        assert_eq!(append(7), 3);
-        publish(1, "other.jsonl");
-        assert_eq!(append(8), 4);
+        publish(3, |_| {});
+        assert_eq!(append(5), [3, 4, 5]);
+
+        // Each of these describes a log this writer does not have open, so
+        // neither its cap nor the one the writer started with may apply.
+        let elsewhere: [fn(&mut Config); 3] = [
+            |config| config.observability.log_persistence_path = "other.jsonl".to_owned(),
+            |config| config.data_dir.push("other"),
+            |config| config.observability.log_persistence = LogPersistence::Full,
+        ];
+        for (n, change) in (6..).zip(elsewhere) {
+            publish(1, change);
+            assert_eq!(append(n), [n - 2, n - 1, n]);
+        }
         assert!(!dir.path().join("other.jsonl").exists());
         assert_eq!(zeroclaw_log::active_log_path().as_ref(), Some(&path));
-        let mut other = live.handle().snapshot();
-        other.observability.log_persistence_path.clear();
-        other.data_dir = dir.path().join("other");
-        live.publish(live.next_revision().unwrap(), other.clone())
-            .unwrap();
-        assert_eq!(append(9), 5);
-        other.data_dir = dir.path().to_owned();
-        other.observability.log_persistence = zeroclaw_config::schema::LogPersistence::Full;
-        live.publish(live.next_revision().unwrap(), other.clone())
-            .unwrap();
-        assert_eq!(append(10), 6);
-        other.observability.log_persistence = zeroclaw_config::schema::LogPersistence::Rolling;
-        live.publish(live.next_revision().unwrap(), other).unwrap();
-        publish(0, "");
-        assert_eq!(append(11), 1);
-        let mut disabled = live.handle().snapshot();
-        disabled.observability.log_persistence = zeroclaw_config::schema::LogPersistence::None;
-        init_from_config(&disabled.observability, dir.path());
-        live.publish(live.next_revision().unwrap(), disabled)
-            .unwrap();
+
+        publish(15, |_| {});
+        assert_eq!(append(9), [6, 7, 8, 9]);
+        publish(0, |_| {});
+        assert_eq!(append(10), [10]);
+
+        publish(1, |config| {
+            config.observability.log_persistence = LogPersistence::None;
+        });
+        init_from_config(&live.handle().read().observability, dir.path());
         bind_rolling_limit(live.handle()).unwrap();
     }
 }

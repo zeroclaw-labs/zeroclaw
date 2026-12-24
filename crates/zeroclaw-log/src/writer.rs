@@ -3357,34 +3357,40 @@ mod tests {
         limit
     }
 
-    /// The worker also writes rows no producer queued. One of those trimming
-    /// by the cap this writer started with would discard history that a
-    /// raised limit keeps, and nothing can restore it.
+    /// The worker also writes rows no producer queued. Each has to look the
+    /// limit up for itself, because nothing restores what a wrong one trims.
     #[test]
-    fn rows_from_outside_the_queue_follow_a_raised_limit() {
+    fn rows_from_outside_the_queue_follow_the_current_limit() {
         let _guard = WRITER_TEST_LOCK.lock();
-        let tmp = tempfile::tempdir().unwrap();
-        install_writer(tmp.path(), 4);
-        let path = runtime_trace_path().unwrap();
-        bind_rolling_limit(&path, || Some(100)).unwrap();
-        for i in 0..10 {
-            emit(&format!("event-{i}"));
-        }
+        for lost_event_notice in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = trim_state(tmp.path(), 4);
+            let limit = bind_test_limit(&state, Some(100));
+            let (tx, worker, write) = private_worker(&state);
+            let rows_after_one_more = || {
+                if lost_event_notice {
+                    state.shared.lost.add(LostReason::WriterStalled);
+                } else {
+                    tx.send(WriterJob::RecordHere(event_value("own"))).unwrap();
+                }
+                let (ack_tx, ack_rx) = sync_channel(0);
+                tx.send(WriterJob::Flush(ack_tx)).unwrap();
+                ack_rx.recv().unwrap().unwrap();
+                logged_messages(&state.policy.path).len()
+            };
+            for i in 0..8 {
+                write(&format!("row-{i}")).unwrap();
+            }
 
-        let state = current_state().unwrap();
-        state
-            .tx
-            .send(WriterJob::RecordHere(event_value("from-the-worker")))
-            .unwrap();
-        state.shared.lost.add(LostReason::WriterStalled);
-        flush_for_test().unwrap();
+            *limit.lock() = Some(2);
+            assert_eq!(rows_after_one_more(), 2, "notice: {lost_event_notice}");
+            *limit.lock() = Some(100);
+            assert_eq!(rows_after_one_more(), 3, "notice: {lost_event_notice}");
 
-        let logged = logged_messages(&path);
-        for expected in messages("event", 0..=9) {
-            assert!(logged.contains(&expected), "{expected}: {logged:?}");
+            drop(write);
+            drop(tx);
+            worker.join().unwrap();
         }
-        assert!(logged.iter().any(|m| m == "from-the-worker"), "{logged:?}");
-        assert_eq!(lost_event_notices(&path).len(), 1);
     }
 
     /// The limit may have been raised since the writer last read it. A row
