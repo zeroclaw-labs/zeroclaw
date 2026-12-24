@@ -2449,6 +2449,7 @@ async fn run_tool_call_loop_scoped<'a>(
             window_size: pacing.loop_detection_window_size,
             max_repeats: pacing.loop_detection_max_repeats,
             no_progress_min_calls: pacing.loop_detection_no_progress_min_calls,
+            ping_pong_min_cycles: pacing.loop_detection_ping_pong_min_cycles,
         },
     );
 
@@ -3676,15 +3677,21 @@ async fn run_tool_call_loop_scoped<'a>(
                 // A stream that died after caller-visible output: persist the
                 // partial with the interruption marker so wrappers/channels
                 // can commit what the consumer already saw.
-                if let Some(interrupted) = e.downcast_ref::<outcome::StreamInterruptedAfterOutput>()
-                    && !interrupted.partial_text.is_empty()
+                let mut e = e;
+                if let Some(interrupted) = e.downcast_mut::<outcome::StreamInterruptedAfterOutput>()
                 {
-                    let msg = ChatMessage::assistant(format!(
-                        "{}\n\n{}",
-                        interrupted.partial_text,
-                        crate::i18n::get_required_cli_string("turn-stream-interrupted")
-                    ));
-                    turn_state.push_dual(msg);
+                    // Prompt-only tools do not appear in the native request or
+                    // stream guard. Use the iteration's full tool projection
+                    // for recovery advice without changing provider exposure.
+                    interrupted.check_tool_effects |= !iteration_tool_specs.tool_specs.is_empty();
+                    if !interrupted.partial_text.is_empty() {
+                        let msg = ChatMessage::assistant(format!(
+                            "{}\n\n{}",
+                            interrupted.partial_text,
+                            crate::i18n::get_required_cli_string("turn-stream-interrupted")
+                        ));
+                        turn_state.push_dual(msg);
+                    }
                 }
                 // Same for a user cancel after visible streamed output —
                 // the pre-consolidation streaming engine committed the

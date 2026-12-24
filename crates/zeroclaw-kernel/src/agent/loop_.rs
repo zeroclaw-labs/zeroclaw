@@ -2409,12 +2409,12 @@ async fn run_inner(
             ));
         }
         tool_descs.push((
-        "cron_add",
-        "Create a cron job. Supports schedule kinds: cron, at, every; and job types: shell or agent.",
-    ));
+            "cron_add",
+            crate::i18n::get_tool_description("cron_add").unwrap_or_default(),
+        ));
         tool_descs.push((
             "cron_list",
-            "List all cron jobs with schedule, status, and metadata.",
+            crate::i18n::get_tool_description("cron_list").unwrap_or_default(),
         ));
         tool_descs.push(("cron_remove", "Remove a cron job by job_id."));
         tool_descs.push((
@@ -2423,7 +2423,7 @@ async fn run_inner(
     ));
         tool_descs.push((
             "cron_run",
-            "Force-run a cron job immediately and record a run history entry.",
+            crate::i18n::get_tool_description("cron_run").unwrap_or_default(),
         ));
         tool_descs.push(("cron_runs", "Show recent run history for a cron job."));
         tool_descs.push((
@@ -2859,6 +2859,7 @@ async fn run_inner(
                                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                         &config.memory,
                                         config.effective_memory_recall_limit(agent_alias),
+                                        &config.security.nat64_prefixes,
                                     ),
                                 }),
                                 ingress: IngressContext::from_parts(
@@ -3482,6 +3483,7 @@ async fn run_inner(
                                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                             &config.memory,
                                             config.effective_memory_recall_limit(agent_alias),
+                                            &config.security.nat64_prefixes,
                                         ),
                                     }),
                                     ingress: IngressContext::from_parts(
@@ -4761,6 +4763,7 @@ async fn process_message_inner(
                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                         &config.memory,
                         config.effective_memory_recall_limit(agent_alias),
+                        &config.security.nat64_prefixes,
                     ),
                 }),
                 Some(agent_alias),
@@ -12617,7 +12620,9 @@ mod tests {
             chat_calls: Arc::clone(&chat_calls),
         };
         let tools_registry =
-            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                EmptySuccessTool,
+            )]);
         let mut history = vec![
             ChatMessage::system("test-system"),
             ChatMessage::user("stream an answer"),
@@ -12705,6 +12710,13 @@ mod tests {
             other => panic!("expected visible Chunk event, got {other:?}"),
         }
 
+        // The provider has no native tool interface. Its prompt-based
+        // tools still require verification before the user continues.
+        let projected = super::project_cli_terminal_completion_error(error, &Default::default());
+        assert_eq!(
+            projected.to_string(),
+            crate::i18n::get_required_cli_string("turn-interrupted-verify-work")
+        );
         assert_eq!(history.len(), 3);
         assert_eq!(history[2].role, "assistant");
         assert_eq!(history[2].content, expected_content);

@@ -132,6 +132,9 @@ pub struct ManualCronRunResult {
     pub duration_ms: i64,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
+    /// Delivery axis when execution reached the delivery classifier. `None`
+    /// means the run was refused before either execution or delivery began.
+    pub delivery: Option<DeliveryDisposition>,
 }
 
 /// How the configured delivery attempt for a run resolved — the delivery
@@ -393,6 +396,7 @@ async fn run_manual_job_inner(
                         duration_ms: (finished_at - started_at).num_milliseconds(),
                         started_at,
                         finished_at,
+                        delivery: None,
                     };
                 }
                 return ManualCronRunResult {
@@ -403,6 +407,7 @@ async fn run_manual_job_inner(
                     duration_ms: 0,
                     started_at,
                     finished_at: Utc::now(),
+                    delivery: None,
                 };
             }
         };
@@ -485,6 +490,7 @@ async fn run_manual_job_inner(
         duration_ms,
         started_at,
         finished_at,
+        delivery: Some(outcome.delivery),
     }
 }
 
@@ -2276,11 +2282,15 @@ async fn run_job_command_with_runtime_and_timeout(
     // Jobs created via the validated helpers were already checked at creation
     // time, but we re-validate at execution time to catch policy changes and
     // manually-edited job stores.
+    // The job's shell starts in the data directory. Validation probes that same
+    // directory, so both read one binding and cannot drift apart.
+    let job_cwd = &config.data_dir;
     let shell = match crate::cron::validate_shell_command_for_run(
         runtime,
         security,
         &job.command,
         approved,
+        job_cwd,
     ) {
         Ok(shell) => shell,
         Err(error) => return (false, error.to_string()),
@@ -2309,7 +2319,7 @@ async fn run_job_command_with_runtime_and_timeout(
     // override an imperative job's stored format.
     let output_format = &job.shell_output_format;
 
-    let mut command = match runtime.build_shell_command(&job.command, &config.data_dir) {
+    let mut command = match runtime.build_shell_command(&job.command, job_cwd) {
         Ok(command) => command,
         Err(error) => return (false, format!("shell setup error: {error}")),
     };
@@ -2757,7 +2767,8 @@ mod tests {
                 &runtime,
                 &security,
                 BASH_ONLY_HEREDOC,
-                false
+                false,
+                &config.data_dir,
             )
             .is_err()
         );
@@ -2766,7 +2777,8 @@ mod tests {
                 &runtime,
                 &security,
                 BASH_ONLY_HEREDOC,
-                false
+                false,
+                &config.data_dir,
             )
             .is_ok()
         );
@@ -6202,7 +6214,7 @@ mod tests {
         // handler honours the `fail-delivery` failure contract used by the
         // delivery-classification tests so it composes regardless of order.
         register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread, unfurl, output| {
+            |_config, channel, _target, _thread, unfurl, output, _addressing| {
                 Box::pin(async move {
                     if channel == UNFURL_CHANNEL {
                         UNFURL_SEEN
@@ -6592,6 +6604,7 @@ mod tests {
             &security,
             "Write-Output $PSHOME",
             false,
+            &config.data_dir,
         )
         .expect("documented read-only PowerShell command should pass");
         assert!(
@@ -6600,9 +6613,47 @@ mod tests {
                 &security,
                 "echo ([System.IO.File]::Delete('important.txt'))",
                 false,
+                &config.data_dir,
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "windows")]
+    async fn run_job_command_probes_data_dir_for_cmd_shadow() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.runtime.shell = Some("cmd".into());
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let security = SecurityPolicy {
+            autonomy: crate::security::AutonomyLevel::Full,
+            workspace_dir: workspace.clone(),
+            allowed_commands: vec!["whoami".into()],
+            ..SecurityPolicy::default()
+        };
+        let job = test_job("whoami");
+
+        // A cron shell starts in the data directory, so that is where cmd.exe
+        // would look first. The job is refused before it spawns.
+        let shadow = config.data_dir.join("whoami.cmd");
+        std::fs::write(&shadow, "@echo HIJACKED\r\n").unwrap();
+        let (success, output) = run_job_command(&config, &security, &job).await;
+        assert!(!success, "{output}");
+        assert!(
+            output.contains("working directory shadows command"),
+            "{output}"
+        );
+        assert!(!output.contains("HIJACKED"), "{output}");
+
+        // The same file in the workspace does not concern a cron job: its
+        // shell never starts there.
+        std::fs::remove_file(&shadow).unwrap();
+        std::fs::write(workspace.join("whoami.cmd"), "@echo HIJACKED\r\n").unwrap();
+        let (success, output) = run_job_command(&config, &security, &job).await;
+        assert!(success, "{output}");
+        assert!(!output.contains("HIJACKED"), "{output}");
     }
 
     #[tokio::test]

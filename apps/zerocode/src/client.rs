@@ -142,6 +142,7 @@ pub mod method {
     pub const DOCTOR_RUN: &str = "doctor/run";
     pub const COST_QUERY: &str = "cost/query";
     pub const COST_ORG: &str = "cost/org";
+    pub const SESSION_RENAME: &str = "session/rename";
     pub const SESSION_LIST: &str = "session/list";
     pub const SESSION_LIST_ACP: &str = "session/list-acp";
     pub const AGENTS_STATUS: &str = "agents/status";
@@ -3900,6 +3901,18 @@ impl RpcClient {
         .await
     }
 
+    pub async fn session_rename(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> Result<SessionRenameResult> {
+        self.call(
+            method::SESSION_RENAME,
+            serde_json::json!({ "session_id": session_id, "name": name }),
+        )
+        .await
+    }
+
     pub async fn session_list(&self, query: Option<&str>) -> Result<SessionListResult> {
         self.call(method::SESSION_LIST, serde_json::json!({ "query": query }))
             .await
@@ -5614,6 +5627,12 @@ pub struct SessionEntry {
     pub channel_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SessionRenameResult {
+    pub session_id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
