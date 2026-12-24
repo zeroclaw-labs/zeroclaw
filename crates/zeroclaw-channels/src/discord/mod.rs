@@ -6404,6 +6404,183 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_builtin_ask_inactive_delete_failure_fails_reconcile() {
+        // Opting out must not treat a failed inactive `/ask` DELETE as success.
+        // Otherwise the caller records the fingerprint and later READY events
+        // skip cleanup, leaving the disabled command registered.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let desired = slash_command_registration_body(&[], false);
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/commands"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([older_builds_ask("old")])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/applications/app1/commands/old"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/guilds/g1/commands"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(listed_desired_commands(&desired)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let err = reconcile_slash_commands(
+            &reqwest::Client::new(),
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Guild,
+            &["g1".to_string()],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("disabled /ask delete(s) failed in the inactive slash scope")
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_builtin_ask_inactive_delete_retries_after_failure() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let desired = slash_command_registration_body(&[], false);
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/commands"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([older_builds_ask("old")])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/applications/app1/commands/old"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/applications/app1/commands/old"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/guilds/g1/commands"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(listed_desired_commands(&desired)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let first = reconcile_slash_commands(
+            &client,
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Guild,
+            &["g1".to_string()],
+        )
+        .await;
+        assert!(
+            first.is_err(),
+            "a failed inactive delete must not record success"
+        );
+
+        let second = reconcile_slash_commands(
+            &client,
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Guild,
+            &["g1".to_string()],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(second, ReconcileOutcome::Reconciled));
+        let deletes = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.method.as_str() == "DELETE")
+            .count();
+        assert_eq!(deletes, 2);
+    }
+
+    #[tokio::test]
+    async fn enabled_builtin_ask_inactive_delete_failure_stays_best_effort() {
+        // Scope-switch cleanup of an enabled `/ask` keeps the existing
+        // best-effort inactive DELETE path: a failed delete is logged, and
+        // the pass still reports success.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let desired = slash_command_registration_body(&[], true);
+        let mut canonical = builtin_ask_command();
+        canonical["id"] = serde_json::json!("canonical");
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/commands"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([canonical])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/applications/app1/commands/canonical"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/guilds/g1/commands"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(listed_desired_commands(&desired)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = reconcile_slash_commands(
+            &reqwest::Client::new(),
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Guild,
+            &["g1".to_string()],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, ReconcileOutcome::Reconciled));
+    }
+
+    #[tokio::test]
     async fn reconcile_returns_rate_limited_on_post_429() {
         // A 429 on an upsert must surface as RateLimited (with the body's
         // retry_after deadline) so the caller persists a cooldown instead of

@@ -576,12 +576,25 @@ pub(crate) async fn reconcile_slash_commands(
         .collect();
     let ask_desired = desired_names.contains("ask");
     // Best-effort cleanup of the now-inactive scope first; a 429 surfaces the
-    // cooldown like any active-scope pass would.
+    // cooldown like any active-scope pass would. A failed delete of a disabled
+    // `/ask` is not best-effort: the pass still updates the active scope, then
+    // reports Err so the fingerprint is not recorded and the next READY retries.
+    let mut failed_disabled_ask_deletes = 0usize;
     for base in &inactive {
-        if let ReconcileOutcome::RateLimited { until } =
-            reap_all_owned_commands(client, &auth, base, &projection_owned, ask_desired).await?
+        match reap_all_owned_commands(
+            client,
+            &auth,
+            base,
+            &projection_owned,
+            ask_desired,
+            &mut failed_disabled_ask_deletes,
+        )
+        .await?
         {
-            return Ok(ReconcileOutcome::RateLimited { until });
+            ReconcileOutcome::RateLimited { until } => {
+                return Ok(ReconcileOutcome::RateLimited { until });
+            }
+            ReconcileOutcome::Reconciled => {}
         }
     }
     // Reconcile each active endpoint (one for Global; one per guild for Guild).
@@ -593,6 +606,12 @@ pub(crate) async fn reconcile_slash_commands(
             return Ok(ReconcileOutcome::RateLimited { until });
         }
     }
+    if failed_disabled_ask_deletes > 0 {
+        anyhow::bail!(
+            "{failed_disabled_ask_deletes} disabled /ask delete(s) failed in the inactive slash scope; \
+             reconcile not recorded, next READY retries"
+        );
+    }
     Ok(ReconcileOutcome::Reconciled)
 }
 
@@ -602,6 +621,7 @@ async fn reap_all_owned_commands(
     base: &str,
     projection_owned: &[&serde_json::Value],
     ask_desired: bool,
+    failed_disabled_ask_deletes: &mut usize,
 ) -> anyhow::Result<ReconcileOutcome> {
     // `with_localizations=true` so the listing echoes the full `*_localizations`
     // dictionaries; without it Discord returns them null and our `/ask`
@@ -674,6 +694,9 @@ async fn reap_all_owned_commands(
                 "reaped command from inactive slash scope"
             );
         } else {
+            if reap_disabled_ask {
+                *failed_disabled_ask_deletes += 1;
+            }
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -682,7 +705,11 @@ async fn reap_all_owned_commands(
                         "command": name,
                         "status": del.status().as_u16(),
                     })),
-                "failed to reap command from inactive slash scope (best-effort)"
+                if reap_disabled_ask {
+                    "failed to reap disabled /ask from inactive slash scope"
+                } else {
+                    "failed to reap command from inactive slash scope (best-effort)"
+                }
             );
         }
     }
