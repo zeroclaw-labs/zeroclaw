@@ -15,8 +15,8 @@ use crate::{
         GoalOrdinarySpendRefusal,
     },
     task::{
-        GoalAccountingState, GoalBlocker, GoalBlockerKind, GoalPauseReason, GoalPauseState,
-        GoalTaskRegistry, GoalTransitionResult,
+        GOAL_ACCOUNTING_INCOMPLETE_REASON, GoalAccountingState, GoalBlocker, GoalBlockerKind,
+        GoalPauseReason, GoalPauseState, GoalTaskRegistry, GoalTransitionResult,
     },
 };
 
@@ -446,7 +446,7 @@ impl GoalExecutionEngine {
             return Err(self
                 .fail_with(
                     scope,
-                    "accounting_missing_or_invalid",
+                    GOAL_ACCOUNTING_INCOMPLETE_REASON,
                     anyhow::Error::new(failure),
                 )
                 .await);
@@ -457,14 +457,14 @@ impl GoalExecutionEngine {
                 let error =
                     anyhow::Error::msg("Goal extension disappeared while settling accounting");
                 return Err(self
-                    .fail_with(scope, "accounting_missing_or_invalid", error)
+                    .fail_with(scope, GOAL_ACCOUNTING_INCOMPLETE_REASON, error)
                     .await);
             }
             Err(error) => {
                 return Err(self
                     .fail_with(
                         scope,
-                        "accounting_missing_or_invalid",
+                        GOAL_ACCOUNTING_INCOMPLETE_REASON,
                         with_visible_context(
                             error,
                             "failed to read Goal accounting after an operation",
@@ -482,7 +482,7 @@ impl GoalExecutionEngine {
                 goal.pending_call_id.is_some() || goal.pending_call_epoch.is_some(),
             ));
             return Err(self
-                .fail_with(scope, "accounting_missing_or_invalid", error)
+                .fail_with(scope, GOAL_ACCOUNTING_INCOMPLETE_REASON, error)
                 .await);
         }
         if goal.effective_cost_limit_usd.is_some() {
@@ -495,7 +495,7 @@ impl GoalExecutionEngine {
                     ),
                 ),
                 Err(error) if is_accounting_failure(&error) => (
-                    "accounting_missing_or_invalid",
+                    GOAL_ACCOUNTING_INCOMPLETE_REASON,
                     with_visible_context(
                         error,
                         "failed to read Goal accounting after an operation",
@@ -524,11 +524,11 @@ impl GoalExecutionEngine {
     ) -> (&'static str, anyhow::Error) {
         accountant.quiesce().await;
         if is_accounting_failure(&error) {
-            return ("accounting_missing_or_invalid", error);
+            return (GOAL_ACCOUNTING_INCOMPLETE_REASON, error);
         }
         if let Some(failure) = accountant.unsettled_failure() {
             let context = failure.for_operation(&error);
-            return ("accounting_missing_or_invalid", error.context(context));
+            return (GOAL_ACCOUNTING_INCOMPLETE_REASON, error.context(context));
         }
         match self.registry.get_goal_task(scope.task_id()).await {
             Ok(Some(goal))
@@ -541,7 +541,7 @@ impl GoalExecutionEngine {
                     goal.pending_call_id.is_some() || goal.pending_call_epoch.is_some(),
                     &error,
                 );
-                ("accounting_missing_or_invalid", error.context(accounting))
+                (GOAL_ACCOUNTING_INCOMPLETE_REASON, error.context(accounting))
             }
             Ok(_) => (
                 operation_reason,

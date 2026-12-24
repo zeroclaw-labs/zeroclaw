@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use zeroclaw_goal::task::GoalDispatchStart;
+use zeroclaw_goal::task::{GOAL_ACCOUNTING_INCOMPLETE_REASON, GoalDispatchStart};
 
 use crate::control_plane::authority::is_authoritative;
 use crate::control_plane::goal_task::{
@@ -1229,7 +1229,7 @@ impl GoalTaskRegistry for SqliteTaskStore {
         )?;
         if updated == 0
             && status == TaskStatus::Failed
-            && error.as_deref() == Some("accounting_missing_or_invalid")
+            && error.as_deref() == Some(GOAL_ACCOUNTING_INCOMPLETE_REASON)
         {
             // A pause may fence an already-admitted operation before its
             // accounting settles. Fail only that immediately succeeding

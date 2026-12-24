@@ -251,6 +251,8 @@ loop during one logical turn must retain the same `ToolLoopRecovery` across
 entries, so a later refusal cannot forget earlier tool work.
 If a failed provider attempt has an unknown usage outcome, a successful retry
 does not make that attempt's usage known; the Goal cannot safely continue.
+If a pause overlaps an operation whose usage is missing, invalid, or unknown,
+the Goal fails rather than remaining paused and falsely appearing resumable.
 
 Until their Goal accounting is wired and verified, `llm_task`, model-routing
 probes, single-call delegation, and Codex web search are refused inside a
@@ -280,6 +282,13 @@ not admit those requests until their usage is accounted for or safely refused.
 External reranking and embedding requests can also bypass the Goal accounting
 path. Their inclusion, accounting, or refusal needs a decision and verified
 implementation before enabling them for Goal work.
+An agentic delegate timeout can currently drop a retry during backoff and
+classify its usage as unknown even if every completed attempt reported usage.
+Before enabling a Goal host, preserve those reports through that timeout or
+prevent the affected delegation. A host must also let the Goal engine finish
+its accounting and lifecycle transition after interruption, or provide an
+equivalent owner for recovery; dropping the engine can strand a Goal until
+restart or cancellation.
 Receiving hosts must also reject recursive Goal-owned child work and durably
 cancel affected nonterminal Goals when Goal permission is revoked, so that
 re-enabling it cannot silently revive a revoked Goal.

@@ -5,6 +5,9 @@ use serde_json::Value;
 
 use zeroclaw_api::task::{TaskRecord, TaskStatus};
 
+/// Durable terminal reason for missing, invalid, or unsettled Goal usage.
+pub const GOAL_ACCOUNTING_INCOMPLETE_REASON: &str = "accounting_missing_or_invalid";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GoalTaskRecord {
     /// Foreign key to the canonical [`TaskRecord`].
@@ -504,10 +507,14 @@ pub trait GoalTaskRegistry: Send + Sync {
         owner_boot_id: &str,
     ) -> anyhow::Result<GoalTransitionResult>;
 
-    /// Complete a lifecycle transition only for the exact running or paused
-    /// Goal epoch. Terminal state remains owned by the task record. This method
-    /// serializes its commit with dispatch entry in the same way as pause. It
-    /// does not inspect or clear the pending-operation slot. Completion must
+    /// Complete a lifecycle transition for the exact running or paused Goal
+    /// epoch. A failure with [`GOAL_ACCOUNTING_INCOMPLETE_REASON`] may also
+    /// fail the immediately following paused epoch when its accounting is
+    /// incomplete or an operation remains pending. The check and transition
+    /// must be atomic; later epochs and other terminal states are not changed.
+    /// Terminal state remains owned by the task record. This method serializes
+    /// its commit with dispatch entry in the same way as pause. It does not
+    /// clear the pending-operation slot. Completion must
     /// settle the slot first. Cancellation may fence the Goal immediately
     /// while an operation is pending; the admitted operation still owns its
     /// exact settlement and the reservation still prevents replacement.
