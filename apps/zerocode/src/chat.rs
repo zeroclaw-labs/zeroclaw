@@ -6113,6 +6113,9 @@ impl Chat {
 
     /// Open stage 1 of the two-stage model_provider picker.
     async fn open_provider_picker(rpc: &RpcClient, state: &mut ChatState) {
+        // Read before the list, so a change between the two reads makes a save
+        // stale instead of vouching for a list that predates it.
+        let revision = provider_default::current_revision(rpc).await;
         match rpc.quickstart_state().await {
             Ok(snap) => {
                 let providers = snap.model_providers;
@@ -6126,6 +6129,7 @@ impl Chat {
                 let current = Self::picker_provider(rpc, state).await;
                 state.input_bar.set_provider_catalog(providers.clone());
                 state.provider_picker_drawn = None;
+                state.provider_picker_revision = revision;
                 state.model_picker = ModelPickerOverlay::ConfiguredProviderStage(
                     crate::widgets::PickerState::new(providers, current.as_deref()),
                 );
@@ -11639,6 +11643,7 @@ enum ModelPickerOverlay {
     ConfiguredProviderStage(crate::widgets::PickerState),
     ConfirmDefault {
         picker: crate::widgets::PickerState,
+        /// The configuration the picker listed.
         revision: crate::wire::PublishedConfigRevision,
         /// Where the confirmation was when earlier input was discarded. Save
         /// does nothing until then.
@@ -11798,6 +11803,7 @@ pub struct ChatState {
     default_change: Option<provider_default::Change>,
     /// The panel in the last frame, or `None` when it did not fit.
     provider_picker_drawn: Option<Rect>,
+    provider_picker_revision: Option<crate::wire::PublishedConfigRevision>,
     /// Working directory for this session (shown above input bar).
     pub cwd: Option<String>,
     /// Cached git branch for `cwd`, refreshed by the daemon on a polling
@@ -12015,6 +12021,7 @@ impl ChatState {
             session_model_override: false,
             default_change: None,
             provider_picker_drawn: None,
+            provider_picker_revision: None,
             cwd: None,
             git_branch: None,
             first_message: None,
@@ -21906,6 +21913,39 @@ mod tests {
         chat.handle_key(ctrl_s, &mut key_term()).await;
         overrides::reset();
         assert!(active_state(&mut chat).default_change.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_default_is_saved_only_from_settings_it_can_keep() {
+        use crate::i18n::{t, t_args};
+        let (client, daemon) = DefaultDaemon::start();
+        let saved = t_args("zc-chat-provider-saved", &[("profile", "custom.first")]);
+        for (case, notice) in [
+            ("unchanged settings", saved),
+            ("a change after the list", t("zc-chat-provider-stale")),
+            ("an environment value", t("zc-chat-provider-environment")),
+            ("an unknown revision", t("zc-chat-provider-unavailable")),
+        ] {
+            let mut chat = Chat::new(client.clone(), PaneKind::Chat);
+            chat.phase = ChatPhase::Active(Box::new(state()));
+            Chat::open_provider_picker(&client, active_state(&mut chat)).await;
+            draw_chat(&mut chat, Rect::new(0, 0, 100, 30));
+            daemon.lock().unwrap().from_environment = case == "an environment value";
+            match case {
+                "a change after the list" => daemon.lock().unwrap().sequence += 1,
+                "an unknown revision" => active_state(&mut chat).provider_picker_revision = None,
+                _ => {}
+            }
+            active_state(&mut chat)
+                .confirm_provider_default(&client)
+                .await;
+            draw_chat(&mut chat, Rect::new(0, 0, 100, 30));
+            discards_input(&mut chat);
+            active_state(&mut chat).save_provider_default(&client);
+            let shown = finish_default_change(active_state(&mut chat)).await;
+            assert_eq!(shown, notice, "{case}");
+            assert_eq!(daemon.lock().unwrap().writes.len(), 1, "{case}");
+        }
     }
 
     #[test]

@@ -78,7 +78,7 @@ fn outcome(
     }
 }
 
-async fn current_revision(rpc: &RpcClient) -> Option<Revision> {
+pub(super) async fn current_revision(rpc: &RpcClient) -> Option<Revision> {
     Some(
         rpc.config_status()
             .await
@@ -96,8 +96,8 @@ async fn publish(
     confirmed: Revision,
     updates: &mpsc::Sender<Feedback>,
 ) -> Feedback {
-    // config/set has no compare-and-swap parameter. Recheck the version
-    // shown at confirmation and never retry a write with an unknown result.
+    // config/set has no compare-and-swap parameter. Recheck the version the
+    // picker listed and never retry a write with an unknown result.
     if current_revision(rpc).await != Some(confirmed) || updates.is_closed() {
         return Feedback::Stale;
     }
@@ -195,10 +195,26 @@ impl ChatState {
             self.set_info_notice(t("zc-chat-provider-unavailable"));
             return;
         }
-        let Some(revision) = current_revision(rpc).await else {
-            self.close_provider_picker();
-            self.set_info_notice(t("zc-chat-provider-unavailable"));
-            return;
+        // The environment wins over the file, so this default cannot be saved
+        // here, and a daemon can report such a write as done. A restart starts
+        // a new revision epoch, so the answer lasts as long as the revision.
+        let path = format!("agents.{}.model_provider", self.agent_alias);
+        let from_environment = rpc.config_list(Some(&path)).await.ok().map(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.path == path && entry.is_env_overridden)
+        });
+        let revision = match (from_environment, self.provider_picker_revision.take()) {
+            (Some(false), Some(revision)) => revision,
+            (from_environment, _) => {
+                self.close_provider_picker();
+                self.set_info_notice(if from_environment == Some(true) {
+                    t("zc-chat-provider-environment")
+                } else {
+                    t("zc-chat-provider-unavailable")
+                });
+                return;
+            }
         };
         self.model_picker = ModelPickerOverlay::ConfirmDefault {
             picker: picker.clone(),

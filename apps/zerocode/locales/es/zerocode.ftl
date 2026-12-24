@@ -508,6 +508,7 @@ zc-chat-provider-reload = Guardado · Recarga necesaria
 zc-chat-provider-rejected = Guardado · La sesión rechazó el cambio
 zc-chat-provider-stale = La configuración cambió. Vuelve a abrir el selector.
 zc-chat-provider-unavailable = No se pudo verificar la configuración. No se guardó nada.
+zc-chat-provider-environment = Una variable de entorno define el proveedor de este agente. No se guardó nada.
 zc-chat-provider-failed = Guardado sin confirmar. Revisa Configuración antes de reintentar.
 zc-chat-provider-last = Última respuesta
 zc-chat-provider-overridden = Predeterminado guardado · Prevalece la sesión

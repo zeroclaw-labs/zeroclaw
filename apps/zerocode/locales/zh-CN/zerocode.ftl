@@ -508,6 +508,7 @@ zc-chat-provider-reload = 已保存 · 需重新加载
 zc-chat-provider-rejected = 已保存 · 会话拒绝了更改
 zc-chat-provider-stale = 配置已更改。请重新打开选择器后再试。
 zc-chat-provider-unavailable = 无法验证当前配置。未保存更改。
+zc-chat-provider-environment = 此代理的提供方由环境变量指定。未保存更改。
 zc-chat-provider-failed = 无法确认是否已保存。请检查「配置」后再试。
 zc-chat-provider-last = 上次回复
 zc-chat-provider-overridden = 默认值已保存 · 会话自定义设置优先

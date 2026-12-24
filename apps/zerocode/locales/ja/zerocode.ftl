@@ -508,6 +508,7 @@ zc-chat-provider-reload = 保存済み · 要再読み込み
 zc-chat-provider-rejected = 保存済み · セッションが変更を拒否
 zc-chat-provider-stale = 設定が変わりました。選択画面を開き直してください。
 zc-chat-provider-unavailable = 現在の設定を確認できず、変更を保存しませんでした。
+zc-chat-provider-environment = このエージェントのプロバイダーは環境変数で指定されているため、変更を保存しませんでした。
 zc-chat-provider-failed = 保存を確認できません。「設定」を確認してから再試行してください。
 zc-chat-provider-last = 直前の応答
 zc-chat-provider-overridden = 既定を保存 · セッション設定を優先

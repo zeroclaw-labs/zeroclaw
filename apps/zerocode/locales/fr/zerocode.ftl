@@ -508,6 +508,7 @@ zc-chat-provider-reload = Enregistré · Rechargement requis
 zc-chat-provider-rejected = Enregistré · Modification refusée par la session
 zc-chat-provider-stale = La configuration a changé. Rouvrez le sélecteur.
 zc-chat-provider-unavailable = Configuration invérifiable. Aucun changement enregistré.
+zc-chat-provider-environment = Une variable d’environnement définit le fournisseur de cet agent. Aucun changement enregistré.
 zc-chat-provider-failed = Enregistrement non confirmé. Vérifiez l’onglet Configuration avant de réessayer.
 zc-chat-provider-last = Dernière réponse
 zc-chat-provider-overridden = Profil par défaut enregistré · Session prioritaire

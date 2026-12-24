@@ -609,6 +609,7 @@ zc-chat-provider-reload = Saved · Reload required
 zc-chat-provider-rejected = Saved · Session rejected change
 zc-chat-provider-stale = Settings changed. Reopen the picker to try again.
 zc-chat-provider-unavailable = Cannot verify the current settings. No change saved.
+zc-chat-provider-environment = An environment variable sets this agent's provider. No change saved.
 zc-chat-provider-failed = Could not confirm the save. Check Config before retrying.
 zc-chat-provider-last = Last reply
 zc-chat-provider-overridden = Default saved · Session override active
