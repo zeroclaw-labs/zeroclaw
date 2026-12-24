@@ -473,7 +473,6 @@ zc-chat-thinking-hidden = 思考出力: 非表示
 zc-model-picker-hint = /model の後にモデル名を入力するか、Tab で自動補完します。
 zc-model-provider-picker-hint = /model-provider の後に model_provider を入力し、/model でモデルを選択してください。
 zc-model-picker-title = モデルを選択
-zc-model-provider-picker-title = model_provider を選択
 zc-model-switch-applying = モデルの変更を適用中…
 zc-model-switch-model-ok = モデルを { $model } に切り替えました。
 zc-model-switch-provider-ok = model_provider を { $provider } に切り替えました（モデル: { $model }）。

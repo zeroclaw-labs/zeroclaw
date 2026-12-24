@@ -473,7 +473,6 @@ zc-chat-thinking-hidden = Salida de razonamiento: oculta
 zc-model-picker-hint = Escribe un nombre de modelo después de /model, o Tab para autocompletar.
 zc-model-provider-picker-hint = Escribe un model_provider después de /model-provider, luego elige un modelo con /model.
 zc-model-picker-title = Seleccionar modelo
-zc-model-provider-picker-title = Seleccionar model_provider
 zc-model-switch-applying = Aplicando cambio de modelo…
 zc-model-switch-model-ok = Modelo cambiado a { $model }.
 zc-model-switch-provider-ok = model_provider cambiado a { $provider } (modelo: { $model }).

@@ -473,7 +473,6 @@ zc-chat-thinking-hidden = 思考输出：已隐藏
 zc-model-picker-hint = 在 /model 后输入模型名称，或按 Tab 自动补全。
 zc-model-provider-picker-hint = 在 /model-provider 后输入 model_provider，然后使用 /model 选择模型。
 zc-model-picker-title = 选择模型
-zc-model-provider-picker-title = 选择 model_provider
 zc-model-switch-applying = 正在应用模型更改…
 zc-model-switch-model-ok = 模型已切换为 { $model }。
 zc-model-switch-provider-ok = model_provider 已切换为 { $provider }（模型：{ $model }）。
