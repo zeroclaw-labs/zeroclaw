@@ -249,6 +249,13 @@ type ConversationHistoryMap = Arc<Mutex<lru::LruCache<String, Vec<ChatMessage>>>
 /// text on every restore. `true` means the stored history's first non-system
 /// message is the synthetic trim marker.
 type HistoryCrumbMap = Arc<Mutex<lru::LruCache<String, bool>>>;
+/// Per-sender provider-only message prefixes (e.g. recalled-memory block +
+/// `[turn-context]` preamble), keyed by row index inside the matching
+/// `conversation_histories` entry. Kept out of `ChatMessage.content` so the
+/// canonical/UI transcript remains clean while replay reconstructs the exact
+/// bytes sent to the provider on each turn.
+type HistoryProviderPrefixMap =
+    Arc<Mutex<lru::LruCache<String, std::collections::BTreeMap<usize, String>>>>;
 /// Senders that requested `/new` or `/clear` and must force a fresh prompt on their next message.
 type PendingNewSessionSet = Arc<Mutex<HashSet<String>>>;
 /// Maximum conversation senders kept in memory (LRU eviction beyond this).
@@ -757,6 +764,7 @@ struct ChannelRuntimeContext {
     max_tool_iterations: usize,
     conversation_histories: ConversationHistoryMap,
     history_crumb_flags: HistoryCrumbMap,
+    history_provider_prefixes: HistoryProviderPrefixMap,
     pending_new_sessions: PendingNewSessionSet,
     provider_cache: ProviderCacheMap,
     route_overrides: RouteSelectionMap,
@@ -2778,6 +2786,168 @@ fn compose_outgoing_user_turn_with_context(preamble: &str, raw_user_content: &st
     parts.join("\n\n")
 }
 
+/// Remove `removed_idx` from a row-indexed provider prefix map and shift all
+/// subsequent indices down by one.
+fn shift_provider_prefixes_on_remove(
+    prefixes: &mut std::collections::BTreeMap<usize, String>,
+    removed_idx: usize,
+) {
+    if prefixes.is_empty() {
+        return;
+    }
+    let shifted: std::collections::BTreeMap<usize, String> = std::mem::take(prefixes)
+        .into_iter()
+        .filter_map(|(idx, prefix)| {
+            if idx < removed_idx {
+                Some((idx, prefix))
+            } else if idx > removed_idx {
+                Some((idx - 1, prefix))
+            } else {
+                None
+            }
+        })
+        .collect();
+    *prefixes = shifted;
+}
+
+/// Drop the first `drop_count` rows from a row-indexed provider prefix map
+/// and shift surviving indices down accordingly.
+fn shift_provider_prefixes_on_drain(
+    prefixes: &mut std::collections::BTreeMap<usize, String>,
+    drop_count: usize,
+) {
+    if drop_count == 0 || prefixes.is_empty() {
+        return;
+    }
+    let shifted: std::collections::BTreeMap<usize, String> = std::mem::take(prefixes)
+        .into_iter()
+        .filter_map(|(idx, prefix)| idx.checked_sub(drop_count).map(|next| (next, prefix)))
+        .collect();
+    *prefixes = shifted;
+}
+
+/// Re-apply saved per-row provider prefixes to historical user turns before
+/// sending them to the provider. Returns `(prefix, clean_content)` pairs for
+/// every row modified so a post-loop trim resync can strip and preserve them
+/// accurately.
+fn apply_provider_prefixes(
+    turns: &mut [ChatMessage],
+    prefixes: &std::collections::BTreeMap<usize, String>,
+    exclude_last: bool,
+) -> Vec<(String, String)> {
+    let mut applied = Vec::new();
+    let end = if exclude_last {
+        turns.len().saturating_sub(1)
+    } else {
+        turns.len()
+    };
+    for (idx, turn) in turns.iter_mut().take(end).enumerate() {
+        if turn.role != "user" {
+            continue;
+        }
+        let Some(prefix) = prefixes.get(&idx) else {
+            continue;
+        };
+        if prefix.is_empty() || turn.content.starts_with(prefix) {
+            continue;
+        }
+        let clean = turn.content.clone();
+        turn.content = format!("{prefix}{clean}");
+        applied.push((prefix.clone(), clean));
+    }
+    applied
+}
+
+/// Compute the exact prefix string (recalled-memory context + channel
+/// `[turn-context]` preamble) that sat in front of `raw_content` on the
+/// current turn's outbound user message.
+fn extract_turn_provider_prefix(
+    history: &[ChatMessage],
+    channel_composed_content: &str,
+    channel_prefix: &str,
+    injected_memory: Option<&zeroclaw_runtime::agent::turn::MemoryPreamble>,
+) -> Option<String> {
+    let row_idx = injected_memory
+        .map(|mem| mem.index)
+        .filter(|&idx| {
+            history
+                .get(idx)
+                .is_some_and(|m| m.role == "user" && m.content.ends_with(channel_composed_content))
+        })
+        .or_else(|| {
+            history
+                .iter()
+                .rposition(|m| m.role == "user" && m.content.ends_with(channel_composed_content))
+        });
+    let mem_prefix = row_idx
+        .and_then(|idx| history[idx].content.strip_suffix(channel_composed_content))
+        .filter(|prefix| {
+            prefix.is_empty() || injected_memory.is_some_and(|mem| mem.preamble == *prefix)
+        })
+        .unwrap_or("");
+    let full = format!("{mem_prefix}{channel_prefix}");
+    (!full.is_empty()).then_some(full)
+}
+
+/// Restore both the current turn and any previously replayed historical user
+/// turns to their clean canonical content before persisting a trimmed history,
+/// while preserving each surviving row's exact provider-only prefix.
+fn strip_saved_prefixes_before_persist(
+    retained_turns: &[ChatMessage],
+    raw_current_turn_content: Option<&str>,
+    composed_current_turn_content: Option<&str>,
+    current_turn_prefix: Option<&str>,
+    applied_prior_prefixes: &[(String, String)],
+) -> (Vec<ChatMessage>, std::collections::BTreeMap<usize, String>) {
+    let mut cleaned = retained_turns.to_vec();
+    let mut new_prefixes = std::collections::BTreeMap::new();
+
+    let current_target = if let Some(raw) = raw_current_turn_content {
+        let target = composed_current_turn_content
+            .filter(|composed| !composed.is_empty())
+            .and_then(|composed| {
+                cleaned
+                    .iter()
+                    .rposition(|m| m.role == "user" && m.content.ends_with(composed))
+            })
+            .or_else(|| cleaned.len().checked_sub(1));
+        if let Some(index) = target {
+            cleaned[index].content = raw.to_string();
+            if let Some(prefix) = current_turn_prefix.filter(|p| !p.is_empty()) {
+                new_prefixes.insert(index, prefix.to_string());
+            }
+        }
+        target
+    } else {
+        None
+    };
+
+    if !applied_prior_prefixes.is_empty() {
+        let mut cursor = 0usize;
+        for (idx, turn) in cleaned.iter_mut().enumerate() {
+            if Some(idx) == current_target || turn.role != "user" {
+                continue;
+            }
+            if let Some(offset) =
+                applied_prior_prefixes[cursor..]
+                    .iter()
+                    .position(|(prefix, clean)| {
+                        turn.content
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| rest == clean)
+                    })
+            {
+                let (ref prefix, ref clean) = applied_prior_prefixes[cursor + offset];
+                turn.content = clean.clone();
+                new_prefixes.insert(idx, prefix.clone());
+                cursor += offset + 1;
+            }
+        }
+    }
+
+    (cleaned, new_prefixes)
+}
+
 fn timestamp_channel_user_content(content: &str) -> String {
     let now = chrono::Local::now();
     format!("[{}] {}", now.format("%Y-%m-%d %H:%M:%S %Z"), content)
@@ -3933,6 +4103,10 @@ fn clear_sender_history(ctx: &ChannelRuntimeContext, sender_key: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .pop(sender_key);
+    ctx.history_provider_prefixes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop(sender_key);
 }
 
 fn mark_sender_for_new_session(ctx: &ChannelRuntimeContext, sender_key: &str) {
@@ -4414,6 +4588,14 @@ fn compact_sender_history(ctx: &ChannelRuntimeContext, sender_key: &str) -> bool
     };
 
     lower_crumb_record_when_marker_left_the_cache(ctx, sender_key, crumb_recorded, front_is_crumb);
+    if compacted_any {
+        // Compaction truncates message content in place and re-normalizes rows,
+        // so saved per-row prefixes no longer match the compacted bytes.
+        ctx.history_provider_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop(sender_key);
+    }
     compacted_any
 }
 
@@ -4448,6 +4630,10 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .put(sender_key.to_string(), hydrated.crumb_present);
+                    ctx.history_provider_prefixes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .put(sender_key.to_string(), hydrated.provider_prefixes);
                     ctx.conversation_histories
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -4480,10 +4666,16 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
                                 &fallback,
                             ) {
                                 Ok(flag) => {
+                                    let fallback_prefixes =
+                                        store.load_provider_prefixes(sender_key);
                                     ctx.history_crumb_flags
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .put(sender_key.to_string(), flag);
+                                    ctx.history_provider_prefixes
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .put(sender_key.to_string(), fallback_prefixes);
                                     ctx.conversation_histories
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -4556,7 +4748,7 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
 /// under the same lock that performed the append. A caller that needs to know
 /// exactly what its own turn observed (to reconcile a later wholesale
 /// replacement against concurrent same-sender writes, see
-/// `turns_appended_after`) must use this return value rather than a second,
+/// `turns_appended_after_offset`) must use this return value rather than a second,
 /// separately-locked read: a second read can observe another worker's write
 /// that raced in between, silently shifting what "this turn's own prefix"
 /// means.
@@ -4578,6 +4770,7 @@ fn append_sender_turn(
 /// The history prefix and owner captured by the same inbound persistence write.
 struct AdmittedSenderTurn {
     history: Vec<ChatMessage>,
+    provider_prefixes: std::collections::BTreeMap<usize, String>,
     prompt_owner: Option<zeroclaw_infra::session_backend::SessionPromptOwner>,
 }
 
@@ -4631,12 +4824,26 @@ fn append_sender_turn_admitted(
         .unwrap_or_else(|e| e.into_inner());
     let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
     turns.push(turn);
-    let marker_in_cache = evict_cached_turns_to_cap(turns, max_history, crumb_present);
+    let (marker_in_cache, removed_idx, removed_count) =
+        evict_cached_turns_to_cap_with_counts(turns, max_history, crumb_present);
     let cached = turns.clone();
     drop(histories);
+    let cached_prefixes = {
+        let mut prefix_map = ctx
+            .history_provider_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry =
+            prefix_map.get_or_insert_mut(sender_key.to_string(), std::collections::BTreeMap::new);
+        for _ in 0..removed_count {
+            shift_provider_prefixes_on_remove(entry, removed_idx);
+        }
+        entry.clone()
+    };
     lower_crumb_record_when_marker_left_the_cache(ctx, sender_key, crumb_present, marker_in_cache);
     Some(AdmittedSenderTurn {
         history: cached,
+        provider_prefixes: cached_prefixes,
         prompt_owner,
     })
 }
@@ -4657,17 +4864,33 @@ fn is_breadcrumb_row(message: &ChatMessage) -> bool {
 /// Returns whether the cache still leads with the marker, so the caller can
 /// lower the record when a cap too small to hold the marker and a message (one
 /// row) evicted it.
+#[cfg(test)]
 fn evict_cached_turns_to_cap(
     turns: &mut Vec<ChatMessage>,
     max_history: usize,
     crumb_present: bool,
 ) -> bool {
+    evict_cached_turns_to_cap_with_counts(turns, max_history, crumb_present).0
+}
+
+fn evict_cached_turns_to_cap_with_counts(
+    turns: &mut Vec<ChatMessage>,
+    max_history: usize,
+    crumb_present: bool,
+) -> (bool, usize, usize) {
     let keep_crumb =
         crumb_present && max_history >= 2 && turns.first().is_some_and(is_breadcrumb_row);
+    let remove_idx = usize::from(keep_crumb);
+    let mut removed = 0usize;
     while turns.len() > max_history {
-        turns.remove(usize::from(keep_crumb));
+        turns.remove(remove_idx);
+        removed += 1;
     }
-    turns.first().is_some_and(is_breadcrumb_row)
+    (
+        turns.first().is_some_and(is_breadcrumb_row),
+        remove_idx,
+        removed,
+    )
 }
 
 /// Lower the in-memory record when a cache-only change took the marker out of
@@ -4834,15 +5057,26 @@ fn append_bound_exchange(
 
     if kept > 0 {
         let max_history = channel_history_cap(ctx);
-        let marker_in_cache = {
+        let (marker_in_cache, remove_idx, removed_count) = {
             let mut histories = ctx
                 .conversation_histories
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let turns = histories.get_or_insert_mut(sender_key.to_string(), Vec::new);
             turns.extend(messages[..kept].iter().cloned());
-            evict_cached_turns_to_cap(turns, max_history, crumb_present)
+            evict_cached_turns_to_cap_with_counts(turns, max_history, crumb_present)
         };
+        if removed_count > 0 {
+            let mut prefix_map = ctx
+                .history_provider_prefixes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = prefix_map.get_mut(sender_key) {
+                for _ in 0..removed_count {
+                    shift_provider_prefixes_on_remove(entry, remove_idx);
+                }
+            }
+        }
         lower_crumb_record_when_marker_left_the_cache(
             ctx,
             sender_key,
@@ -4917,40 +5151,54 @@ impl zeroclaw_api::conversation_binding::ConversationBindingOwner for ChannelCon
         // it rather than inferred from text. The reader receives no such
         // record, so it must not receive the breadcrumb as if it were a turn.
         // Both the record and the text must agree before anything is dropped.
-        let (mut turns, crumb_recorded) = match (cached, self.ctx.session_store.as_deref()) {
-            (Some(turns), store) => {
-                let crumb_recorded =
-                    recorded.unwrap_or_else(|| resolve_cold_crumb_provenance(store, key, &turns));
-                (turns, crumb_recorded)
-            }
-            // Not in the cache: read the durable transcript as it stands.
-            // Reloading it into the cache is a writer's job, because that
-            // reconciliation can itself write (it closes a transcript that
-            // ends unanswered, and persists a cap). A reader must leave the
-            // conversation exactly as it found it.
-            (None, Some(store)) => {
-                let mut turns = store
-                    .try_load(key)
-                    .map_err(|_| anyhow::Error::msg("conversation history could not be read"))?;
-                let crumb_recorded = resolve_cold_crumb_provenance_result(Some(store), key, &turns)
-                    .map_err(|()| {
-                        anyhow::Error::msg("conversation history could not be verified")
-                    })?;
-                let cap = channel_history_cap(&self.ctx);
-                if turns.len() > cap {
-                    turns.drain(..turns.len() - cap);
+        let (mut turns, mut prefixes, crumb_recorded) =
+            match (cached, self.ctx.session_store.as_deref()) {
+                (Some(turns), store) => {
+                    let crumb_recorded = recorded
+                        .unwrap_or_else(|| resolve_cold_crumb_provenance(store, key, &turns));
+                    let prefixes = self
+                        .ctx
+                        .history_provider_prefixes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .peek(key)
+                        .cloned()
+                        .unwrap_or_default();
+                    (turns, prefixes, crumb_recorded)
                 }
-                (turns, crumb_recorded)
-            }
-            (None, None) => (Vec::new(), false),
-        };
+                // Not in the cache: read the durable transcript as it stands.
+                // Reloading it into the cache is a writer's job, because that
+                // reconciliation can itself write (it closes a transcript that
+                // ends unanswered, and persists a cap). A reader must leave the
+                // conversation exactly as it found it.
+                (None, Some(store)) => {
+                    let mut turns = store.try_load(key).map_err(|_| {
+                        anyhow::Error::msg("conversation history could not be read")
+                    })?;
+                    let mut prefixes = store.load_provider_prefixes(key);
+                    let crumb_recorded =
+                        resolve_cold_crumb_provenance_result(Some(store), key, &turns).map_err(
+                            |()| anyhow::Error::msg("conversation history could not be verified"),
+                        )?;
+                    let cap = channel_history_cap(&self.ctx);
+                    if turns.len() > cap {
+                        let drop_count = turns.len() - cap;
+                        turns.drain(..drop_count);
+                        shift_provider_prefixes_on_drain(&mut prefixes, drop_count);
+                    }
+                    (turns, prefixes, crumb_recorded)
+                }
+                (None, None) => (Vec::new(), std::collections::BTreeMap::new(), false),
+            };
         let leads_with_crumb = turns.first().is_some_and(|first| {
             first.role == "user"
                 && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
         });
         if crumb_recorded && leads_with_crumb {
             turns.remove(0);
+            shift_provider_prefixes_on_remove(&mut prefixes, 0);
         }
+        apply_provider_prefixes(&mut turns, &prefixes, false);
         // None of these turns is the one being sent, so every inline image
         // payload is collapsed, where a channel turn spares its newest.
         let mut turns = provider_ready_cached_turns(turns);
@@ -4983,6 +5231,7 @@ impl zeroclaw_api::conversation_binding::ConversationBindingOwner for ChannelCon
 /// parse feedback), and overwriting the last user-role row would then persist
 /// the real turn WITH its preamble and the raw text a second time in place of
 /// the synthetic row.
+#[cfg(test)]
 fn strip_volatile_preamble_before_persist(
     retained_turns: &[ChatMessage],
     raw_current_turn_content: Option<&str>,
@@ -5055,12 +5304,9 @@ fn drop_max_iteration_summary_prompts(
 /// evicted, or a concurrent `/new` reset replaced it), this returns the
 /// entire live slice: a duplicated turn is recoverable, a silently dropped
 /// one is not.
-fn turns_appended_after<'a>(
-    known_prefix: &[ChatMessage],
-    live: &'a [ChatMessage],
-) -> &'a [ChatMessage] {
+fn turns_appended_after_offset(known_prefix: &[ChatMessage], live: &[ChatMessage]) -> usize {
     let max_overlap = known_prefix.len().min(live.len());
-    let overlap = (0..=max_overlap)
+    (0..=max_overlap)
         .rev()
         .find(|&n| {
             known_prefix[known_prefix.len() - n..]
@@ -5068,8 +5314,7 @@ fn turns_appended_after<'a>(
                 .zip(&live[..n])
                 .all(|(a, b)| a.role == b.role && a.content == b.content)
         })
-        .unwrap_or(0);
-    &live[overlap..]
+        .unwrap_or(0)
 }
 
 /// Replace the cached and durable transcript for `sender_key` with
@@ -5090,7 +5335,7 @@ fn turns_appended_after<'a>(
 /// value), before the tool loop ran. Without `interrupt_on_new_message`,
 /// another worker for the same `sender_key` can run concurrently and append
 /// its own complete turn under this same lock while this turn's loop is
-/// still in flight. `turns_appended_after` finds whatever the live cache has
+/// still in flight. `turns_appended_after_offset` finds whatever the live cache has
 /// beyond `known_prefix` — by content, not length — and that tail is
 /// appended after `trimmed_turns` instead of being silently discarded by a
 /// wholesale replace. A raw length comparison is not enough here: the cache
@@ -5117,6 +5362,7 @@ fn turns_appended_after<'a>(
 /// provenance is not the same as a confirmed absence, and publishing a
 /// guess in its place could make a later trim treat a synthetic marker as
 /// a real turn or vice versa.
+#[cfg(test)]
 fn resync_sender_history_after_trim(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
@@ -5125,17 +5371,53 @@ fn resync_sender_history_after_trim(
     known_prefix: &[ChatMessage],
     crumb_present_before_loop: bool,
 ) -> bool {
+    let empty_prefixes = std::collections::BTreeMap::new();
+    resync_sender_history_after_trim_with_prefixes(
+        ctx,
+        sender_key,
+        trimmed_turns,
+        &empty_prefixes,
+        breadcrumb_present,
+        known_prefix,
+        crumb_present_before_loop,
+    )
+}
+
+fn resync_sender_history_after_trim_with_prefixes(
+    ctx: &ChannelRuntimeContext,
+    sender_key: &str,
+    trimmed_turns: &[ChatMessage],
+    trimmed_prefixes: &std::collections::BTreeMap<usize, String>,
+    breadcrumb_present: bool,
+    known_prefix: &[ChatMessage],
+    crumb_present_before_loop: bool,
+) -> bool {
     let persist_lock = acquire_persist_lock(ctx, sender_key);
     let _lock = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut published_turns = trimmed_turns.to_vec();
+    let mut published_prefixes = trimmed_prefixes.clone();
     {
         let histories = ctx
             .conversation_histories
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(live) = histories.peek(sender_key) {
-            published_turns.extend_from_slice(turns_appended_after(known_prefix, live));
+            let overlap = turns_appended_after_offset(known_prefix, live);
+            let tail_base = published_turns.len();
+            published_turns.extend_from_slice(&live[overlap..]);
+            drop(histories);
+            let prefix_map = ctx
+                .history_provider_prefixes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(live_prefixes) = prefix_map.peek(sender_key) {
+                for (&idx, prefix) in live_prefixes {
+                    if idx >= overlap {
+                        published_prefixes.insert(tail_base + (idx - overlap), prefix.clone());
+                    }
+                }
+            }
         }
     }
     let published_turns = zeroclaw_runtime::agent::prompt::redact_session_prompt_history_for_export(
@@ -5154,9 +5436,17 @@ fn resync_sender_history_after_trim(
         // mean the transcript half landed and the breadcrumb half did not
         // (or vice versa), so on error we reload the backend's actual
         // current state below instead of assuming nothing changed.
-        if let Err(e) =
+        let replace_result = if published_prefixes.is_empty() {
             store.replace_conversation_state(sender_key, &published_turns, breadcrumb_present)
-        {
+        } else {
+            store.replace_conversation_state_with_prefixes(
+                sender_key,
+                &published_turns,
+                breadcrumb_present,
+                &published_prefixes,
+            )
+        };
+        if let Err(e) = replace_result {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -5167,6 +5457,7 @@ fn resync_sender_history_after_trim(
             match store.get_session_trim_breadcrumb(sender_key) {
                 Ok(reloaded_breadcrumb) => {
                     let reloaded_turns = store.load(sender_key);
+                    let reloaded_prefixes = store.load_provider_prefixes(sender_key);
                     let reloaded_breadcrumb =
                         reloaded_breadcrumb.unwrap_or(crumb_present_before_loop);
                     let mut histories = ctx
@@ -5175,6 +5466,12 @@ fn resync_sender_history_after_trim(
                         .unwrap_or_else(|e| e.into_inner());
                     histories.put(sender_key.to_string(), reloaded_turns);
                     drop(histories);
+                    let mut prefix_map = ctx
+                        .history_provider_prefixes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    prefix_map.put(sender_key.to_string(), reloaded_prefixes);
+                    drop(prefix_map);
                     let mut flags = ctx
                         .history_crumb_flags
                         .lock()
@@ -5211,6 +5508,12 @@ fn resync_sender_history_after_trim(
         .unwrap_or_else(|e| e.into_inner());
     histories.put(sender_key.to_string(), published_turns);
     drop(histories);
+    let mut prefix_map = ctx
+        .history_provider_prefixes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    prefix_map.put(sender_key.to_string(), published_prefixes);
+    drop(prefix_map);
     let mut flags = ctx
         .history_crumb_flags
         .lock()
@@ -5276,6 +5579,7 @@ fn channel_history_before_turn_delta<'a>(
 /// entry for `sender_key`, so a caller that appended anyway would just
 /// recreate an unreconciled entry from its own working buffer instead of
 /// letting the next turn reload from the backend.
+#[cfg(test)]
 fn resync_history_after_trim_or_evict_cache(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
@@ -5287,6 +5591,42 @@ fn resync_history_after_trim_or_evict_cache(
     outgoing_user_turn_raw_content: Option<&str>,
     outgoing_user_turn_composed_content: Option<&str>,
 ) -> bool {
+    resync_history_after_trim_or_evict_cache_with_prefixes(
+        ctx,
+        sender_key,
+        history,
+        history_has_trim_breadcrumb,
+        crumb_present_before_loop,
+        prior_turns_len_before_loop,
+        known_prefix,
+        outgoing_user_turn_raw_content,
+        outgoing_user_turn_composed_content,
+        TurnPrefixMetadata {
+            current_turn_prefix: None,
+            applied_prior_prefixes: &[],
+        },
+    )
+}
+
+struct TurnPrefixMetadata<'a> {
+    current_turn_prefix: Option<&'a str>,
+    applied_prior_prefixes: &'a [(String, String)],
+}
+
+fn resync_history_after_trim_or_evict_cache_with_prefixes(
+    ctx: &ChannelRuntimeContext,
+    sender_key: &str,
+    history: &[ChatMessage],
+    history_has_trim_breadcrumb: bool,
+    crumb_present_before_loop: bool,
+    prior_turns_len_before_loop: usize,
+    known_prefix: &[ChatMessage],
+    outgoing_user_turn_raw_content: Option<&str>,
+    outgoing_user_turn_composed_content: Option<&str>,
+    prefix_meta: TurnPrefixMetadata<'_>,
+) -> bool {
+    let current_turn_provider_prefix = prefix_meta.current_turn_prefix;
+    let applied_prior_prefixes = prefix_meta.applied_prior_prefixes;
     let last_user_idx = history
         .iter()
         .enumerate()
@@ -5339,18 +5679,71 @@ fn resync_history_after_trim_or_evict_cache(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         flags.put(sender_key.to_string(), history_has_trim_breadcrumb);
+        drop(flags);
+
+        // Save the exact provider-only prefix (recalled memory + [turn-context])
+        // for this turn's clean durable user row so the next turn replays the
+        // exact bytes sent on this turn without polluting canonical content.
+        if let (Some(raw), Some(prefix)) = (
+            outgoing_user_turn_raw_content,
+            current_turn_provider_prefix.filter(|p| !p.is_empty()),
+        ) {
+            let target_idx = {
+                let histories = ctx
+                    .conversation_histories
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let prefix_map = ctx
+                    .history_provider_prefixes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let existing = prefix_map.peek(sender_key);
+                histories.peek(sender_key).and_then(|turns| {
+                    turns.iter().enumerate().rposition(|(i, m)| {
+                        m.role == "user"
+                            && m.content == raw
+                            && existing.is_none_or(|map| !map.contains_key(&i))
+                    })
+                })
+            };
+            if let Some(idx) = target_idx {
+                let mut prefix_map = ctx
+                    .history_provider_prefixes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let entry = prefix_map
+                    .get_or_insert_mut(sender_key.to_string(), std::collections::BTreeMap::new);
+                entry.insert(idx, prefix.to_string());
+                drop(prefix_map);
+                if let Some(ref store) = ctx.session_store
+                    && let Err(e) =
+                        store.set_provider_prefix_for_message(sender_key, "user", raw, prefix)
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                        "Failed to persist provider prefix for channel turn"
+                    );
+                }
+            }
+        }
         return false;
     }
 
-    let clean_retained_turns = strip_volatile_preamble_before_persist(
+    let (clean_retained_turns, trimmed_prefixes) = strip_saved_prefixes_before_persist(
         retained_prior_turns,
         outgoing_user_turn_raw_content,
         outgoing_user_turn_composed_content,
+        current_turn_provider_prefix,
+        applied_prior_prefixes,
     );
-    let reconciled = resync_sender_history_after_trim(
+    let reconciled = resync_sender_history_after_trim_with_prefixes(
         ctx,
         sender_key,
         &clean_retained_turns,
+        &trimmed_prefixes,
         history_has_trim_breadcrumb,
         known_prefix,
         crumb_present_before_loop,
@@ -5367,6 +5760,11 @@ fn resync_history_after_trim_or_evict_cache(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         histories.pop(sender_key);
+        drop(histories);
+        ctx.history_provider_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop(sender_key);
     }
     !reconciled
 }
@@ -5460,8 +5858,22 @@ fn rollback_orphan_user_turn(
     }
 
     turns.pop();
-    if turns.is_empty() {
+    let popped_idx = turns.len();
+    let now_empty = turns.is_empty();
+    if now_empty {
         histories.pop(sender_key);
+    }
+    drop(histories);
+    {
+        let mut prefix_map = ctx
+            .history_provider_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if now_empty {
+            prefix_map.pop(sender_key);
+        } else if let Some(entry) = prefix_map.get_mut(sender_key) {
+            entry.remove(&popped_idx);
+        }
     }
 
     // Also remove the orphan turn from the persisted JSONL session store so
@@ -11351,7 +11763,7 @@ async fn process_channel_message_body(
     // later read of the cache would risk observing a different worker's
     // write that landed in between and silently shifting what "this turn's
     // own prefix" means once the post-loop resync tries to reconcile against
-    // it (see `turns_appended_after`).
+    // it (see `turns_appended_after_offset`).
     let Some(admitted_turn) = append_sender_turn_admitted(
         ctx.as_ref(),
         &history_key,
@@ -11378,10 +11790,18 @@ async fn process_channel_message_body(
         return;
     };
     let known_prefix = admitted_turn.history;
+    let known_provider_prefixes = admitted_turn.provider_prefixes;
     let session_prompt_owner = admitted_turn.prompt_owner;
 
+    // Re-apply saved per-row provider prefixes (recalled memory + [turn-context]
+    // preamble) to historical user turns while keeping the durable/UI transcript
+    // clean and leaving the current (last) user turn for fresh composition below.
+    let mut replay_turns = known_prefix.clone();
+    let applied_prior_prefixes =
+        apply_provider_prefixes(&mut replay_turns, &known_provider_prefixes, true);
+
     // Build history from per-sender conversation cache.
-    let mut prior_turns = provider_ready_cached_turns(known_prefix.clone());
+    let mut prior_turns = provider_ready_cached_turns(replay_turns);
 
     // Collapse only heavy inline `data:` image payloads in older cached turns.
     // Re-loadable `[IMAGE:<path>]` references survive so a later turn can
@@ -11611,12 +12031,17 @@ async fn process_channel_message_body(
     // The exact enriched content, so the post-loop strip finds this turn's
     // row even when the loop appended user-role rows after it.
     let mut outgoing_user_turn_composed_content: Option<String> = None;
+    let mut outgoing_channel_prefix: String = String::new();
     let preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
     if let Some(last_turn) = history.last_mut()
         && last_turn.role == "user"
     {
         let raw_content = last_turn.content.clone();
-        last_turn.content = compose_outgoing_user_turn_with_context(&preamble, &raw_content);
+        let composed = compose_outgoing_user_turn_with_context(&preamble, &raw_content);
+        if let Some(prefix) = composed.strip_suffix(&raw_content) {
+            outgoing_channel_prefix = prefix.to_string();
+        }
+        last_turn.content = composed;
         outgoing_user_turn_composed_content = Some(last_turn.content.clone());
         outgoing_user_turn_raw_content = Some(raw_content);
     }
@@ -12621,10 +13046,22 @@ async fn process_channel_message_body(
             )
     });
 
+    let current_turn_provider_prefix =
+        outgoing_user_turn_composed_content
+            .as_deref()
+            .and_then(|composed| {
+                extract_turn_provider_prefix(
+                    &history,
+                    composed,
+                    &outgoing_channel_prefix,
+                    channel_injected_memory_preamble.as_ref(),
+                )
+            });
+
     // Attribute the closing event to the final route and attach aggregate
     // usage. Explicit completion records the normal duration; the guard's
     // `Drop` path supplies the same matched end on panic or early unwind.
-    let mut history_resync_failed = resync_history_after_trim_or_evict_cache(
+    let mut history_resync_failed = resync_history_after_trim_or_evict_cache_with_prefixes(
         ctx.as_ref(),
         &history_key,
         channel_history_before_turn_delta(
@@ -12640,6 +13077,10 @@ async fn process_channel_message_body(
         &known_prefix,
         outgoing_user_turn_raw_content.as_deref(),
         outgoing_user_turn_composed_content.as_deref(),
+        TurnPrefixMetadata {
+            current_turn_prefix: current_turn_provider_prefix.as_deref(),
+            applied_prior_prefixes: &applied_prior_prefixes,
+        },
     );
 
     let turn_usage = cost_tracking_context
@@ -19372,6 +19813,7 @@ fn compose_channel_mcp_prompt_sections(
 /// Result of hydrating one session's transcript at startup.
 struct HydratedSession {
     messages: Vec<ChatMessage>,
+    provider_prefixes: std::collections::BTreeMap<usize, String>,
     crumb_present: bool,
     orphan_closed: bool,
 }
@@ -19463,9 +19905,12 @@ fn hydrate_session_transcript(
         first.role == "user"
             && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
     });
+    let mut provider_prefixes = store.load_provider_prefixes(session_key);
     let truncated = msgs.len() > MAX_CHANNEL_HISTORY;
     if truncated {
-        msgs.drain(..msgs.len() - MAX_CHANNEL_HISTORY);
+        let drop_count = msgs.len() - MAX_CHANNEL_HISTORY;
+        msgs.drain(..drop_count);
+        shift_provider_prefixes_on_drain(&mut provider_prefixes, drop_count);
     }
 
     let mut orphan_closed = false;
@@ -19520,7 +19965,16 @@ fn hydrate_session_transcript(
     // reconciliation instead of converging.
     if truncated || durable_crumb != Some(crumb_present) {
         let persist_result = if truncated {
-            store.replace_conversation_state(session_key, &msgs, crumb_present)
+            if provider_prefixes.is_empty() {
+                store.replace_conversation_state(session_key, &msgs, crumb_present)
+            } else {
+                store.replace_conversation_state_with_prefixes(
+                    session_key,
+                    &msgs,
+                    crumb_present,
+                    &provider_prefixes,
+                )
+            }
         } else {
             store.set_session_trim_breadcrumb(session_key, crumb_present)
         };
@@ -19549,6 +20003,7 @@ fn hydrate_session_transcript(
 
     Ok(Some(HydratedSession {
         messages: msgs,
+        provider_prefixes,
         crumb_present,
         orphan_closed,
     }))
@@ -20320,6 +20775,10 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             provider_cache: Arc::new(Mutex::new(provider_cache_seed)),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -20446,6 +20905,18 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .put(m.key.clone(), hydrated_session.crumb_present);
+            target_ctx
+                .history_provider_prefixes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(
+                    m.key.clone(),
+                    if pruned.is_empty() {
+                        hydrated_session.provider_prefixes
+                    } else {
+                        std::collections::BTreeMap::new()
+                    },
+                );
 
             let mut histories = target_ctx
                 .conversation_histories
@@ -21140,6 +21611,10 @@ fn concurrent_persist_lock_serialization() {
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                 .expect("MAX_CONVERSATION_SENDERS must be positive"),
         ))),
+        history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                .expect("MAX_CONVERSATION_SENDERS must be positive"),
+        ))),
         provider_cache: Arc::new(Mutex::new(HashMap::new())),
         route_overrides: Arc::new(Mutex::new(HashMap::new())),
         thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -21323,6 +21798,10 @@ fn test_channel_ctx_with_backend(
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                 .expect("MAX_CONVERSATION_SENDERS must be positive"),
         ))),
+        history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                .expect("MAX_CONVERSATION_SENDERS must be positive"),
+        ))),
         provider_cache: Arc::new(Mutex::new(HashMap::new())),
         route_overrides: Arc::new(Mutex::new(HashMap::new())),
         thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -21444,6 +21923,10 @@ fn test_channel_ctx_with_backend_channel_and_provider(
         ))),
         pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
         history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                .expect("MAX_CONVERSATION_SENDERS must be positive"),
+        ))),
+        history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
             std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                 .expect("MAX_CONVERSATION_SENDERS must be positive"),
         ))),
@@ -27085,6 +27568,10 @@ temperature = 0.3
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -28108,6 +28595,10 @@ temperature = 0.3
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -28755,6 +29246,10 @@ api_key = "anthropic-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -28862,6 +29357,10 @@ api_key = "anthropic-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -29397,6 +29896,10 @@ api_key = "anthropic-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -29525,6 +30028,10 @@ api_key = "anthropic-key"
             max_tool_iterations: 5,
             conversation_histories: Arc::new(Mutex::new(histories)),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -32009,6 +32516,10 @@ api_key = "anthropic-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -32651,6 +33162,10 @@ api_key = "anthropic-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -36955,6 +37470,10 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -37530,6 +38049,10 @@ BTC is currently around $65,000 based on latest tool output."#
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -38263,6 +38786,10 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -38472,6 +38999,10 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -38658,6 +39189,10 @@ BTC is currently around $65,000 based on latest tool output."#
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -38859,6 +39394,10 @@ BTC is currently around $65,000 based on latest tool output."#
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -39445,6 +39984,10 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -39594,6 +40137,10 @@ BTC is currently around $65,000 based on latest tool output."#
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -39994,6 +40541,10 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -40152,6 +40703,10 @@ BTC is currently around $65,000 based on latest tool output."#
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -40472,6 +41027,10 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -40606,6 +41165,10 @@ BTC is currently around $65,000 based on latest tool output."#
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -40768,6 +41331,10 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -40926,6 +41493,10 @@ BTC is currently around $65,000 based on latest tool output."#
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -41050,6 +41621,10 @@ BTC is currently around $65,000 based on latest tool output."#
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -41195,6 +41770,10 @@ BTC is currently around $65,000 based on latest tool output."#
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -41770,6 +42349,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(provider_cache_seed)),
             route_overrides: Arc::new(Mutex::new(route_overrides)),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -41974,6 +42557,10 @@ api_key = "other-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -43077,6 +43664,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(provider_cache_seed)),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -43196,6 +43787,10 @@ api_key = "other-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -43328,6 +43923,10 @@ api_key = "other-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -44826,6 +45425,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -45037,6 +45640,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -45213,6 +45820,10 @@ api_key = "other-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -45458,6 +46069,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -45620,6 +46235,10 @@ api_key = "other-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -45792,6 +46411,10 @@ api_key = "other-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -46012,6 +46635,10 @@ api_key = "other-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -46247,6 +46874,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -46390,6 +47021,10 @@ api_key = "other-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -47092,6 +47727,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -47656,6 +48295,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -47799,6 +48442,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -47934,6 +48581,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -48066,6 +48717,10 @@ api_key = "other-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -48488,6 +49143,10 @@ api_key = "other-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -50528,6 +51187,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS).unwrap(),
             ))),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -57889,6 +58552,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -58093,6 +58760,10 @@ api_key = "other-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -58683,6 +59354,10 @@ api_key = "other-key"
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -59065,6 +59740,417 @@ api_key = "other-key"
     }
 
     #[tokio::test]
+    async fn process_channel_message_replays_prior_user_turn_byte_identically_with_preamble_and_memory()
+     {
+        struct VaryingMemory;
+        #[async_trait::async_trait]
+        impl Memory for VaryingMemory {
+            fn name(&self) -> &str {
+                "varying-memory"
+            }
+            async fn store(
+                &self,
+                _key: &str,
+                _content: &str,
+                _category: zeroclaw_memory::MemoryCategory,
+                _session_id: Option<&str>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn recall(
+                &self,
+                query: &str,
+                _limit: usize,
+                _session_id: Option<&str>,
+                _since: Option<&str>,
+                _until: Option<&str>,
+            ) -> anyhow::Result<Vec<zeroclaw_memory::MemoryEntry>> {
+                if query.contains("three") {
+                    // Simulate a turn where recall returns nothing at all.
+                    return Ok(Vec::new());
+                }
+                let tag = if query.contains("one") {
+                    "alpha"
+                } else {
+                    "beta"
+                };
+                Ok(vec![zeroclaw_memory::MemoryEntry {
+                    principal_id: None,
+                    id: format!("entry-{tag}"),
+                    key: format!("key-{tag}-{query}"),
+                    content: format!("recalled-fact-{tag}-for-{query}"),
+                    category: zeroclaw_memory::MemoryCategory::Conversation,
+                    timestamp: "2026-02-20T00:00:00Z".to_string(),
+                    session_id: None,
+                    score: Some(0.9),
+                    namespace: "default".into(),
+                    importance: None,
+                    superseded_by: None,
+                    kind: None,
+                    pinned: false,
+                    tenant_id: None,
+                    agent_alias: None,
+                    agent_id: None,
+                }])
+            }
+            async fn get(
+                &self,
+                _key: &str,
+            ) -> anyhow::Result<Option<zeroclaw_memory::MemoryEntry>> {
+                Ok(None)
+            }
+            async fn list(
+                &self,
+                _category: Option<&zeroclaw_memory::MemoryCategory>,
+                _session_id: Option<&str>,
+            ) -> anyhow::Result<Vec<zeroclaw_memory::MemoryEntry>> {
+                Ok(Vec::new())
+            }
+            async fn forget(&self, _key: &str) -> anyhow::Result<bool> {
+                Ok(false)
+            }
+            async fn forget_for_agent(&self, _key: &str, _agent_id: &str) -> anyhow::Result<bool> {
+                Ok(false)
+            }
+            async fn count(&self) -> anyhow::Result<usize> {
+                Ok(1)
+            }
+            async fn health_check(&self) -> bool {
+                true
+            }
+            async fn store_with_agent(
+                &self,
+                _key: &str,
+                _content: &str,
+                _category: zeroclaw_memory::MemoryCategory,
+                _session_id: Option<&str>,
+                _namespace: Option<&str>,
+                _importance: Option<f64>,
+                _agent_id: Option<&str>,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn recall_for_agents(
+                &self,
+                _allowed_agent_ids: &[&str],
+                query: &str,
+                limit: usize,
+                session_id: Option<&str>,
+                since: Option<&str>,
+                until: Option<&str>,
+            ) -> anyhow::Result<Vec<zeroclaw_memory::MemoryEntry>> {
+                self.recall(query, limit, session_id, since, until).await
+            }
+        }
+        impl ::zeroclaw_api::attribution::Attributable for VaryingMemory {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Memory(
+                    ::zeroclaw_api::attribution::MemoryKind::InMemory,
+                )
+            }
+            fn alias(&self) -> &str {
+                "VaryingMemory"
+            }
+        }
+
+        let provider_impl = Arc::new(HistoryCaptureModelProvider::default());
+        let runtime_ctx =
+            cache_stability_test_context(provider_impl.clone(), Arc::new(VaryingMemory));
+
+        drive_one_message(
+            runtime_ctx.clone(),
+            "alice",
+            "chat:42",
+            "turn one",
+            "msg-1",
+            1,
+        )
+        .await;
+        // Cross a second boundary so the `[turn-context]` wall-clock time changes.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        drive_one_message(
+            runtime_ctx.clone(),
+            "alice",
+            "chat:42",
+            "turn two",
+            "msg-2",
+            2,
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        drive_one_message(
+            runtime_ctx.clone(),
+            "alice",
+            "chat:42",
+            "turn three",
+            "msg-3",
+            3,
+        )
+        .await;
+
+        let calls = provider_impl
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(calls.len(), 3, "expected 3 provider calls");
+
+        let sent_user_1 = calls[0]
+            .iter()
+            .rfind(|(role, _)| role == "user")
+            .expect("turn 1 user message")
+            .1
+            .clone();
+        let sent_user_2 = calls[1]
+            .iter()
+            .rfind(|(role, _)| role == "user")
+            .expect("turn 2 user message")
+            .1
+            .clone();
+
+        // Turn 1 had both recalled memory and [turn-context].
+        assert!(sent_user_1.contains("[turn-context]"));
+        assert!(sent_user_1.contains("recalled-fact-alpha-for-turn one"));
+        assert!(sent_user_2.contains("[turn-context]"));
+        assert!(sent_user_2.contains("recalled-fact-beta-for-turn two"));
+
+        // On turn 2, replayed turn 1 must be byte-identical to what was sent on turn 1.
+        let replayed_user_1_on_turn_2 = &calls[1]
+            .iter()
+            .find(|(role, _)| role == "user")
+            .expect("replayed turn 1 on turn 2")
+            .1;
+        assert_eq!(
+            replayed_user_1_on_turn_2, &sent_user_1,
+            "turn 1 replayed on turn 2 diverged from turn 1 sent bytes"
+        );
+
+        // On turn 3, replayed turns 1 and 2 must both be byte-identical to their sent bytes.
+        let turn_3_users: Vec<_> = calls[2]
+            .iter()
+            .filter(|(role, _)| role == "user")
+            .map(|(_, content)| content.as_str())
+            .collect();
+        assert_eq!(turn_3_users.len(), 3, "turn 3 should carry 3 user messages");
+        assert_eq!(
+            turn_3_users[0], sent_user_1,
+            "turn 1 replayed on turn 3 diverged from turn 1 sent bytes"
+        );
+        assert_eq!(
+            turn_3_users[1], sent_user_2,
+            "turn 2 replayed on turn 3 diverged from turn 2 sent bytes"
+        );
+
+        // Cached canonical/UI history must remain clean (no volatile preamble or memory context).
+        let histories = runtime_ctx
+            .conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = histories.iter().next().expect("sender key").0.clone();
+        let cached_users: Vec<_> = histories
+            .peek(key.as_str())
+            .expect("cached history")
+            .iter()
+            .filter(|t| t.role == "user")
+            .collect();
+        assert_eq!(cached_users.len(), 3);
+        for (i, turn) in cached_users.iter().enumerate() {
+            assert!(
+                !turn.content.contains("[turn-context]"),
+                "cached history turn {i} must stay clean: {}",
+                turn.content
+            );
+            assert!(
+                !turn.content.contains(MEMORY_CONTEXT_OPEN),
+                "cached history turn {i} must not leak memory context: {}",
+                turn.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_replays_saved_prefix_after_cache_eviction_with_sqlite_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let provider_impl = Arc::new(HistoryCaptureModelProvider::default());
+        let base_ctx = cache_stability_test_context(provider_impl.clone(), Arc::new(NoopMemory));
+        let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            session_store: Some(Arc::clone(&store)),
+            ..(*base_ctx).clone()
+        });
+
+        drive_one_message(
+            runtime_ctx.clone(),
+            "alice",
+            "chat:42",
+            "turn one persisted",
+            "msg-p1",
+            1,
+        )
+        .await;
+
+        let sent_user_1 = provider_impl
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())[0]
+            .iter()
+            .rfind(|(role, _)| role == "user")
+            .expect("turn 1 user message")
+            .1
+            .clone();
+        assert!(sent_user_1.contains("[turn-context]"));
+        assert!(sent_user_1.contains("message_id=msg-p1"));
+
+        // Verify durable SQLite transcript stays clean.
+        let key = runtime_ctx
+            .conversation_histories
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .next()
+            .expect("sender key")
+            .0
+            .clone();
+        let durable_users: Vec<_> = store
+            .load(&key)
+            .into_iter()
+            .filter(|m| m.role == "user")
+            .collect();
+        assert_eq!(durable_users.len(), 1);
+        assert!(!durable_users[0].content.contains("[turn-context]"));
+
+        // Simulate daemon restart by clearing both in-memory caches.
+        clear_sender_history(&runtime_ctx, &key);
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        drive_one_message(
+            runtime_ctx.clone(),
+            "alice",
+            "chat:42",
+            "turn two after restart",
+            "msg-p2",
+            2,
+        )
+        .await;
+
+        let calls = provider_impl
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(calls.len(), 2);
+        let replayed_user_1 = &calls[1]
+            .iter()
+            .find(|(role, _)| role == "user")
+            .expect("replayed turn 1 after restart")
+            .1;
+        assert_eq!(
+            replayed_user_1, &sent_user_1,
+            "turn 1 replayed after SQLite restart diverged from sent bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_replays_legacy_rows_without_provider_prefix_cleanly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let key = "telegram_chat_42_alice";
+        store
+            .append(
+                key,
+                &ChatMessage::user("[2026-01-01 00:00:00 UTC] legacy q"),
+            )
+            .unwrap();
+        store
+            .append(key, &ChatMessage::assistant("legacy a"))
+            .unwrap();
+
+        let provider_impl = Arc::new(HistoryCaptureModelProvider::default());
+        let base_ctx = cache_stability_test_context(provider_impl.clone(), Arc::new(NoopMemory));
+        let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            session_store: Some(Arc::clone(&store)),
+            ..(*base_ctx).clone()
+        });
+
+        drive_one_message(
+            runtime_ctx.clone(),
+            "alice",
+            "chat:42",
+            "fresh turn one",
+            "msg-l1",
+            1,
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        drive_one_message(
+            runtime_ctx.clone(),
+            "alice",
+            "chat:42",
+            "fresh turn two",
+            "msg-l2",
+            2,
+        )
+        .await;
+
+        let calls = provider_impl
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(calls.len(), 2);
+
+        // Legacy row replays verbatim with no error or fabricated prefix.
+        let users_call_1: Vec<_> = calls[0]
+            .iter()
+            .filter(|(role, _)| role == "user")
+            .map(|(_, c)| c.as_str())
+            .collect();
+        assert_eq!(users_call_1[0], "[2026-01-01 00:00:00 UTC] legacy q");
+        let sent_fresh_1 = users_call_1[1].to_string();
+
+        // Next turn still replays legacy cleanly AND replays fresh turn 1 byte-identically.
+        let users_call_2: Vec<_> = calls[1]
+            .iter()
+            .filter(|(role, _)| role == "user")
+            .map(|(_, c)| c.as_str())
+            .collect();
+        assert_eq!(users_call_2[0], "[2026-01-01 00:00:00 UTC] legacy q");
+        assert_eq!(users_call_2[1], sent_fresh_1);
+    }
+
+    #[test]
+    fn strip_saved_prefixes_before_persist_keeps_history_and_current_clean() {
+        let prior_prefix = "[Memory context] old [/Memory context]\n\n[turn-context] id=1\n\n\n\n";
+        let prior_clean = "[2026-12-24 10:00:00 UTC] first";
+        let cur_prefix = "[Memory context] new [/Memory context]\n\n[turn-context] id=2\n\n\n\n";
+        let cur_clean = "[2026-12-24 10:01:00 UTC] second";
+        let cur_composed = format!("[turn-context] id=2\n\n\n\n{cur_clean}");
+
+        let retained = vec![
+            ChatMessage::user(format!("{prior_prefix}{prior_clean}")),
+            ChatMessage::assistant("reply 1"),
+            ChatMessage::user(format!("{cur_prefix}{cur_clean}")),
+        ];
+        let applied = vec![(prior_prefix.to_string(), prior_clean.to_string())];
+
+        let (cleaned, prefixes) = strip_saved_prefixes_before_persist(
+            &retained,
+            Some(cur_clean),
+            Some(&cur_composed),
+            Some(cur_prefix),
+            &applied,
+        );
+
+        assert_eq!(cleaned[0].content, prior_clean);
+        assert_eq!(cleaned[1].content, "reply 1");
+        assert_eq!(cleaned[2].content, cur_clean);
+        assert_eq!(prefixes.get(&0).map(String::as_str), Some(prior_prefix));
+        assert_eq!(prefixes.get(&1), None);
+        assert_eq!(prefixes.get(&2).map(String::as_str), Some(cur_prefix));
+    }
+
+    #[tokio::test]
     async fn process_channel_message_omits_peer_map_when_send_peer_tool_unavailable() {
         let channel_impl = Arc::new(RecordingChannel::default());
         let channel: Arc<dyn Channel> = channel_impl.clone();
@@ -59178,6 +60264,10 @@ api_key = "other-key"
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -59356,6 +60446,10 @@ api_key = "other-key"
             max_tool_iterations: 5,
             conversation_histories: Arc::new(Mutex::new(histories)),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -63585,6 +64679,10 @@ This is an example JSON object for profile settings."#;
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(HashMap::new())),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -63719,6 +64817,10 @@ This is an example JSON object for profile settings."#;
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -63896,6 +64998,10 @@ This is an example JSON object for profile settings."#;
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -64247,6 +65353,10 @@ This is an example JSON object for profile settings."#;
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(provider_cache_seed)),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -64412,6 +65522,10 @@ This is an example JSON object for profile settings."#;
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
             provider_cache: Arc::new(Mutex::new(provider_cache_seed)),
             route_overrides: Arc::new(Mutex::new(HashMap::new())),
             thinking_overrides: Arc::new(Mutex::new(HashMap::new())),
@@ -64566,6 +65680,10 @@ This is an example JSON object for profile settings."#;
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -64743,6 +65861,10 @@ This is an example JSON object for profile settings."#;
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),
@@ -66150,6 +67272,10 @@ This is an example JSON object for profile settings."#;
             ))),
             pending_new_sessions: Arc::new(Mutex::new(HashSet::new())),
             history_crumb_flags: Arc::new(Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
+                    .expect("MAX_CONVERSATION_SENDERS must be positive"),
+            ))),
+            history_provider_prefixes: Arc::new(Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(MAX_CONVERSATION_SENDERS)
                     .expect("MAX_CONVERSATION_SENDERS must be positive"),
             ))),

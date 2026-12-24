@@ -413,6 +413,54 @@ impl SessionStore {
         ))
     }
 
+    /// Sidecar file storing per-row provider-only prefixes (recalled memory +
+    /// `[turn-context]` preamble) keyed by message index in the clean JSONL
+    /// transcript. Absent for legacy sessions and unprefixed conversations.
+    fn provider_prefixes_path(&self, session_key: &str) -> PathBuf {
+        self.sessions_dir.join(format!(
+            "{}.provider_prefixes.json",
+            sanitize_session_key(session_key)
+        ))
+    }
+
+    fn read_provider_prefixes_unlocked(
+        &self,
+        session_key: &str,
+    ) -> std::collections::BTreeMap<usize, String> {
+        let path = self.provider_prefixes_path(session_key);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return std::collections::BTreeMap::new();
+            }
+            Err(_) => return std::collections::BTreeMap::new(),
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    fn write_provider_prefixes_unlocked(
+        &self,
+        session_key: &str,
+        prefixes: &std::collections::BTreeMap<usize, String>,
+    ) -> std::io::Result<()> {
+        let path = self.provider_prefixes_path(session_key);
+        if prefixes.is_empty() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        } else {
+            let parent = path.parent().unwrap_or(&self.sessions_dir);
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+            let encoded = serde_json::to_vec(prefixes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            tmp.write_all(&encoded)?;
+            tmp.flush()?;
+            publish_staged_rewrite(tmp, &path)
+        }
+    }
+
     /// Persist whether the session's transcript starts with the synthetic
     /// trim breadcrumb. Respects the migration fence: fails if the JSONL
     /// store has been migrated to SQLite.
@@ -544,7 +592,12 @@ impl SessionStore {
             return Ok(false);
         }
         messages.pop();
+        let new_len = messages.len();
         self.rewrite(session_key, &messages)?;
+        let mut prefixes = self.read_provider_prefixes_unlocked(session_key);
+        if prefixes.remove(&new_len).is_some() {
+            let _ = self.write_provider_prefixes_unlocked(session_key, &prefixes);
+        }
         Ok(true)
     }
 
@@ -564,11 +617,15 @@ impl SessionStore {
     {
         let _guard = self.mutation_guard()?;
         let mut messages = self.load(session_key);
-        let Some(last) = messages.last_mut() else {
+        let Some(last_idx) = messages.len().checked_sub(1) else {
             return Ok(false);
         };
-        *last = message.clone();
+        messages[last_idx] = message.clone();
         self.rewrite_with(session_key, &messages, persist)?;
+        let mut prefixes = self.read_provider_prefixes_unlocked(session_key);
+        if prefixes.remove(&last_idx).is_some() {
+            let _ = self.write_provider_prefixes_unlocked(session_key, &prefixes);
+        }
         Ok(true)
     }
 
@@ -655,6 +712,7 @@ impl SessionStore {
 
     fn clear_messages_unlocked(&self, session_key: &str) -> std::io::Result<usize> {
         let _ = std::fs::remove_file(self.trim_breadcrumb_path(session_key));
+        let _ = std::fs::remove_file(self.provider_prefixes_path(session_key));
         if !is_regular_jsonl_session_file(&self.session_path(session_key)) {
             return Ok(0);
         }
@@ -682,15 +740,18 @@ impl SessionStore {
     ) -> std::io::Result<bool> {
         let path = self.session_path(session_key);
         let crumb_path = self.trim_breadcrumb_path(session_key);
+        let prefix_path = self.provider_prefixes_path(session_key);
         if !is_regular_jsonl_session_file(&path) {
             let had_crumb = crumb_path.exists();
             let _ = std::fs::remove_file(&crumb_path);
+            let _ = std::fs::remove_file(&prefix_path);
             return Ok(had_crumb);
         }
         let append_paths = append_observation_paths(guard, &path);
         std::fs::remove_file(&path)?;
         invalidate_transcript_observations(guard, &path, append_paths);
         let _ = std::fs::remove_file(crumb_path);
+        let _ = std::fs::remove_file(prefix_path);
         Ok(true)
     }
 
@@ -978,6 +1039,52 @@ impl SessionBackend for SessionStore {
         // in-process failure converges back to the last known-good state.
         let guard = self.mutation_guard()?;
         self.replace_locked(&guard, session_key, messages, breadcrumb_present)
+    }
+
+    fn load_provider_prefixes(
+        &self,
+        session_key: &str,
+    ) -> std::collections::BTreeMap<usize, String> {
+        self.read_provider_prefixes_unlocked(session_key)
+    }
+
+    fn set_provider_prefix_for_message(
+        &self,
+        session_key: &str,
+        role: &str,
+        content: &str,
+        prefix: &str,
+    ) -> std::io::Result<()> {
+        if prefix.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.mutation_guard()?;
+        let messages = self.load(session_key);
+        let mut prefixes = self.read_provider_prefixes_unlocked(session_key);
+        if let Some(idx) = messages.iter().enumerate().rposition(|(i, m)| {
+            m.role == role && m.content == content && !prefixes.contains_key(&i)
+        }) {
+            prefixes.insert(idx, prefix.to_string());
+            self.write_provider_prefixes_unlocked(session_key, &prefixes)?;
+        }
+        Ok(())
+    }
+
+    fn replace_conversation_state_with_prefixes(
+        &self,
+        session_key: &str,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+        prefixes: &std::collections::BTreeMap<usize, String>,
+    ) -> std::io::Result<()> {
+        let guard = self.mutation_guard()?;
+        let previous_prefixes = self.read_provider_prefixes_unlocked(session_key);
+        self.replace_locked(&guard, session_key, messages, breadcrumb_present)?;
+        if let Err(e) = self.write_provider_prefixes_unlocked(session_key, prefixes) {
+            let _ = self.write_provider_prefixes_unlocked(session_key, &previous_prefixes);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn replace_conversation_state_if_exists(
@@ -2385,5 +2492,68 @@ mod tests {
         let messages = backend.load("s1");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "pre-replace turn");
+    }
+
+    #[test]
+    fn provider_prefixes_round_trip_and_cleanup_sidecar() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let backend: &dyn SessionBackend = &store;
+        let key = "chan_prefix";
+
+        // Missing sidecar (legacy session) returns empty map.
+        store.append(key, &ChatMessage::user("legacy")).unwrap();
+        assert!(backend.load_provider_prefixes(key).is_empty());
+
+        store.append(key, &ChatMessage::user("turn 1")).unwrap();
+        backend
+            .set_provider_prefix_for_message(key, "user", "turn 1", "[turn-context] msg=1\n\n")
+            .unwrap();
+
+        // Raw JSONL stays clean and sidecar is ignored by list_sessions.
+        let raw_jsonl = std::fs::read_to_string(store.session_path(key)).unwrap();
+        assert!(!raw_jsonl.contains("[turn-context]"));
+        assert_eq!(store.list_sessions(), vec![key.to_string()]);
+
+        // Reopen round-trip.
+        let reopened = SessionStore::new(tmp.path()).unwrap();
+        let prefixes = reopened.load_provider_prefixes(key);
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(
+            prefixes.get(&1).map(String::as_str),
+            Some("[turn-context] msg=1\n\n")
+        );
+
+        // Corrupt sidecar degrades gracefully to empty.
+        std::fs::write(store.provider_prefixes_path(key), b"{not-json").unwrap();
+        assert!(reopened.load_provider_prefixes(key).is_empty());
+
+        // Atomic replace rewrites both transcript and prefixes; remove_last and clear/delete clean up.
+        let mut replacement_prefixes = std::collections::BTreeMap::new();
+        replacement_prefixes.insert(0, "[turn-context] msg=2\n\n".to_string());
+        reopened
+            .replace_conversation_state_with_prefixes(
+                key,
+                &[ChatMessage::user("turn 2"), ChatMessage::user("turn 3")],
+                false,
+                &replacement_prefixes,
+            )
+            .unwrap();
+        assert_eq!(reopened.load_provider_prefixes(key), replacement_prefixes);
+        reopened
+            .set_provider_prefix_for_message(key, "user", "turn 3", "[turn-context] msg=3\n\n")
+            .unwrap();
+        assert_eq!(reopened.load_provider_prefixes(key).len(), 2);
+        assert!(reopened.remove_last(key).unwrap());
+        assert_eq!(reopened.load_provider_prefixes(key), replacement_prefixes);
+        reopened.clear_messages(key).unwrap();
+        assert!(reopened.load_provider_prefixes(key).is_empty());
+        assert!(!store.provider_prefixes_path(key).exists());
+        reopened.append(key, &ChatMessage::user("turn 4")).unwrap();
+        reopened
+            .set_provider_prefix_for_message(key, "user", "turn 4", "[turn-context] msg=4\n\n")
+            .unwrap();
+        assert!(reopened.delete_session(key).unwrap());
+        assert!(!store.provider_prefixes_path(key).exists());
     }
 }

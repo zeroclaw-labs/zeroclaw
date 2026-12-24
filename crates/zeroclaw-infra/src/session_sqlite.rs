@@ -363,6 +363,7 @@ struct StoredRow {
     role: String,
     content: String,
     created_at: String,
+    provider_prefix: Option<String>,
 }
 
 fn same_message(row: &StoredRow, message: &ChatMessage) -> bool {
@@ -544,11 +545,12 @@ impl SqliteSessionBackend {
             .context("Failed to lock the session DB for schema setup")?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_key TEXT NOT NULL,
-                role        TEXT NOT NULL,
-                content     TEXT NOT NULL,
-                created_at  TEXT NOT NULL
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_key     TEXT NOT NULL,
+                role            TEXT NOT NULL,
+                content         TEXT NOT NULL,
+                created_at      TEXT NOT NULL,
+                provider_prefix TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_sessions_key ON sessions(session_key);
              CREATE INDEX IF NOT EXISTS idx_sessions_key_id ON sessions(session_key, id);
@@ -649,6 +651,12 @@ impl SqliteSessionBackend {
         ] {
             Self::ensure_metadata_column(&tx, column, ddl)?;
         }
+        Self::ensure_table_column(
+            &tx,
+            "sessions",
+            "provider_prefix",
+            "ALTER TABLE sessions ADD COLUMN provider_prefix TEXT",
+        )?;
         Self::reconcile_prompt_ownership(&tx)
             .context("Failed to reconcile durable session prompt ownership")?;
         for (index, ddl) in [
@@ -716,17 +724,17 @@ impl SqliteSessionBackend {
     }
 
     fn ensure_metadata_column(conn: &Connection, column: &str, ddl: &str) -> Result<()> {
+        Self::ensure_table_column(conn, "session_metadata", column, ddl)
+    }
+
+    fn ensure_table_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+        let sql = format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1");
         let present: bool = conn
-            .query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('session_metadata') \
-                 WHERE name = ?1",
-                params![column],
-                |row| row.get(0),
-            )
-            .with_context(|| format!("Failed to inspect session metadata column {column}"))?;
+            .query_row(&sql, params![column], |row| row.get(0))
+            .with_context(|| format!("Failed to inspect {table} column {column}"))?;
         if !present {
             conn.execute(ddl, [])
-                .with_context(|| format!("Failed to add session metadata column {column}"))?;
+                .with_context(|| format!("Failed to add {table} column {column}"))?;
         }
         Ok(())
     }
@@ -782,22 +790,48 @@ impl SqliteSessionBackend {
         session_key: &str,
         messages: &[ChatMessage],
         new_crumb: Option<bool>,
+        explicit_prefixes: Option<&std::collections::BTreeMap<usize, String>>,
     ) -> rusqlite::Result<()> {
         let old_crumb = Self::get_session_trim_breadcrumb_on(conn, session_key)?.unwrap_or(false);
         let new_crumb = new_crumb.unwrap_or(old_crumb);
         let old = Self::load_rows_on(conn, session_key)?;
         let now = Utc::now().to_rfc3339();
         let sources = stamp_sources(&old, messages, old_crumb, new_crumb);
-        if keeps_every_old_row_in_place(&old, messages, &sources, old_crumb, new_crumb) {
-            Self::insert_rows_on(conn, session_key, &messages[old.len()..], |_| now.as_str())?;
+        let existing_prefixes_match = match explicit_prefixes {
+            None => true,
+            Some(prefixes) => old.iter().enumerate().all(|(i, row)| {
+                row.provider_prefix.as_deref() == prefixes.get(&i).map(String::as_str)
+            }),
+        };
+        if existing_prefixes_match
+            && keeps_every_old_row_in_place(&old, messages, &sources, old_crumb, new_crumb)
+        {
+            Self::insert_rows_on(
+                conn,
+                session_key,
+                &messages[old.len()..],
+                |_| now.as_str(),
+                |i| {
+                    explicit_prefixes
+                        .and_then(|map| map.get(&(old.len() + i)))
+                        .map(String::as_str)
+                },
+            )?;
         } else {
             conn.execute(
                 "DELETE FROM sessions WHERE session_key = ?1",
                 params![session_key],
             )?;
-            Self::insert_rows_on(conn, session_key, messages, |i| {
-                sources[i].map_or(now.as_str(), |j| old[j].created_at.as_str())
-            })?;
+            Self::insert_rows_on(
+                conn,
+                session_key,
+                messages,
+                |i| sources[i].map_or(now.as_str(), |j| old[j].created_at.as_str()),
+                |i| match explicit_prefixes {
+                    Some(map) => map.get(&i).map(String::as_str),
+                    None => sources[i].and_then(|j| old[j].provider_prefix.as_deref()),
+                },
+            )?;
         }
         if messages.is_empty() {
             conn.execute(
@@ -821,13 +855,15 @@ impl SqliteSessionBackend {
 
     fn load_rows_on(conn: &Connection, session_key: &str) -> rusqlite::Result<Vec<StoredRow>> {
         let mut stmt = conn.prepare_cached(
-            "SELECT role, content, created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
+            "SELECT role, content, created_at, provider_prefix \
+             FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
         )?;
         stmt.query_map(params![session_key], |row| {
             Ok(StoredRow {
                 role: row.get(0)?,
                 content: row.get(1)?,
                 created_at: row.get(2)?,
+                provider_prefix: row.get(3)?,
             })
         })?
         .collect()
@@ -838,17 +874,19 @@ impl SqliteSessionBackend {
         session_key: &str,
         messages: &[ChatMessage],
         created_at: impl Fn(usize) -> &'a str,
+        provider_prefix: impl Fn(usize) -> Option<&'a str>,
     ) -> rusqlite::Result<()> {
         let mut stmt = conn.prepare_cached(
-            "INSERT INTO sessions (session_key, role, content, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO sessions (session_key, role, content, created_at, provider_prefix)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         for (i, message) in messages.iter().enumerate() {
             stmt.execute(params![
                 session_key,
                 message.role,
                 message.content,
-                created_at(i)
+                created_at(i),
+                provider_prefix(i),
             ])?;
         }
         Ok(())
@@ -2057,7 +2095,7 @@ impl SessionBackend for SqliteSessionBackend {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(std::io::Error::other)?;
-        Self::rewrite_messages_on(&tx, session_key, messages, None)
+        Self::rewrite_messages_on(&tx, session_key, messages, None, None)
             .map_err(std::io::Error::other)?;
         tx.commit().map_err(std::io::Error::other)?;
         Ok(())
@@ -2080,8 +2118,94 @@ impl SessionBackend for SqliteSessionBackend {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(std::io::Error::other)?;
-        Self::rewrite_messages_on(&tx, session_key, messages, Some(breadcrumb_present))
+        Self::rewrite_messages_on(&tx, session_key, messages, Some(breadcrumb_present), None)
             .map_err(std::io::Error::other)?;
+        Self::set_session_trim_breadcrumb_on(&tx, session_key, breadcrumb_present)
+            .map_err(std::io::Error::other)?;
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    fn load_provider_prefixes(
+        &self,
+        session_key: &str,
+    ) -> std::collections::BTreeMap<usize, String> {
+        let mut prefixes = std::collections::BTreeMap::new();
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn
+            .prepare("SELECT provider_prefix FROM sessions WHERE session_key = ?1 ORDER BY id ASC")
+        else {
+            return prefixes;
+        };
+        let Ok(rows) = stmt.query_map(params![session_key], |row| row.get::<_, Option<String>>(0))
+        else {
+            return prefixes;
+        };
+        for (idx, row) in rows.enumerate() {
+            if let Ok(Some(prefix)) = row
+                && !prefix.is_empty()
+            {
+                prefixes.insert(idx, prefix);
+            }
+        }
+        prefixes
+    }
+
+    fn set_provider_prefix_for_message(
+        &self,
+        session_key: &str,
+        role: &str,
+        content: &str,
+        prefix: &str,
+    ) -> std::io::Result<()> {
+        if prefix.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        let row_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM sessions \
+                 WHERE session_key = ?1 AND role = ?2 AND content = ?3 \
+                   AND provider_prefix IS NULL \
+                 ORDER BY id DESC LIMIT 1",
+                params![session_key, role, content],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(std::io::Error::other)?;
+        if let Some(id) = row_id {
+            tx.execute(
+                "UPDATE sessions SET provider_prefix = ?1 WHERE id = ?2",
+                params![prefix, id],
+            )
+            .map_err(std::io::Error::other)?;
+        }
+        tx.commit().map_err(std::io::Error::other)?;
+        Ok(())
+    }
+
+    fn replace_conversation_state_with_prefixes(
+        &self,
+        session_key: &str,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+        prefixes: &std::collections::BTreeMap<usize, String>,
+    ) -> std::io::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        Self::rewrite_messages_on(
+            &tx,
+            session_key,
+            messages,
+            Some(breadcrumb_present),
+            Some(prefixes),
+        )
+        .map_err(std::io::Error::other)?;
         Self::set_session_trim_breadcrumb_on(&tx, session_key, breadcrumb_present)
             .map_err(std::io::Error::other)?;
         tx.commit().map_err(std::io::Error::other)?;
@@ -2122,7 +2246,7 @@ impl SessionBackend for SqliteSessionBackend {
         if !exists {
             return Ok(false);
         }
-        Self::rewrite_messages_on(&tx, session_key, messages, Some(breadcrumb_present))
+        Self::rewrite_messages_on(&tx, session_key, messages, Some(breadcrumb_present), None)
             .map_err(std::io::Error::other)?;
         Self::set_session_trim_breadcrumb_on(&tx, session_key, breadcrumb_present)
             .map_err(std::io::Error::other)?;
@@ -2180,7 +2304,7 @@ impl SessionBackend for SqliteSessionBackend {
         };
 
         conn.execute(
-            "UPDATE sessions SET role = ?1, content = ?2 WHERE id = ?3",
+            "UPDATE sessions SET role = ?1, content = ?2, provider_prefix = NULL WHERE id = ?3",
             params![message.role, message.content, id],
         )
         .map_err(std::io::Error::other)?;
@@ -8313,6 +8437,7 @@ mod tests {
                 role: "user".into(),
                 content: (*s).into(),
                 created_at: format!("t{i}"),
+                provider_prefix: None,
             })
             .collect()
     }
@@ -8555,5 +8680,97 @@ mod tests {
         }
         handle.join().unwrap();
         assert_eq!(writer.load("mine").len(), transcript.len());
+    }
+
+    #[test]
+    fn provider_prefix_round_trips_and_migrates_legacy_table() {
+        let tmp = TempDir::new().unwrap();
+        let db_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("sessions.db");
+
+        // Create a legacy `sessions` table without `provider_prefix` (with FTS
+        // triggers matching the original schema).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_key TEXT NOT NULL,
+                    role        TEXT NOT NULL,
+                    content     TEXT NOT NULL,
+                    created_at  TEXT NOT NULL
+                );
+                CREATE VIRTUAL TABLE sessions_fts USING fts5(
+                    session_key, content, content=sessions, content_rowid=id
+                );
+                CREATE TRIGGER sessions_ai AFTER INSERT ON sessions BEGIN
+                    INSERT INTO sessions_fts(rowid, session_key, content)
+                    VALUES (new.id, new.session_key, new.content);
+                END;
+                CREATE TRIGGER sessions_ad AFTER DELETE ON sessions BEGIN
+                    INSERT INTO sessions_fts(sessions_fts, rowid, session_key, content)
+                    VALUES ('delete', old.id, old.session_key, old.content);
+                END;
+                CREATE TRIGGER sessions_au AFTER UPDATE ON sessions BEGIN
+                    INSERT INTO sessions_fts(sessions_fts, rowid, session_key, content)
+                    VALUES ('delete', old.id, old.session_key, old.content);
+                    INSERT INTO sessions_fts(rowid, session_key, content)
+                    VALUES (new.id, new.session_key, new.content);
+                END;
+                INSERT INTO sessions (session_key, role, content, created_at)
+                VALUES ('legacy_s', 'user', 'old clean message', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        // Opening migrates the table additively without losing existing rows.
+        let store = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let legacy_msgs = store.load("legacy_s");
+        assert_eq!(legacy_msgs.len(), 1);
+        assert_eq!(legacy_msgs[0].content, "old clean message");
+        assert!(store.load_provider_prefixes("legacy_s").is_empty());
+
+        // Append a new user turn and persist its provider-only prefix.
+        store
+            .append("legacy_s", &ChatMessage::user("new clean turn"))
+            .unwrap();
+        store
+            .set_provider_prefix_for_message(
+                "legacy_s",
+                "user",
+                "new clean turn",
+                "[Memory context] m [/Memory context]\n\n[turn-context] id=2\n\n\n\n",
+            )
+            .unwrap();
+        let loaded = store.load("legacy_s");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[1].content, "new clean turn");
+        assert!(!loaded[1].content.contains("[turn-context]"));
+        let prefixes = store.load_provider_prefixes("legacy_s");
+        assert_eq!(prefixes.len(), 1);
+        assert_eq!(
+            prefixes.get(&1).map(String::as_str),
+            Some("[Memory context] m [/Memory context]\n\n[turn-context] id=2\n\n\n\n")
+        );
+
+        // Atomic replace preserves clean content and updates prefix indices.
+        let mut updated_prefixes = std::collections::BTreeMap::new();
+        updated_prefixes.insert(0, "[turn-context] id=2\n\n\n\n".to_string());
+        store
+            .replace_conversation_state_with_prefixes(
+                "legacy_s",
+                &[ChatMessage::user("new clean turn")],
+                true,
+                &updated_prefixes,
+            )
+            .unwrap();
+        let reopened = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert_eq!(reopened.load("legacy_s").len(), 1);
+        assert_eq!(reopened.load("legacy_s")[0].content, "new clean turn");
+        assert_eq!(
+            reopened.load_provider_prefixes("legacy_s"),
+            updated_prefixes
+        );
     }
 }
