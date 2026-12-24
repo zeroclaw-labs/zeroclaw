@@ -2512,8 +2512,11 @@ async fn wait_for_heartbeat_tick(
 ) -> (u64, u32) {
     let start = tokio::time::Instant::now();
     loop {
-        let (revision, delay, settings) = {
+        let (revision, elapsed, delay, settings) = {
             let config = live.read();
+            // Measured under the read, so that no edit can land between the
+            // interval and the time it is compared with.
+            let elapsed = start.elapsed();
             let hb = &config.heartbeat;
             let base = hb.interval_minutes.max(1);
             let minutes = if hb.adaptive
@@ -2532,12 +2535,13 @@ async fn wait_for_heartbeat_tick(
             };
             (
                 config.revision(),
+                elapsed,
                 Duration::from_secs(u64::from(minutes) * 60),
                 (hb.task_timeout_secs, hb.max_run_history),
             )
         };
         let due = delay.saturating_add(first_offset.unwrap_or_default());
-        let remaining = due.saturating_sub(start.elapsed());
+        let remaining = due.saturating_sub(elapsed);
         if remaining.is_zero() {
             if let Some(offset) = first_offset.take() {
                 ::zeroclaw_log::record!(
@@ -2545,7 +2549,7 @@ async fn wait_for_heartbeat_tick(
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_attrs(::serde_json::json!({
                             "jitter_ms": offset.as_millis(),
-                            "elapsed_ms": start.elapsed().saturating_sub(delay).as_millis()
+                            "elapsed_ms": elapsed.saturating_sub(delay).as_millis()
                         })),
                     "First daemon heartbeat dispatch"
                 );
