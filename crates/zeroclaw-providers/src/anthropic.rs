@@ -2915,17 +2915,23 @@ impl AnthropicModelProvider {
             (None, Some(top)) => Some(top.to_string()),
             (None, None) => None,
         };
+        let blocks = response.content.as_deref().unwrap_or_default();
+        let single_unidentified_message = iterations.len() == 1
+            && iterations[0].kind.as_deref() == Some("message")
+            && iterations[0].model.is_none()
+            && top_model.is_some()
+            && !blocks.iter().any(|block| block.kind == "fallback");
         let settled = terminal.well_formed
             && response
                 .usage
                 .as_ref()
                 .is_some_and(|usage| usage.input_tokens.is_some() && usage.output_tokens.is_some())
-            && terminal
-                .model
-                .as_deref()
-                .is_some_and(|entry| Some(entry) == top_model)
+            && (single_unidentified_message
+                || terminal
+                    .model
+                    .as_deref()
+                    .is_some_and(|entry| Some(entry) == top_model))
             && Self::usage_equal(terminal.usage.as_ref(), top.as_ref());
-        let blocks = response.content.as_deref().unwrap_or_default();
         let fallback_positions: Vec<_> = blocks
             .iter()
             .enumerate()
@@ -2978,7 +2984,15 @@ impl AnthropicModelProvider {
                 }
             };
         }
-        let observation = Self::merge_terminal_usage(top.as_ref(), terminal.usage.as_ref());
+        let top_input_missing = response
+            .usage
+            .as_ref()
+            .is_none_or(|usage| usage.input_tokens.is_none());
+        let observation = if top_input_missing && terminal.well_formed {
+            Self::merge_terminal_usage(terminal.usage.as_ref(), top.as_ref())
+        } else {
+            Self::merge_terminal_usage(top.as_ref(), terminal.usage.as_ref())
+        };
         let terminal_chargeability = if response.stop_reason.as_deref() != Some("refusal")
             || top
                 .as_ref()
@@ -12029,6 +12043,78 @@ data: {\"type\":\"message_stop\"}\n\n";
             crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
                 if usage.cached_input_tokens.is_none()
         ));
+    }
+
+    #[tokio::test]
+    async fn partial_top_input_keeps_larger_terminal_iteration_lower_bound() {
+        for stop in ["refusal", "max_tokens"] {
+            let body = serde_json::json!({
+                "model":"model-b", "stop_reason":stop, "content":[],
+                "usage":{"cache_read_input_tokens":4,"output_tokens":5,"iterations":[
+                    {"type":"fallback_message", "model":"model-b", "input_tokens":50,
+                     "cache_read_input_tokens":4, "output_tokens":5}
+                ]}
+            });
+            let outcome = accounted_messages_response(body, true).await;
+            assert!(outcome.result.is_err());
+            assert_accounted_attempt(
+                &outcome.accounting.attempts()[0],
+                "model-b",
+                true,
+                "unknown",
+                Some(54),
+                Some(5),
+            );
+        }
+        let overflow = serde_json::json!({
+            "model":"model-b", "stop_reason":"refusal", "content":[],
+            "usage":{"input_tokens":u64::MAX,"cache_read_input_tokens":1,"output_tokens":0,"iterations":[
+                {"type":"fallback_message", "model":"model-b", "input_tokens":50,
+                 "cache_read_input_tokens":1, "output_tokens":0}
+            ]}
+        });
+        let outcome = accounted_messages_response(overflow, true).await;
+        assert_accounted_attempt(
+            &outcome.accounting.attempts()[0],
+            "model-b",
+            true,
+            "unknown",
+            Some(u64::MAX),
+            Some(0),
+        );
+    }
+
+    #[tokio::test]
+    async fn single_message_without_iteration_model_uses_top_model_when_usage_matches() {
+        let body = serde_json::json!({
+            "model":"model-b", "stop_reason":"end_turn",
+            "content":[{"type":"text", "text":"done"}],
+            "usage":{"input_tokens":10,"output_tokens":2,"iterations":[
+                {"type":"message", "input_tokens":10,"output_tokens":2}
+            ]}
+        });
+        let outcome = accounted_messages_response(body.clone(), false).await;
+        assert!(outcome.result.is_ok());
+        assert_accounted_attempt(
+            &outcome.accounting.attempts()[0],
+            "model-b",
+            true,
+            "complete",
+            Some(10),
+            Some(2),
+        );
+        let mut mismatch = body.clone();
+        mismatch["usage"]["iterations"][0]["input_tokens"] = serde_json::json!(11);
+        let mut missing_top_model = body.clone();
+        missing_top_model.as_object_mut().unwrap().remove("model");
+        let mut invalid_model = body.clone();
+        invalid_model["usage"]["iterations"][0]["model"] = serde_json::json!(7);
+        let mut with_handoff = body;
+        with_handoff["content"] = serde_json::json!([{"type":"fallback"}]);
+        for inconsistent in [mismatch, missing_top_model, invalid_model, with_handoff] {
+            let chain = fixture_chain(inconsistent, "model-a");
+            assert!(!chain.terminal.settled);
+        }
     }
 
     #[tokio::test]
