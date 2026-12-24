@@ -1087,9 +1087,10 @@ the top-level observation, without model attribution. Usage with no established
 model is labeled `(unattributed)` in the accounting report and is not priced.
 Because its cost is unknown, that usage does not increase the ordinary daily
 or monthly dollar totals used by cost limits.
-The ordinary ledger omits declined attempts with invalid counters, such as a
-missing token count; the accepted row instead uses the response's top-level
-usage. In an otherwise decodable, recognized breakdown, a malformed counter
+The ordinary ledger retains a declined attempt's usable input and output
+lower bounds even when its usage is incomplete. Attempts without both usable
+counts are omitted; the accepted row uses the response's top-level usage. In
+an otherwise decodable, recognized breakdown, a malformed counter
 or model value in one entry does not discard valid entries. A structurally
 malformed response can fail to decode without retaining its usage. If a response
 shows a handoff but has no per-attempt breakdown, only the returned attempt's

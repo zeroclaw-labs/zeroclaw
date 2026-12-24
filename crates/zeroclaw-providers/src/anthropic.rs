@@ -2812,21 +2812,38 @@ impl AnthropicModelProvider {
             .as_ref()
             .and_then(|usage| usage.iterations.as_ref());
         let Some(iterations) = iterations else {
-            return response
+            let handoff = response
                 .content
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .any(|block| block.kind == "fallback")
-                .then(|| UsageChain {
-                    prior: Vec::new(),
-                    terminal: TerminalRecord {
-                        model: top_model.map(str::to_string),
-                        settled: false,
-                        observation: top,
-                        chargeability: AttemptChargeability::Billable,
-                    },
-                });
+                .any(|block| block.kind == "fallback");
+            // The normalized observation is still useful as a lower bound,
+            // but cache counts cannot fill in missing uncached input and an
+            // overflowing sum is not an exact measurement.
+            let incomplete_input = response.usage.as_ref().is_some_and(|usage| {
+                usage
+                    .input_tokens
+                    .and_then(|input| {
+                        input
+                            .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
+                            .and_then(|sum| {
+                                sum.checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
+                            })
+                    })
+                    .is_none()
+            });
+            return (handoff || incomplete_input).then(|| UsageChain {
+                prior: Vec::new(),
+                terminal: TerminalRecord {
+                    model: top_model
+                        .or((!handoff).then_some(requested_model))
+                        .map(str::to_string),
+                    settled: false,
+                    observation: top,
+                    chargeability: AttemptChargeability::Billable,
+                },
+            });
         };
 
         let foreign = iterations.is_empty()
@@ -11947,6 +11964,63 @@ data: {\"type\":\"message_stop\"}\n\n";
                     Some(5),
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_response_requires_complete_native_input() {
+        for refusal in [false, true] {
+            for cache_key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+                for null_input in [false, true] {
+                    let mut usage = serde_json::json!({"output_tokens": 2});
+                    usage[cache_key] = serde_json::json!(4);
+                    if null_input {
+                        usage["input_tokens"] = serde_json::Value::Null;
+                    }
+                    let body = serde_json::json!({
+                        "model": "model-a", "content": [{"type":"text", "text":"done"}],
+                        "stop_reason": if refusal {"refusal"} else {"end_turn"}, "usage": usage
+                    });
+                    let outcome = accounted_messages_response(body, false).await;
+                    assert_eq!(outcome.result.is_err(), refusal);
+                    assert_accounted_attempt(
+                        &outcome.accounting.attempts()[0],
+                        "model-a",
+                        true,
+                        "unknown",
+                        Some(4),
+                        Some(2),
+                    );
+                }
+            }
+            let body = serde_json::json!({
+                "model":"model-a", "content":[{"type":"text", "text":"done"}],
+                "stop_reason": if refusal {"refusal"} else {"end_turn"},
+                "usage":{"input_tokens":u64::MAX, "cache_read_input_tokens":1, "output_tokens":0}
+            });
+            let outcome = accounted_messages_response(body, false).await;
+            assert_accounted_attempt(
+                &outcome.accounting.attempts()[0],
+                "model-a",
+                true,
+                "unknown",
+                Some(u64::MAX),
+                Some(0),
+            );
+            let body = serde_json::json!({
+                "model":"model-a", "content":[{"type":"text", "text":"done"}],
+                "stop_reason": if refusal {"refusal"} else {"end_turn"},
+                "usage":{"input_tokens":0, "cache_read_input_tokens":4, "output_tokens":2}
+            });
+            let outcome = accounted_messages_response(body, false).await;
+            assert_accounted_attempt(
+                &outcome.accounting.attempts()[0],
+                "model-a",
+                true,
+                "complete",
+                Some(4),
+                Some(2),
+            );
         }
     }
 
