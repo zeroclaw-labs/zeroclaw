@@ -119,13 +119,11 @@ pub(crate) const SESSION_PROMPT_TEXT_RESULT_MARKER: &str = "\n[Session-prompt to
 /// Session-prompt attachments are appended as the final host-owned section.
 /// They are provider input, not diagnostic, hook, or telemetry content.
 pub(crate) fn redact_session_prompt_attachments_for_export(prompt: &str) -> Cow<'_, str> {
-    let section_prefix = format!(
-        "\n\n{}",
-        zeroclaw_infra::session_prompts::SESSION_PROMPTS_SECTION_PREFIX
-    );
-    let Some((host, _)) = prompt.split_once(&section_prefix) else {
+    let section = zeroclaw_infra::session_prompts::SESSION_PROMPTS_SECTION_PREFIX;
+    let Some(offset) = prompt.find(section) else {
         return Cow::Borrowed(prompt);
     };
+    let host = prompt[..offset].trim_end();
     Cow::Owned(format!("{host}{SESSION_PROMPTS_EXPORT_MARKER}"))
 }
 
@@ -315,6 +313,7 @@ pub(crate) fn session_prompt_tool_call_envelope_mentioned(content: &str) -> bool
                 )
         })
         || malformed_xml_session_prompt_call(content)
+        || structured_json_session_prompt_call(content)
         || looks_like_malformed_json_tool_invocation(content, session_prompt_tool_names())
         || malformed_embedded_session_prompt_call(content)
         || transport_escaped_json_candidate(content).is_some_and(|decoded| {
@@ -326,6 +325,24 @@ pub(crate) fn session_prompt_tool_call_envelope_mentioned(content: &str) -> bool
                 || malformed_xml_session_prompt_call(&decoded)
                 || looks_like_malformed_json_tool_invocation(&decoded, session_prompt_tool_names())
                 || malformed_embedded_session_prompt_call(&decoded)
+        })
+}
+
+fn structured_json_session_prompt_call(content: &str) -> bool {
+    let Ok(serde_json::Value::Object(object)) = serde_json::from_str(content) else {
+        return false;
+    };
+    object
+        .get("tool_calls")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|calls| {
+            calls.iter().any(|call| {
+                call.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| {
+                        session_prompt_tool_names().contains(&name.to_ascii_lowercase())
+                    })
+            })
         })
 }
 

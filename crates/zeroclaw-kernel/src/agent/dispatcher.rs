@@ -132,10 +132,7 @@ mod tests {
             messages[0].reasoning_content.as_deref(),
             Some("thinking step")
         );
-        assert_eq!(
-            messages[0].content,
-            "answer\n<tool_call>{\"arguments\":{},\"name\":\"shell\"}</tool_call>"
-        );
+        assert_eq!(messages[0].content, "answer");
         assert_eq!(messages[0].tool_calls.len(), 1);
         assert_eq!(messages[0].tool_calls[0].id, "tc_1");
     }
@@ -158,7 +155,10 @@ mod tests {
         assert_eq!(messages.len(), 1);
 
         assert!(messages[0].reasoning_content.is_none());
-        assert_eq!(messages[0].content, "answer");
+        assert_eq!(
+            messages[0].content,
+            "answer\n<tool_call>{\"arguments\":{},\"name\":\"shell\"}</tool_call>"
+        );
     }
 
     #[test]
