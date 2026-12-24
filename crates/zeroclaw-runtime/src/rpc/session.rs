@@ -35,6 +35,10 @@ pub(crate) struct ModelProviderUpdate {
     pub multimodal_config: zeroclaw_config::schema::MultimodalConfig,
 }
 
+/// How many configs a turn's model is built from, when each changes before the
+/// build is done.
+const TURN_CHOICE_ATTEMPTS: usize = 3;
+
 /// One prepared binding per session, even when several settings change
 /// during a turn.
 struct PendingProvider {
@@ -199,8 +203,9 @@ pub struct RpcSession {
     /// Serializes direct edits with admission only. A turn releases this
     /// after pinning its provider generation, before the stream can block.
     provider_admission: Arc<Mutex<()>>,
-    /// Only a prompt past provider admission owns the strong handle. An
-    /// aborted handler releases it even when it cannot run turn cleanup.
+    /// A prompt past provider admission owns the strong handle. An aborted
+    /// handler releases it even when it cannot run turn cleanup. An edit
+    /// prepared during that turn keeps a copy until it is published.
     admitted_provider_turn: std::sync::Weak<()>,
     /// Owned by this incarnation. Newer direct edits replace this one slot.
     next_provider: Option<Box<PendingProvider>>,
@@ -374,12 +379,11 @@ impl RpcSession {
         turn_choice: Option<ModelProviderUpdate>,
     ) {
         if turn_choice.is_none() && self.turn_choice_waits(agent) {
-            // It could not be rebuilt. Keep both for the next attempt.
+            // Keep both until the end of the turn or the next prompt, where
+            // the choice can be rebuilt.
             return;
         }
         let Some(next) = self.next_provider.take() else {
-            // Later edits do not compete with this turn's choice.
-            agent.take_turn_model_switch();
             return;
         };
         let mut selection = self.overrides.clone();
@@ -1313,6 +1317,21 @@ impl SessionStore {
         }
     }
 
+    /// Whether this session still waits for its first confirmed binding.
+    pub(super) async fn generation_is_pending(&self, id: &str) -> bool {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .get(id)
+            .is_some_and(|session| session.pending_generation.is_some())
+    }
+
+    /// The turn that is past provider admission. A direct writer keeps this
+    /// handle until publication, so a turn that ends meanwhile still counts.
+    pub(super) async fn admitted_provider_turn(&self, id: &str) -> Option<Arc<()>> {
+        let sessions = self.sessions.lock().await;
+        sessions.get(id)?.admitted_provider_turn.upgrade()
+    }
+
     /// Serialize prompt admission with a direct agent edit through publication.
     pub(super) async fn lock_provider_admission(
         &self,
@@ -1343,50 +1362,51 @@ impl SessionStore {
     ) {
         #[cfg(test)]
         let done = self.wait_test_gate().await;
-        let idle = self
-            .with_session_effect(id, |session| {
-                let Some(session) = session.filter(|s| s.generation == generation) else {
-                    authority.complete_application(
-                        revision,
-                        &ConfigApplicationTarget::Session {
-                            id: id.to_owned(),
-                            generation,
-                        },
-                        &paths,
-                        false,
-                    );
-                    return None;
-                };
-                let mut revisions = std::collections::BTreeMap::new();
-                let mut during_turn = session.admitted_provider_turn.upgrade().is_some();
-                if let Some(previous) = session.next_provider.take() {
-                    if previous.update.model_provider_name == update.model_provider_name {
-                        during_turn |= previous.during_turn;
-                    }
-                    // Keep every earlier edit until a binding is installed.
-                    // The primary can change again before that, and only the
-                    // installed one tells which settings were used.
-                    revisions = previous.receipts.revisions;
-                }
-                // The authority already replaced the record for each changed
-                // path. An unchanged write leaves its original receipt intact.
-                revisions.extend(paths.into_iter().map(|path| (path, revision)));
-                session.next_provider = Some(Box::new(PendingProvider {
-                    update,
-                    receipts: PendingReceipts {
-                        authority: authority.clone(),
-                        revisions,
+        self.with_session_effect(id, |session| {
+            let Some(session) = session.filter(|s| s.generation == generation) else {
+                authority.complete_application(
+                    revision,
+                    &ConfigApplicationTarget::Session {
+                        id: id.to_owned(),
+                        generation,
                     },
-                    during_turn,
-                }));
-                Arc::clone(&session.model_provider_update)
-                    .try_lock_owned()
-                    .ok()
-            })
-            .await;
-        if let Some(turn) = idle {
-            self.deliver_next_provider(id, turn).await;
-        }
+                    &paths,
+                    false,
+                );
+                return;
+            };
+            let idle = Arc::clone(&session.model_provider_update).try_lock_owned();
+            let mut revisions = std::collections::BTreeMap::new();
+            let mut during_turn = session.admitted_provider_turn.upgrade().is_some();
+            if let Some(previous) = session.next_provider.take() {
+                if previous.update.model_provider_name == update.model_provider_name {
+                    during_turn |= previous.during_turn;
+                }
+                // Keep every earlier edit until a binding is installed.
+                // The primary can change again before that, and only the
+                // installed one tells which settings were used.
+                revisions = previous.receipts.revisions;
+            }
+            // The authority already replaced the record for each changed
+            // path. An unchanged write leaves its original receipt intact.
+            revisions.extend(paths.into_iter().map(|path| (path, revision)));
+            session.next_provider = Some(Box::new(PendingProvider {
+                update,
+                receipts: PendingReceipts {
+                    authority: authority.clone(),
+                    revisions,
+                },
+                during_turn,
+            }));
+            // Try only, and build nothing. The retained config commit may wait
+            // for neither a streaming Agent nor a turn's choice.
+            if idle.is_ok()
+                && let Ok(mut agent) = Arc::clone(&session.agent).try_lock_owned()
+            {
+                session.install_next_provider(id, &mut agent, None);
+            }
+        })
+        .await;
         #[cfg(test)]
         self.signal_test_gate_done(done);
     }
@@ -1407,22 +1427,16 @@ impl SessionStore {
         else {
             return;
         };
-        self.deliver_next_provider(id, turn).await;
-    }
-
-    /// Install the waiting binding while no turn runs. `turn` keeps a prompt
-    /// out until then. The caller's admission gate keeps another edit out, so
-    /// none can miss this idle boundary.
-    async fn deliver_next_provider(&self, id: &str, turn: tokio::sync::OwnedMutexGuard<()>) {
+        // The admission gate keeps another edit out until the binding is
+        // installed, so none can miss this idle boundary.
         let is_current = |session: &RpcSession| {
             Arc::ptr_eq(
                 tokio::sync::OwnedMutexGuard::mutex(&turn),
                 &session.model_provider_update,
             )
         };
-        // Try only. The retained config commit may not wait for a streaming
-        // Agent. Prompt admission is the fallback when the previous turn was
-        // aborted or a different reader is active.
+        // Try only. Prompt admission is the fallback when the previous turn
+        // was aborted or a different reader is active.
         let agent = self
             .with_session_effect(id, |session| {
                 let session = session.filter(|session| is_current(session))?;
@@ -1432,7 +1446,9 @@ impl SessionStore {
         let Some(mut agent) = agent else {
             return;
         };
-        let turn_choice = self.rebuild_turn_choice(id, &mut agent).await;
+        let Ok(turn_choice) = self.rebuild_turn_choice(id, &mut agent).await else {
+            return;
+        };
         self.with_session_effect(id, |session| {
             if let Some(session) = session.filter(|session| is_current(session)) {
                 session.install_next_provider(id, &mut agent, turn_choice);
@@ -1446,14 +1462,19 @@ impl SessionStore {
     /// admission gate until it installs the result.
     ///
     /// Building a provider can take seconds, for example to refresh a token.
-    /// It must happen before the session map is locked for the installation.
+    /// It must happen before the session map is locked for the installation,
+    /// and never inside a config commit.
+    ///
+    /// On an error the edit and the choice both wait for the next attempt. No
+    /// turn may start before that succeeds, because it would use the connection
+    /// that the edit replaced.
     pub(super) async fn rebuild_turn_choice(
         &self,
         id: &str,
         agent: &mut Agent,
-    ) -> Option<ModelProviderUpdate> {
+    ) -> Result<Option<ModelProviderUpdate>, String> {
         if !agent.turn_model_switched() {
-            return None;
+            return Ok(None);
         }
         let authority = self
             .with_session_effect(id, |session| {
@@ -1461,41 +1482,62 @@ impl SessionStore {
                 let next = session.next_provider.as_ref()?;
                 Some(next.receipts.authority.clone())
             })
-            .await?;
-        let config = Arc::new(authority.snapshot_config());
+            .await;
+        let Some(authority) = authority else {
+            return Ok(None);
+        };
         let (agent_alias, model_provider, model) = agent.attribution_fields();
-        let profile = model_provider
-            .split_once('.')
-            .and_then(|(family, alias)| config.providers.models.find(family, alias));
-        if profile.is_none() {
-            // The choice goes with its profile. Nothing is left to rebuild it
-            // from, so the binding prepared for the agent takes over.
-            agent.take_turn_model_switch();
-            return None;
-        }
-        let rebuilt = tokio::task::spawn_blocking(move || {
-            ModelProviderUpdate::for_turn_choice(config, &agent_alias, &model_provider, &model)
-        })
-        .await
-        .map_err(anyhow::Error::from)
-        .flatten();
-        match rebuilt {
-            Ok(update) => Some(update),
-            Err(error) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "session_id": id,
-                            "error": zeroclaw_providers::sanitize_api_error(&error.to_string()),
-                        })),
-                    "Could not rebuild the model this turn selected with the saved provider \
-                     settings; the session keeps its current connection until the next attempt"
-                );
-                None
+        let mut reason = "the config changed during each attempt".to_owned();
+        for _ in 0..TURN_CHOICE_ATTEMPTS {
+            // The revision comes first. A write between the two reads then looks
+            // like one during the build, and only costs another attempt.
+            let revision = authority.published_revision();
+            let config = Arc::new(authority.snapshot_config());
+            let profile = model_provider
+                .split_once('.')
+                .and_then(|(family, alias)| config.providers.models.find(family, alias));
+            if profile.is_none() {
+                // The choice goes with its profile. Nothing is left to rebuild
+                // it from, so the binding prepared for the agent takes over.
+                agent.take_turn_model_switch();
+                return Ok(None);
+            }
+            let choice = (agent_alias.clone(), model_provider.clone(), model.clone());
+            let rebuilt = tokio::task::spawn_blocking(move || {
+                let (agent_alias, model_provider, model) = choice;
+                ModelProviderUpdate::for_turn_choice(config, &agent_alias, &model_provider, &model)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .flatten();
+            if authority.published_revision() != revision {
+                // Another write landed, and it can concern this very profile.
+                continue;
+            }
+            match rebuilt {
+                Ok(update) => return Ok(Some(update)),
+                Err(error) => {
+                    reason = zeroclaw_providers::sanitize_api_error(&error.to_string());
+                    break;
+                }
             }
         }
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "session_id": id,
+                    "model_provider": model_provider,
+                    "error": reason,
+                })),
+            "Could not rebuild the model this turn selected with the saved provider settings; \
+             the session refuses prompts until that works or another model is chosen"
+        );
+        Err(format!(
+            "cannot set up provider profile `{model_provider}` for this session; fix it or \
+             choose another model, then retry: {reason}"
+        ))
     }
 
     /// Hold this guard for the turn to exclude profile, batch, route and

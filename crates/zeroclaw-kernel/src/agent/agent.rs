@@ -2221,8 +2221,9 @@ impl Agent {
     /// after cancellation before the previous task entered the stream.
     #[doc(hidden)]
     pub fn pin_stream_generation(&mut self) {
-        // Admission has already settled the previous turn's model switch. It
-        // leaves the signal set only while an edit still waits for that model.
+        // Admission has reconciled any pending edit from the previous turn,
+        // including a handler dropped before its normal finish boundary.
+        self.switched_in_turn = false;
         self.sync_config_generation();
         self.stream_generation_pinned = true;
     }

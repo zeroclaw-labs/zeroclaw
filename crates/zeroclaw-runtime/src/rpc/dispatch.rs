@@ -568,6 +568,22 @@ fn agent_scoped_refresh_selects(
     session_agent == edited_agent && overrides.model_provider.is_none()
 }
 
+/// Session-selection predicate for a provider-scoped refresh
+/// (`providers.models.*` edit). A session is eligible when its own
+/// `model_provider` override matches the edited provider, or when it has no
+/// override and thus inherits the agent's provider (final provider match is
+/// resolved separately against config). A complete `model_routes` entry that
+/// targets the edited profile expands the scope to every session in
+/// `LiveSessionRefreshScope::resolve_provider_ref`, because every routed
+/// provider materialization contains that target.
+fn provider_scoped_refresh_selects(target_ref: &str, overrides: &SessionOverrides) -> bool {
+    overrides
+        .model_provider
+        .as_deref()
+        .map(|r| r == target_ref)
+        .unwrap_or(true)
+}
+
 /// Profiles a session binding is built from: its own, then one for each
 /// complete route. A bare family name reads no profile. Names are compared
 /// as written, like the provider constructor does.
@@ -591,18 +607,15 @@ fn fallback_distance(config: &Config, primary: &str, target: &str) -> Option<usi
         .min()
 }
 
-fn binding_uses_profile(config: &Config, primary: &str, target: &str) -> bool {
-    binding_roots(config, primary).any(|root| root == target)
-        || fallback_distance(config, primary, target).is_some()
-}
-
-/// Whether the binding built for `primary` reads the setting at `path`, so a
-/// receipt never claims an edit the session cannot use.
+/// Whether the binding built for `primary` takes the setting at `path`. A
+/// direct edit reaches the sessions where it does, and only those get a receipt.
 ///
 /// This follows the provider constructor. Only the primary supplies the
 /// temperature, a session model replaces the primary's own, and a route key
 /// replaces the key of the profile it names. A fallback keeps its own model
-/// and key, and a profile at the depth limit cannot fall back further.
+/// and key, and a profile at the depth limit cannot fall back further. It
+/// can't tell when a provider ignores a setting it is given, such as a `uri`
+/// for a family with a fixed endpoint.
 pub(super) fn binding_uses_path(
     config: &Config,
     overrides: &SessionOverrides,
@@ -649,8 +662,8 @@ pub(super) fn binding_uses_path(
 #[derive(Clone)]
 enum LiveSessionRefreshScope {
     ModelProvider(String),
-    /// A single supported field on an existing V4 provider profile.
-    DirectProfile(String),
+    /// The path of one supported field on an existing V4 provider profile.
+    DirectProfile(Vec<String>),
     Agent(String),
     /// Only the direct config/set method can hand a binding to a busy turn.
     DirectAgent(String),
@@ -697,19 +710,43 @@ impl LiveSessionRefreshScope {
                 Ok(None)
             }
 
-            Self::ModelProvider(target_ref) | Self::DirectProfile(target_ref) => {
+            Self::ModelProvider(target_ref) => {
                 let effective_ref = overrides.model_provider.as_deref().or_else(|| {
                     config
                         .agent(session_agent)
                         .map(|agent| agent.model_provider.as_str())
                 });
-                let Some(primary) = effective_ref else {
-                    if binding_uses_profile(config, "", target_ref) {
-                        return Err(format!("agent `{session_agent}` is not configured"));
-                    }
+                let materialized_route_uses_target = config.model_routes.iter().any(|route| {
+                    !route.hint.trim().is_empty()
+                        && !route.model.trim().is_empty()
+                        && route.model_provider.trim() == target_ref
+                });
+                if materialized_route_uses_target {
+                    return effective_ref
+                        .map(str::to_string)
+                        .map(Some)
+                        .ok_or_else(|| format!("agent `{session_agent}` is not configured"));
+                }
+                if !provider_scoped_refresh_selects(target_ref, overrides) {
                     return Ok(None);
-                };
-                Ok(binding_uses_profile(config, primary, target_ref).then(|| primary.to_string()))
+                }
+                Ok((effective_ref == Some(target_ref.as_str())).then(|| target_ref.clone()))
+            }
+            // A rebuild also drops the model an earlier turn chose, so an edit
+            // must not rebuild a session that has no use for it.
+            Self::DirectProfile(path) => {
+                let primary = overrides.model_provider.as_deref().or_else(|| {
+                    config
+                        .agent(session_agent)
+                        .map(|agent| agent.model_provider.as_str())
+                });
+                if !binding_uses_path(config, overrides, primary.unwrap_or_default(), path) {
+                    return Ok(None);
+                }
+                primary
+                    .map(str::to_string)
+                    .map(Some)
+                    .ok_or_else(|| format!("agent `{session_agent}` is not configured"))
             }
             Self::Agent(edited_agent) | Self::DirectAgent(edited_agent) => {
                 if !agent_scoped_refresh_selects(edited_agent, session_agent, overrides) {
@@ -774,6 +811,9 @@ struct PreparedLiveSessionRefresh {
     session_generation: u64,
     _model_provider_update: tokio::sync::OwnedMutexGuard<()>,
     between_turns: bool,
+    /// The turn that ran when this was prepared, if any. Publication asks for
+    /// it, and must get the same answer after that turn has ended.
+    _admitted_turn: Option<Arc<()>>,
     model_provider: Box<dyn zeroclaw_providers::ModelProvider>,
     model_provider_name: String,
     model_name: String,
@@ -8148,9 +8188,9 @@ impl RpcDispatcher {
 
         let _ = converged_generation;
 
-        // Keep profile, route, batch and explicit session updates excluded
-        // for the entire turn. Direct agent edits can publish while it runs:
-        // the shorter admission gate below pins the executing generation.
+        // Keep route, batch and explicit session updates excluded for the
+        // entire turn. Direct agent and profile edits can publish while it
+        // runs: the shorter admission gate below pins the executing generation.
         //
         // A 30-second timeout surfaces a retryable error to the caller
         // rather than blocking indefinitely.
@@ -8248,7 +8288,8 @@ impl RpcDispatcher {
                 .ctx
                 .sessions
                 .rebuild_turn_choice(sid, &mut agent_guard)
-                .await;
+                .await
+                .map_err(|reason| rpc_err(SESSION_BUSY, reason))?;
             let checked = self
                 .ctx
                 .sessions
@@ -8819,7 +8860,7 @@ impl RpcDispatcher {
             .sessions
             .finish_provider_turn(sid, turn_provider_guard)
             .await;
-        // An edit published before this point raced the turn.
+        // An edit prepared before this point raced the turn.
         drop(provider_turn);
 
         // The turn's end is the session's latest activity: orphan retirement
@@ -12436,7 +12477,10 @@ impl RpcDispatcher {
             Box::pin(old_config.check_profile_edit_base(&req.prop, target))
                 .await
                 .map_err(|error| rpc_err(INVALID_PARAMS, error.to_string()))?;
-            refresh_scope = Some(LiveSessionRefreshScope::DirectProfile(target.clone()));
+            let path = ["providers", "models", family, alias, field];
+            refresh_scope = Some(LiveSessionRefreshScope::DirectProfile(
+                path.map(str::to_owned).to_vec(),
+            ));
         }
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
             is_channel_generation_prop(&req.prop),
@@ -12886,10 +12930,15 @@ impl RpcDispatcher {
             // the issuing connection's dispatcher and every config writer
             // behind `config_write_lock`. Refusing drops the candidate
             // config and every guard acquired so far, so nothing commits.
+            //
+            // Only a direct edit is handed over between turns instead. A
+            // session that awaits its first confirmed binding runs no turn,
+            // and no prompt would retry a hand-over that finds its Agent in
+            // use, so its refresh waits for the Agent.
             let between_turns = matches!(
                 scope,
                 LiveSessionRefreshScope::DirectAgent(_) | LiveSessionRefreshScope::DirectProfile(_)
-            );
+            ) && !ctx.sessions.generation_is_pending(&session_id).await;
             let guard = if between_turns {
                 ctx.sessions
                     .lock_provider_admission(&session_id, SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT)
@@ -12924,6 +12973,8 @@ impl RpcDispatcher {
             if current_gen != session_generation {
                 continue;
             };
+            // No other turn can start while the admission gate is held.
+            let admitted_turn = ctx.sessions.admitted_provider_turn(&session_id).await;
 
             // Re-read alias and overrides inside the ordering boundary.
             // A session/configure may have committed new overrides on the
@@ -13017,6 +13068,7 @@ impl RpcDispatcher {
                 session_generation,
                 _model_provider_update: model_provider_update,
                 between_turns,
+                _admitted_turn: admitted_turn,
                 model_provider,
                 model_provider_name,
                 model_name,
@@ -13049,6 +13101,7 @@ impl RpcDispatcher {
                 session_generation,
                 _model_provider_update,
                 between_turns,
+                _admitted_turn,
                 model_provider,
                 model_provider_name,
                 model_name,
@@ -31066,20 +31119,22 @@ mod tests {
             ..Default::default()
         };
 
-        let mut config = Config::default();
-        config
-            .agents
-            .entry("worker".into())
-            .or_default()
-            .model_provider = "anthropic.default".into();
-        let scope = LiveSessionRefreshScope::DirectProfile("anthropic.default".into());
-        let resolve = |o| scope.resolve_provider_ref(&config, "worker", o).unwrap();
-        assert_eq!(resolve(&no_override).as_deref(), Some("anthropic.default"));
-        assert_eq!(
-            resolve(&matching_override).as_deref(),
-            Some("anthropic.default")
-        );
-        assert!(resolve(&other_override).is_none());
+        // No override: inherits the agent provider, so it is a candidate
+        // (final config match is resolved by the caller).
+        assert!(provider_scoped_refresh_selects(
+            "anthropic.default",
+            &no_override
+        ));
+        // Override that names the edited provider is a candidate.
+        assert!(provider_scoped_refresh_selects(
+            "anthropic.default",
+            &matching_override
+        ));
+        // Override that names a different provider is excluded.
+        assert!(!provider_scoped_refresh_selects(
+            "anthropic.default",
+            &other_override
+        ));
     }
 
     #[test]
@@ -48978,14 +49033,15 @@ mod tests {
         );
         assert_eq!(temperature_for_session(&dispatcher, &sid).await, Some(0.7));
         let status = dispatcher.handle_config_status().await.unwrap();
-        assert!(
-            status["application"]["records"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|r| r["target"]["id"] == sid)
-                .all(|r| r["outcome"] == "applied_live" && r["path"][0] == "agents")
-        );
+        let records: Vec<_> = status["application"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["target"]["id"] == sid)
+            .map(|r| (&r["path"], &r["outcome"]))
+            .collect();
+        let selection = json!(["agents", "test-agent", "model_provider"]);
+        assert_eq!(records, [(&selection, &json!("applied_live"))]);
     }
 
     const PENDING: Option<&str> = Some("pending");
@@ -49059,7 +49115,7 @@ mod tests {
         /// Run the turn into an endpoint that refuses it.
         async fn finish(self) {
             self.release.notify_one();
-            assert!(self.task.await.unwrap().is_err());
+            assert_endpoint_refused(self.task.await.unwrap());
         }
 
         /// Drop the handler before it can settle the turn.
@@ -49080,6 +49136,22 @@ mod tests {
         server
     }
 
+    /// An endpoint must have answered this turn. Any other failure can happen
+    /// before the turn sends anything.
+    fn assert_endpoint_refused(turn: RpcResult) {
+        let error = turn.unwrap_err().message;
+        assert!(error.contains("returned a server error"), "{error}");
+    }
+
+    async fn request_count(server: &wiremock::MockServer) -> usize {
+        server.received_requests().await.unwrap().len()
+    }
+
+    async fn next_prompt(dispatcher: &RpcDispatcher, sid: &str) -> RpcResult {
+        let params = json!({"session_id": sid, "prompt": "next"});
+        Box::pin(dispatcher.handle_session_prompt(&params)).await
+    }
+
     /// Prompt once more and return the body and credential of each request
     /// that turn sent to `server`.
     async fn next_turn_requests(
@@ -49087,10 +49159,8 @@ mod tests {
         sid: &str,
         server: &wiremock::MockServer,
     ) -> Vec<(Value, String)> {
-        let before = server.received_requests().await.unwrap().len();
-        let params = json!({"session_id": sid, "prompt": "next"});
-        let next = Box::pin(dispatcher.handle_session_prompt(&params)).await;
-        assert!(next.is_err(), "every endpoint refuses");
+        let before = request_count(server).await;
+        assert_endpoint_refused(next_prompt(dispatcher, sid).await);
         let requests = server.received_requests().await.unwrap();
         assert!(requests.len() > before, "the turn went elsewhere");
         requests[before..]
@@ -49197,20 +49267,77 @@ mod tests {
         assert_next_turn_uses(&dispatcher, &sid, &current, ("keyed-model", "route-key")).await;
     }
 
+    /// The profile `custom.slow`, which reads a certificate while it is built.
+    /// A pipe in place of that file holds the build until a test lets it go.
+    #[cfg(unix)]
+    struct SlowProfile {
+        certificate: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl SlowProfile {
+        fn add(config: &mut Config, tmp: &tempfile::TempDir, endpoint: &str) -> Self {
+            let certificate = tmp.path().join("ca.pem");
+            let slow = config.providers.models.ensure("custom", "slow").unwrap();
+            slow.uri = Some(endpoint.to_owned());
+            slow.api_key = Some("test-key".into());
+            slow.model = Some("slow-model".into());
+            slow.tls_ca_cert_path = Some(certificate.to_str().unwrap().to_owned());
+            slow.fallback = vec!["openai.blue".into()];
+            Self { certificate }
+        }
+
+        /// Hold the next build, even while an earlier one is still held.
+        fn hold_next(&self) {
+            self.let_next_pass();
+            let mut mkfifo = std::process::Command::new("mkfifo");
+            assert!(mkfifo.arg(&self.certificate).status().unwrap().success());
+        }
+
+        fn let_next_pass(&self) {
+            let _ = std::fs::remove_file(&self.certificate);
+        }
+
+        /// A pipe opens for writing without a wait only once it has a reader.
+        fn open_for_writing(&self) -> std::io::Result<std::fs::File> {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).custom_flags(libc::O_NONBLOCK);
+            options.open(&self.certificate)
+        }
+
+        /// Wait for a build to reach the pipe. It goes on when the returned
+        /// writer drops.
+        async fn held(&self) -> std::fs::File {
+            tokio::time::timeout(STUCK, async {
+                loop {
+                    if let Ok(writer) = self.open_for_writing() {
+                        break writer;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("a build must read the certificate")
+        }
+    }
+
+    /// A failed test must not leave a build at the pipe, because its runtime
+    /// waits for that thread.
+    #[cfg(unix)]
+    impl Drop for SlowProfile {
+        fn drop(&mut self) {
+            drop(self.open_for_writing());
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn slow_rebuild_does_not_hold_up_other_sessions() {
         let tmp = tempfile::TempDir::new().unwrap();
         let endpoint = refusing_endpoint().await;
-        // The constructor reads this file. A pipe makes it wait for a writer.
-        let ca = tmp.path().join("ca.pem");
         let mut config = direct_edit_config(&tmp, &endpoint.uri());
-        let slow = config.providers.models.ensure("custom", "slow").unwrap();
-        slow.uri = Some(endpoint.uri());
-        slow.api_key = Some("test-key".into());
-        slow.model = Some("slow-model".into());
-        slow.tls_ca_cert_path = Some(ca.to_str().unwrap().to_owned());
-        slow.fallback = vec!["openai.blue".into()];
+        let slow = SlowProfile::add(&mut config, &tmp, &endpoint.uri());
         let dispatcher = make_config_set_test_dispatcher(config);
         let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
         let other = create_model_refresh_test_session(&dispatcher, &tmp).await;
@@ -49218,30 +49345,9 @@ mod tests {
         let prompt = HeldPrompt::start(&dispatcher, &sid).await;
         queue_edit(&dispatcher, &sid, "blue.max_tokens", json!(128)).await;
         prompt.switch("custom.slow", "chosen-model").await;
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&ca)
-                .status()
-                .unwrap()
-                .success()
-        );
+        slow.hold_next();
         let finish = zeroclaw_spawn::spawn!(prompt.finish());
-        // A pipe opens for writing without a wait only once it has a reader.
-        let writer = tokio::time::timeout(STUCK, async {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).custom_flags(libc::O_NONBLOCK);
-            loop {
-                if let Ok(writer) = options.open(&ca) {
-                    break writer;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the rebuild must read the certificate");
-
-        // The constructor now waits for this writer.
+        let writer = slow.held().await;
         let answered = tokio::time::timeout(STUCK, async {
             assert_outcome(&dispatcher, &sid, "blue.max_tokens", PENDING).await;
             let sessions = &dispatcher.ctx.sessions;
@@ -49255,6 +49361,139 @@ mod tests {
             model_name_for_session(&dispatcher, &sid).await,
             "chosen-model"
         );
+        assert_outcome(&dispatcher, &sid, "blue.max_tokens", APPLIED).await;
+    }
+
+    /// An edit is handed to its sessions inside the config commit, which
+    /// keeps every other config write waiting.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn config_writes_do_not_wait_for_a_turn_choice() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let endpoint = refusing_endpoint().await;
+        let mut config = direct_edit_config(&tmp, &endpoint.uri());
+        let slow = SlowProfile::add(&mut config, &tmp, &endpoint.uri());
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        let prompt = HeldPrompt::start(&dispatcher, &sid).await;
+        queue_edit(&dispatcher, &sid, "blue.max_tokens", json!(128)).await;
+        prompt.switch("custom.slow", "chosen-model").await;
+        // The turn's choice now waits for the next prompt.
+        prompt.abort().await;
+
+        slow.hold_next();
+        let unrelated = |port: u16| json!({"prop": "gateway.port", "value": port});
+        let handle = dispatcher.spawn_handle();
+        let mut edit = zeroclaw_spawn::spawn!(async move {
+            edit_profile(&handle, "blue.timeout_secs", json!(30)).await;
+        });
+        let held = tokio::select! {
+            writer = slow.held() => Some(writer),
+            saved = &mut edit => {
+                saved.unwrap();
+                None
+            }
+        };
+        let written = unrelated(42618);
+        let written = tokio::time::timeout(STUCK, dispatcher.handle_config_set(&written)).await;
+        assert!(written.is_ok(), "a config write waited for a rebuild");
+        assert!(held.is_none(), "an edit must leave the rebuild to a prompt");
+        assert_outcome(&dispatcher, &sid, "blue.max_tokens", PENDING).await;
+        assert_outcome(&dispatcher, &sid, "blue.timeout_secs", PENDING).await;
+
+        // That prompt rebuilds it outside the config commit.
+        let (handle, session) = (dispatcher.spawn_handle(), sid.clone());
+        let next = zeroclaw_spawn::spawn!(async move { next_prompt(&handle, &session).await });
+        let writer = slow.held().await;
+        let written = unrelated(42619);
+        let written = tokio::time::timeout(STUCK, dispatcher.handle_config_set(&written)).await;
+        slow.let_next_pass();
+        drop(writer);
+        assert!(written.is_ok(), "a config write waited for a prompt");
+        assert_endpoint_refused(next.await.unwrap());
+        assert_eq!(
+            model_name_for_session(&dispatcher, &sid).await,
+            "chosen-model"
+        );
+        assert_outcome(&dispatcher, &sid, "blue.max_tokens", APPLIED).await;
+        assert_outcome(&dispatcher, &sid, "blue.timeout_secs", APPLIED).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn turn_choice_follows_a_config_saved_during_its_rebuild() {
+        for change in ["profile renamed", "endpoint moved"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (retired, current) = (refusing_endpoint().await, refusing_endpoint().await);
+            let mut config = direct_edit_config(&tmp, &retired.uri());
+            let slow = SlowProfile::add(&mut config, &tmp, &retired.uri());
+            let dispatcher = make_config_set_test_dispatcher(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            edit_agent(&dispatcher, "openai.blue").await.unwrap();
+            let prompt = HeldPrompt::start(&dispatcher, &sid).await;
+            queue_edit(&dispatcher, &sid, "blue.max_tokens", json!(128)).await;
+            prompt.switch("custom.slow", "chosen-model").await;
+            slow.hold_next();
+            let finish = zeroclaw_spawn::spawn!(prompt.finish());
+            let writer = slow.held().await;
+            slow.let_next_pass();
+            let expected = if change == "profile renamed" {
+                let rename =
+                    json!({"path": "providers.models.custom", "from": "slow", "to": "quick"});
+                let renamed = Box::pin(dispatcher.handle_config_map_key_rename(&rename));
+                tokio::time::timeout(STUCK, renamed)
+                    .await
+                    .expect("a rename must not wait for a rebuild")
+                    .unwrap();
+                (&retired, "blue-model")
+            } else {
+                let prop = "providers.models.custom.slow.uri";
+                let moved = direct_edit(&dispatcher, prop, json!(current.uri())).await;
+                moved.unwrap();
+                (&current, "chosen-model")
+            };
+            drop(writer);
+            finish.await.unwrap();
+            assert_outcome(&dispatcher, &sid, "blue.max_tokens", APPLIED).await;
+            let (server, model) = expected;
+            let sent = next_turn_requests(&dispatcher, &sid, server).await;
+            assert_eq!(sent[0].0["model"], model, "{change}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn turn_choice_waits_out_a_config_that_keeps_changing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let endpoint = refusing_endpoint().await;
+        let mut config = direct_edit_config(&tmp, &endpoint.uri());
+        let slow = SlowProfile::add(&mut config, &tmp, &endpoint.uri());
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        let prompt = HeldPrompt::start(&dispatcher, &sid).await;
+        queue_edit(&dispatcher, &sid, "blue.max_tokens", json!(128)).await;
+        prompt.switch("custom.slow", "chosen-model").await;
+        slow.hold_next();
+        let finish = zeroclaw_spawn::spawn!(prompt.finish());
+        for port in 42618..42621 {
+            let writer = slow.held().await;
+            slow.hold_next();
+            direct_edit(&dispatcher, "gateway.port", json!(port))
+                .await
+                .unwrap();
+            drop(writer);
+        }
+        tokio::time::timeout(STUCK, finish)
+            .await
+            .expect("a turn must not rebuild its choice without end")
+            .unwrap();
+        assert_outcome(&dispatcher, &sid, "blue.max_tokens", PENDING).await;
+
+        slow.let_next_pass();
+        let sent = next_turn_requests(&dispatcher, &sid, &endpoint).await;
+        assert_eq!(sent[0].0["model"], "chosen-model");
         assert_outcome(&dispatcher, &sid, "blue.max_tokens", APPLIED).await;
     }
 
@@ -49289,8 +49528,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turn_choice_waits_for_a_rebuild_that_succeeds() {
-        for then in ["prompt", "profile edit", "agent edit"] {
+    async fn no_prompt_runs_until_its_turn_choice_can_be_rebuilt() {
+        for way_out in ["profile repaired", "model picked", "agent moved"] {
             let tmp = tempfile::TempDir::new().unwrap();
             let (retired, current) = (refusing_endpoint().await, refusing_endpoint().await);
             let mut config = direct_edit_config(&tmp, &retired.uri());
@@ -49308,59 +49547,218 @@ mod tests {
             edit_profile(&dispatcher, "green.fallback", fallback).await;
             edit_profile(&dispatcher, "green.uri", json!(current.uri())).await;
             prompt.finish().await;
-            assert_eq!(
-                model_name_for_session(&dispatcher, &sid).await,
-                "chosen-model"
-            );
+
+            let sent = request_count(&retired).await;
+            for _ in 0..2 {
+                let refused = next_prompt(&dispatcher, &sid).await.unwrap_err();
+                assert_eq!(refused.code, SESSION_BUSY, "{}", refused.message);
+                assert!(
+                    refused.message.contains("`openai.green`"),
+                    "{}",
+                    refused.message
+                );
+            }
+            assert_eq!(request_count(&retired).await, sent, "the old connection");
+            assert_eq!(request_count(&current).await, 0, "the new connection");
             assert_outcome(&dispatcher, &sid, "blue.max_tokens", PENDING).await;
 
-            if then == "agent edit" {
-                // The agent's new profile is the later choice.
-                edit_agent(&dispatcher, "openai.test-provider")
-                    .await
-                    .unwrap();
-                assert_eq!(model_name_for_session(&dispatcher, &sid).await, "old-model");
-                assert_outcome(&dispatcher, &sid, "blue.max_tokens", None).await;
-                continue;
+            match way_out {
+                "profile repaired" => {
+                    edit_profile(&dispatcher, "spare.api_key", json!("late-key")).await;
+                    // Another edit joins the choice, and the prompt brings both.
+                    queue_edit(&dispatcher, &sid, "blue.timeout_secs", json!(30)).await;
+                    let expected = ("chosen-model", "test-key");
+                    assert_next_turn_uses(&dispatcher, &sid, &current, expected).await;
+                    assert_outcome(&dispatcher, &sid, "blue.timeout_secs", APPLIED).await;
+                }
+                "model picked" => {
+                    dispatcher
+                        .handle_session_configure(&json!({
+                            "session_id": sid, "overrides": {"model": "picked-model"}
+                        }))
+                        .await
+                        .unwrap();
+                    let expected = ("picked-model", "test-key");
+                    assert_next_turn_uses(&dispatcher, &sid, &retired, expected).await;
+                }
+                _ => {
+                    // The agent's new profile is the later choice.
+                    edit_agent(&dispatcher, "openai.test-provider")
+                        .await
+                        .unwrap();
+                    let expected = ("old-model", "test-key");
+                    assert_next_turn_uses(&dispatcher, &sid, &retired, expected).await;
+                    assert_outcome(&dispatcher, &sid, "blue.max_tokens", None).await;
+                    continue;
+                }
             }
-            edit_profile(&dispatcher, "spare.api_key", json!("late-key")).await;
-            if then == "profile edit" {
-                edit_profile(&dispatcher, "blue.timeout_secs", json!(30)).await;
-                assert_outcome(&dispatcher, &sid, "blue.max_tokens", APPLIED).await;
-            }
-            assert_next_turn_uses(&dispatcher, &sid, &current, ("chosen-model", "test-key")).await;
             assert_outcome(&dispatcher, &sid, "blue.max_tokens", APPLIED).await;
         }
     }
 
     #[tokio::test]
     async fn turn_choice_survives_an_edit_published_as_the_turn_ends() {
+        for turn_end in ["waits for the edit", "stops waiting", "is aborted"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (retired, current) = (refusing_endpoint().await, refusing_endpoint().await);
+            let dispatcher =
+                make_config_set_test_dispatcher(direct_edit_config(&tmp, &retired.uri()));
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            edit_agent(&dispatcher, "openai.blue").await.unwrap();
+            let sessions = &dispatcher.ctx.sessions;
+            let prompt = HeldPrompt::start(&dispatcher, &sid).await;
+            prompt.switch("openai.blue", "chosen-model").await;
+            let (saved, publish, _) = sessions.set_test_gated_op_pause();
+            let (handle, uri) = (dispatcher.spawn_handle(), json!(current.uri()));
+            let edit = zeroclaw_spawn::spawn!(async move {
+                edit_profile(&handle, "blue.uri", uri).await;
+            });
+            tokio::time::timeout(STUCK, saved.notified()).await.unwrap();
+            sessions.clear_test_gated_op_pause();
+            // The turn ends while the saved edit is still being handed over.
+            match turn_end {
+                "waits for the edit" => {
+                    let waiting = sessions.model_provider_update_waiting();
+                    let finish = zeroclaw_spawn::spawn!(prompt.finish());
+                    tokio::time::timeout(STUCK, waiting.notified())
+                        .await
+                        .unwrap();
+                    publish.notify_one();
+                    finish.await.unwrap();
+                }
+                "stops waiting" => {
+                    prompt.finish().await;
+                    publish.notify_one();
+                }
+                _ => {
+                    prompt.abort().await;
+                    publish.notify_one();
+                }
+            }
+            edit.await.unwrap();
+            let expected = ("chosen-model", "test-key");
+            assert_next_turn_uses(&dispatcher, &sid, &current, expected).await;
+            assert_outcome(&dispatcher, &sid, "blue.uri", APPLIED).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unused_setting_leaves_the_last_turns_model_alone() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let (retired, current) = (refusing_endpoint().await, refusing_endpoint().await);
-        let dispatcher = make_config_set_test_dispatcher(direct_edit_config(&tmp, &retired.uri()));
+        let endpoint = refusing_endpoint().await;
+        let mut config = direct_edit_config(&tmp, &endpoint.uri());
+        let models = &mut config.providers.models;
+        let profile = models.ensure("openai", "test-provider").unwrap();
+        profile.fallback = vec!["openai.blue".into()];
+        let dispatcher = make_config_set_test_dispatcher(config);
         let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
-        edit_agent(&dispatcher, "openai.blue").await.unwrap();
-        let sessions = &dispatcher.ctx.sessions;
         let prompt = HeldPrompt::start(&dispatcher, &sid).await;
-        prompt.switch("openai.blue", "chosen-model").await;
-        let (saved, publish, _) = sessions.set_test_gated_op_pause();
-        let (handle, uri) = (dispatcher.spawn_handle(), json!(current.uri()));
-        let edit = zeroclaw_spawn::spawn!(async move {
-            edit_profile(&handle, "blue.uri", uri).await;
-        });
-        tokio::time::timeout(STUCK, saved.notified()).await.unwrap();
-        sessions.clear_test_gated_op_pause();
-        // The turn ends while the saved edit is still being handed over.
-        let turn_end = sessions.model_provider_update_waiting();
-        let finish = zeroclaw_spawn::spawn!(prompt.finish());
-        tokio::time::timeout(STUCK, turn_end.notified())
+        prompt.switch("openai.test-provider", "chosen-model").await;
+        prompt.finish().await;
+        edit_profile(&dispatcher, "blue.temperature", json!(0.4)).await;
+        assert_outcome(&dispatcher, &sid, "blue.temperature", None).await;
+        let sent = next_turn_requests(&dispatcher, &sid, &endpoint).await;
+        assert_eq!(sent[0].0["model"], "chosen-model");
+    }
+
+    #[tokio::test]
+    async fn only_a_direct_edit_follows_fallback_links() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let endpoint = refusing_endpoint().await;
+        let mut config = direct_edit_config(&tmp, &endpoint.uri());
+        let models = &mut config.providers.models;
+        let profile = models.ensure("openai", "test-provider").unwrap();
+        profile.fallback = vec!["openai.blue".into()];
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let prompt = HeldPrompt::start(&dispatcher, &sid).await;
+        // These cannot be handed to a running turn, so they leave out the
+        // sessions that only fall back to the profile.
+        dispatcher
+            .handle_config_set_many(&json!({"sets": [{
+                "prop": "providers.models.openai.blue.max_tokens", "value": 64
+            }]}))
             .await
-            .unwrap();
-        publish.notify_one();
-        edit.await.unwrap();
-        finish.await.unwrap();
-        assert_next_turn_uses(&dispatcher, &sid, &current, ("chosen-model", "test-key")).await;
-        assert_outcome(&dispatcher, &sid, "blue.uri", APPLIED).await;
+            .expect("a batch must not wait for this turn");
+        edit_profile(&dispatcher, "blue.fallback", json!(["openai.green"])).await;
+        assert_outcome(&dispatcher, &sid, "blue.max_tokens", None).await;
+        queue_edit(&dispatcher, &sid, "blue.max_tokens", json!(128)).await;
+        prompt.finish().await;
+        assert_outcome(&dispatcher, &sid, "blue.max_tokens", APPLIED).await;
+    }
+
+    /// A restored session takes no prompt until its first binding is
+    /// confirmed, so no prompt can pick up an edit it missed.
+    #[tokio::test]
+    async fn direct_edit_confirms_a_restored_session_after_another_reader() {
+        for repair in ["agent", "profile"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let endpoint = refusing_endpoint().await;
+            let mut config = direct_edit_config(&tmp, &endpoint.uri());
+            let spare = config.providers.models.ensure("openai", "spare").unwrap();
+            spare.uri = Some(endpoint.uri());
+            spare.model = Some("spare-model".into());
+            let data_dir = config.data_dir.clone();
+            let (dispatcher, sessions, _chat_backend, acp_store) =
+                make_persistence_test_dispatcher(config, &data_dir);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let workspace = tmp.path().join("workspace").to_string_lossy().to_string();
+            acp_store
+                .create_session(&sid, "test-agent", &workspace, None)
+                .unwrap();
+            sessions.remove(&sid).await;
+
+            // Its agent stops working before the binding can be confirmed.
+            let authority = &dispatcher.ctx.config_authority;
+            let commit = authority.lock_config_writer().await;
+            let restored = dispatcher
+                .rehydrate_reaped_session(&sid, dispatcher.stamped_grants())
+                .await;
+            let agent = restored.unwrap().unwrap();
+            publish_test_config(&dispatcher.ctx, |config| match repair {
+                "agent" => {
+                    let agent = config.agents.get_mut("test-agent").unwrap();
+                    agent.model_provider = "openai.missing".into();
+                }
+                _ => {
+                    let models = &mut config.providers.models;
+                    let profile = models.ensure("openai", "test-provider").unwrap();
+                    profile.fallback = vec!["openai.spare".into()];
+                }
+            });
+            tokio::task::yield_now().await;
+            drop(commit);
+            drop(authority.lock_config_writer().await);
+            let soon = std::time::Duration::from_millis(10);
+            assert!(sessions.await_pending_generation(&sid, soon).await.is_err());
+
+            // The repair arrives while something else reads the session.
+            let reader = agent.lock().await;
+            let (saved, publish, _) = sessions.set_test_gated_op_pause();
+            let handle = dispatcher.spawn_handle();
+            let mut edit = zeroclaw_spawn::spawn!(async move {
+                if repair == "agent" {
+                    edit_agent(&handle, "openai.test-provider").await.unwrap();
+                } else {
+                    edit_profile(&handle, "spare.api_key", json!("late-key")).await;
+                }
+            });
+            tokio::time::timeout(STUCK, saved.notified()).await.unwrap();
+            sessions.clear_test_gated_op_pause();
+            publish.notify_one();
+            let blocked = std::time::Duration::from_millis(200);
+            let early = tokio::time::timeout(blocked, &mut edit).await;
+            drop(reader);
+            if early.is_err() {
+                edit.await.unwrap();
+            }
+            sessions
+                .await_pending_generation(&sid, soon)
+                .await
+                .unwrap_or_else(|_| panic!("the {repair} edit must confirm the session"));
+            let sent = next_turn_requests(&dispatcher, &sid, &endpoint).await;
+            assert_eq!(sent[0].0["model"], "old-model");
+        }
     }
 
     #[tokio::test]
@@ -49444,14 +49842,25 @@ mod tests {
             ("three.max_tokens", json!(128), APPLIED),
             // Past the constructor's fallback limit.
             ("four.max_tokens", json!(128), None),
-            ("three.fallback", json!([]), None),
-            ("two.fallback", json!([]), APPLIED),
             // The route brings its own key, but not its own limits.
             ("green.api_key", json!("unused"), None),
             ("green.max_tokens", json!(128), APPLIED),
         ] {
             edit_profile(&dispatcher, setting, value).await;
             assert_outcome(&dispatcher, &sid, setting, expected).await;
+        }
+        // The same limit holds for a batch that rebuilds this session.
+        for (alias, expected) in [("three", None), ("two", APPLIED)] {
+            let link = format!("providers.models.openai.{alias}.fallback");
+            let primary = "providers.models.openai.test-provider.timeout_secs";
+            dispatcher
+                .handle_config_set_many(&json!({"sets": [
+                    {"prop": primary, "value": 30},
+                    {"prop": link, "value": []}
+                ]}))
+                .await
+                .unwrap();
+            assert_outcome(&dispatcher, &sid, &format!("{alias}.fallback"), expected).await;
         }
     }
 
@@ -49484,6 +49893,17 @@ mod tests {
         assert_eq!(temperature_for_session(&dispatcher, &sid).await, Some(0.7));
         assert_outcome(&dispatcher, &sid, "test-provider.temperature", None).await;
         assert_outcome(&dispatcher, &sid, "test-provider.max_tokens", APPLIED).await;
+
+        // Status can miss a setting that a later edit brings into use. It
+        // must not claim one that is not.
+        let turn = store.lock_model_provider_update(&sid).await.unwrap();
+        edit_profile(&dispatcher, "test-provider.temperature", json!(0.3)).await;
+        edit_agent(&dispatcher, "openai.test-provider")
+            .await
+            .unwrap();
+        store.finish_provider_turn(&sid, turn).await;
+        assert_eq!(temperature_for_session(&dispatcher, &sid).await, Some(0.3));
+        assert_outcome(&dispatcher, &sid, "test-provider.temperature", None).await;
     }
 
     /// A dropped handler leaves its binding waiting. Another change can then
