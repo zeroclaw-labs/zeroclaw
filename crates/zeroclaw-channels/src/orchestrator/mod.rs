@@ -29178,9 +29178,7 @@ api_key = "anthropic-key"
                 .iter()
                 .rev()
                 .find(|message| {
-                    (message.role == "user"
-                        && message.content.starts_with("[Tool results]")
-                        && message.content.contains("[Session-prompt tool result]"))
+                    (message.role == "user" && message.content.starts_with("[Tool results]"))
                         || (message.role == "tool"
                             && message
                                 .tool_result
