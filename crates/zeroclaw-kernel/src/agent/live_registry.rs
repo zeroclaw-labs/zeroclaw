@@ -10,6 +10,7 @@ use crate::composition::{
 };
 use crate::live_config_authority::AgentExecutionCapability;
 use crate::platform::RuntimeAdapter;
+use crate::security::Sandbox;
 use crate::tools::scoped::{ScopedAssembled, ScopedAssembly, ScopedToolRegistry};
 use crate::tools::{AcpSessionReadView, DelegateTool};
 use anyhow::{Context, Result, ensure};
@@ -105,6 +106,9 @@ pub(super) struct RegistryRecipe {
     capabilities: RuntimeCapabilities,
     execution: AgentExecutionCapability,
     acp_sessions: Option<AcpSessionReadView>,
+    // What the session's commands run in for as long as it is open. Another
+    // search could miss it, or resolve its paths to other places.
+    pub(super) sandbox: Arc<dyn Sandbox>,
 }
 
 #[derive(Clone)]
@@ -118,14 +122,14 @@ struct InstalledStore {
 
 impl RegistryRecipe {
     pub(super) fn capture(
-        config: &Config,
-        alias: &str,
-        runtime: &Arc<dyn RuntimeAdapter>,
-        memory: &Arc<dyn Memory>,
+        request: &ToolRequest<'_>,
         capabilities: &RuntimeCapabilities,
         execution: Option<&AgentExecutionCapability>,
         acp_sessions: Option<&AcpSessionReadView>,
     ) -> Option<Self> {
+        let config = request.config;
+        let alias = request.agent_alias;
+        let memory = request.memory;
         if config.plugins.enabled
             || !config.mcp_servers_for_agent(alias).is_empty()
             || config
@@ -149,10 +153,15 @@ impl RegistryRecipe {
                 })
                 .flatten(),
             backend: config.memory.backend.clone(),
-            runtime: runtime.clone(),
+            runtime: request.runtime.clone(),
             capabilities: capabilities.clone(),
             execution: execution?.clone(),
             acp_sessions: acp_sessions.cloned(),
+            sandbox: crate::tools::agent_sandbox(
+                request.security,
+                config.risk_profile_for_agent(alias)?,
+                config,
+            ),
         })
     }
 }
@@ -420,6 +429,7 @@ impl Agent {
             live_config: Some(live.clone()),
             execution_capability: Some(source.execution.clone()),
             acp_sessions: source.acp_sessions.clone(),
+            sandbox: Some(source.sandbox.clone()),
         })?;
         let prepared = source.capabilities.prepare_registry(
             built,

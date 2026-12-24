@@ -49619,6 +49619,111 @@ mod tests {
         }
     }
 
+    /// Opens a session whose commands run in a sandbox, then turns `prop` off
+    /// and on while a search for that sandbox finds none, or another one. Each
+    /// rebuild has to keep the sandbox that the session holds.
+    #[cfg(unix)]
+    async fn rebuilds_in_its_own_sandbox(
+        tmp: &tempfile::TempDir,
+        mut config: Config,
+        prop: &str,
+        [off, on]: [Value; 2],
+        holds: impl Fn(&crate::agent::agent::Agent) -> bool,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        const CHILD: &str = "ZEROCLAW_TEST_SANDBOX_REBUILD_CHILD";
+        let Some(bin) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+            // Launchers are found through PATH. Give this test alone two
+            // folders for stand-ins, by running it again in a child process.
+            let mut path = vec![tmp.path().join("first"), tmp.path().join("second")];
+            for dir in &path {
+                std::fs::create_dir(dir).unwrap();
+            }
+            path.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .args(["--test-threads=1", "--nocapture"])
+                .env(CHILD, tmp.path())
+                .env("PATH", std::env::join_paths(path).unwrap())
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && log.contains("1 passed"),
+                "{log}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let install = |dir: &str, says: &str| {
+            let launcher = bin.join(dir).join("docker");
+            let script = format!("#!/bin/sh\n[ \"$1\" = run ] && echo {says}\nexit 0\n");
+            std::fs::write(&launcher, script).unwrap();
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+            launcher
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let model = config.providers.models.ensure("openai", "test-provider");
+        model.unwrap().uri = Some(server.uri());
+        let risk = config.risk_profiles.get_mut("test-profile").unwrap();
+        risk.level = zeroclaw_config::autonomy::AutonomyLevel::Full;
+        risk.allowed_commands = vec!["echo".into()];
+        risk.sandbox_enabled = Some(true);
+        risk.sandbox_backend = Some("docker".into());
+        let own = install("second", "contained");
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let echo = async || match agent
+            .lock()
+            .await
+            .execute_tool_for_test("shell", json!({"command":"echo on the host"}))
+            .await
+        {
+            Some(Ok(result)) if result.success => result.output.into_string(),
+            _ => String::new(),
+        };
+        assert!(echo().await.contains("contained"));
+
+        std::fs::remove_file(own).unwrap();
+        for (value, held) in [(off, false), (on, true)] {
+            dispatcher
+                .handle_config_set(&json!({"prop":prop, "value":value}))
+                .await
+                .unwrap();
+            knowledge_prompt(&dispatcher, &sid).await;
+            assert_eq!(echo().await, "", "the session left its sandbox");
+            assert_eq!(holds(&*agent.lock().await), held, "{prop}: {value}");
+            install("first", "in another sandbox");
+        }
+        install("second", "contained");
+        assert!(echo().await.contains("contained"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_knowledge_registry_keeps_its_sandbox_across_a_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = knowledge_fixture(&tmp, "");
+        config.knowledge.enabled = true;
+        rebuilds_in_its_own_sandbox(
+            &tmp,
+            config,
+            "knowledge.enabled",
+            [json!(false), json!(true)],
+            |agent| agent.tool_names().contains(&"knowledge"),
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn live_knowledge_registry_refuses_a_disabled_tool_without_a_safe_recipe() {
         let tmp = tempfile::tempdir().unwrap();
