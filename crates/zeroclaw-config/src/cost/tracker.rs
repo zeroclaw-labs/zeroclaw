@@ -707,8 +707,10 @@ impl CostTracker {
             let entry = session_totals.entry(effective_alias).or_default();
             for (cost_usd, total_tokens) in totals {
                 entry.cost_usd += cost_usd;
-                entry.total_tokens += total_tokens;
-                entry.request_count += 1;
+                // The durable append has already happened. Reporting totals
+                // must retain a lower bound instead of wrapping or panicking.
+                entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
+                entry.request_count = entry.request_count.saturating_add(1);
             }
         }
 
@@ -816,8 +818,8 @@ impl CostTracker {
             let mut totals = self.lock_session_totals();
             let entry = totals.entry(effective_alias).or_default();
             entry.cost_usd += cost_usd;
-            entry.total_tokens += total_tokens;
-            entry.request_count += 1;
+            entry.total_tokens = entry.total_tokens.saturating_add(total_tokens);
+            entry.request_count = entry.request_count.saturating_add(1);
         }
 
         drop(storage);
@@ -907,7 +909,9 @@ impl CostTracker {
             (d, m, recs, rejected)
         };
         let total_cost: f64 = records.iter().map(|r| r.usage.cost_usd).sum();
-        let total_tokens: u64 = records.iter().map(|r| r.usage.total_tokens).sum();
+        let total_tokens = records.iter().fold(0_u64, |total, record| {
+            total.saturating_add(record.usage.total_tokens)
+        });
         let request_count = records.len();
         let by_model = build_model_stats(records.iter());
         let by_agent = if self.config_snapshot().track_per_agent {
@@ -1009,8 +1013,8 @@ impl CostTracker {
                 .fold((0.0_f64, 0_u64, 0_usize), |(c, t, r), (_, v)| {
                     (
                         c + v.cost_usd,
-                        t + v.total_tokens,
-                        r + v.request_count as usize,
+                        t.saturating_add(v.total_tokens),
+                        r.saturating_add(v.request_count as usize),
                     )
                 })
         };
@@ -1254,10 +1258,14 @@ fn add_model_stats(by_model: &mut HashMap<String, ModelStats>, record: &CostReco
 
 fn add_usage_to_model_stats(entry: &mut ModelStats, record: &CostRecord) {
     entry.cost_usd += record.usage.cost_usd;
-    entry.total_tokens += record.usage.total_tokens;
-    entry.input_tokens += record.usage.input_tokens;
-    entry.output_tokens += record.usage.output_tokens;
-    entry.cached_input_tokens += record.usage.cached_input_tokens;
+    entry.total_tokens = entry.total_tokens.saturating_add(record.usage.total_tokens);
+    entry.input_tokens = entry.input_tokens.saturating_add(record.usage.input_tokens);
+    entry.output_tokens = entry
+        .output_tokens
+        .saturating_add(record.usage.output_tokens);
+    entry.cached_input_tokens = entry
+        .cached_input_tokens
+        .saturating_add(record.usage.cached_input_tokens);
     if record.usage.unpriced_tokens > 0 {
         entry.unpriced_tokens = entry
             .unpriced_tokens
@@ -1270,7 +1278,7 @@ fn add_usage_to_model_stats(entry: &mut ModelStats, record: &CostRecord) {
             .unpriced_tokens
             .saturating_add(record.usage.total_tokens);
     }
-    entry.request_count += 1;
+    entry.request_count = entry.request_count.saturating_add(1);
 }
 
 fn build_agent_stats(records: &[CostRecord]) -> HashMap<String, AgentCostStats> {
@@ -1307,11 +1315,15 @@ fn add_agent_stats(by_agent: &mut HashMap<String, AgentCostStats>, record: &Cost
 
 fn add_usage_to_agent_stats(entry: &mut AgentCostStats, record: &CostRecord) {
     entry.cost_usd += record.usage.cost_usd;
-    entry.total_tokens += record.usage.total_tokens;
-    entry.input_tokens += record.usage.input_tokens;
-    entry.output_tokens += record.usage.output_tokens;
-    entry.cached_input_tokens += record.usage.cached_input_tokens;
-    entry.request_count += 1;
+    entry.total_tokens = entry.total_tokens.saturating_add(record.usage.total_tokens);
+    entry.input_tokens = entry.input_tokens.saturating_add(record.usage.input_tokens);
+    entry.output_tokens = entry
+        .output_tokens
+        .saturating_add(record.usage.output_tokens);
+    entry.cached_input_tokens = entry
+        .cached_input_tokens
+        .saturating_add(record.usage.cached_input_tokens);
+    entry.request_count = entry.request_count.saturating_add(1);
 }
 
 #[derive(Default)]
@@ -1343,8 +1355,8 @@ impl CostSummaryAccumulator {
         if period.contains_month(record.usage.timestamp) {
             self.monthly_cost += record.usage.cost_usd;
         }
-        self.total_tokens += record.usage.total_tokens;
-        self.request_count += 1;
+        self.total_tokens = self.total_tokens.saturating_add(record.usage.total_tokens);
+        self.request_count = self.request_count.saturating_add(1);
         add_model_stats(&mut self.by_model, record);
         add_agent_stats(&mut self.by_agent, record);
     }
@@ -2707,6 +2719,63 @@ mod tests {
             .unwrap();
 
         assert_eq!(SYNC_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scoped_batch_overflow_preserves_rows_and_saturates_reporting() {
+        for prepopulate in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let mut config = enabled_config();
+            config.track_per_agent = true;
+            let tracker = CostTracker::new(config, tmp.path()).unwrap();
+            let usage = |tokens| TokenUsage::new("model", tokens, 0, 0, 0.0, 0.0, 0.0);
+            if prepopulate {
+                tracker
+                    .record_scoped_usage_with_owned_task_and_provider_attribution(
+                        usage(1),
+                        Some("agent"),
+                        Some("goal".into()),
+                        "provider",
+                    )
+                    .unwrap();
+            }
+            tracker
+                .record_scoped_usage_batch_with_owned_task_and_provider_attribution(
+                    vec![
+                        (usage(u64::MAX), "provider".into()),
+                        (usage(1), "provider".into()),
+                    ],
+                    Some("agent"),
+                    Some("goal".into()),
+                    None,
+                )
+                .unwrap();
+
+            let count = if prepopulate { 3 } else { 2 };
+            let summary = tracker.get_summary().unwrap();
+            assert_eq!(summary.total_tokens, u64::MAX);
+            assert_eq!(summary.request_count, count);
+            assert_eq!(summary.by_model["model"].total_tokens, u64::MAX);
+            assert_eq!(summary.by_agent["agent"].total_tokens, u64::MAX);
+            assert_eq!(
+                tracker
+                    .get_summary_in_bounds(None, None)
+                    .unwrap()
+                    .total_tokens,
+                u64::MAX
+            );
+            assert_eq!(
+                tracker.get_summary_for_task("goal").unwrap().total_tokens,
+                u64::MAX
+            );
+            assert!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing("goal")
+                    .is_err()
+            );
+            let path = resolve_storage_path(tmp.path()).unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap().lines().count(), count);
+        }
     }
 
     #[test]
