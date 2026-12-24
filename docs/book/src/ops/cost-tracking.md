@@ -258,6 +258,8 @@ Goal before they send a model request. These refusals do not apply to ordinary
 turns. Each tool can be restored once its actual attempts are admitted and
 their reported usage is settled exactly once. External services and CLI agents
 may incur costs that are not represented by the Goal token budget.
+Scheduled jobs execute separately; their later spending is not automatically
+charged to the originating Goal.
 Parallel or background delegation and agent-peer turns are also unavailable
 to Goals: they run in spawned tasks without the parent accounting scope. They
 may be enabled only if Goal policy permits the execution form and its child

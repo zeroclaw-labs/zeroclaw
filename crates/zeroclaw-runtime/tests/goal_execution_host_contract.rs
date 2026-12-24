@@ -4617,6 +4617,122 @@ async fn engine_summary_refusal_checkpoints_before_goal_budget_pause() {
 }
 
 #[tokio::test]
+async fn engine_summary_ordinary_limit_preserves_pause_cause_and_tool_history() {
+    use zeroclaw_runtime::agent::cost::{
+        TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext,
+    };
+
+    let mut fixture = EngineFixture::new(
+        &[],
+        &[SCRIPTED_COMPLETE],
+        Some(ScriptedFault::RealOwnBudgetSummary),
+    )
+    .await;
+    fixture
+        .driver
+        .sessions
+        .append(
+            fixture.scope.session_id(),
+            &ChatMessage::user("perform fixture work"),
+        )
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .update_session_goal_limits(
+                fixture.scope.task_id(),
+                fixture.scope.session_id(),
+                fixture.scope.execution_epoch(),
+                Some(100),
+                None,
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+    let tracker = Arc::new(
+        zeroclaw_config::cost::CostTracker::new(
+            zeroclaw_config::schema::CostConfig {
+                enabled: true,
+                daily_limit_usd: 2.0,
+                monthly_limit_usd: 100.0,
+                ..Default::default()
+            },
+            fixture._directory.path(),
+        )
+        .unwrap(),
+    );
+    let rates = std::collections::HashMap::from([
+        ("model.input".to_owned(), 100_000.0),
+        ("model.output".to_owned(), 100_000.0),
+    ]);
+    let pricing = Arc::new(std::collections::HashMap::from([(
+        "fallback".to_owned(),
+        rates,
+    )]));
+    let factory = Arc::new(
+        zeroclaw_runtime::goal_accounting::RuntimeGoalOperationAccountingFactory::new(
+            fixture.store.clone() as Arc<dyn GoalTaskRegistry>,
+            Arc::clone(&tracker),
+            "main",
+            Arc::new(
+                zeroclaw_runtime::goal_accounting::ModelProviderGoalUsagePricer::new(Arc::clone(
+                    &pricing,
+                )),
+            ),
+        )
+        .unwrap(),
+    );
+    let context = ToolLoopCostTrackingContext::new(tracker, pricing);
+    let outcome = TOOL_LOOP_COST_TRACKING_CONTEXT
+        .scope(
+            Some(context),
+            fixture.runtime.execution_engine(factory).run(
+                &host_settings(&fixture.config),
+                fixture.request.take().unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        zeroclaw_goal::GoalExecutionOutcome::BudgetPaused
+    ));
+    assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+    assert!(
+        fixture
+            .steps()
+            .contains(&ScriptedStep::Checkpoint(TaskStatus::Running))
+    );
+    let goal = fixture
+        .store
+        .get_goal_task(fixture.scope.task_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.pause_reason, Some(GoalPauseReason::BudgetExhausted));
+    assert!(goal.blockers.iter().any(|blocker| {
+        blocker.message.contains("Budget exceeded") && blocker.message.contains("2.00")
+    }));
+    assert!(
+        fixture
+            .history()
+            .iter()
+            .any(|(role, body)| { role == "tool" && body.contains("fixture-call-1") })
+    );
+    assert_eq!(
+        fixture
+            .driver
+            .script
+            .lock()
+            .unwrap()
+            .provider_requests
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn engine_own_budget_verifier_refusal_keeps_candidate() {
     let mut fixture =
         EngineFixture::new(&["answer"], &[], Some(ScriptedFault::VerifierOwnBudget)).await;

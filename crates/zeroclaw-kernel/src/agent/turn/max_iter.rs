@@ -472,10 +472,7 @@ pub(crate) async fn finish_after_max_iterations(
                     Some(stop) if stop.code == zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
                 )
             {
-                return Err(crate::agent::cost::with_goal_diagnostic_context(
-                    e,
-                    &exhaustion,
-                ));
+                return Err(e);
             }
             ::zeroclaw_log::record!(
                 ERROR,
