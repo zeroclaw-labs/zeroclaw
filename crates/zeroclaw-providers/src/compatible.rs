@@ -1484,6 +1484,33 @@ impl OpenAiCompatibleModelProvider {
             .or_else(|| value.get("reasoning").and_then(serde_json::Value::as_str))
     }
 
+    fn requires_reasoning_content_for_tool_history(&self) -> bool {
+        self.name.eq_ignore_ascii_case("Kimi Code")
+            || matches!(
+                self.alias.as_str(),
+                "kimi-code" | "kimi_coding" | "kimi_for_coding"
+            )
+            || self.base_url.contains("api.kimi.com/coding")
+            || self.base_url.contains("api.kimi.ai/coding")
+    }
+
+    /// Kimi Code rejects assistant tool-call history that omits
+    /// `reasoning_content` while thinking is enabled. Empty streamed
+    /// reasoning still has to travel as `""` on replay.
+    fn tool_history_reasoning_content(&self, replay: &AssistantThinkingReplay) -> Option<String> {
+        if let Some(reasoning) = replay.reasoning_content.clone() {
+            return Some(reasoning);
+        }
+        if self.replay_assistant_reasoning
+            && !self.thinking_passthrough
+            && self.requires_reasoning_content_for_tool_history()
+        {
+            Some(String::new())
+        } else {
+            None
+        }
+    }
+
     /// Replay payload for an outbound assistant history message.
     ///
     /// Flag off: today's behavior — the stored reasoning strings replay
@@ -3941,7 +3968,7 @@ impl OpenAiCompatibleModelProvider {
                         content,
                         tool_call_id: None,
                         tool_calls: Some(tool_calls),
-                        reasoning_content: replay.reasoning_content,
+                        reasoning_content: self.tool_history_reasoning_content(&replay),
                         reasoning: replay.reasoning,
                         thinking_blocks: replay.thinking_blocks,
                         name: None,
@@ -17298,6 +17325,80 @@ mod tests {
 
         let messages = vec![ChatMessage::assistant(history_json.to_string())];
         let provider = make_model_provider("test", "https://example.com", None);
+        let native = provider.convert_messages_for_native(&messages, true);
+        assert_eq!(native.len(), 1);
+        assert!(native[0].reasoning_content.is_none());
+    }
+
+    #[test]
+    fn convert_messages_for_native_injects_empty_reasoning_for_kimi_code_tool_history() {
+        let history_json = serde_json::json!({
+            "content": "I will check",
+            "tool_calls": [{
+                "id": "tc_1",
+                "name": "shell",
+                "arguments": "{\"cmd\":\"ls\"}"
+            }]
+        });
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
+        let provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url("https://api.kimi.com/coding/v1")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .user_agent("KimiCLI/0.77")
+            .build();
+        let native = provider.convert_messages_for_native(&messages, true);
+        assert_eq!(native.len(), 1);
+        assert_eq!(native[0].reasoning_content.as_deref(), Some(""));
+        let json = serde_json::to_value(&native[0]).unwrap();
+        assert_eq!(json.get("reasoning_content"), Some(&serde_json::json!("")));
+    }
+
+    #[test]
+    fn convert_messages_for_native_keeps_kimi_code_reasoning_when_present() {
+        let history_json = serde_json::json!({
+            "content": "I will check",
+            "tool_calls": [{
+                "id": "tc_1",
+                "name": "shell",
+                "arguments": "{\"cmd\":\"ls\"}"
+            }],
+            "reasoning_content": "already-present"
+        });
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
+        let provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url("https://api.kimi.com/coding/v1")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .build();
+        let native = provider.convert_messages_for_native(&messages, true);
+        assert_eq!(native.len(), 1);
+        assert_eq!(
+            native[0].reasoning_content.as_deref(),
+            Some("already-present")
+        );
+    }
+
+    #[test]
+    fn convert_messages_for_native_kimi_code_honors_replay_flag_off() {
+        let history_json = serde_json::json!({
+            "content": "I will check",
+            "tool_calls": [{
+                "id": "tc_1",
+                "name": "shell",
+                "arguments": "{\"cmd\":\"ls\"}"
+            }]
+        });
+        let messages = vec![ChatMessage::assistant(history_json.to_string())];
+        let provider = OpenAiCompatibleModelProvider::builder("kimi-code")
+            .display_name("Kimi Code")
+            .base_url("https://api.kimi.com/coding/v1")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .without_assistant_reasoning_replay()
+            .build();
         let native = provider.convert_messages_for_native(&messages, true);
         assert_eq!(native.len(), 1);
         assert!(native[0].reasoning_content.is_none());
