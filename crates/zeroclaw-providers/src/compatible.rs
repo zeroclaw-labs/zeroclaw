@@ -10862,7 +10862,11 @@ mod tests {
             "incomplete UTF-8 must not emit Final: {events:?}"
         );
         assert!(
-            matches!(events.last(), Some(Err(StreamError::Http(message))) if message.contains("truncated")),
+            matches!(
+                events.last(),
+                Some(Err(StreamError::MissingFinal(signal)))
+                    if signal == "[DONE] or finish_reason"
+            ),
             "expected truncation error: {events:?}"
         );
     }
@@ -10903,7 +10907,8 @@ mod tests {
         assert!(
             matches!(
                 events.last(),
-                Some(Err(StreamError::Http(msg))) if msg.contains("truncated")
+                Some(Err(StreamError::MissingFinal(signal)))
+                    if signal == "[DONE] or finish_reason"
             ),
             "expected truncation error, got: {events:?}"
         );
