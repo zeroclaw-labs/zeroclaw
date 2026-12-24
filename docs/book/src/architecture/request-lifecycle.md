@@ -21,7 +21,8 @@ If the channel is not paired or the user isn't allowed, the event is dropped bef
 
 Shared channel dispatch then stamps provenance from adapter metadata and
 the runtime admits that envelope before the model sees the text. Nested
-work started from that turn keeps the parent provenance. Channel dispatch
+work started from that turn keeps the parent provenance, including
+background and parallel delegates that leave the caller task. Channel dispatch
 does not yet produce mid-turn steering injections; see
 [Channel runtime lifecycle](./channel-runtime-lifecycle.md).
 

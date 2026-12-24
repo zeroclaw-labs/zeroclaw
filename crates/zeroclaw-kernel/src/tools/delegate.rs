@@ -4156,6 +4156,10 @@ impl DelegateTool {
         let parent_step_scope = crate::ports::sop::active_step_scope();
         let parent_channel_restriction =
             crate::security::channel_restriction::active_channel_tool_restriction();
+        // Spawned tasks drop task-locals. Capture the parent envelope so the
+        // detached child cannot become trusted solely because it was
+        // dispatched internally.
+        let parent_ingress = zeroclaw_api::current_turn_ingress();
         let __zc_delegate_alias = agent_name_owned.clone();
 
         // Build the target's cost-tracking context BEFORE the detached spawn
@@ -4190,7 +4194,9 @@ impl DelegateTool {
         let progress_flusher = zeroclaw_spawn::spawn!(progress_flusher);
 
         let worker = zeroclaw_spawn::spawn!(
-            TOOL_LOOP_THREAD_ID.scope(
+            zeroclaw_api::TOOL_LOOP_INGRESS.scope(
+                parent_ingress,
+                TOOL_LOOP_THREAD_ID.scope(
                 parent_thread_id,
                 scope_delegate_session_context(
                     parent_session_key,
@@ -4339,6 +4345,7 @@ impl DelegateTool {
                         ),
                     )),
                 ),
+            )
             )
             .instrument(::zeroclaw_log::attribution_span!(
                 &crate::agent::AgentAttribution(__zc_delegate_alias.as_str())
@@ -4512,6 +4519,10 @@ impl DelegateTool {
         let parent_step_scope = crate::ports::sop::active_step_scope();
         let parent_channel_restriction =
             crate::security::channel_restriction::active_channel_tool_restriction();
+        // Spawned fan-out workers drop task-locals. Capture the parent
+        // envelope so a parallel child cannot become trusted solely because
+        // it was dispatched internally.
+        let parent_ingress = zeroclaw_api::current_turn_ingress();
 
         let parent_ssh_task = zeroclaw_tools::task_ssh::current();
 
@@ -4578,6 +4589,7 @@ impl DelegateTool {
             let thread_scope = parent_thread_id.clone();
             let step_scope = parent_step_scope.clone();
             let channel_restriction = parent_channel_restriction.clone();
+            let ingress_scope = parent_ingress.clone();
             let memory = self.memory.clone();
             let principal_scope = Arc::clone(&self.principal_scope);
             let unrestricted_tools = self.unrestricted_tools.for_child();
@@ -4604,7 +4616,7 @@ impl DelegateTool {
                 .map(|ctx| (agent_name.clone(), ctx));
 
             handles.push(zeroclaw_spawn::spawn!(
-                async move {
+                zeroclaw_api::TOOL_LOOP_INGRESS.scope(ingress_scope, async move {
                     let inner = DelegateTool {
                         agents,
                         security,
@@ -4686,7 +4698,7 @@ impl DelegateTool {
                     )
                     .await;
                     (agent_name_for_return, result)
-                }
+                })
                 .instrument(::zeroclaw_log::attribution_span!(
                     &crate::agent::AgentAttribution(__zc_delegate_alias.as_str())
                 ))
@@ -6447,7 +6459,8 @@ mod tests {
         FakeMcpTool,
         CountingEchoTool,
         GateTool,
-        PanickingTool
+        PanickingTool,
+        IngressProbeTool
     );
 
     fn task_record(id: &str, status: TaskStatus) -> TaskRecord {
@@ -8225,6 +8238,56 @@ mod tests {
                 output: format!("echo:{value}").into(),
                 error: None,
             })
+        }
+    }
+
+    /// Records the ingress envelope scoped to the child turn. Spawned
+    /// workers drop the test policy probe, so this is the observation
+    /// point for background and parallel inheritance.
+    struct IngressProbeTool {
+        seen: Arc<std::sync::Mutex<Option<zeroclaw_api::ingress::IngressContext>>>,
+    }
+
+    #[async_trait]
+    impl Tool for IngressProbeTool {
+        fn name(&self) -> &str {
+            "ingress_probe"
+        }
+
+        fn description(&self) -> &str {
+            "Records the current turn ingress envelope."
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+
+        async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<ToolResult> {
+            *self.seen.lock().unwrap() = zeroclaw_api::current_turn_ingress();
+            Ok(ToolResult {
+                success: true,
+                output: "ingress-probe".into(),
+                error: None,
+            })
+        }
+    }
+
+    fn untrusted_channel_parent() -> zeroclaw_api::ingress::IngressContext {
+        use zeroclaw_api::ingress::{
+            IngressContext, SourceClass, Transport, TrustClass, TurnOrigin,
+        };
+        IngressContext {
+            message_id: Some("parent-msg".into()),
+            source_class: SourceClass::External,
+            sender: Some("channel-actor".into()),
+            transport: Transport::Channel {
+                kind: "telegram".into(),
+                alias: "ops".into(),
+            },
+            trust: TrustClass::Untrusted,
+            origin: TurnOrigin::Channel,
+            internal_principal: None,
+            thread_ts: Some("thread-1".into()),
         }
     }
 
@@ -15084,6 +15147,251 @@ mod tests {
         assert!(progress["last_activity_at"].is_string(), "{view}");
         assert!(progress["timeout_budget_secs"].as_u64().is_some(), "{view}");
         assert_eq!(progress["tools_completed"], 0, "{view}");
+    }
+
+    async fn delegate_provenance_fixture(
+        responses: &[serde_json::Value],
+        parent_tools: Vec<Arc<dyn Tool>>,
+        agentic_target: bool,
+    ) -> (TempDir, DelegateTool) {
+        use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
+
+        let (server, _captured) = start_scripted_chat_server(responses).await;
+        let tmp = TempDir::new().unwrap();
+        let workspace_dir = tmp.path().join("workspace");
+        let model_provider_config = ModelProviderConfig {
+            uri: Some(server.uri.clone()),
+            model: Some("provenance-test-model".to_string()),
+            api_key: Some("provenance-test-key".to_string()),
+            timeout_secs: Some(5),
+            native_tools: Some(true),
+            ..ModelProviderConfig::default()
+        };
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.providers.models.custom.insert(
+            "local".to_string(),
+            CustomModelProviderConfig {
+                base: model_provider_config.clone(),
+            },
+        );
+        let mut caller_allowed = vec![DelegateTool::NAME.to_string()];
+        for tool in &parent_tools {
+            caller_allowed.push(tool.name().to_string());
+        }
+        config.risk_profiles.insert(
+            "caller_profile".to_string(),
+            RiskProfileConfig {
+                delegation_policy: DelegationPolicy {
+                    mode: DelegationMode::Allow,
+                },
+                allowed_tools: caller_allowed,
+                ..RiskProfileConfig::default()
+            },
+        );
+        config.risk_profiles.insert(
+            "target_profile".to_string(),
+            RiskProfileConfig {
+                auto_approve: parent_tools
+                    .iter()
+                    .map(|tool| tool.name().to_string())
+                    .collect(),
+                ..RiskProfileConfig::default()
+            },
+        );
+        if agentic_target {
+            config.runtime_profiles.insert(
+                "target_agentic".to_string(),
+                RuntimeProfileConfig {
+                    agentic: true,
+                    max_tool_iterations: 2,
+                    ..RuntimeProfileConfig::default()
+                },
+            );
+        }
+        config.agents.insert(
+            "caller".to_string(),
+            AliasedAgentConfig {
+                model_provider: "custom.local".into(),
+                risk_profile: "caller_profile".into(),
+                delegates: vec![DelegateTargetConfig {
+                    agent: "target".to_string(),
+                    mode: DelegateExecutionMode::Bounded,
+                }],
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config.agents.insert(
+            "target".to_string(),
+            AliasedAgentConfig {
+                model_provider: "custom.local".into(),
+                risk_profile: "target_profile".into(),
+                runtime_profile: if agentic_target {
+                    "target_agentic".into()
+                } else {
+                    Default::default()
+                },
+                ..AliasedAgentConfig::default()
+            },
+        );
+        let config = Arc::new(config);
+        let mut providers_models: HashMap<String, HashMap<String, ModelProviderConfig>> =
+            HashMap::new();
+        providers_models
+            .entry("custom".to_string())
+            .or_default()
+            .insert("local".to_string(), model_provider_config);
+        let caller_security =
+            Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
+        let boxed_tools: Vec<Arc<dyn Tool>> = parent_tools;
+        let tool = DelegateTool::new(config.agents.clone(), None, caller_security)
+            .with_root_config(Arc::clone(&config))
+            .with_caller_alias("caller")
+            .with_workspace_dir(workspace_dir)
+            .with_providers_models(providers_models)
+            .with_risk_profiles(config.risk_profiles.clone())
+            .with_runtime_profiles(config.runtime_profiles.clone())
+            .with_parent_tools(Arc::new(RwLock::new(boxed_tools)));
+        (tmp, tool)
+    }
+
+    /// A foreground delegate stays on the parent task, so admission can be
+    /// observed with the production policy probe.
+    #[tokio::test]
+    async fn foreground_delegate_inherits_scoped_untrusted_parent_provenance() {
+        use crate::security::ingress::with_test_policy_probe;
+        use zeroclaw_api::ingress::{IngressContext, TrustClass};
+
+        let (_tmp, tool) = delegate_provenance_fixture(
+            &[serde_json::json!({"choices": [{"message": {"content": "delegated"}}]})],
+            Vec::new(),
+            true,
+        )
+        .await;
+        let parent = untrusted_channel_parent();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let result = zeroclaw_api::TOOL_LOOP_INGRESS
+            .scope(
+                Some(parent.clone()),
+                with_test_policy_probe(
+                    Arc::clone(&seen),
+                    None,
+                    tool.execute(json!({
+                        "agent": "target",
+                        "prompt": "keep provenance"
+                    })),
+                ),
+            )
+            .await
+            .expect("foreground delegate returns");
+        assert!(result.success, "foreground delegate failed: {result:?}");
+
+        let child = seen
+            .lock()
+            .iter()
+            .find_map(|observation| observation.ingress.clone())
+            .expect("delegated child admission");
+        assert_eq!(child, IngressContext::derived_from(&parent));
+        assert_eq!(child.trust, TrustClass::Untrusted);
+        assert_ne!(child.trust, TrustClass::Trusted);
+    }
+
+    /// Background spawn drops task-locals. The worker must restore the parent
+    /// envelope so the child cannot become trusted by internal dispatch.
+    #[tokio::test]
+    async fn background_delegate_inherits_scoped_untrusted_parent_provenance() {
+        use zeroclaw_api::ingress::{IngressContext, TrustClass};
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let probe = Arc::new(IngressProbeTool {
+            seen: Arc::clone(&seen),
+        });
+        let (_tmp, tool) = delegate_provenance_fixture(
+            &[
+                chat_completion_tool_call("ingress_probe", "call_probe_bg", serde_json::json!({})),
+                serde_json::json!({"choices": [{"message": {"content": "background done"}}]}),
+            ],
+            vec![probe],
+            true,
+        )
+        .await;
+        let parent = untrusted_channel_parent();
+        let started = zeroclaw_api::TOOL_LOOP_INGRESS
+            .scope(
+                Some(parent.clone()),
+                tool.execute(json!({
+                    "agent": "target",
+                    "prompt": "keep provenance",
+                    "background": true
+                })),
+            )
+            .await
+            .expect("background delegate starts");
+        assert!(started.success, "background delegate failed: {started:?}");
+        let task_id = started
+            .output
+            .lines()
+            .find(|line| line.starts_with("task_id:"))
+            .expect("background task id")
+            .trim_start_matches("task_id: ")
+            .trim()
+            .to_string();
+        let done = wait_for_terminal_background_result(&tool, &task_id).await;
+        assert_eq!(done.status, BackgroundTaskStatus::Completed, "{done:?}");
+
+        let child = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("child recorded ingress");
+        assert_eq!(child, IngressContext::derived_from(&parent));
+        assert_eq!(child.trust, TrustClass::Untrusted);
+        assert_ne!(child.trust, TrustClass::Trusted);
+    }
+
+    /// Parallel fan-out also leaves the caller task. Each worker must restore
+    /// the parent envelope.
+    #[tokio::test]
+    async fn parallel_delegate_inherits_scoped_untrusted_parent_provenance() {
+        use zeroclaw_api::ingress::{IngressContext, TrustClass};
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let probe = Arc::new(IngressProbeTool {
+            seen: Arc::clone(&seen),
+        });
+        let (_tmp, tool) = delegate_provenance_fixture(
+            &[
+                chat_completion_tool_call("ingress_probe", "call_probe_par", serde_json::json!({})),
+                serde_json::json!({"choices": [{"message": {"content": "parallel done"}}]}),
+            ],
+            vec![probe],
+            true,
+        )
+        .await;
+        let parent = untrusted_channel_parent();
+        let result = zeroclaw_api::TOOL_LOOP_INGRESS
+            .scope(
+                Some(parent.clone()),
+                tool.execute(json!({
+                    "parallel": ["target"],
+                    "prompt": "keep provenance"
+                })),
+            )
+            .await
+            .expect("parallel delegate returns");
+        assert!(result.success, "parallel delegate failed: {result:?}");
+
+        let child = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("child recorded ingress");
+        assert_eq!(child, IngressContext::derived_from(&parent));
+        assert_eq!(child.trust, TrustClass::Untrusted);
+        assert_ne!(child.trust, TrustClass::Trusted);
     }
 
     /// Blocks inside `execute` until released, so a test can read a

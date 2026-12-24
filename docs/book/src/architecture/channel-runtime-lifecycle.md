@@ -94,7 +94,9 @@ message id, channel family and alias, sender identity, external source, and
 untrusted classification. Pairing or allowlist admission does not make the
 content trusted, and message text cannot override those fields. Nested
 delegate, SOP, skill-review, and spawned sub-turns inherit that envelope
-instead of becoming trusted because they were dispatched internally. The
+instead of becoming trusted because they were dispatched internally.
+Background and parallel delegates restore the parent envelope after spawn,
+because task-locals do not cross that boundary. The
 default ingress policy remains `Loop`. Channel dispatch still passes
 `steering: None`; wiring mid-turn channel messages into the steering
 pipeline is [#10893](https://github.com/zeroclaw-labs/zeroclaw/issues/10893).
