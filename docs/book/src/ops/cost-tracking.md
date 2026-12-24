@@ -259,11 +259,13 @@ turns. Each tool can be restored once its actual attempts are admitted and
 their reported usage is settled exactly once. External services and CLI agents
 may incur costs that are not represented by the Goal token budget.
 Scheduled jobs execute separately; their later spending is not automatically
-charged to the originating Goal.
-Parallel or background delegation and agent-peer turns are also unavailable
-to Goals: they run in spawned tasks without the parent accounting scope. They
-may be enabled only if Goal policy permits the execution form and its child
-admission and settlement are verified. External-peer messaging is unchanged.
+charged to the originating Goal. A manual `cron_run` can execute an agent job
+inline; receiving hosts must enforce the Goal recursive-child policy for it.
+Parallel or background delegation, agent-peer turns, and plugin wake dispatch
+are also unavailable to Goals: they run in spawned tasks without the parent
+accounting scope. They may be enabled only if Goal policy permits the execution
+form and its child admission and settlement are verified. External-peer
+messaging is unchanged.
 Parallel pipelines are likewise unavailable during Goal execution; sequential
 pipelines retain their normal behavior. SOP steps that invoke a model still
 need Goal accounting or a pre-dispatch refusal in the receiving host before
