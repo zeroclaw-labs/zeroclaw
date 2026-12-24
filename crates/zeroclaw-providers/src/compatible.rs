@@ -10867,7 +10867,7 @@ mod tests {
                 Some(Err(StreamError::MissingFinal(signal)))
                     if signal == "[DONE] or finish_reason"
             ),
-            "expected truncation error: {events:?}"
+            "expected missing completion signal: {events:?}"
         );
     }
 
@@ -10910,7 +10910,7 @@ mod tests {
                 Some(Err(StreamError::MissingFinal(signal)))
                     if signal == "[DONE] or finish_reason"
             ),
-            "expected truncation error, got: {events:?}"
+            "expected missing completion signal, got: {events:?}"
         );
     }
 
