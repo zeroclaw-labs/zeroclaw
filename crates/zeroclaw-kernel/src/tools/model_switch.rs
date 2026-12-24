@@ -48,7 +48,10 @@ pub(crate) fn configured_model_provider_profiles(config: &Config) -> Vec<String>
 /// The profiles in `config` that the current turn can switch to.
 fn switchable_model_provider_profiles(config: &Config) -> Vec<String> {
     let mut profiles = configured_model_provider_profiles(config);
-    profiles.retain(|profile| crate::agent::turn::model_switch_profile_in_turn_config(profile));
+    profiles.retain(|profile| {
+        crate::agent::turn::model_switch_profile_in_turn_config(profile)
+            && crate::agent::turn::model_switch_provider_allowed(profile)
+    });
     profiles
 }
 
@@ -68,8 +71,12 @@ fn resolve_model_provider_profile_ref(config: &Config, raw: &str) -> Result<Stri
     }
 
     let profile = format!("{family}.{alias}");
-    let available = switchable_model_provider_profiles(config);
-    if !available.contains(&profile) {
+    // A profile that exists but is not allowed in this turn passes here, so
+    // that `set` can say so instead of reporting it as missing.
+    let exists = config.providers.models.find(family, alias).is_some()
+        && crate::agent::turn::model_switch_profile_in_turn_config(&profile);
+    if !exists {
+        let available = switchable_model_provider_profiles(config);
         let available = if available.is_empty() {
             "no configured provider profiles".to_string()
         } else {
@@ -586,6 +593,35 @@ mod tests {
         );
         assert_eq!(result.error.as_deref(), Some(expected.as_str()));
         assert_eq!(pending_switch(&state), None);
+    }
+
+    /// What the tool offers is what `set` accepts, both in the list and in the
+    /// hint that follows a missing profile.
+    #[tokio::test]
+    async fn only_profiles_allowed_in_the_turn_are_offered() {
+        let allowed = Arc::new(std::collections::HashSet::from(
+            ["custom.local".to_string()],
+        ));
+        let state = Arc::new(std::sync::Mutex::new(None));
+        let (listed, missing) = scope_model_switch_state(
+            state,
+            scope_model_switch_provider_allowlist(Some(allowed), async {
+                let missing = json!({"model_provider": "openai.missing", "model": "gpt-4o"});
+                (tool().handle_list_providers(), tool().handle_set(&missing))
+            }),
+        )
+        .await;
+
+        let missing = missing.unwrap();
+        for output in [listed.unwrap().output, missing.output] {
+            let output: serde_json::Value = serde_json::from_str(&output.to_string()).unwrap();
+            assert_eq!(
+                output["configured_provider_profiles"],
+                json!(["custom.local"])
+            );
+        }
+        let error = missing.error.unwrap();
+        assert!(error.ends_with("use one of: custom.local"), "{error}");
     }
 
     #[tokio::test]

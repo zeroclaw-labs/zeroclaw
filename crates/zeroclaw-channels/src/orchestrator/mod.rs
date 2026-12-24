@@ -42252,9 +42252,15 @@ api_key = "other-key"
     }
 
     /// A sender's stored choice outlives its profile. The sender is told, and
-    /// the conversation does not go to the family's default address.
+    /// neither the conversation nor the key goes anywhere.
+    ///
+    /// The removed alias follows the recording server's address. If the check
+    /// ever goes missing, the request lands there and not on a real server at
+    /// some family's default address.
     #[tokio::test]
     async fn channel_choice_whose_profile_was_removed_is_refused() {
+        let server = wiremock::MockServer::start().await;
+        let address = format!("localhost:{}", server.address().port());
         let channel_impl = Arc::new(SendMessageRecordingChannel::default());
         let channel: Arc<dyn Channel> = channel_impl.clone();
         let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
@@ -42275,19 +42281,27 @@ api_key = "other-key"
         ctx.route_overrides.lock().unwrap().insert(
             runtime_conversation_history_key(ctx.as_ref(), &msg),
             ChannelRouteSelection {
-                model_provider: "vllm.removed".into(),
+                model_provider: format!("custom:http://{address}/v1.removed"),
                 model: "chosen-model".to_string(),
                 automatic: false,
                 api_key: Some("route-key".into()),
             },
         );
 
-        process_channel_message(ctx, msg, CancellationToken::new()).await;
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            process_channel_message(ctx, msg, CancellationToken::new()),
+        )
+        .await
+        .expect("the message is answered");
 
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.is_empty(), "{requests:?}");
         let sent = channel_impl.sent_messages.lock().await;
         assert!(
-            sent.iter()
-                .any(|message| message.content.contains("`vllm.removed` does not exist")),
+            sent.iter().any(|message| message
+                .content
+                .contains("is not a configured provider profile")),
             "{sent:?}"
         );
     }

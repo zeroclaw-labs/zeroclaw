@@ -1971,17 +1971,28 @@ fn append_fallback_chain(
 /// key, and the conversation, to a different provider. A `custom:<url>` name
 /// with a dotted host is refused too: it would be cut at the first dot and
 /// reach some other host. A bare family name has no profile to look up.
+///
+/// The error repeats only a plain name. It ends up in chats and logs, and a
+/// mistyped address can hold a password or a key.
 fn ensure_profile_configured(
     config: &zeroclaw_config::schema::Config,
     name: &str,
 ) -> anyhow::Result<()> {
-    if let Some((family, alias)) = name.split_once('.') {
-        anyhow::ensure!(
-            config.providers.models.find(family, alias).is_some(),
+    let Some((family, alias)) = name.split_once('.') else {
+        return Ok(());
+    };
+    if config.providers.models.find(family, alias).is_some() {
+        return Ok(());
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    if name.chars().all(plain) && scrub_secret_patterns(name) == name {
+        anyhow::bail!(
             "configured provider profile `{name}` does not exist; expected `<type>.<alias>` from providers.models"
         );
     }
-    Ok(())
+    anyhow::bail!(
+        "the requested provider is not a configured provider profile; expected `<type>.<alias>` from providers.models"
+    );
 }
 
 pub fn create_resilient_model_provider_from_ref(
@@ -6209,14 +6220,28 @@ model = "{MODEL}"
             .map(drop)
         };
         for build in [&resilient as &dyn Fn(&str) -> anyhow::Result<()>, &routed] {
-            for name in [
-                "openai.gone",
-                "vllm.gone",
-                "custom:https://llm.example.com/v1",
-            ] {
+            for name in ["openai.gone", "vllm.gone"] {
                 let error = build(name).unwrap_err().to_string();
                 assert!(
                     error.contains(&format!("`{name}` does not exist")),
+                    "{error}"
+                );
+            }
+            // A name that can hold a password or a key is refused unnamed.
+            for name in [
+                "custom:https://llm.example.com/v1",
+                "custom:https://user:hidden@llm.example.com/v1",
+                "custom:user:hidden@llm.example.com/v1",
+                "custom:https://llm.example.com/v1?key=hidden",
+                "openai.sk-hidden",
+            ] {
+                let error = build(name).unwrap_err().to_string();
+                assert!(
+                    error.contains("is not a configured provider profile"),
+                    "{error}"
+                );
+                assert!(
+                    !error.contains("hidden") && !error.contains("example"),
                     "{error}"
                 );
             }
