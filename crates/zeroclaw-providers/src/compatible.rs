@@ -1096,6 +1096,47 @@ impl OpenAiCompatibleModelProvider {
         (result, true)
     }
 
+    fn http_headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(ua) = self.user_agent.as_deref()
+            && let Ok(value) = HeaderValue::from_str(ua)
+        {
+            headers.insert(USER_AGENT, value);
+        }
+        for (key, value) in &self.extra_headers {
+            match (
+                reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                (Ok(name), Ok(val)) => {
+                    headers.insert(name, val);
+                }
+                _ => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"header": key})),
+                        "Skipping invalid extra header name or value"
+                    );
+                }
+            }
+        }
+
+        headers
+    }
+
+    fn bounded_http_client(&self) -> anyhow::Result<Client> {
+        let builder = Client::builder()
+            .timeout(std::time::Duration::from_secs(self.timeout_secs))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .default_headers(self.http_headers());
+        crate::bounded::client(
+            self.add_tls_cert_to_builder(builder),
+            Some("model_provider.compatible"),
+        )
+    }
+
     fn http_client(&self) -> Client {
         let timeout = self.timeout_secs;
         let has_user_agent = self.user_agent.is_some();
@@ -1107,34 +1148,7 @@ impl OpenAiCompatibleModelProvider {
         let targets_opencode = crate::opencode_session::is_opencode_target(&endpoint);
 
         if has_user_agent || has_extra_headers || has_tls_cert || targets_opencode {
-            let mut headers = HeaderMap::new();
-            if let Some(ua) = self.user_agent.as_deref()
-                && let Ok(value) = HeaderValue::from_str(ua)
-            {
-                headers.insert(USER_AGENT, value);
-            }
-            for (key, value) in &self.extra_headers {
-                match (
-                    reqwest::header::HeaderName::from_bytes(key.as_bytes()),
-                    HeaderValue::from_str(value),
-                ) {
-                    (Ok(name), Ok(val)) => {
-                        headers.insert(name, val);
-                    }
-                    _ => {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"header": key})),
-                            "Skipping invalid extra header name or value"
-                        );
-                    }
-                }
-            }
+            let headers = self.http_headers();
 
             let builder = Client::builder()
                 .timeout(std::time::Duration::from_secs(timeout))
@@ -1180,8 +1194,12 @@ impl OpenAiCompatibleModelProvider {
         let has_user_agent = self.user_agent.is_some();
         let has_extra_headers = !self.extra_headers.is_empty();
         let has_tls_cert = self.tls_ca_cert_pem.is_some();
+        let targets_opencode = crate::opencode_session::is_opencode_target(&endpoint);
+        let read_timeout_secs = super::stream_idle_timeout(self.timeout_secs)
+            .duration()
+            .as_secs();
 
-        if has_user_agent || has_extra_headers || has_tls_cert {
+        if has_user_agent || has_extra_headers || has_tls_cert || targets_opencode {
             let mut headers = HeaderMap::new();
             if let Some(ua) = self.user_agent.as_deref()
                 && let Ok(value) = HeaderValue::from_str(ua)
@@ -1211,10 +1229,12 @@ impl OpenAiCompatibleModelProvider {
                 }
             }
 
-            let builder = Client::builder()
+            let mut builder = Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
-                .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration())
-                .default_headers(headers);
+                .read_timeout(std::time::Duration::from_secs(read_timeout_secs));
+            if !headers.is_empty() {
+                builder = builder.default_headers(headers);
+            }
             let builder = crate::opencode_session::restrict_redirects(builder, &endpoint);
             let builder = self.add_tls_cert_to_builder(builder);
             let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
@@ -1235,24 +1255,11 @@ impl OpenAiCompatibleModelProvider {
             });
         }
 
-        let builder = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration());
-        let builder = crate::opencode_session::restrict_redirects(builder, &endpoint);
-        let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
-            builder,
+        zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
             "model_provider.compatible",
-        );
-        builder.build().unwrap_or_else(|error| {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"error": super::format_error_chain(&error)})),
-                "Failed to build proxied streaming client: "
-            );
-            Client::new()
-        })
+            read_timeout_secs,
+            10,
+        )
     }
 
     fn models_url(&self) -> String {
@@ -2111,8 +2118,16 @@ struct UsageInfo {
     prompt_tokens: Option<u64>,
     #[serde(default)]
     completion_tokens: Option<u64>,
+    /// A provider can include reasoning in its total without a separate count.
+    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
+    total_tokens: Option<u64>,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_completion_tokens_details"
+    )]
+    completion_tokens_details: Option<CompletionTokensDetails>,
     #[serde(default, deserialize_with = "deserialize_optional_token_count")]
     prompt_cache_hit_tokens: Option<u64>,
     /// Anthropic-shaped cache counters, forwarded by translating gateways
@@ -2140,6 +2155,12 @@ struct PromptTokensDetails {
         deserialize_with = "deserialize_optional_token_count"
     )]
     cache_creation_input_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct CompletionTokensDetails {
+    #[serde(default, deserialize_with = "deserialize_optional_token_count")]
+    reasoning_tokens: Option<u64>,
 }
 
 impl UsageInfo {
@@ -2183,8 +2204,10 @@ impl UsageInfo {
             output_tokens: self.completion_tokens,
             cached_input_tokens,
             cache_creation_input_tokens,
-            reasoning_tokens: None,
-            provider_total_tokens: None,
+            reasoning_tokens: self
+                .completion_tokens_details
+                .and_then(|details| details.reasoning_tokens),
+            provider_total_tokens: self.total_tokens,
             provider_cost_usd: None,
         }
     }
@@ -2196,6 +2219,18 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(normalize_token_count_value))
+}
+
+fn deserialize_optional_completion_tokens_details<'de, D>(
+    deserializer: D,
+) -> Result<Option<CompletionTokensDetails>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .filter(serde_json::Value::is_object)
+        .and_then(|value| serde_json::from_value(value).ok()))
 }
 
 fn normalize_token_count_value(value: serde_json::Value) -> Option<u64> {
@@ -2763,6 +2798,43 @@ fn stream_tool_call_delta_slot(
     tool_calls.len() - 1
 }
 
+/// Most tool-call slots one streamed response may open.
+const MAX_STREAM_TOOL_CALL_SLOTS: usize = 128;
+
+/// How far past the open tool-call slots a streamed `index` may jump.
+const MAX_STREAM_TOOL_CALL_INDEX_STEP: usize = 8;
+
+/// Apply one streamed tool-call delta to the slot it names, opening slots up
+/// to that one.
+///
+/// The provider's `index` sizes the slot list, so an index at or past
+/// [`MAX_STREAM_TOOL_CALL_SLOTS`], or more than
+/// [`MAX_STREAM_TOOL_CALL_INDEX_STEP`] past the open slots, is a malformed
+/// chunk and fails like one that does not parse.
+fn apply_stream_tool_call_delta(
+    tool_calls: &mut Vec<StreamToolCallAccumulator>,
+    delta: &StreamToolCallDelta,
+) -> StreamResult<()> {
+    let index = stream_tool_call_delta_slot(delta, tool_calls);
+    // `tool_calls.len()` stays at or below the slot cap, so this sum cannot overflow.
+    if index >= MAX_STREAM_TOOL_CALL_SLOTS
+        || index > tool_calls.len() + MAX_STREAM_TOOL_CALL_INDEX_STEP
+    {
+        return Err(StreamError::Json(serde::de::Error::custom(format_args!(
+            "tool call index {index} is out of range ({} open, at most \
+             {MAX_STREAM_TOOL_CALL_SLOTS})",
+            tool_calls.len()
+        ))));
+    }
+    if index >= tool_calls.len() {
+        tool_calls.resize_with(index + 1, Default::default);
+    }
+    if let Some(acc) = tool_calls.get_mut(index) {
+        acc.apply_delta(delta);
+    }
+    Ok(())
+}
+
 impl StreamToolCallAccumulator {
     fn apply_delta(&mut self, delta: &StreamToolCallDelta) {
         if let Some(id) = delta.id.as_ref().filter(|value| !value.is_empty()) {
@@ -3116,6 +3188,23 @@ fn recover_leading_tool_call_id(content: &str) -> Option<String> {
     value.get("tool_call_id")?.as_str().map(ToString::to_string)
 }
 
+/// Consume an explicit result ID, or infer it when exactly one current call is still pending.
+fn take_tool_result_id(pending: &mut Vec<String>, explicit: Option<String>) -> Option<String> {
+    if let Some(id) = explicit {
+        if let Some(index) = pending.iter().position(|call| call == &id) {
+            pending.swap_remove(index);
+        }
+        return Some(id);
+    }
+    if pending.len() == 1 {
+        return pending.pop();
+    }
+    // This result could belong to any pending call. Later explicit IDs remain usable,
+    // but another anonymous result can no longer be paired reliably in this batch.
+    pending.clear();
+    None
+}
+
 fn reserve_tool_call_id_for_contract(
     targets_mistral_tool_call_contract: bool,
     raw_id: Option<String>,
@@ -3407,12 +3496,11 @@ fn sse_bytes_to_events_for_contract(
 
                             if let Some(deltas) = choice.delta.tool_calls.as_ref() {
                                 for delta in deltas {
-                                    let index = stream_tool_call_delta_slot(delta, &tool_calls);
-                                    if index >= tool_calls.len() {
-                                        tool_calls.resize_with(index + 1, Default::default);
-                                    }
-                                    if let Some(acc) = tool_calls.get_mut(index) {
-                                        acc.apply_delta(delta);
+                                    if let Err(error) =
+                                        apply_stream_tool_call_delta(&mut tool_calls, delta)
+                                    {
+                                        let _ = tx.send(Err(error)).await;
+                                        return;
                                     }
                                 }
                             }
@@ -4127,14 +4215,14 @@ impl OpenAiCompatibleModelProvider {
         let requires_string_tool_call_content = self.requires_string_tool_call_content();
         let mut used_tool_call_ids = std::collections::HashSet::new();
         let mut tool_call_id_map = std::collections::HashMap::new();
-        let mut last_assistant_tool_call_ids: Vec<String> = Vec::new();
+        let mut pending_tool_call_ids = Vec::new();
         let mut tool_name_map = std::collections::HashMap::new();
 
         let native: Vec<NativeMessage> = messages
             .iter()
             .map(|message| {
                 if message.role != "tool" {
-                    last_assistant_tool_call_ids.clear();
+                    pending_tool_call_ids.clear();
                 }
                 let prepared = contents.as_mut().and_then(Iterator::next);
                 if message.role == "assistant"
@@ -4146,6 +4234,7 @@ impl OpenAiCompatibleModelProvider {
                     let tool_calls = parsed_calls
                         .into_iter()
                         .map(|tc| {
+                            pending_tool_call_ids.push(tc.id.clone());
                             let tc_id = tc.id.clone();
                             let tc_name = tc.name.clone();
                             tool_name_map.insert(tc_id, tc_name);
@@ -4175,9 +4264,6 @@ impl OpenAiCompatibleModelProvider {
                             }
                         })
                         .collect::<Vec<_>>();
-
-                    last_assistant_tool_call_ids =
-                        tool_calls.iter().filter_map(|tc| tc.id.clone()).collect();
 
                     let content = crate::request_payload::non_empty_string_field(&value, "content")
                         .map(MessageContent::Text)
@@ -4228,47 +4314,64 @@ impl OpenAiCompatibleModelProvider {
                     };
                 }
 
-                if message.role == "tool"
-                    && let Some(value) = crate::request_payload::tool_message_value(message)
-                {
-                    let mut tool_call_id = value
-                        .get("tool_call_id")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|raw_id| {
-                            tool_call_id_map.get(raw_id).cloned().unwrap_or_else(|| {
-                                let normalized_id = reserve_tool_call_id_for_contract(
+                if message.role == "tool" {
+                    let value = crate::request_payload::tool_message_value(message);
+                    let explicit_id = match &value {
+                        Some(value) => value
+                            .get("tool_call_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned),
+                        None => recover_leading_tool_call_id(&message.content),
+                    };
+                    let raw_id = take_tool_result_id(&mut pending_tool_call_ids, explicit_id);
+                    let name = raw_id
+                        .as_ref()
+                        .and_then(|id| tool_name_map.get(id).cloned())
+                        .or_else(|| value.as_ref()?.get("name")?.as_str().map(str::to_owned));
+                    let tool_call_id = raw_id.map(|id| {
+                        tool_call_id_map
+                            .entry(id.clone())
+                            .or_insert_with(|| {
+                                reserve_tool_call_id_for_contract(
                                     targets_mistral_tool_call_contract,
-                                    Some(raw_id.to_string()),
+                                    Some(id),
                                     &mut used_tool_call_ids,
-                                );
-                                tool_call_id_map.insert(raw_id.to_string(), normalized_id.clone());
-                                normalized_id
+                                )
                             })
-                        });
-                    // Fallback: if the tool result JSON dropped the tool_call_id,
-                    // borrow the first id from the most recent assistant message.
-                    // Some multi-turn reconstruction paths strip this field, and
-                    // strict backends (Groq, Mistral) reject null/missing ids.
-                    if tool_call_id.is_none() && !last_assistant_tool_call_ids.is_empty() {
-                        tool_call_id = last_assistant_tool_call_ids.first().cloned();
+                            .clone()
+                    });
+                    if tool_call_id.is_none() {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "content_chars": message.content.chars().count(),
+                            })),
+                            "tool-result message has no explicit or unambiguous pending call ID"
+                        );
                     }
                     // Explicit declarations own attachments, including on
                     // structured messages whose body happens to be JSON.
                     let attachments = zeroclaw_api::tool_carrier::native_attachments(
-                        value.get("attachments"),
+                        value.as_ref().and_then(|value| value.get("attachments")),
                     )
-                        .unwrap_or_default();
+                    .unwrap_or_default();
                     let content = prepared.or_else(|| {
                         value
-                            .get("content")
+                            .as_ref()
+                            .and_then(|value| value.get("content"))
                             .and_then(serde_json::Value::as_str)
                             .map(|body| {
                                 let mut body = body.to_string();
                                 let mut attachments = attachments;
                                 if self.tool_result_image_policy == ToolResultImagePolicy::Omit
-                                    && attachments.iter().any(|attachment| {
-                                        attachment.kind == AttachmentKind::Image
-                                    })
+                                    && attachments
+                                        .iter()
+                                        .any(|attachment| attachment.kind == AttachmentKind::Image)
                                 {
                                     attachments.retain(|attachment| {
                                         attachment.kind != AttachmentKind::Image
@@ -4289,21 +4392,6 @@ impl OpenAiCompatibleModelProvider {
                             })
                     });
 
-                    // Groq native tool calling requires the tool `name` on
-                    // every role-tool message; look it up from the paired
-                    // assistant tool-call, falling back to any name carried
-                    // in the tool message content itself./
-                    let tool_name = value
-                        .get("tool_call_id")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|raw_id| tool_name_map.get(raw_id).cloned())
-                        .or_else(|| {
-                            value
-                                .get("name")
-                                .and_then(serde_json::Value::as_str)
-                                .map(ToString::to_string)
-                        });
-
                     return NativeMessage {
                         role: "tool".to_string(),
                         content,
@@ -4312,68 +4400,20 @@ impl OpenAiCompatibleModelProvider {
                         reasoning_content: None,
                         reasoning: None,
                         thinking_blocks: None,
-                        name: tool_name,
+                        name,
                     };
                 }
-                // A tool turn whose envelope did not parse (for example a replay
-                // path appended a follow-up turn to the result text) must still
-                // carry the id its result belongs to: strict providers reject the
-                // request when `role=tool` arrives without `tool_call_id`. Read
-                // the id out of the leading JSON envelope, ignoring trailing
-                // bytes, and fall back to the most recent assistant tool call.
-                // Groq native tool calling also requires the tool `name` on
-                // every role-tool message. Resolve it with the same
-                // `tool_name_map` lookup the whole-envelope branch uses, keyed
-                // by the raw id recovered from the leading envelope.
-                let recovered_tool_name = if message.role == "tool" {
-                    recover_leading_tool_call_id(&message.content)
-                        .and_then(|raw_id| tool_name_map.get(raw_id.as_str()).cloned())
-                } else {
-                    None
-                };
-                let recovered_tool_call_id = (message.role == "tool").then(|| {
-                    let recovered = recover_leading_tool_call_id(&message.content)
-                        .map(|raw_id| {
-                            // Resolve through the same map the whole-envelope
-                            // branch uses: a contract that rewrites ids (Mistral
-                            // uses nine alphanumeric characters) must see the call
-                            // and its result carry the same id, or the request is
-                            // rejected just like the missing-field case.
-                            tool_call_id_map.get(raw_id.as_str()).cloned().unwrap_or_else(|| {
-                                let normalized = reserve_tool_call_id_for_contract(
-                                    targets_mistral_tool_call_contract,
-                                    Some(raw_id.clone()),
-                                    &mut used_tool_call_ids,
-                                );
-                                tool_call_id_map.insert(raw_id, normalized.clone());
-                                normalized
-                            })
-                        })
-                        .or_else(|| last_assistant_tool_call_ids.first().cloned());
-                    if recovered.is_none() {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({
-                                    "content_chars": message.content.chars().count(),
-                                })),
-                            "tool-result message serialized without tool_call_id: neither the leading envelope nor the preceding assistant turn supplied an id"
-                        );
-                    }
-                    recovered
-                }).flatten();
                 NativeMessage {
                     role: message.role.clone(),
                     content: prepared.or_else(|| {
                         Some(self.message_content_for_role(message, allow_user_image_parts))
                     }),
-                    tool_call_id: recovered_tool_call_id,
+                    tool_call_id: None,
                     tool_calls: None,
                     reasoning_content: None,
                     reasoning: None,
                     thinking_blocks: None,
-                    name: recovered_tool_name,
+                    name: None,
                 }
             })
             .collect();
@@ -6051,20 +6091,16 @@ impl OpenAiCompatibleModelProvider {
         let url = self.chat_completions_url();
         let mut previous_error = None;
         let response = loop {
-            let request_builder = self.apply_opencode_session_header(self.apply_auth_header(
-                self.attach_chat_body(self.http_client().post(&url), &payload)?,
-                credential.as_deref(),
-            )?);
-            let response = match budget {
-                Some(budget) => {
-                    crate::bounded::send(request_builder, Some(budget), previous_error.take()).await
-                }
-                None => request_builder.send().await.map_err(anyhow::Error::from),
+            let client = match budget {
+                Some(_) => self.bounded_http_client()?,
+                None => self.http_client(),
             };
-            let response = match response {
-                Ok(response) => response,
-                Err(chat_error) => return Err(chat_error),
-            };
+            let builder = self.attach_chat_body(client.post(&url), &payload)?;
+            let http_request = self.apply_opencode_session_header(
+                self.apply_auth_header(builder, credential.as_deref())?,
+            );
+            let response =
+                crate::bounded::send(http_request, budget, previous_error.take()).await?;
             if response.status().is_success() {
                 break response;
             }
@@ -6096,13 +6132,12 @@ impl OpenAiCompatibleModelProvider {
                         })),
                     "compatible provider retrying with reasoning effort disabled after endpoint capability rejection"
                 );
-                if budget.is_some() {
-                    previous_error = Some(provider_http_error(&self.name, status, &error));
-                }
+                previous_error = Some(provider_http_error(&self.name, status, &error));
                 continue;
             }
 
-            if !exact_request_replay
+            if budget.is_none()
+                && !exact_request_replay
                 && tools_count > 0
                 && Self::is_native_tool_schema_unsupported(status, &sanitized)
             {
@@ -15759,6 +15794,66 @@ mod tests {
         assert_eq!(second.arguments, r#"{"command":"date"}"#);
     }
 
+    fn tool_call_delta_at(index: usize) -> StreamToolCallDelta {
+        StreamToolCallDelta {
+            index: Some(index),
+            id: None,
+            function: Some(StreamFunctionDelta {
+                name: Some("shell".to_string()),
+                arguments: None,
+                extensions: Default::default(),
+            }),
+            name: None,
+            arguments: None,
+            extra_content: None,
+            extensions: Default::default(),
+        }
+    }
+
+    #[test]
+    fn stream_tool_call_index_of_usize_max_is_a_malformed_stream() {
+        let mut tool_calls = vec![StreamToolCallAccumulator::default()];
+        let result = apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(usize::MAX));
+        assert!(matches!(result, Err(StreamError::Json(_))), "{result:?}");
+        assert_eq!(tool_calls.len(), 1);
+    }
+
+    #[test]
+    fn stream_tool_call_index_far_past_the_open_calls_is_a_malformed_stream() {
+        let mut tool_calls = Vec::new();
+        let result = apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(1_000_000));
+        assert!(matches!(result, Err(StreamError::Json(_))), "{result:?}");
+        assert!(tool_calls.is_empty());
+    }
+
+    #[test]
+    fn stream_tool_call_index_may_skip_a_few_slots_but_not_more() {
+        let mut tool_calls = Vec::new();
+        let step = MAX_STREAM_TOOL_CALL_INDEX_STEP;
+        assert!(apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(step)).is_ok());
+        assert_eq!(tool_calls.len(), step + 1);
+
+        let too_far = tool_calls.len() + step + 1;
+        assert!(
+            apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(too_far)).is_err()
+        );
+        assert_eq!(tool_calls.len(), step + 1);
+    }
+
+    #[test]
+    fn stream_tool_call_slots_stop_at_the_cap() {
+        let mut tool_calls = Vec::new();
+        for index in 0..MAX_STREAM_TOOL_CALL_SLOTS {
+            assert!(
+                apply_stream_tool_call_delta(&mut tool_calls, &tool_call_delta_at(index)).is_ok(),
+                "slot {index} is within the cap"
+            );
+        }
+        let over = tool_call_delta_at(MAX_STREAM_TOOL_CALL_SLOTS);
+        assert!(apply_stream_tool_call_delta(&mut tool_calls, &over).is_err());
+        assert_eq!(tool_calls.len(), MAX_STREAM_TOOL_CALL_SLOTS);
+    }
+
     #[test]
     fn stream_tool_call_accumulator_mistral_normalizes_invalid_id() {
         let mut acc = StreamToolCallAccumulator::default();
@@ -15925,6 +16020,50 @@ mod tests {
         assert_eq!(usage.input_tokens, Some(13313));
         assert_eq!(usage.output_tokens, Some(175));
         assert_eq!(usage.cached_input_tokens, Some(384));
+        assert_eq!(usage.provider_total_tokens, Some(13488));
+        assert_eq!(usage.reasoning_tokens, Some(100));
+    }
+
+    #[test]
+    fn usage_info_keeps_provider_total_when_reasoning_is_only_in_total() {
+        // Gemini-via-compat shape: thinking tokens appear only in total_tokens.
+        let json = r#"{
+            "choices": [{"message": {"content": "OK"}}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "total_tokens": 27
+            }
+        }"#;
+        let resp: ApiChatResponse = serde_json::from_str(json).unwrap();
+        let usage = resp.usage.unwrap().into_provider_usage();
+        assert_eq!(usage.input_tokens, Some(10));
+        assert_eq!(usage.output_tokens, Some(2));
+        assert_eq!(usage.provider_total_tokens, Some(27));
+        assert_eq!(usage.reasoning_tokens, None);
+    }
+
+    #[test]
+    fn usage_info_ignores_malformed_completion_tokens_details() {
+        for details in [r#""n/a""#, "[]", "[123]", "7"] {
+            let json = format!(
+                r#"{{
+                    "choices": [{{"message": {{"content": "OK"}}}}],
+                    "usage": {{
+                        "prompt_tokens": 10,
+                        "completion_tokens": 2,
+                        "total_tokens": 27,
+                        "completion_tokens_details": {details}
+                    }}
+                }}"#
+            );
+            let resp: ApiChatResponse = serde_json::from_str(&json).unwrap();
+            let usage = resp.usage.unwrap().into_provider_usage();
+            assert_eq!(usage.input_tokens, Some(10));
+            assert_eq!(usage.output_tokens, Some(2));
+            assert_eq!(usage.provider_total_tokens, Some(27));
+            assert_eq!(usage.reasoning_tokens, None);
+        }
     }
 
     #[test]
@@ -19140,6 +19279,49 @@ mod tests {
     }
 
     #[test]
+    fn replay_pairs_parallel_result_ids_and_names_after_damage() {
+        let provider = make_model_provider("mistral", "https://api.mistral.ai", None);
+        let calls = r#"{"tool_calls":[{"id":"call_alpha","name":"read","arguments":"{}"},{"id":"call_beta","name":"list","arguments":"{}"}]}"#;
+        let completed = r#"{"tool_call_id":"call_beta","content":"listed"}"#;
+        for (first, second) in [
+            (completed.to_owned(), "partial result".to_owned()),
+            (
+                format!("{completed}\nfollow up"),
+                r#"{"content":"read result"}"#.to_owned(),
+            ),
+        ] {
+            let input = [
+                ChatMessage::assistant(calls),
+                ChatMessage::tool(first),
+                ChatMessage::tool(second),
+            ];
+            let native = provider.convert_messages_for_native(&input, true);
+            let assistant = native[0].tool_calls.as_ref().unwrap();
+            for (result, call, name) in [(1, 1, "list"), (2, 0, "read")] {
+                let normalized = assistant[call].id.as_deref().unwrap();
+                assert_eq!(normalized.len(), 9);
+                assert_eq!(native[result].tool_call_id.as_deref(), Some(normalized));
+                assert_eq!(native[result].name.as_deref(), Some(name));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_turn_ends_id_recovery_for_the_previous_batch() {
+        let provider = make_model_provider("test", "https://example.com", None);
+        let input = [
+            ChatMessage::assistant(
+                r#"{"tool_calls":[{"id":"old","name":"read","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::user("next turn"),
+            ChatMessage::tool("partial result"),
+        ];
+        let native = provider.convert_messages_for_native(&input, true);
+        assert!(native[2].tool_call_id.is_none());
+        assert!(native[2].name.is_none());
+    }
+
+    #[test]
     fn convert_messages_for_native_tool_fallbacks_to_last_assistant_tool_call_id() {
         let provider = make_model_provider("test", "https://example.com", None);
         let messages = vec![
@@ -19609,3 +19791,84 @@ mod qwen_video_tests;
 #[cfg(test)]
 #[path = "compatible_mcp_video_tests.rs"]
 mod mcp_video_tests;
+
+#[cfg(test)]
+mod attempt_budget_tests {
+    use super::*;
+    use crate::bounded::tests as fixture;
+
+    #[tokio::test]
+    async fn compatible_shares_budget_across_calls() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(200, fixture::CHAT_OK),
+            fixture::Reply::json(200, fixture::CHAT_OK),
+        ])
+        .await;
+        let provider = OpenAiCompatibleModelProvider::builder("fixture")
+            .display_name("fixture")
+            .auth_style(AuthStyle::Bearer)
+            .base_url(&server.url)
+            .credential(Some("fixture-key"))
+            .build();
+        fixture::assert_two_requests(&provider, &server).await;
+    }
+
+    #[tokio::test]
+    async fn denied_internal_retry_preserves_the_provider_cause() {
+        let server = fixture::server(vec![fixture::Reply::json(
+            400,
+            r#"{"error":{"message":"Function tools with reasoning effort are not supported"}}"#,
+        )])
+        .await;
+        let provider = OpenAiCompatibleModelProvider::builder("fixture")
+            .display_name("fixture")
+            .auth_style(AuthStyle::Bearer)
+            .base_url(&server.url)
+            .credential(Some("fixture-key"))
+            .build();
+        let budget = crate::traits::GenerationAttemptBudget::new(1);
+        let tools = [zeroclaw_api::tool::ToolSpec::new(
+            "fixture",
+            "fixture",
+            serde_json::json!({"type":"object"}),
+        )];
+        let error =
+            fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, Some(&tools)))
+                .await
+                .unwrap_err();
+        assert!(
+            error.is::<crate::traits::GenerationAttemptBudgetExhausted>(),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("reasoning effort"));
+        assert_eq!(server.requests.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_calls_do_not_switch_to_prompt_history() {
+        let server = fixture::server(vec![
+            fixture::Reply::json(400, "function calling is not supported"),
+            fixture::Reply::json(200, fixture::CHAT_OK),
+        ])
+        .await;
+        let provider = OpenAiCompatibleModelProvider::builder("fixture")
+            .display_name("fixture")
+            .auth_style(AuthStyle::Bearer)
+            .base_url(&server.url)
+            .credential(Some("fixture-key"))
+            .build();
+        let budget = crate::traits::GenerationAttemptBudget::new(2);
+        let tools = [zeroclaw_api::tool::ToolSpec::new(
+            "fixture",
+            "fixture",
+            serde_json::json!({"type":"object"}),
+        )];
+        let error =
+            fixture::at_endpoint(&server.url, fixture::call(&provider, &budget, Some(&tools)))
+                .await
+                .unwrap_err();
+        assert!(!error.is::<crate::traits::GenerationAttemptBudgetExhausted>());
+        assert_eq!(server.requests.lock().len(), 1);
+        assert_eq!(budget.remaining(), 1);
+    }
+}
