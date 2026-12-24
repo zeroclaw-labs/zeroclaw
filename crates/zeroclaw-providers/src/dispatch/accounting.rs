@@ -1281,9 +1281,20 @@ pub(crate) fn record_stream_semantic_rejection_usage(usage: TokenUsage) {
             return;
         }
         state.logical_success = false;
-        if let Some(node) = state.nodes.iter_mut().rev().find(|node| !node.composite)
-            && !node.stream_usage_untrusted
-        {
+        if let Some(node) = state.nodes.iter_mut().rev().find(|node| !node.composite) {
+            let usage = if node.stream_usage_untrusted {
+                // The final stream event can differ from the provider's retained
+                // observation. Validate what was measured, not the final event.
+                let Some(AttemptUsageOutcome::OutcomeUnknown {
+                    observed: Some(observed),
+                }) = &node.outcome
+                else {
+                    return;
+                };
+                observed.clone()
+            } else {
+                usage
+            };
             node.outcome = Some(match classify_usage(Some(usage)) {
                 AttemptUsageOutcome::Complete(usage) => AttemptUsageOutcome::OutcomeUnknown {
                     observed: Some(usage),
@@ -1466,6 +1477,70 @@ mod tests {
                 if matches!(attempt.outcome(), AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
                     if usage.input_tokens == Some(8) && usage.output_tokens == Some(3))));
         }
+    }
+
+    #[tokio::test]
+    async fn semantic_rejection_validates_untrusted_stream_counts() {
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for (input, output, invalid) in [
+            (Some(8), None, Some(InvalidUsageReason::MissingOutput)),
+            (None, Some(3), Some(InvalidUsageReason::MissingInput)),
+            (
+                Some(u64::MAX),
+                Some(1),
+                Some(InvalidUsageReason::TotalOverflow),
+            ),
+            (Some(8), Some(0), None),
+            (Some(8), Some(3), None),
+            (None, None, None),
+        ] {
+            for reject in [false, true] {
+                let collector = CallAccountingCollector::default();
+                collector
+                    .scope(async {
+                        let lease = AttemptLease::begin("provider".into(), "model".into()).unwrap();
+                        lease
+                            .poll_scope(NativeIncompleteObserver::current)
+                            .unwrap()
+                            .record_untrusted_stream_usage(
+                                (input.is_some() || output.is_some()).then_some(TokenUsage {
+                                    input_tokens: input,
+                                    output_tokens: output,
+                                    ..TokenUsage::default()
+                                }),
+                            );
+                        lease.finish_stream();
+                        if reject {
+                            record_stream_semantic_rejection_usage(TokenUsage {
+                                input_tokens: input.or(Some(0)),
+                                output_tokens: output,
+                                ..TokenUsage::default()
+                            });
+                        }
+                    })
+                    .await;
+                let (attempts, _) = collector.close();
+                let [attempt] = attempts.as_slice() else {
+                    panic!("expected one stream attempt: {attempts:?}");
+                };
+                let (observed, reason) = match attempt.outcome() {
+                    AttemptUsageOutcome::Invalid { observed, reason } => {
+                        (Some(observed), Some(*reason))
+                    }
+                    AttemptUsageOutcome::OutcomeUnknown { observed } => (observed.as_ref(), None),
+                    other => panic!("unexpected outcome: {other:?}"),
+                };
+                actual.push((
+                    reject,
+                    observed.and_then(|usage| usage.input_tokens),
+                    observed.and_then(|usage| usage.output_tokens),
+                    reason,
+                ));
+                expected.push((reject, input, output, invalid.filter(|_| reject)));
+            }
+        }
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test]

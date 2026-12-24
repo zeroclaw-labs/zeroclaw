@@ -2808,12 +2808,26 @@ mod streaming_fallback_tests {
         Arc<AtomicUsize>,
         tokio::task::JoinHandle<()>,
     ) {
+        native_stream_fixture(
+            [LIMIT_OPEN, before_limit, LIMIT_TAIL, after_limit, stop].concat(),
+            nonstream,
+        )
+        .await
+    }
+
+    async fn native_stream_fixture(
+        sse: String,
+        nonstream: LimitFixtureReply,
+    ) -> (
+        zeroclaw_providers::anthropic::AnthropicModelProvider,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use axum::response::IntoResponse;
         let address = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", address.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
         let request_count = Arc::clone(&calls);
-        let sse = [LIMIT_OPEN, before_limit, LIMIT_TAIL, after_limit, stop].concat();
         let app = Router::new().route(
             "/v1/messages",
             post(move |axum::Json(request): axum::Json<serde_json::Value>| {
@@ -2871,6 +2885,128 @@ mod streaming_fallback_tests {
                 .base_url(&base)
                 .build();
         (provider, calls, server)
+    }
+
+    async fn stream_with_optional_output(
+        visible: bool,
+        output: Option<u64>,
+    ) -> ProviderCallOutcome {
+        let open = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":8}}}\n\n";
+        let text = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"visible\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+        );
+        let usage = output.map_or_else(
+            || serde_json::json!({}),
+            |output| serde_json::json!({"output_tokens": output}),
+        );
+        let delta = serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": usage,
+        });
+        let text = if visible { text } else { "" };
+        let sse = format!("{open}{text}data: {delta}\n\n{LIMIT_CLOSE}");
+        let (native, calls, server) = native_stream_fixture(sse, LimitFixtureReply::Success).await;
+        let provider =
+            ReliableModelProvider::new("test", vec![("primary".into(), Box::new(native))], 0, 0);
+        let outcome = call_native_limit(
+            &recovery_test_ctx(&NoopObserver, &PacingConfig::default()),
+            &provider,
+        )
+        .await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        let expected_requests = if visible { 1 } else { 2 };
+        assert_eq!(calls.load(Ordering::Relaxed), expected_requests);
+        assert_eq!(outcome.attempts.len(), expected_requests);
+        let expected_text = if visible { "visible" } else { "recovered" };
+        assert_eq!(
+            outcome.chat_result.as_ref().unwrap().text.as_deref(),
+            Some(expected_text)
+        );
+        outcome
+    }
+
+    fn settle_rejected_stream_rows(
+        attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
+    ) -> Vec<zeroclaw_config::cost::types::CostRecord> {
+        let workspace = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(
+            crate::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let pricing = Arc::new(std::collections::HashMap::from([(
+            "primary".into(),
+            [
+                ("requested-model.input".into(), 1.0),
+                ("requested-model.output".into(), 2.0),
+            ]
+            .into_iter()
+            .collect(),
+        )]));
+        let context = ToolLoopCostTrackingContext::new(tracker, pricing);
+        TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(context), || {
+            crate::agent::cost::settle_provider_attempts(attempts, None);
+        });
+        match std::fs::read_to_string(workspace.path().join("state/costs.jsonl")) {
+            Ok(rows) => rows
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("reading isolated cost ledger: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_native_stream_does_not_price_omitted_output() {
+        use zeroclaw_providers::dispatch::{AttemptUsageOutcome, InvalidUsageReason};
+
+        // Check the control before the failing case, including its durable row.
+        let zero = stream_with_optional_output(false, Some(0)).await;
+        let rows = settle_rejected_stream_rows(&zero.attempts[..1]);
+        let [row] = rows.as_slice() else {
+            panic!("expected one rejected cost row for measured zero: {rows:?}");
+        };
+        assert_eq!((row.usage.input_tokens, row.usage.output_tokens), (8, 0));
+        assert!((row.usage.cost_usd - 8.0 / 1_000_000.0).abs() < 1e-12);
+
+        let omitted = stream_with_optional_output(false, None).await;
+        let rejected = &omitted.attempts[..1];
+        let rows = settle_rejected_stream_rows(rejected);
+        assert!(
+            matches!(rejected[0].outcome(), AttemptUsageOutcome::Invalid {
+                observed,
+                reason: InvalidUsageReason::MissingOutput,
+            } if observed.input_tokens == Some(8) && observed.output_tokens.is_none())
+                && rows.is_empty(),
+            "rejected attempt: {:?}; ledger rows: {rows:?}",
+            rejected[0].outcome()
+        );
+    }
+
+    #[tokio::test]
+    async fn unclassified_native_stream_cannot_price_incomplete_rejected_usage() {
+        use zeroclaw_providers::dispatch::AttemptUsageOutcome;
+
+        let outcome = stream_with_optional_output(true, None).await;
+        assert!(
+            matches!(outcome.attempts[0].outcome(), AttemptUsageOutcome::OutcomeUnknown {
+                observed: Some(observed),
+            } if observed.input_tokens == Some(8) && observed.output_tokens.is_none())
+        );
+        // A later protocol rejection settles these attempts without calling
+        // the semantic-empty rejection recorder.
+        let rows = settle_rejected_stream_rows(&outcome.attempts);
+        assert!(rows.is_empty(), "unexpected rejected cost rows: {rows:?}");
     }
 
     async fn call_native_limit(
