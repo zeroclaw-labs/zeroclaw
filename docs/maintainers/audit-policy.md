@@ -95,7 +95,11 @@ The entry before that, the wasmtime-wasi CVE bundle tracked
 in **#8519** (`RUSTSEC-2026-0149`, `-0182`, `-0188`, then `-0222`), was
 cleared by the `45.0.3` bump in PR #8542 and the subsequent `47.0.3`
 bump in PR #9589, which also removed the temporary waivers from both
-files.
+files. Later Wasmtime `48.0.11` advisories `RUSTSEC-2026-0691`,
+`-0692`, and `-0693` are patched at `48.0.12`. Matrix SDK `0.20.0`
+advisories `RUSTSEC-2026-0699` through `-0704` are patched at `0.20.1`.
+Neither set needed a new ignore: the lockfile now resolves the patched
+versions.
 
 **Process for this category:**
 
@@ -151,14 +155,26 @@ per the advisory, or the advisory itself is withdrawn):
   cargo-deny graph. Track the dependency migration in #9602; remove
   the ignore when the affected retained copy is repaired or removed.
 - **macro / font helpers (1 entry, `RUSTSEC-2024-0388`)**:
-  `derivative`. Present in `Cargo.lock` but not in cargo-deny's
-  resolved graph; tracking #8519.
+  `derivative` 2.2.0 is unmaintained, with no patched release. Its
+  lockfile path is `matrix_indexed_db_futures` 0.7.0 to
+  `wasm_evt_listener` 0.1.0. Present in `Cargo.lock` but not in
+  cargo-deny's resolved graph. Durable acceptance: informational
+  warning under bare `cargo audit`; revisit when that path leaves the
+  lockfile or a maintained replacement lands. Tracking #8519.
 - **`bincode` (`RUSTSEC-2025-0141`)**: locked `bincode` 2.0.1 remains
-  unmaintained. Present in `Cargo.lock` but not in cargo-deny's
-  resolved graph; tracking #8519.
+  unmaintained, with no patched release. Lockfile parents are
+  `probe-rs` 0.32.0 and `probe-rs-target` 0.32.0. Present in
+  `Cargo.lock` but not in cargo-deny's resolved graph. Durable
+  acceptance: informational warning under bare `cargo audit`; revisit
+  when those parents leave the lockfile or migrate off `bincode`.
+  Tracking #8519.
 - **`instant` (`RUSTSEC-2024-0384`)**: informational-only unmaintained
-  advisory. Present in `Cargo.lock` but not in cargo-deny's resolved
-  graph; tracking #8519.
+  advisory, with no patched release. Lockfile parents are `fastrand`
+  1.9.0 and `nostr` 0.44.7. Present in `Cargo.lock` but not in
+  cargo-deny's resolved graph. Durable acceptance: informational
+  warning under bare `cargo audit`; revisit with the Nostr 0.45
+  migration in #9602 or when `fastrand` drops `instant`. Tracking
+  #8519.
 
 Resolved (safe to drop from both files — either the crate is gone
 from `Cargo.lock` entirely, every locked version is patched /
@@ -210,17 +226,21 @@ unaffected by the advisory, or the advisory itself was withdrawn):
 - **#8519**: *Reconcile cargo-audit ignores and remediate wasmtime-wasi
   CVEs.* Master issue for the audit/deny drift. The wasmtime-wasi CVE
   bundle is fully remediated (PR #8542, then PR #9589) and no longer
-  needs an ignore in either file. The GTK3 stack and unic-* ignores
-  are removed from `.cargo/audit.toml`: the GTK3 unmaintained
-  advisories were withdrawn, `glib` 0.22.11 is patched, and the five
-  unic crates left `Cargo.lock`. `derivative`, `bincode`, and
-  `instant` remain audit-only ignores because those crates are still
-  locked and still reported. `rand` is removed from both files because
-  every locked version (0.8.6, 0.9.4, 0.10.1) is patched per the
-  advisory, not because the crate left `Cargo.lock`. Remaining
-  deny+audit live ignore: `rustls-pemfile`. Remaining audit-only
-  ignores: `lru` (1, tracked in #9602), the `cookie` 0.16.2 waiver
-  (1, tracked in #12693), plus `derivative`, `bincode`, and `instant`.
+  needs an ignore in either file. Wasmtime is now `48.0.12`, which
+  patches `RUSTSEC-2026-0691`, `-0692`, and `-0693`. Matrix SDK is
+  now `0.20.1`, which patches `RUSTSEC-2026-0699` through `-0704`.
+  The GTK3 stack and unic-* ignores are removed from
+  `.cargo/audit.toml`: the GTK3 unmaintained advisories were
+  withdrawn, `glib` 0.22.11 is patched, and the five unic crates left
+  `Cargo.lock`. `derivative`, `bincode`, and `instant` remain
+  audit-only ignores because those crates are still locked and still
+  reported; each has a durable acceptance rationale and revisit point
+  above. `rand` is removed from both files because every locked
+  version (0.8.6, 0.9.4, 0.10.1) is patched per the advisory, not
+  because the crate left `Cargo.lock`. Remaining deny+audit live
+  ignore: `rustls-pemfile`. Remaining audit-only ignores: `lru` (1,
+  tracked in #9602), the `cookie` 0.16.2 waiver (1, tracked in
+  #12693), plus `derivative`, `bincode`, and `instant`.
 - **#9899**: *Remove the `matrix-sdk -> imbl` advisory waivers.* Closed by
   the `matrix-sdk` 0.19 bump. The resolved graph and `Cargo.lock` no longer
   contain `bitmaps` or an affected `imbl-sized-chunks`, so
@@ -269,6 +289,15 @@ two tools have drifted again. Open or update the tracking issue.
 
 ## Change log
 
+- 2026-12-23: Bumped Wasmtime to `48.0.12` and Matrix SDK to `0.20.1`.
+  Those versions patch `RUSTSEC-2026-0691` through `-0693` and
+  `RUSTSEC-2026-0699` through `-0704`. No new advisory ignore was
+  added. Precompiled `.cwasm` components must be rebuilt for the
+  exact Wasmtime `48.0.12` pin.
+- 2026-12-23: Recorded durable acceptance and revisit points for the
+  remaining audit-only unmaintained ignores: `derivative`
+  (`RUSTSEC-2024-0388`), `bincode` (`RUSTSEC-2025-0141`), and
+  `instant` (`RUSTSEC-2024-0384`).
 - 2026-12-23: Removed 16 stale audit-only ignores from `.cargo/audit.toml`.
   The ten gtk-rs GTK3 unmaintained advisories (`RUSTSEC-2024-0411`
   through `-0420`) were withdrawn on 2026-08-14. `glib` 0.22.11 is
