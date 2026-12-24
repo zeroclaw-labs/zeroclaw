@@ -3254,7 +3254,30 @@ mod tests {
         backend.append("typed", &result).unwrap();
 
         let restored = backend.try_load("typed").unwrap();
-        assert_eq!(restored, vec![call, result]);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].role, "assistant");
+        assert_eq!(restored[0].content, "thinking");
+        assert_eq!(restored[0].tool_calls[0].id, "call-1");
+        assert_eq!(
+            restored[0].reasoning_content.as_deref(),
+            Some("private reasoning")
+        );
+        assert_eq!(restored[1].role, "tool");
+        assert_eq!(restored[1].content, "done");
+        assert_eq!(
+            restored[1]
+                .tool_result
+                .as_ref()
+                .map(|metadata| metadata.tool_call_id.as_str()),
+            Some("call-1")
+        );
+        assert_eq!(
+            restored[1]
+                .tool_result
+                .as_ref()
+                .and_then(|metadata| metadata.success),
+            Some(true)
+        );
 
         let conn = backend.conn.lock();
         conn.execute(
