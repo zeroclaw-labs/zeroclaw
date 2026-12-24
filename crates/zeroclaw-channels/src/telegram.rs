@@ -13049,7 +13049,7 @@ mod tests {
 
     async fn assert_poll_continues(rejected: bool) {
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
         let server = MockServer::start().await;
         let old_poll = "/bot41:initial/getUpdates";
         let next_poll = "/bot41:candidate/getUpdates";
@@ -13061,12 +13061,24 @@ mod tests {
             .up_to_n_times(1)
             .mount(&server)
             .await;
+        // Refuse the old token only once the new one is checked. The pause after
+        // the refusal has then just begun when the token changes.
+        let revoked = Arc::new(AtomicBool::new(false));
         if rejected {
+            let revoked = revoked.clone();
             Mock::given(method("POST"))
                 .and(path(old_poll))
-                .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
-                    "ok": false, "error_code": 401, "description": "Unauthorized"
-                })))
+                .respond_with(move |_: &Request| {
+                    if revoked.load(Ordering::Relaxed) {
+                        ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                            "ok": false, "error_code": 401, "description": "Unauthorized"
+                        }))
+                    } else {
+                        ResponseTemplate::new(200)
+                            .set_delay(Duration::from_millis(20))
+                            .set_body_json(serde_json::json!({"ok": true, "result": []}))
+                    }
+                })
                 .mount(&server)
                 .await;
         }
@@ -13102,12 +13114,13 @@ mod tests {
                 ..TelegramConfig::default()
             },
         );
-        let authority = LiveConfigAuthority::new(config.clone());
+        let authority = LiveConfigAuthority::for_tests(config.clone());
         let channel =
             TelegramChannel::new("41:initial".into(), "fixture", Arc::new(Vec::new), false)
                 .with_mock_api_base(server.uri())
                 .with_persistence_authority(authority.clone());
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut rotated = None;
         let observe = async {
             for path in [old_poll, next_poll] {
                 loop {
@@ -13121,11 +13134,6 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 if path == old_poll {
-                    if rejected {
-                        while channel.listener_health() != Some(ListenerHealth::Unhealthy) {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    }
                     let mut next = config.clone();
                     next.channels.telegram.get_mut("fixture").unwrap().bot_token =
                         "41:candidate".into();
@@ -13135,10 +13143,15 @@ mod tests {
                         .await
                         .unwrap()
                         .unwrap();
+                    revoked.store(true, Ordering::Relaxed);
+                    while rejected && channel.listener_health() != Some(ListenerHealth::Unhealthy) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
                     commit
                         .publish(commit.next_revision().unwrap(), next)
                         .unwrap();
                     ready();
+                    rotated = Some(Instant::now());
                     let status = authority.application_status();
                     let record = status
                         .records
@@ -13153,6 +13166,13 @@ mod tests {
                         "applied_live"
                     );
                 } else {
+                    // Time only this step. Those before it can take seconds on a
+                    // busy machine.
+                    let waited = rotated.expect("the token has changed").elapsed();
+                    assert!(
+                        waited < Duration::from_secs(4),
+                        "waited {waited:?} of the 5s pause or the 30s poll"
+                    );
                     while channel.listener_health() != Some(ListenerHealth::Healthy) {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
@@ -13169,7 +13189,7 @@ mod tests {
         };
         tokio::select! {
             _ = channel.listen(tx) => panic!("listener ended during handover"),
-            outcome = tokio::time::timeout(Duration::from_secs(3), observe) => outcome.unwrap(),
+            outcome = tokio::time::timeout(TELEGRAM_MOCK_TEST_TIMEOUT, observe) => outcome.unwrap(),
         }
         // A surviving sender does not make the stopped listener eligible.
         let commit = authority.begin_config_commit().await.unwrap();
@@ -13207,7 +13227,7 @@ mod tests {
                 ..TelegramConfig::default()
             },
         );
-        let live = LiveConfigAuthority::new(old.clone());
+        let live = LiveConfigAuthority::for_tests(old.clone());
         let listener = Arc::new(
             TelegramChannel::new("41:initial".into(), "fixture", Arc::new(Vec::new), false)
                 .with_mock_api_base(server.uri())
@@ -13343,17 +13363,19 @@ mod tests {
                 while channel.listener_health() != Some(ListenerHealth::Unhealthy) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+                // Count from the start of the pause. The new token is checked
+                // during it, which can take a second or more on a busy machine.
+                let paused = Instant::now();
                 let (_commit, install) =
                     publish_rotation(&authority, "41:candidate").await.unwrap();
                 install();
-                let rotated = Instant::now();
                 loop {
                     let requests = server.requests();
                     if let Some(poll) = requests
                         .iter()
                         .find(|request| request.path == "/bot41:candidate/getUpdates")
                     {
-                        return (rotated.elapsed(), poll.body["offset"].clone());
+                        return (paused.elapsed(), poll.body["offset"].clone());
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -13365,7 +13387,7 @@ mod tests {
                 }
             };
             assert!(
-                waited < Duration::from_secs(4),
+                waited < Duration::from_millis(4500),
                 "startup={startup} body={body}: waited {waited:?} of the 5s pause"
             );
             assert_eq!(offset, if startup { 0 } else { 78 });
@@ -13520,7 +13542,7 @@ mod tests {
                 ..TelegramConfig::default()
             },
         );
-        let authority = LiveConfigAuthority::new(config);
+        let authority = LiveConfigAuthority::for_tests(config);
         let channel = TelegramChannel::new(
             token.into(),
             "fixture",
