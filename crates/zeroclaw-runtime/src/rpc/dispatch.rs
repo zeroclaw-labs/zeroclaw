@@ -3603,8 +3603,11 @@ impl RpcDispatcher {
         // Both set and set-many reach this point. Preparing a drain only
         // captures handles. An eligible single semantic change can replace it.
         let telegram_rotation = if effects.channel_generation.is_some() {
+            // Boxed, so that the await doesn't add a whole `Config` to the
+            // future of every config write.
+            let current = Box::new(commit.current_config());
             commit
-                .prepare_telegram_rotation(&commit.current_config(), &snapshot)
+                .prepare_telegram_rotation(&current, &snapshot)
                 .await
                 .map_err(|refused| rpc_err(INVALID_PARAMS, refused.to_string()))?
         } else {
