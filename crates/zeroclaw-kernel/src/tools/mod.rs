@@ -4647,6 +4647,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let workspace = tmp.path().canonicalize().unwrap().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("notes.txt"), "still readable").unwrap();
         let security = Arc::new(SecurityPolicy {
             autonomy: crate::security::AutonomyLevel::Full,
             workspace_dir: workspace.clone(),
@@ -4758,14 +4759,24 @@ mod tests {
                 assert_eq!(choice.chosen_for, configured, "{case}");
                 assert_eq!(refused(choice.sandbox.as_ref(), &case), refusal, "{case}");
 
+                let tool = |name: &str| {
+                    built
+                        .tools
+                        .iter()
+                        .find(|tool| tool.name() == name)
+                        .unwrap_or_else(|| panic!("{case}: {name} is registered"))
+                };
+                // A tool that needs neither the runtime nor the sandbox works.
+                let read = tool("file_read")
+                    .execute(serde_json::json!({"path": "notes.txt"}))
+                    .await
+                    .expect(&case);
+                assert!(read.success, "{case}: {:?}", read.error);
+                assert!(read.output.contains("still readable"), "{case}");
+
                 // The registry's own shell tool gives the mismatch as its
                 // reason in both directions, and starts nothing.
-                let shell = built
-                    .tools
-                    .iter()
-                    .find(|tool| tool.name() == "shell")
-                    .unwrap_or_else(|| panic!("{case}: the shell tool is registered"));
-                let error = shell
+                let error = tool("shell")
                     .execute(serde_json::json!({"command": "echo probe"}))
                     .await
                     .expect_err(&case)
