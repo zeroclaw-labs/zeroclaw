@@ -123,10 +123,7 @@ pub(crate) fn redact_session_prompt_attachments_for_export(prompt: &str) -> Cow<
     let Some((host, _)) = prompt.split_once(section) else {
         return Cow::Borrowed(prompt);
     };
-    Cow::Owned(format!(
-        "{}{SESSION_PROMPTS_EXPORT_MARKER}",
-        host.trim_end()
-    ))
+    Cow::Owned(format!("{host}{SESSION_PROMPTS_EXPORT_MARKER}"))
 }
 
 /// Replace sensitive session-prompt tool exchanges at non-provider export

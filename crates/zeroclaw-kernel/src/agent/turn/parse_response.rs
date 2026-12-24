@@ -482,7 +482,11 @@ pub(crate) async fn record_accepted_chat_response(
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "cost_usd": cost_usd,
-                "raw_response": scrub_credentials(response_text),
+                "raw_response": scrub_credentials(
+                    &crate::agent::prompt::redact_session_prompt_text_protocol_for_export(
+                        response_text,
+                    ),
+                ),
                 "native_tool_calls": native_tool_calls.len(),
                 "parsed_tool_calls": parsed_tool_calls,
                 "trace_id": ctx.turn_id,

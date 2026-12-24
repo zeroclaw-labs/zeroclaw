@@ -155,10 +155,7 @@ mod tests {
         assert_eq!(messages.len(), 1);
 
         assert!(messages[0].reasoning_content.is_none());
-        assert_eq!(
-            messages[0].content,
-            "answer\n<tool_call>{\"arguments\":{},\"name\":\"shell\"}</tool_call>"
-        );
+        assert_eq!(messages[0].content, "answer");
     }
 
     #[test]
@@ -178,7 +175,10 @@ mod tests {
         let messages = dispatcher.to_provider_messages(&history);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, "assistant");
-        assert_eq!(messages[0].content, "answer");
+        assert_eq!(
+            messages[0].content,
+            "answer\n<tool_call>{\"arguments\":{},\"name\":\"shell\"}</tool_call>"
+        );
         assert!(messages[0].tool_calls.is_empty());
         assert!(messages[0].reasoning_content.is_none());
 
