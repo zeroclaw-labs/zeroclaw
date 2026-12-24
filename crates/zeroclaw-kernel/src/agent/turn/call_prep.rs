@@ -478,18 +478,32 @@ pub(crate) async fn prepare_tool_calls(
                 }
             }
 
-            // ── Approval hook ────────────────────────────────
-            // The batch position comes from this enumeration, so the card can say
-            // which of the model's calls it is describing. It counts every call in
-            // the batch, not just the ones that need approval.
-            let position = zeroclaw_api::channel::ApprovalPosition {
-                index: u32::try_from(idx + 1).unwrap_or(u32::MAX),
-                total: u32::try_from(tool_calls.len()).unwrap_or(u32::MAX),
-            };
-            let gate = gate_tool_approval(ctx, &tool_name, &tool_args, iteration, position);
-            let gate = match native_prepared.as_ref() {
-                Some(prepared) => zeroclaw_api::session_events::capture::scope_tool_preparation(Arc::clone(prepared), gate).await,
-                None => gate.await,
+        crate::agent::set_runtime_approved_arg(&tool_name, &mut tool_args, false);
+        let sensitive_session_prompt = is_sensitive_session_prompt_tool(&tool_name);
+
+        let requires_prompt = ctx
+            .approval
+            .map(|mgr| mgr.needs_approval(&tool_name))
+            .unwrap_or(false);
+
+        // A call that would prompt but names a tool this turn cannot dispatch
+        // gets the executor's own answer now: approving it would run nothing.
+        // Execution resolves the same way and prompt-gated batches run
+        // sequentially, so the answer is the one approval would have led to.
+        // A `tool_search` earlier in the batch can activate a deferred tool
+        // before this call runs, so after one the call keeps today's order.
+        if requires_prompt
+            && !executable_calls
+                .iter()
+                .any(|prepared| prepared.name == crate::tools::ToolSearchTool::NAME)
+        {
+            let dispatch = crate::agent::tool_execution::ToolDispatchContext {
+                tools_registry,
+                activated_tools,
+                excluded_tools,
+                approval: None,
+                model_switch_callback: None,
+                interactive_authorization: false,
             };
             let approved = match gate {
                     ApprovalGateOutcome::Proceed { approved } => approved,
@@ -554,6 +568,176 @@ pub(crate) async fn prepare_tool_calls(
                 ordered_results[idx] = Some((tool_name.clone(), call.tool_call_id.clone(), duplicate));
                 continue;
             }
+            if !prompt_approval_tool_signatures.insert(prompt_signature) {
+                let repeated = format!(
+                    "Agent loop aborted: repeated prompt-required tool call '{tool_name}' with identical arguments before approval."
+                );
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "model": ctx.model,
+                            "iteration": iteration + 1,
+                            "tool": tool_name.clone(),
+                            "arguments": scrub_credentials(&tool_args.to_string()),
+                            "result": repeated,
+                            "trace_id": ctx.turn_id,
+                        })),
+                    "tool_call_result"
+                );
+                if let Some(tx) = ctx.on_delta {
+                    let _ = tx
+                        .send(StreamDelta::Status(format!(
+                            "\u{274c} {}: {}\n",
+                            tool_name, repeated
+                        )))
+                        .await;
+                }
+                // Preparation aborts after earlier calls in this batch were
+                // retained: none of them (nor this call) can reach execution,
+                // so each gets exactly one abandonment.
+                for (retained_context, retained_tool) in &retained_hook_contexts {
+                    abandon_prepared_context(ctx, retained_context, retained_tool).await;
+                }
+                if let Some(hook_context) = hook_context.as_ref() {
+                    abandon_prepared_context(ctx, hook_context, &tool_name).await;
+                }
+                return Err(PreparationAborted {
+                    error: TurnStop::close_out(TurnStopCode::PromptRequiredRepeat, repeated).into(),
+                    ordered_results,
+                });
+            }
+        }
+
+        // ── Approval hook ────────────────────────────────
+        // The batch position comes from this enumeration, so the card can say
+        // which of the model's calls it is describing. It counts every call in
+        // the batch, not just the ones that need approval.
+        let position = zeroclaw_api::channel::ApprovalPosition {
+            index: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+            total: u32::try_from(tool_calls.len()).unwrap_or(u32::MAX),
+        };
+        let approved =
+            match gate_tool_approval(ctx, &tool_name, &tool_args, iteration, position).await {
+                ApprovalGateOutcome::Proceed { approved } => approved,
+                ApprovalGateOutcome::Deny(outcome) | ApprovalGateOutcome::Replace(outcome) => {
+                    // The before phase ran but this call will never execute:
+                    // its only terminal lifecycle operation is abandonment.
+                    if let Some(hook_context) = hook_context.as_ref() {
+                        abandon_prepared_context(ctx, hook_context, &tool_name).await;
+                    }
+                    // Streaming consumers see the denied/replaced call and its
+                    // synthesized result (e.g. a DenyWithEdit replacement) as a
+                    // ToolCall/ToolResult pair, as the direct path always did.
+                    if !sensitive_session_prompt && let Some(tx) = ctx.event_tx {
+                        emit_tool_call_pair(tx, call, &outcome).await;
+                    }
+                    ordered_results[idx] =
+                        Some((tool_name.clone(), call.tool_call_id.clone(), outcome));
+                    continue;
+                }
+                ApprovalGateOutcome::Cancelled => {
+                    // Preparation aborts before execution takes ownership of
+                    // the retained contexts or the call awaiting approval.
+                    for (retained_context, retained_tool) in &retained_hook_contexts {
+                        abandon_prepared_context(ctx, retained_context, retained_tool).await;
+                    }
+                    if let Some(hook_context) = hook_context.as_ref() {
+                        abandon_prepared_context(ctx, hook_context, &tool_name).await;
+                    }
+                    return Err(PreparationAborted {
+                        error: ToolLoopCancelled.into(),
+                        ordered_results,
+                    });
+                }
+            };
+        // An approved call is not an approval loop: drop its signature from
+        // the turn-scoped guard so a later identical call (a rerun the user
+        // asked for, a re-check after an edit) gets a fresh approval prompt.
+        // A denied or unanswered call keeps its signature, so repeating it
+        // still aborts the turn before the operator is asked again. The
+        // same-round set keeps its entry, so an identical call in this same
+        // batch is still deduplicated instead of prompting twice.
+        if approved && let Some(signature) = pending_prompt_signature.as_ref() {
+            prompt_approval_tool_signatures.remove(signature);
+        }
+        // A scheduling tool listed in `auto_approve` may run, but that policy
+        // approval does not cover the shell command it carries: only a person's
+        // Yes/Always does. `shell` in `auto_approve` is the operator approving
+        // the command tool directly, so it keeps propagating.
+        let runtime_command_approved = approved
+            && ctx.approval.is_none_or(|mgr| {
+                mgr.propagates_runtime_command_approval()
+                    && (tool_name == "shell" || !mgr.is_auto_approved_by_policy(&tool_name))
+            });
+        crate::agent::set_runtime_approved_arg(
+            &tool_name,
+            &mut tool_args,
+            runtime_command_approved,
+        );
+
+        let signature = tool_call_signature(&tool_name, &tool_args);
+        let dedup_exempt =
+            ctx.dedup_exempt_tools.iter().any(|e| e == &tool_name) || reentrant_agent_tool;
+        if dedup_enabled && !dedup_exempt && !seen_tool_signatures.insert(signature) {
+            let duplicate =
+                record_duplicate_tool_call(ctx, &tool_name, &tool_args, iteration).await;
+            if let Some(hook_context) = hook_context.as_ref() {
+                abandon_prepared_context(ctx, hook_context, &tool_name).await;
+            }
+            ordered_results[idx] = Some((tool_name.clone(), call.tool_call_id.clone(), duplicate));
+            continue;
+        }
+
+        let detector_tool_name = crate::agent::tool_execution::dispatch_tool_name(
+            &tool_name,
+            crate::agent::tool_execution::ToolDispatchContext {
+                tools_registry,
+                activated_tools,
+                excluded_tools,
+                model_switch_callback: None,
+                approval: ctx.approval,
+                interactive_authorization: false,
+            },
+        );
+        // Discovery can admit a later call that splits an apparent repeat run.
+        // Preserve the remaining calls for the sequential dispatch detector.
+        if detector_tool_name.as_deref() == Some("tool_search") {
+            detector_preview = None;
+        }
+        if let Some(detector_tool_name) = detector_tool_name
+            && let Some(preview) = &mut detector_preview
+            && !ctx
+                .pacing
+                .loop_ignore_tools
+                .iter()
+                .any(|name| name == &detector_tool_name)
+        {
+            if let crate::agent::loop_detector::LoopDetectionResult::Block(message) =
+                preview.check_before_call(&detector_tool_name, &tool_args)
+            {
+                preflight_loop_stopped = true;
+                if let Some(hook_context) = hook_context.as_ref() {
+                    abandon_prepared_context(ctx, hook_context, &tool_name).await;
+                }
+                let outcome = ToolExecutionOutcome {
+                    output: message.clone(),
+                    attachments: Vec::new(),
+                    success: false,
+                    error_reason: Some(message),
+                    duration: Duration::ZERO,
+                    receipt: None,
+                    output_data: None,
+                };
+                if !sensitive_session_prompt && let Some(tx) = ctx.event_tx {
+                    emit_tool_call_pair(tx, call, &outcome).await;
+                }
+                ordered_results[idx] = Some((tool_name, call.tool_call_id.clone(), outcome));
+                continue;
+            }
+            preview.record(&detector_tool_name, &tool_args, "pending execution");
+        }
 
             ::zeroclaw_log::record!(
                 INFO,
@@ -1707,6 +1891,7 @@ mod tests {
                 activated_tools: None,
                 excluded_tools: excluded,
                 model_switch_callback: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
