@@ -7,7 +7,7 @@
 //! [`DispatchPolicy::pin`] again when admitted.
 use super::{SecurityPolicy, allowlist_covers, parse_allowlist_entry};
 use crate::live::{ConfigRevision, LiveConfigHandle, LiveConfigReadGuard};
-use crate::schema::{Config, RuntimeProfileConfig};
+use crate::schema::{Config, RuntimeProfileConfig, SessionPromptApproval};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -45,7 +45,7 @@ pub struct NativeToolPolicy {
     installed: Arc<SecurityPolicy>,
     // Approval wiring the policy itself has no field for. A running session
     // reads it from the config it was built from.
-    session_prompt_approval: crate::schema::SessionPromptApproval,
+    session_prompt_approval: SessionPromptApproval,
     // Only bounded children carry this. Share their existing registration
     // config and keep the actual aliases traversed, never a second policy.
     bounded: Option<(Arc<Config>, Vec<Hop>)>,
@@ -355,8 +355,9 @@ impl DispatchPolicy {
         let workspace = config.agent_workspace_dir(agent);
         if registration.is_some_and(|registered| {
             registered.original_workspace != workspace
-                || registered.session_prompt_approval
-                    != config.session_prompt_approval_for_agent(Some(agent))
+                || (registered.session_prompt_approval == SessionPromptApproval::Disabled
+                    && config.session_prompt_approval_for_agent(Some(agent))
+                        == SessionPromptApproval::Required)
         }) {
             return Err(DispatchPolicyError::BindingChanged);
         }
@@ -396,11 +397,7 @@ impl DispatchPolicy {
         // These controls are outside the two-field overlay. If a new
         // binding would need different tool ownership or approval wiring,
         // refuse it until the corresponding owner is reconstructed.
-        if installed.allowed_tools != published.allowed_tools
-            || installed.excluded_tools != published.excluded_tools
-            || installed.auto_approve != published.auto_approve
-            || installed.always_ask != published.always_ask
-            || installed.delegation_policy != published.delegation_policy
+        if withdraws(installed, &published)
             || installed.sandbox_enabled != published.sandbox_enabled
             || installed.sandbox_backend != published.sandbox_backend
             || installed.sandbox_image != published.sandbox_image
@@ -487,6 +484,26 @@ impl DispatchPolicy {
             }
         }
     }
+}
+
+/// Whether `published` takes away a tool, an approval or a delegation right
+/// that `installed` still grants. A looser setting needs no refusal: the
+/// installed one stays in force until the owner is rebuilt.
+fn withdraws(installed: &SecurityPolicy, published: &SecurityPolicy) -> bool {
+    fn lacks(list: &[String], names: &[String]) -> bool {
+        names.iter().any(|name| !list.contains(name))
+    }
+    let allowed = match (&installed.allowed_tools, &published.allowed_tools) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(installed), Some(published)) => lacks(published, installed),
+    };
+    let excluded = |policy: &SecurityPolicy| policy.excluded_tools.clone().unwrap_or_default();
+    allowed
+        || lacks(&excluded(installed), &excluded(published))
+        || lacks(&published.auto_approve, &installed.auto_approve)
+        || lacks(&installed.always_ask, &published.always_ask)
+        || (installed.delegation_policy.permits() && !published.delegation_policy.permits())
 }
 
 #[cfg(test)]
@@ -872,6 +889,60 @@ mod tests {
         profile.session_prompt_approval = Some(Disabled);
         live.publish(live.next_revision().unwrap(), same).unwrap();
         source.require_installed().unwrap();
+    }
+
+    /// The installed policy stays in force until a reload, so only an edit
+    /// that takes something away has to stop the tools before that.
+    #[test]
+    fn registered_dispatch_outlasts_looser_tool_settings_only() {
+        use crate::autonomy::DelegationMode::{Allow, Forbidden};
+        use crate::schema::SessionPromptApproval::{Disabled, Required};
+        type Edit = (&'static str, fn(&mut RiskProfileConfig));
+        let (_tmp, live, _) = fixture();
+        let mut loose = live.handle().snapshot();
+        let profile = loose.risk_profiles.get_mut("bounded").unwrap();
+        profile.auto_approve = vec!["shell".into()];
+        profile.delegation_policy.mode = Allow;
+        profile.session_prompt_approval = Some(Disabled);
+        let refused = |registered: &Config, published: &Config| {
+            let publish = |config: &Config| {
+                live.publish(live.next_revision().unwrap(), config.clone())
+                    .unwrap();
+            };
+            publish(registered);
+            let installed = Arc::new(SecurityPolicy::for_agent(registered, "worker").unwrap());
+            let source =
+                super::NativeToolPolicy::new(live.handle(), "worker", registered, installed);
+            source.require_installed().unwrap();
+            publish(published);
+            source.require_installed().is_err()
+        };
+        let mut previous = loose.clone();
+        let edits: [Edit; 7] = [
+            ("allowlist", |p| {
+                p.allowed_tools = vec!["shell".into(), "file_read".into()];
+            }),
+            ("shorter allowlist", |p| p.allowed_tools.truncate(1)),
+            ("exclusion", |p| p.excluded_tools.push("shell".into())),
+            ("auto-approval", |p| p.auto_approve.clear()),
+            ("always ask", |p| p.always_ask.push("shell".into())),
+            ("delegation", |p| p.delegation_policy.mode = Forbidden),
+            ("session prompt", |p| {
+                p.session_prompt_approval = Some(Required);
+            }),
+        ];
+        for (name, tighten) in edits {
+            let mut tight = previous.clone();
+            tighten(tight.risk_profiles.get_mut("bounded").unwrap());
+            assert!(refused(&previous, &tight), "tighter: {name}");
+            assert!(!refused(&tight, &previous), "looser: {name}");
+            previous = tight;
+        }
+        // One edit that does both still stops them.
+        let mut mixed = loose.clone();
+        let profile = mixed.risk_profiles.get_mut("bounded").unwrap();
+        profile.auto_approve = vec!["file_read".into()];
+        assert!(refused(&loose, &mixed));
     }
 
     #[test]
