@@ -49113,6 +49113,20 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_keeps_its_sandbox_across_a_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        rebuilds_in_its_own_sandbox(
+            &tmp,
+            live_store_fixture(&tmp, "http://127.0.0.1:1"),
+            "memory.backend",
+            [json!("none"), json!("sqlite")],
+            |agent| agent.retained_store_for_test().name() == "sqlite",
+        )
+        .await;
+    }
+
     /// A session that cannot be paused has to stop. Carrying on would write to
     /// the store its operator just turned off.
     #[tokio::test]
