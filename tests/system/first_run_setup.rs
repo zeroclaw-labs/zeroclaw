@@ -21,15 +21,15 @@
 //! `Config::load_or_init()` loader, reached by spawning the actual `zeroclaw`
 //! binary as a child process against that install root.
 //!
-//! **Not covered.** The adapters that *build* a submission are each their own
-//! surface and none of them run here: the zerocode TUI form
-//! (`apps/zerocode/src/quickstart_pane.rs::to_submission`), the interactive CLI
-//! quickstart (`src/main.rs`), and the gateway HTTP handler
-//! (`crates/zeroclaw-gateway/src/api_quickstart.rs`). A bug that lives purely
-//! in one of those adapters — a field the form never collects, a key the HTTP
-//! layer renames — is invisible to this file. Those are follow-up matrix rows,
-//! not something to fake here with a hand-built submission that would only
-//! restate what the core already guarantees.
+//! **Covered elsewhere.** The zerocode TUI form-to-wire adapters live in
+//! `apps/zerocode/src/quickstart_pane.rs`. The interactive CLI quickstart is
+//! driven through a PTY in [`super::first_run_cli`]. The gateway HTTP apply
+//! adapter is covered by `crates/zeroclaw-gateway/src/api_quickstart.rs`.
+//!
+//! **Not covered.** In-process `doctor::diagnose()` still probes host PATH
+//! with unbounded `Command::output()` calls, so the original in-process doctor
+//! tests stay ignored. Telegram `channel doctor` needs a live bot token and
+//! belongs in `tests/live/`.
 //!
 //! In-process reloads use `migration::migrate_to_current`, which is the exact
 //! parse `load_or_init` performs on the file body but *not* the whole loader:
@@ -53,7 +53,8 @@
 //! 3. Assert with the shared harness checks:
 //!    [`FirstRun::assert_config_validates`],
 //!    [`FirstRun::assert_agent_channel_aliases_resolve_to_populated_blocks`],
-//!    and [`FirstRun::assert_submitted_channel_fields_persisted`]. Add
+//!    [`FirstRun::assert_submitted_channel_fields_persisted`], and
+//!    [`FirstRun::assert_submitted_provider_fields_persisted`]. Add
 //!    scenario-specific typed assertions on `run.reloaded()` afterwards.
 //! 4. To assert against the real loader instead of the in-process parse, call
 //!    [`run_zeroclaw`] with a read-only subcommand and check its output.
@@ -64,7 +65,11 @@
 //! belongs in `tests/live/`, ignored by default.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use zeroclaw_config::presets::{
@@ -299,6 +304,43 @@ impl FirstRun {
         }
     }
 
+    /// (3b) The provider model and API key the user submitted survive the
+    /// round-trip under their canonical schema keys.
+    fn assert_submitted_provider_fields_persisted(&self) {
+        let SelectorChoice::Fresh(provider) = &self.submission.model_provider else {
+            panic!("this harness check is for a freshly built provider");
+        };
+        let prefix = format!(
+            "providers.models.{}.{}",
+            provider.provider_type, provider.alias
+        );
+        let model = toml_scalar(&self.raw, &format!("{prefix}.model")).unwrap_or_else(|| {
+            panic!(
+                "first run submitted `{prefix}.model` but the persisted config has no scalar there"
+            )
+        });
+        assert_eq!(
+            model, provider.model,
+            "`{prefix}.model` did not survive the first-run round-trip",
+        );
+
+        let store = SecretStore::new(self.install_root(), true);
+        if let Some(want) = provider.fields.get("api_key") {
+            let persisted = toml_scalar(&self.raw, &format!("{prefix}.api_key")).unwrap_or_else(|| {
+                panic!(
+                    "first run submitted `{prefix}.api_key` but the persisted config has no scalar there"
+                )
+            });
+            let decrypted = store.decrypt(&persisted).unwrap_or_else(|err| {
+                panic!("`{prefix}.api_key` persisted as an undecryptable secret: {err:#}")
+            });
+            assert_eq!(
+                decrypted, *want,
+                "`{prefix}.api_key` did not survive the first-run round-trip",
+            );
+        }
+    }
+
     /// (4a) `zeroclaw agents list` through the real loader reports exactly
     /// these aliases, in order.
     ///
@@ -433,6 +475,95 @@ fn run_zeroclaw(install_root: &Path, args: &[&str]) -> std::process::Output {
         .expect("failed to spawn the zeroclaw binary")
 }
 
+/// Same child-process contract as [`run_zeroclaw`], with a deadline so a
+/// hung host probe cannot stall the suite.
+fn run_zeroclaw_with_timeout(
+    install_root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    path: Option<&Path>,
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zeroclaw"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("ZEROCLAW_") {
+            command.env_remove(&key);
+        }
+    }
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    command
+        .args(args)
+        .env("ZEROCLAW_CONFIG_DIR", install_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .expect("failed to spawn the zeroclaw binary");
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child
+            .try_wait()
+            .expect("failed to poll the zeroclaw child")
+            .is_some()
+        {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            if let Some(mut out) = child.stdout.take() {
+                out.read_to_end(&mut stdout).expect("read child stdout");
+            }
+            if let Some(mut err) = child.stderr.take() {
+                err.read_to_end(&mut stderr).expect("read child stderr");
+            }
+            let status = child.wait().expect("wait for zeroclaw child");
+            return std::process::Output {
+                status,
+                stdout,
+                stderr,
+            };
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "`zeroclaw {}` did not finish within {timeout:?}",
+                args.join(" ")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn free_local_port() -> u16 {
+    TcpListener::bind(("127.0.0.1", 0))
+        .expect("bind an ephemeral port")
+        .local_addr()
+        .expect("ephemeral port")
+        .port()
+}
+
+fn rewrite_gateway_for_startup(run: &FirstRun, port: u16) {
+    let path = run.install_root().join("config.toml");
+    let mut doc: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&path).expect("read first-run config"))
+            .expect("first-run config is TOML");
+    let gateway = doc
+        .as_table_mut()
+        .expect("config table")
+        .entry("gateway")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .expect("gateway table");
+    gateway.insert("port".into(), toml::Value::Integer(i64::from(port)));
+    gateway.insert("require_pairing".into(), toml::Value::Boolean(false));
+    std::fs::write(
+        &path,
+        toml::to_string(&doc).expect("serialize gateway rewrite"),
+    )
+    .expect("write gateway rewrite");
+}
+
 /// Assert the child exited cleanly and return its stdout.
 fn stdout_of(output: &std::process::Output, what: &str) -> String {
     assert!(
@@ -484,6 +615,7 @@ async fn first_run_with_one_channel_produces_a_valid_loadable_config() {
     run.assert_config_validates();
     run.assert_agent_channel_aliases_resolve_to_populated_blocks();
     run.assert_submitted_channel_fields_persisted();
+    run.assert_submitted_provider_fields_persisted();
 
     let agent = run
         .reloaded()
@@ -539,6 +671,7 @@ async fn first_run_agent_channel_aliases_all_resolve_to_populated_blocks() {
     run.assert_config_validates();
     run.assert_agent_channel_aliases_resolve_to_populated_blocks();
     run.assert_submitted_channel_fields_persisted();
+    run.assert_submitted_provider_fields_persisted();
 
     let agent = run.reloaded().agents.get("bot").expect("agent persisted");
     let mut bound: Vec<String> = agent.channels.iter().map(ToString::to_string).collect();
@@ -583,6 +716,7 @@ async fn first_run_non_default_channel_field_survives_the_round_trip() {
     run.assert_config_validates();
     run.assert_agent_channel_aliases_resolve_to_populated_blocks();
     run.assert_submitted_channel_fields_persisted();
+    run.assert_submitted_provider_fields_persisted();
 
     let webhook = run
         .reloaded()
@@ -688,6 +822,217 @@ async fn first_run_config_loads_through_the_real_binary() {
         serde_json::Value::Bool(true),
         "the credential the user typed must read back as populated through the real loader; got {token}"
     );
+}
+
+/// Provider model and API key must survive the same first-run path the
+/// channel fields already cover. The original harness submitted those values
+/// and never asserted they reached disk.
+#[tokio::test]
+async fn first_run_provider_model_and_api_key_survive_the_round_trip() {
+    let run = FirstRun::quickstart(submission(
+        "bot",
+        vec![fresh_channel(
+            "telegram",
+            "ops",
+            &[("bot_token", "111111:placeholder-bot-token")],
+        )],
+    ))
+    .await;
+
+    run.assert_config_validates();
+    run.assert_submitted_provider_fields_persisted();
+
+    let model = stdout_of(
+        &run_zeroclaw(
+            run.install_root(),
+            &[
+                "config",
+                "get",
+                "providers.models.anthropic.anthropic.model",
+                "--json",
+            ],
+        ),
+        "config get providers.models.anthropic.anthropic.model",
+    );
+    let model: serde_json::Value =
+        serde_json::from_str(&model).expect("`config get --json` must emit a JSON envelope");
+    assert_eq!(
+        model["value"].as_str(),
+        Some("claude-sonnet-4-5"),
+        "the model the user chose must read back through the real loader; got {model}"
+    );
+
+    let api_key = stdout_of(
+        &run_zeroclaw(
+            run.install_root(),
+            &[
+                "config",
+                "get",
+                "providers.models.anthropic.anthropic.api_key",
+                "--json",
+            ],
+        ),
+        "config get providers.models.anthropic.anthropic.api_key",
+    );
+    let api_key: serde_json::Value =
+        serde_json::from_str(&api_key).expect("`config get --json` must emit a JSON envelope");
+    assert_eq!(
+        api_key["populated"],
+        serde_json::Value::Bool(true),
+        "the provider credential the user typed must read back as populated; got {api_key}"
+    );
+}
+
+/// Webhook is the no-network channel family: `channel doctor` can inspect a
+/// first-run webhook config without a live vendor API. Doctor and channel
+/// doctor must agree that the channel the user configured is present.
+#[tokio::test]
+async fn first_run_webhook_channel_doctor_agrees_the_channel_is_configured() {
+    let run = FirstRun::quickstart(submission(
+        "bot",
+        vec![fresh_channel(
+            "webhook",
+            "hooks",
+            &[("port", "9137"), ("secret", "placeholder-webhook-secret")],
+        )],
+    ))
+    .await;
+
+    run.assert_config_validates();
+    run.assert_agent_channel_aliases_resolve_to_populated_blocks();
+    run.assert_submitted_channel_fields_persisted();
+    run.assert_submitted_provider_fields_persisted();
+    run.assert_loader_reports_agent_channels("bot", &["webhook.hooks"]);
+
+    let listing = stdout_of(
+        &run_zeroclaw(run.install_root(), &["channel", "list"]),
+        "channel list",
+    );
+    assert!(
+        listing.contains("✅ Webhook"),
+        "the real loader must see the webhook the first run configured; got:\n{listing}"
+    );
+
+    let doctor = stdout_of(
+        &run_zeroclaw_with_timeout(
+            run.install_root(),
+            &["channel", "doctor"],
+            Duration::from_secs(20),
+            None,
+        ),
+        "channel doctor",
+    );
+    assert!(
+        !doctor.contains("No real-time channels configured"),
+        "channel doctor must not report an empty first-run webhook config; got:\n{doctor}"
+    );
+    assert!(
+        doctor.contains("Webhook") && doctor.contains("healthy"),
+        "channel doctor must report the first-run webhook as healthy; got:\n{doctor}"
+    );
+}
+
+/// `zeroclaw doctor` is the surface that disagreed with channel doctor in
+/// #8505. Run it as a child with an empty PATH so host CLI probes fail fast,
+/// and with a deadline so a wedged probe cannot hang the suite.
+#[tokio::test]
+async fn first_run_doctor_cli_agrees_the_channel_is_configured() {
+    let run = FirstRun::quickstart(submission(
+        "bot",
+        vec![fresh_channel(
+            "webhook",
+            "hooks",
+            &[("port", "9137"), ("secret", "placeholder-webhook-secret")],
+        )],
+    ))
+    .await;
+    let empty_path = tempfile::tempdir().expect("empty PATH dir");
+
+    let output = run_zeroclaw_with_timeout(
+        run.install_root(),
+        &["doctor"],
+        Duration::from_secs(45),
+        Some(empty_path.path()),
+    );
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        report.contains("at least one channel configured"),
+        "doctor must see the channel the first run configured; got:\n{report}"
+    );
+    assert!(
+        !report.contains("no channels configured"),
+        "doctor must not report a first-run webhook config as channel-less; got:\n{report}"
+    );
+}
+
+/// The generated first-run config must be loadable by the daemon, not only
+/// by one-shot CLI readers.
+#[tokio::test]
+async fn first_run_daemon_starts_from_the_generated_config() {
+    let run = FirstRun::quickstart(submission(
+        "bot",
+        vec![fresh_channel(
+            "webhook",
+            "hooks",
+            &[("port", "9137"), ("secret", "placeholder-webhook-secret")],
+        )],
+    ))
+    .await;
+    run.assert_config_validates();
+
+    let port = free_local_port();
+    rewrite_gateway_for_startup(&run, port);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zeroclaw"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("ZEROCLAW_") {
+            command.env_remove(&key);
+        }
+    }
+    let mut child = command
+        .args([
+            "daemon",
+            "--port",
+            &port.to_string(),
+            "--allow-degraded-security",
+        ])
+        .env("ZEROCLAW_CONFIG_DIR", run.install_root())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon against the first-run config");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if child.try_wait().expect("poll daemon").is_some() {
+            break;
+        }
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let _ = child.kill();
+    let output = child
+        .wait_with_output()
+        .expect("collect daemon output after shutdown");
+    assert!(
+        ready,
+        "the daemon must start from the generated first-run config\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    run.assert_loader_lists_agents(&["bot"]);
+    run.assert_loader_reports_agent_channels("bot", &["webhook.hooks"]);
 }
 
 /// The surfaces a user actually reads must agree with the config that was
@@ -1056,5 +1401,87 @@ async fn guard_doctor_reports_an_enabled_channel_with_no_credential() {
             .iter()
             .any(|message| message.contains("bot_token is unset")),
         "doctor must flag an enabled channel with no credential; config items: {config_items:?}",
+    );
+}
+
+/// Guard for `assert_submitted_provider_fields_persisted`: a dropped model
+/// must be caught even when the provider block still exists.
+#[tokio::test]
+async fn guard_provider_persistence_rejects_a_dropped_model() {
+    let run = FirstRun::quickstart(submission(
+        "bot",
+        vec![fresh_channel(
+            "telegram",
+            "ops",
+            &[("bot_token", "111111:placeholder-bot-token")],
+        )],
+    ))
+    .await
+    .with_corrupted_disk_view(|doc| {
+        doc.get_mut("providers")
+            .and_then(toml::Value::as_table_mut)
+            .and_then(|providers| providers.get_mut("models"))
+            .and_then(toml::Value::as_table_mut)
+            .and_then(|models| models.get_mut("anthropic"))
+            .and_then(toml::Value::as_table_mut)
+            .and_then(|family| family.get_mut("anthropic"))
+            .and_then(toml::Value::as_table_mut)
+            .expect("provider block")
+            .remove("model");
+    });
+
+    let message = panic_message_from(|| run.assert_submitted_provider_fields_persisted());
+    assert!(
+        message.contains("providers.models.anthropic.anthropic.model"),
+        "unexpected failure message: {message}"
+    );
+}
+
+/// Guard for the webhook channel-doctor assertion: once the webhook block is
+/// gone, channel doctor must report that no real-time channel is configured.
+#[tokio::test]
+async fn guard_channel_doctor_reports_a_webhook_that_is_no_longer_configured() {
+    let run = FirstRun::quickstart(submission(
+        "bot",
+        vec![fresh_channel(
+            "webhook",
+            "hooks",
+            &[("port", "9137"), ("secret", "placeholder-webhook-secret")],
+        )],
+    ))
+    .await
+    .with_corrupted_disk_view(|doc| {
+        doc.get_mut("channels")
+            .and_then(toml::Value::as_table_mut)
+            .and_then(|channels| channels.get_mut("webhook"))
+            .and_then(toml::Value::as_table_mut)
+            .expect("webhook family")
+            .remove("hooks");
+        if let Some(agent) = doc
+            .get_mut("agents")
+            .and_then(toml::Value::as_table_mut)
+            .and_then(|agents| agents.get_mut("bot"))
+            .and_then(toml::Value::as_table_mut)
+        {
+            agent.insert("channels".into(), toml::Value::Array(vec![]));
+        }
+    });
+
+    let doctor = stdout_of(
+        &run_zeroclaw_with_timeout(
+            run.install_root(),
+            &["channel", "doctor"],
+            Duration::from_secs(20),
+            None,
+        ),
+        "channel doctor",
+    );
+    assert!(
+        doctor.contains("No real-time channels configured"),
+        "channel doctor must report an empty config after the webhook block is removed; got:\n{doctor}"
+    );
+    assert!(
+        !doctor.contains("healthy"),
+        "the healthy marker the positive test matches on must not survive the block's removal; got:\n{doctor}"
     );
 }
