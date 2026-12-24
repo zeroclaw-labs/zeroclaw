@@ -1016,6 +1016,16 @@ pub struct ModelProviderConfig {
     #[tab(Connection)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
+    /// Override the wire field name for reasoning content on chat-completions
+    /// requests. Unset (default) sends the canonical `reasoning_content`;
+    /// set to `"reasoning"` for backends that only accept that alias (some
+    /// vLLM builds). Honored by compatible adapters sending Chat Completions.
+    /// Actual Responses adapters and branded clients ignore it. Choose a key
+    /// dedicated to reasoning: reusing an existing message field overwrites
+    /// that field. Stored assistant history stays under `reasoning_content`.
+    #[tab(Connection)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_key: Option<String>,
     /// Model identifier to send with each request: the ID string from the model_provider's catalog (e.g. `gpt-4o`, `claude-sonnet-4-5`, `llama-3.3-70b`). Must match a model the model_provider actually serves on this account.
     #[tab(Model)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3127,6 +3137,78 @@ pub struct ObscurifyModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── TrustedRouter ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TrustedRouterEndpoint {
+    #[default]
+    Default,
+}
+
+impl TrustedRouterEndpoint {
+    /// Canonical TrustedRouter endpoint. Single source of truth:
+    /// `CompatFamilySpec::DEFAULT_URL` for `TrustedRouterModelProviderConfig`
+    /// references this const so the schema and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.trustedrouter.com/v1";
+}
+
+impl ModelEndpoint for TrustedRouterEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.trustedrouter"]
+pub struct TrustedRouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod trustedrouter_tests {
+    use super::*;
+
+    #[test]
+    fn trustedrouter_endpoint_uri() {
+        assert_eq!(
+            TrustedRouterEndpoint::Default.uri(),
+            "https://api.trustedrouter.com/v1"
+        );
+    }
+
+    #[test]
+    fn trustedrouter_config_defaults_empty() {
+        let cfg = TrustedRouterModelProviderConfig::default();
+        assert!(cfg.base.api_key.is_none());
+        assert!(cfg.base.model.is_none());
+    }
+
+    #[test]
+    fn trustedrouter_alias_round_trips_through_config() {
+        let toml = r#"
+[providers.models.trustedrouter.default]
+model = "trustedrouter/auto"
+"#;
+        let config: Config = toml::from_str(toml).expect("trustedrouter alias deserializes");
+        let alias = config
+            .providers
+            .models
+            .trustedrouter
+            .get("default")
+            .expect("trustedrouter.default present");
+        assert_eq!(alias.base.model.as_deref(), Some("trustedrouter/auto"));
+    }
+}
+
 // ── Inference.net ──
 
 #[derive(
@@ -3230,6 +3312,78 @@ impl ModelEndpoint for AtmorouterEndpoint {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "providers.models.atmorouter"]
 pub struct AtmorouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── AIGROW ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AigrowEndpoint {
+    #[default]
+    Default,
+}
+
+impl AigrowEndpoint {
+    /// Canonical AIGROW endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `AigrowModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://aigrow.gg/v1";
+}
+
+impl ModelEndpoint for AigrowEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.aigrow"]
+pub struct AigrowModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+// ── Synap ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Synap402Endpoint {
+    #[default]
+    Default,
+}
+
+impl Synap402Endpoint {
+    /// Canonical Synap endpoint. `CompatFamilySpec::DEFAULT_URL` for
+    /// `Synap402ModelProviderConfig` references this const so the schema
+    /// and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://synap402.com/v1";
+}
+
+impl ModelEndpoint for Synap402Endpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.synap402"]
+pub struct Synap402ModelProviderConfig {
     #[nested]
     #[serde(flatten)]
     pub base: ModelProviderConfig,
@@ -4546,9 +4700,12 @@ impl_default_family_endpoint! {
     LowRefusalModelProviderConfig,
     HopscotchModelProviderConfig,
     ObscurifyModelProviderConfig,
+    TrustedRouterModelProviderConfig,
     InferenceNetModelProviderConfig,
     MartllmModelProviderConfig,
     AtmorouterModelProviderConfig,
+    AigrowModelProviderConfig,
+    Synap402ModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -4980,6 +5137,11 @@ pub struct AliasedAgentConfig {
     #[tab(General)]
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional operator dashboard avatar. Use a workspace-relative PNG, JPEG or
+    /// WebP path (up to 256 KiB), or leave empty for the default robot icon.
+    #[tab(General)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     /// Channel aliases this agent handles (e.g. `["telegram.<alias>", "discord.<alias>"]`).
     /// Each entry is a `ChannelRef` resolving through `[channels.<type>.<alias>]`;
     /// `Config::validate()` fails loud on dangling references.
@@ -5180,6 +5342,7 @@ impl Default for AliasedAgentConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            avatar: None,
             channels: Vec::new(),
             model_provider: crate::providers::ModelProviderRef::default(),
             risk_profile: crate::providers::RiskProfileRef::default(),
@@ -7910,8 +8073,8 @@ pub struct PacingConfig {
     #[serde(default = "default_loop_detection_enabled")]
     pub loop_detection_enabled: bool,
 
-    /// Sliding window size for the pattern-based loop detector.
-    /// Defaults to 20.
+    /// Recent-call lookback for exact-repeat and no-progress loop detection.
+    /// Defaults to 20. Ping-pong detection may retain more calls for escalation.
     #[serde(default = "default_loop_detection_window_size")]
     pub loop_detection_window_size: usize,
 
@@ -7925,6 +8088,14 @@ pub struct PacingConfig {
     /// caps at Block — it never terminates the turn. Defaults to 5.
     #[serde(default = "default_loop_detection_no_progress_min_calls")]
     pub loop_detection_no_progress_min_calls: usize,
+
+    /// Full A↔B tool-name cycles before the first ping-pong Warning. Block
+    /// escalates at `min + 1`, Break at `min + 2`. Defaults to 8 so ordinary
+    /// multi-file read/write workflows are not aborted at six cycles.
+    /// Runtime retains at least `2 * (min + 2)` calls so Break stays reachable,
+    /// without widening the other detectors' `loop_detection_window_size`.
+    #[serde(default = "default_loop_detection_ping_pong_min_cycles")]
+    pub loop_detection_ping_pong_min_cycles: usize,
 }
 
 fn default_loop_detection_enabled() -> bool {
@@ -7943,6 +8114,10 @@ fn default_loop_detection_no_progress_min_calls() -> usize {
     5
 }
 
+fn default_loop_detection_ping_pong_min_cycles() -> usize {
+    8
+}
+
 impl Default for PacingConfig {
     fn default() -> Self {
         Self {
@@ -7954,6 +8129,7 @@ impl Default for PacingConfig {
             loop_detection_window_size: default_loop_detection_window_size(),
             loop_detection_max_repeats: default_loop_detection_max_repeats(),
             loop_detection_no_progress_min_calls: default_loop_detection_no_progress_min_calls(),
+            loop_detection_ping_pong_min_cycles: default_loop_detection_ping_pong_min_cycles(),
         }
     }
 }
@@ -22673,6 +22849,25 @@ pub struct LarkConfig {
     #[tab(Behavior)]
     #[serde(default = "default_draft_update_interval_ms")]
     pub draft_update_interval_ms: u64,
+
+    /// Optional maximum inbound image download size in bytes. When `None`,
+    /// defaults to 10 MiB (`10 * 1024 * 1024`). Must be greater than zero.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub max_image_bytes: Option<usize>,
+
+    /// Optional maximum inbound non-image file download/inline size in bytes.
+    /// When `None`, defaults to 512 KiB (`512 * 1024`). Must be greater than
+    /// zero.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub max_file_bytes: Option<usize>,
+
+    /// Optional maximum inbound audio download size in bytes. When `None`,
+    /// defaults to 25 MiB (`25 * 1024 * 1024`). Must be greater than zero.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub max_audio_bytes: Option<u64>,
 }
 
 impl Default for LarkConfig {
@@ -28454,6 +28649,29 @@ impl Config {
                 "transcription.max_audio_bytes must be greater than zero"
             );
         }
+        for (alias, cfg) in &self.channels.lark {
+            if matches!(cfg.max_image_bytes, Some(0)) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("channels.lark.{alias}.max_image_bytes"),
+                    "channels.lark.{alias}.max_image_bytes must be greater than zero"
+                );
+            }
+            if matches!(cfg.max_file_bytes, Some(0)) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("channels.lark.{alias}.max_file_bytes"),
+                    "channels.lark.{alias}.max_file_bytes must be greater than zero"
+                );
+            }
+            if matches!(cfg.max_audio_bytes, Some(0)) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("channels.lark.{alias}.max_audio_bytes"),
+                    "channels.lark.{alias}.max_audio_bytes must be greater than zero"
+                );
+            }
+        }
         if self.channels.max_concurrent_per_channel == 0 {
             validation_bail!(
                 InvalidNumericRange,
@@ -28525,6 +28743,22 @@ impl Config {
             }
         }
         for (alias, agent) in &self.agents {
+            if let Some(path) = agent.avatar.as_deref().filter(|p| !p.is_empty())
+                && (path.contains([':', '\\', '\0'])
+                    || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                    || !matches!(
+                        zeroclaw_api::media::image_mime_from_extension(
+                            path.rsplit_once('.').map_or("", |(_, ext)| ext)
+                        ),
+                        Some("image/png" | "image/jpeg" | "image/webp")
+                    ))
+            {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.avatar"),
+                    "agents.{alias}.avatar must be a workspace-relative PNG, JPEG or WebP path"
+                );
+            }
             if agent.precheck.timeout_secs == 0 {
                 validation_bail!(
                     InvalidNumericRange,
@@ -42737,6 +42971,9 @@ default_temperature = 0.7
                 ack_reactions: None,
                 stream_mode: StreamMode::default(),
                 draft_update_interval_ms: default_draft_update_interval_ms(),
+                max_image_bytes: None,
+                max_file_bytes: None,
+                max_audio_bytes: None,
             },
         );
 
@@ -46244,6 +46481,9 @@ default_model = "legacy-model"
                 ack_reactions: None,
                 stream_mode: StreamMode::default(),
                 draft_update_interval_ms: default_draft_update_interval_ms(),
+                max_image_bytes: None,
+                max_file_bytes: None,
+                max_audio_bytes: None,
             },
         );
         config.save().await.unwrap();
@@ -48947,6 +49187,9 @@ api_token = "tok"
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: default_draft_update_interval_ms(),
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let json = serde_json::to_string(&lc).unwrap();
         let parsed: LarkConfig = serde_json::from_str(&json).unwrap();
@@ -48979,6 +49222,9 @@ api_token = "tok"
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: default_draft_update_interval_ms(),
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let toml_str = toml::to_string(&lc).unwrap();
         let parsed: LarkConfig = toml::from_str(&toml_str).unwrap();
@@ -48995,6 +49241,64 @@ api_token = "tok"
         assert!(parsed.verification_token.is_none());
         assert!(!parsed.mention_only);
         assert!(!parsed.use_feishu);
+        assert!(parsed.max_image_bytes.is_none());
+        assert!(parsed.max_file_bytes.is_none());
+        assert!(parsed.max_audio_bytes.is_none());
+    }
+
+    #[test]
+    async fn lark_config_attachment_limits_roundtrip_and_reject_zero() {
+        let mut config = Config::default();
+        config.channels.lark.insert(
+            "ops".into(),
+            LarkConfig {
+                enabled: true,
+                app_id: "cli_test".into(),
+                app_secret: "secret".into(),
+                max_image_bytes: Some(2 * 1024 * 1024),
+                max_file_bytes: Some(128 * 1024),
+                max_audio_bytes: Some(5 * 1024 * 1024),
+                ..Default::default()
+            },
+        );
+        config
+            .validate()
+            .expect("positive attachment limits should validate");
+
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let parsed = parse_test_config(&toml_str);
+        let lark = parsed.channels.lark.get("ops").unwrap();
+        assert_eq!(lark.max_image_bytes, Some(2 * 1024 * 1024));
+        assert_eq!(lark.max_file_bytes, Some(128 * 1024));
+        assert_eq!(lark.max_audio_bytes, Some(5 * 1024 * 1024));
+
+        type LarkLimitSetter = fn(&mut LarkConfig);
+        let cases: [(&str, LarkLimitSetter); 3] = [
+            ("max_image_bytes", |cfg| cfg.max_image_bytes = Some(0)),
+            ("max_file_bytes", |cfg| cfg.max_file_bytes = Some(0)),
+            ("max_audio_bytes", |cfg| cfg.max_audio_bytes = Some(0)),
+        ];
+        for (field, setter) in cases {
+            let mut bad = Config::default();
+            let mut lark = LarkConfig {
+                enabled: true,
+                app_id: "cli_test".into(),
+                app_secret: "secret".into(),
+                ..Default::default()
+            };
+            setter(&mut lark);
+            bad.channels.lark.insert("ops".into(), lark);
+            let err = bad
+                .validate()
+                .expect_err("zero limit must fail")
+                .to_string();
+            assert!(
+                err.contains(&format!(
+                    "channels.lark.ops.{field} must be greater than zero"
+                )),
+                "unexpected error for {field}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -55779,12 +56083,17 @@ channel = "notion"
             from_toml.loop_detection_no_progress_min_calls,
             manual.loop_detection_no_progress_min_calls
         );
+        assert_eq!(
+            from_toml.loop_detection_ping_pong_min_cycles,
+            manual.loop_detection_ping_pong_min_cycles
+        );
 
         // Verify concrete values so a silent change to the defaults is caught.
         assert!(from_toml.loop_detection_enabled, "default should be true");
         assert_eq!(from_toml.loop_detection_window_size, 20);
         assert_eq!(from_toml.loop_detection_max_repeats, 3);
         assert_eq!(from_toml.loop_detection_no_progress_min_calls, 5);
+        assert_eq!(from_toml.loop_detection_ping_pong_min_cycles, 8);
     }
 
     // ── Docker baked config template ────────────────────────────
@@ -60256,6 +60565,10 @@ allowed_users = []
             ("chunk_max_tokens", "a token count"),
             ("budget_tokens", "a token count"),
             (
+                "providers.models.*.*.reasoning_key",
+                "the JSON field name for reasoning content in chat requests",
+            ),
+            (
                 "idempotency_max_keys",
                 "how many idempotency keys the gateway remembers",
             ),
@@ -61628,6 +61941,37 @@ allowed_users = []
         config.agents.insert("alpha".to_string(), agent);
 
         config
+    }
+
+    #[test]
+    async fn agent_avatar_is_optional_and_scoped_to_a_workspace_image() {
+        let mut config = multi_agent_test_config();
+        assert_eq!(config.agents["alpha"].avatar, None);
+        let key = "agents.alpha.avatar";
+        for path in ["avatar.png", "icons/team.JPEG", "a.jpg", "icons/role.webp"] {
+            config.set_prop(key, path).unwrap();
+            config.validate().unwrap();
+            let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(restored.get_prop(key).unwrap(), path);
+        }
+        for path in [
+            "/abs.png",
+            "../other.png",
+            "nested/../other.png",
+            r"C:\avatar.png",
+            "https://example.com/b.jpg",
+            "a.svg",
+            "a.gif",
+            "data:image/png;base64,foo.png",
+        ] {
+            config.set_prop(key, path).unwrap();
+            assert!(
+                config.validate().unwrap_err().to_string().contains(key),
+                "{path}"
+            );
+        }
+        config.set_prop(key, "").unwrap();
+        config.validate().unwrap();
     }
 
     #[test]

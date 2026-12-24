@@ -1554,6 +1554,8 @@ turn-interrupted-by-user = [interrupted by user]
 # on this path, so the wording names the channel, not a user.
 turn-cancelled-client-rpc = [turn cancelled via client]
 turn-stream-interrupted = [stream interrupted]
+turn-interrupted-continue-text = The model stream stopped after partial output. Review the last visible text and ask to continue from there without repeating earlier work.
+turn-interrupted-verify-work = The model stream stopped after output began. Check which actions completed before continuing. Do not repeat any action whose result is still unknown.
 turn-single-tool-rounds-prompt = Use at most one tool call in each response. Wait for its result before choosing another tool call.
 turn-single-tool-rounds-unsupported = [Single-tool rounds are unavailable on the current provider route. Continuing with batch tool calls.]
 turn-single-tool-rounds-violation = The provider returned multiple tool calls under single-tool policy. No tools from this response were executed.
@@ -1809,6 +1811,8 @@ cli-daemon-started-gateway = Gateway:  {$url}
 cli-daemon-started-socket = Socket:   {$path}
 cli-daemon-started-pairing = Pairing:    enabled (see gateway output above for current status)
 cli-daemon-started-stop = Ctrl+C or SIGTERM to stop
+cli-daemon-log-destination = {$time} ZeroClaw daemon started. Log events are not written to this stream; they are recorded in {$path}
+cli-daemon-log-destination-none = {$time} ZeroClaw daemon started. Log events are not written to this stream, and log persistence is off (observability.log_persistence = "none").
 
 # ── daemon mTLS and enrollment operator output ──
 cli-relay-rotation-requested = Requested a relay node-id rotation. A running daemon will rotate within ~{$secs}s; the new id reaches clients in-band on their next certificate renewal.

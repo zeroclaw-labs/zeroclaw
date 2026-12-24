@@ -8553,7 +8553,10 @@ fn is_tool_call_payload(value: &serde_json::Value, known_tool_names: &HashSet<St
         return false;
     };
 
-    has_args && known_tool_names.contains(&name.to_ascii_lowercase())
+    // Alias-aware, like the envelope branch above, which delegates to the
+    // parser: otherwise a line-isolated `{"name":"bash",...}` survives
+    // stripping while the identical payload naming `shell` is removed.
+    has_args && zeroclaw_tool_call_parser::names_known_tool(name, known_tool_names)
 }
 
 fn is_tool_result_payload(
@@ -15923,6 +15926,23 @@ fn build_channel_by_id(
                             .in_progress
                     })
                 };
+                let attachment_limits_resolver: Arc<
+                    dyn Fn() -> crate::lark::LarkAttachmentLimits + Send + Sync,
+                > = {
+                    let cfg_arc = config_arc.clone();
+                    let alias = alias.clone();
+                    Arc::new(move || {
+                        let guard = cfg_arc.read();
+                        match guard.channels.lark.get(&alias) {
+                            Some(cfg) => crate::lark::LarkAttachmentLimits::from_optional(
+                                cfg.max_image_bytes,
+                                cfg.max_file_bytes,
+                                cfg.max_audio_bytes,
+                            ),
+                            None => crate::lark::LarkAttachmentLimits::default(),
+                        }
+                    })
+                };
                 Ok(Arc::new(
                     LarkChannel::from_config(lk, alias, peer_resolver)
                         .with_workspace_dir(one_shot_channel_workspace_dir(
@@ -15934,6 +15954,7 @@ fn build_channel_by_id(
                             lk.ack_reactions.unwrap_or(config.channels.ack_reactions),
                         )
                         .with_ack_emoji_resolver(ack_emoji_resolver)
+                        .with_attachment_limits_resolver(attachment_limits_resolver)
                         .with_streaming(lk.stream_mode, lk.draft_update_interval_ms),
                 ))
             }
@@ -18168,6 +18189,26 @@ fn collect_configured_channels_with_authority(
             })
         };
         let display_name = if lk.use_feishu { "Feishu" } else { "Lark" };
+        // Resolve inbound attachment byte limits from canonical live config
+        // per download, matching `ack_emoji_resolver`, so published changes
+        // take effect without rebuilding or restarting the channel handle.
+        let attachment_limits_resolver: Arc<
+            dyn Fn() -> crate::lark::LarkAttachmentLimits + Send + Sync,
+        > = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || {
+                let guard = cfg_arc.read();
+                match guard.channels.lark.get(&alias) {
+                    Some(cfg) => crate::lark::LarkAttachmentLimits::from_optional(
+                        cfg.max_image_bytes,
+                        cfg.max_file_bytes,
+                        cfg.max_audio_bytes,
+                    ),
+                    None => crate::lark::LarkAttachmentLimits::default(),
+                }
+            })
+        };
         channels.push(ConfiguredChannel {
             display_name,
             alias: Some(alias.clone()),
@@ -18178,6 +18219,7 @@ fn collect_configured_channels_with_authority(
                     .with_per_user_session(lk.per_user_session)
                     .with_ack_reactions(lk.ack_reactions.unwrap_or(config.channels.ack_reactions))
                     .with_ack_emoji_resolver(ack_emoji_resolver)
+                    .with_attachment_limits_resolver(attachment_limits_resolver)
                     .with_streaming(lk.stream_mode, lk.draft_update_interval_ms)
                     .with_transcription_manager(
                         config.transcription.clone(),
@@ -40327,6 +40369,22 @@ BTC is currently around $65,000 based on latest tool output."#
             !assistant_turn.content.contains("[Used tools:"),
             "telegram history should not persist tool-summary prefix"
         );
+    }
+
+    #[test]
+    fn tool_call_payload_detection_is_alias_aware() {
+        // The envelope branch delegates to the parser, which normalizes
+        // aliases; this branch must agree, or a line-isolated payload naming
+        // `bash` survives stripping while the same payload naming `shell` is
+        // removed from the reply.
+        let known: HashSet<String> = ["shell".to_string()].into_iter().collect();
+        let aliased = serde_json::json!({"name": "bash", "arguments": {"command": "id"}});
+        assert!(is_tool_call_payload(&aliased, &known));
+        let canonical = serde_json::json!({"name": "shell", "arguments": {"command": "id"}});
+        assert!(is_tool_call_payload(&canonical, &known));
+        // A name that is not an active tool under any alias stays inert.
+        let unrelated = serde_json::json!({"name": "invoice", "arguments": {"total": 12}});
+        assert!(!is_tool_call_payload(&unrelated, &known));
     }
 
     #[tokio::test]
