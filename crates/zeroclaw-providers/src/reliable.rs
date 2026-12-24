@@ -9130,6 +9130,18 @@ mod tests {
             ReliableProviderTerminalFailure::from_error(&request).stream_idle_timeout_secs(),
             None
         );
+
+        let wrapped = anyhow::Error::new(crate::traits::StreamError::Http(
+            "no data from provider for 300s (stream idle timeout; raise timeout_secs above 300s to wait longer): operation timed out"
+                .to_string(),
+        ))
+        .context("model_provider stream error");
+        let wrapped_failure = ReliableProviderTerminalFailure::from_error(&wrapped);
+        assert_eq!(
+            wrapped_failure.kind(),
+            ReliableProviderTerminalFailureKind::StreamIdleTimeout
+        );
+        assert_eq!(wrapped_failure.stream_idle_timeout_secs(), Some(300));
     }
 
     #[test]

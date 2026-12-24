@@ -1138,6 +1138,21 @@ mod tests {
                 &[],
             ))
         );
+
+        let wrapped = anyhow::Error::new(zeroclaw_api::model_provider::StreamError::Http(
+            "no data from provider for 480s (stream idle timeout; raise timeout_secs above 480s to wait longer): operation timed out"
+                .to_string(),
+        ))
+        .context("model_provider stream error");
+        let wrapped_failure =
+            anyhow::Error::new(ReliableProviderTerminalFailure::from_error(&wrapped));
+        assert_eq!(
+            terminal_completion_error_message_in_english(&wrapped_failure, None),
+            Some(crate::i18n::get_english_cli_string_with_args(
+                "cli-agent-error-provider-stream-idle-timeout",
+                &[("seconds", "480")],
+            ))
+        );
     }
 
     #[test]
