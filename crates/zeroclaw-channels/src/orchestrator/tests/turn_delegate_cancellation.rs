@@ -379,7 +379,8 @@ fn run_fan_out_turn(ending: Ending) {
         .with_risk_profiles(config.risk_profiles.clone())
         .with_runtime_profiles(config.runtime_profiles.clone())
         .with_workspace_dir(temp.path().join("workspace"))
-        .with_execution_capability(Some(authority.execution_capability()));
+        .with_execution_capability(Some(authority.execution_capability()))
+        .with_native_dispatch_for_test();
         delegate
             .parent_tools_handle()
             .write()

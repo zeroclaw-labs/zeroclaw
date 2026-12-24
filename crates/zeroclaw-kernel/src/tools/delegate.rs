@@ -854,6 +854,23 @@ impl DelegateTool {
         self
     }
 
+    /// Bind a tool built by hand to its policy, as the registry does for the
+    /// one it builds. A tool with a running config and no policy refuses to
+    /// delegate.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn with_native_dispatch_for_test(self) -> Self {
+        let dispatch = super::native_dispatch_policy(
+            self.live_config.as_ref(),
+            self.execution_capability.as_ref(),
+            &self.caller_alias,
+            self.root_config.as_deref().expect("a root config"),
+            &self.security,
+        )
+        .expect("one running config");
+        self.with_native_dispatch(dispatch)
+    }
+
     fn native_authority(
         &self,
     ) -> Result<Option<zeroclaw_config::live::LiveConfigHandle>, DispatchPolicyError> {
@@ -23101,19 +23118,6 @@ command = "rm independent-delegate-marker"
         }
     }
 
-    fn bind_fixture_dispatch(tool: DelegateTool) -> DelegateTool {
-        let source = crate::tools::native_dispatch_policy(
-            tool.live_config.as_ref(),
-            tool.execution_capability.as_ref(),
-            &tool.caller_alias,
-            tool.root_config.as_ref().unwrap(),
-            &tool.security,
-        )
-        .unwrap()
-        .unwrap();
-        tool.with_native_dispatch(Some(source))
-    }
-
     #[test]
     fn dispatch_binding_rejects_omitted_and_conflicting_delegate_owners() {
         use zeroclaw_config::policy::dispatch::DispatchPolicyError;
@@ -23130,7 +23134,8 @@ command = "rm independent-delegate-marker"
                 .downcast_ref(),
             Some(&DispatchPolicyError::MissingScope)
         );
-        let bound = bind_fixture_dispatch(by_cap)
+        let bound = by_cap
+            .with_native_dispatch_for_test()
             .with_live_config(Some(owner.execution_capability().config_handle()));
         bound.require_current_native_target("target").unwrap();
         let mixed = bound.with_live_config(Some(other.execution_capability().config_handle()));
@@ -23158,9 +23163,9 @@ command = "rm independent-delegate-marker"
         use crate::tools::NativeMemoryKind::Recall;
         let (config, _tmp) = fallback_delegate_config(String::new(), String::new(), false);
         let live = zeroclaw_config::live::LiveConfig::new((*config).clone());
-        let parent = bind_fixture_dispatch(
-            fallback_delegate_tool(config.clone(), None).with_live_config(Some(live.handle())),
-        );
+        let parent = fallback_delegate_tool(config.clone(), None)
+            .with_live_config(Some(live.handle()))
+            .with_native_dispatch_for_test();
         let source = parent.parent_tools.dispatch.as_ref().unwrap();
         assert!(source.bounded_child(&config, "other", "target").is_err());
         assert!(
@@ -24373,11 +24378,10 @@ command = "rm independent-delegate-marker"
                  BEGIN SELECT RAISE(FAIL, 'terminal persistence paused'); END;",
             )
             .unwrap();
-            let tool = bind_fixture_dispatch(
-                fallback_delegate_tool(config, Some(workspace.path().to_path_buf()))
-                    .with_execution_capability(Some(authority.execution_capability()))
-                    .with_task_control_plane(task_control_plane(store.clone())),
-            );
+            let tool = fallback_delegate_tool(config, Some(workspace.path().to_path_buf()))
+                .with_execution_capability(Some(authority.execution_capability()))
+                .with_task_control_plane(task_control_plane(store.clone()))
+                .with_native_dispatch_for_test();
             let started = tool
                 .execute(json!({
                     "agent": "target", "prompt": "respond", "background": true,
@@ -26040,8 +26044,8 @@ command = "rm independent-delegate-marker"
             .with_runtime(Arc::new(DelegateTestRuntime))
             .with_risk_profiles(root_config.risk_profiles.clone())
             .with_runtime_profiles(root_config.runtime_profiles.clone())
-            .with_caller_alias("caller");
-        let tool = bind_fixture_dispatch(tool);
+            .with_caller_alias("caller")
+            .with_native_dispatch_for_test();
 
         (
             DelegateCostFixture {
@@ -26225,9 +26229,9 @@ command = "rm independent-delegate-marker"
         let (config, _tmp) =
             fallback_delegate_config(server.uri.clone(), server.uri.clone(), false);
         let live = zeroclaw_config::live::LiveConfig::new((*config).clone());
-        let tool = bind_fixture_dispatch(
-            fallback_delegate_tool(config.clone(), None).with_live_config(Some(live.handle())),
-        );
+        let tool = fallback_delegate_tool(config.clone(), None)
+            .with_live_config(Some(live.handle()))
+            .with_native_dispatch_for_test();
         let request = json!({"agent":"target", "prompt":"check"});
         let answered = tool.execute(request.clone()).await.unwrap();
         assert!(
