@@ -385,6 +385,18 @@ async fn save_inbound_lark_bytes(
         let max_name_bytes = LARK_SAVED_NAME_MAX_BYTES.saturating_sub(prefix.len() + 1);
         let safe_name = sanitize_lark_file_name(file_name, max_name_bytes);
         let path = save_dir.join(format!("{prefix}_{safe_name}"));
+        if attempt == 0 {
+            match fs::symlink_metadata(&path).await {
+                Ok(meta) if meta.file_type().is_file() && meta.len() == data.len() as u64 => {
+                    // A webhook retry for the same message/resource reuses the
+                    // completed save instead of accumulating numbered copies.
+                    return Ok((path, safe_name));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         let mut file = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -7132,6 +7144,39 @@ mod tests {
             .expect("canonical lark_files dir");
         assert_eq!(saved.parent(), Some(expected_dir.as_path()));
         assert_eq!(std::fs::read(&saved).expect("read saved pdf"), pdf_bytes);
+    }
+
+    #[tokio::test]
+    async fn lark_retry_reuses_saved_attachment_without_duplicate_file() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let pdf_bytes = b"%PDF-1.7 retried webhook".to_vec();
+        let server =
+            mount_lark_resource_mock("om_retry", "fk_retry", "application/pdf", pdf_bytes.clone())
+                .await;
+
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let first = ch
+            .download_file_as_content("om_retry", "fk_retry", "invoice.pdf")
+            .await
+            .expect("first delivery should persist attachment");
+        let second = ch
+            .download_file_as_content("om_retry", "fk_retry", "invoice.pdf")
+            .await
+            .expect("retry should reuse persisted attachment");
+
+        assert_eq!(first, second, "retry must return the same saved path");
+        let saved = PathBuf::from(
+            first
+                .strip_prefix("[Document: invoice.pdf] ")
+                .expect("expected document marker"),
+        );
+        assert_eq!(std::fs::read(&saved).expect("read saved pdf"), pdf_bytes);
+        let entries: Vec<_> = std::fs::read_dir(workspace.path().join(LARK_FILES_SUBDIR))
+            .expect("read lark_files")
+            .collect();
+        assert_eq!(entries.len(), 1, "retry must not leave duplicate files");
     }
 
     #[tokio::test]
