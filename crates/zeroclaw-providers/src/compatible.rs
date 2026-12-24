@@ -4170,6 +4170,7 @@ impl OpenAiCompatibleModelProvider {
                                 }),
                                 kind: Some("function".to_string()),
                                 function: Some(Function {
+                                    extensions: Default::default(),
                                     name: Some(tc.name),
                                     arguments: Some(tc.arguments),
                                 }),
@@ -4179,6 +4180,7 @@ impl OpenAiCompatibleModelProvider {
                                 // Round-trip extra_content (e.g. Gemini
                                 // thoughtSignature) — dropping it here was the bug.
                                 extra_content: tc.extra_content,
+                                extensions: Default::default(),
                             }
                         })
                         .collect::<Vec<_>>();
