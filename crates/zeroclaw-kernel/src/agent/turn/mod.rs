@@ -10026,7 +10026,10 @@ mod sop_step_reassembly_tests {
     // section in the current system prompt; provider working history stays raw.
     #[tokio::test]
     async fn prompt_tool_exchange_history_skips_modifying_llm_hook() {
-        let mut history = vec![ChatMessage::system("ordinary system")];
+        let mut history = vec![
+            ChatMessage::system("ordinary system"),
+            ChatMessage::user("initial request"),
+        ];
         history_append::append_tool_round_to_history(
             &mut history,
             String::from("listing complete"),
@@ -12476,21 +12479,13 @@ mod tool_lifecycle_abandonment_tests {
                 *calls += 1;
                 *calls
             };
-            let carrier = request.messages.iter().find_map(|message| {
-                zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content)
-                    .or_else(|| {
-                        zeroclaw_api::tool_carrier::parse_prompt_tool_carrier(&message.content)
-                    })
-                    .filter(|parts| parts.declared && !parts.attachments.is_empty())
+            let attachment = request.messages.iter().find_map(|message| {
+                message.attachments.iter().find(|attachment| {
+                    attachment.kind == zeroclaw_api::media::AttachmentKind::Image
+                        && attachment.target.starts_with("data:")
+                })
             });
-            if let Some(carrier) = carrier {
-                let attachment = carrier
-                    .attachments
-                    .iter()
-                    .find(|marker| marker.kind == zeroclaw_api::media::AttachmentKind::Image)
-                    .ok_or_else(|| {
-                        anyhow::Error::msg("provider request omitted its image attachment")
-                    })?;
+            if let Some(attachment) = attachment {
                 let (mime, encoded) = attachment
                     .target
                     .strip_prefix("data:")
