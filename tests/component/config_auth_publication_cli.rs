@@ -1264,9 +1264,12 @@ fn config_set_leaves_no_uncompilable_policy_pending() {
         "an edit whose policy does not compile must fail\n{}",
         describe(&output)
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("would not compile"),
-        "stderr must say the policy would not compile\n{}",
+        stderr.contains("[validation_failed]")
+            && stderr.contains("users.bob.permission_profiles is required")
+            && stderr.contains("a user with no permission profile holds no grants and cannot authenticate"),
+        "stderr must identify the missing permission profile\n{}",
         describe(&output)
     );
     assert!(

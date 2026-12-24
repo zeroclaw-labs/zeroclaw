@@ -12594,7 +12594,27 @@ impl RpcDispatcher {
         if validate {
             config
                 .set_prop_persistent_validated(prop, &value_str)
-                .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config set failed: {e}")))
+                .map_err(|e| {
+                    use zeroclaw_config::api_error::{ConfigApiCode, ConfigApiError};
+
+                    // The single-write validator may reject a candidate before
+                    // save_and_publish_config reaches its INVALID_PARAMS check.
+                    // Preserve that contract for typed validation rejections;
+                    // unclassified setter and internal failures stay internal.
+                    let code = match e.downcast_ref::<ConfigApiError>().map(|err| err.code) {
+                        Some(
+                            ConfigApiCode::ValidationFailed
+                            | ConfigApiCode::ValueTypeMismatch
+                            | ConfigApiCode::RequiredFieldEmpty
+                            | ConfigApiCode::InvalidNumericRange
+                            | ConfigApiCode::InvalidFormat
+                            | ConfigApiCode::InvalidEnumVariant
+                            | ConfigApiCode::DanglingReference,
+                        ) => INVALID_PARAMS,
+                        _ => INTERNAL_ERROR,
+                    };
+                    rpc_err(code, format!("Config set failed: {e}"))
+                })
                 .map(|warning| warning.map(|w| format!("{w}")))
         } else {
             config
@@ -37124,7 +37144,7 @@ mod tests {
     #[tokio::test]
     async fn cron_trigger_rpc_reports_degraded_status_and_broadcasts() {
         crate::cron::scheduler::register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread_id, _unfurl, _output| {
+            |_config, channel, _target, _thread_id, _unfurl, _output, _addressing| {
                 Box::pin(async move {
                     if channel == "fail-delivery" {
                         anyhow::bail!("synthetic delivery failure");
@@ -51103,6 +51123,11 @@ mod tests {
             ),
         ] {
             let response = rpc_roundtrip(&mut dispatcher, &mut rx, "config/set", entry).await;
+            assert_eq!(
+                response["error"]["code"],
+                json!(INVALID_PARAMS),
+                "{response}"
+            );
             let message = response["error"]["message"]
                 .as_str()
                 .unwrap_or_else(|| panic!("a lone write must be refused: {response}"));
@@ -52795,6 +52820,11 @@ mod tests {
         assert!(
             response.get("error").is_some(),
             "config/set must fail on the blocked path"
+        );
+        assert_eq!(
+            response["error"]["code"],
+            json!(INTERNAL_ERROR),
+            "{response}"
         );
         assert!(
             response["error"]["message"]

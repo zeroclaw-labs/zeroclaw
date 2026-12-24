@@ -201,6 +201,23 @@ impl EmailChannel {
         }
     }
 
+    /// Why a message is automatic mail that must not get a reply (RFC 3834):
+    /// `Auto-Submitted` other than `no`, `Precedence: bulk|list|junk`, or a
+    /// mailing-list header. `None` for mail a person sent.
+    fn automatic_mail_reason(parsed: &mail_parser::Message) -> Option<&'static str> {
+        let header = |name: &'static str| parsed.header_raw(name).map(header_keyword);
+        if header("Auto-Submitted").is_some_and(|v| v != "no") {
+            return Some("auto_submitted");
+        }
+        if header("Precedence").is_some_and(|v| matches!(v.as_str(), "bulk" | "list" | "junk")) {
+            return Some("precedence");
+        }
+        if header("List-Id").is_some() || header("List-Unsubscribe").is_some() {
+            return Some("mailing_list");
+        }
+        None
+    }
+
     /// Extract readable text from a parsed email
     fn extract_text(parsed: &mail_parser::Message) -> String {
         if let Some(text) = parsed.body_text(0) {
@@ -452,6 +469,7 @@ impl EmailChannel {
             text: truncate_chars(&unify_line_breaks(&body_text), QUOTE_MAX_CHARS),
         };
         ParsedEmail {
+            automatic: Self::automatic_mail_reason(parsed),
             msg_id,
             sender,
             reply_to,
@@ -549,14 +567,14 @@ impl EmailChannel {
         Ok(results)
     }
 
-    /// Fetch messages with UID >= uid_threshold. Never modifies any flag.
-    /// Returns parsed messages and the new threshold (max fetched UID + 1).
+    /// Fetch messages with UID >= uid_threshold without changing server flags.
+    /// Carry each server UID with its parsed message until dispatch can acknowledge it.
     async fn fetch_new<S>(
         &self,
         session: &mut async_imap::Session<S>,
         uid_threshold: u32,
         uid_validity: Option<u32>,
-    ) -> Result<(Vec<ParsedEmail>, u32)>
+    ) -> Result<(Vec<(u32, Option<ParsedEmail>)>, u32)>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
     {
@@ -587,20 +605,30 @@ impl EmailChannel {
                 .collect::<Vec<_>>()
                 .join(",");
 
-            // BODY.PEEK[] — no implicit \Seen. We do not touch flags at all.
+            // A later fetch or response-stream failure must leave every
+            // undelivered message recoverable by the next UNSEEN drain.
             let messages = session.uid_fetch(&uid_set, "BODY.PEEK[]").await?;
             let messages: Vec<Fetch> = messages.try_collect().await?;
 
             for msg in messages {
-                if let Some(body) = msg.body()
-                    && let Some(parsed) = MessageParser::default().parse(body)
-                {
-                    results.push(self.build_parsed_email(
-                        &parsed,
-                        msg.uid.unwrap_or(0),
-                        uid_validity,
-                    ));
+                // Other clients' flag changes can arrive as unsolicited FETCH
+                // responses. Only acknowledge bodies from this requested batch.
+                let Some(body) = msg.body() else {
+                    continue;
+                };
+                // UID FETCH responses must include their UID. Never guess which
+                // mailbox message to acknowledge when a server omits it.
+                let uid = msg
+                    .uid
+                    .filter(|uid| *uid != 0)
+                    .context("IMAP fetch omitted a valid UID")?;
+                if !chunk.contains(&uid) {
+                    continue;
                 }
+                let email = MessageParser::default()
+                    .parse(body)
+                    .map(|parsed| self.build_parsed_email(&parsed, uid, uid_validity));
+                results.push((uid, email));
             }
         }
 
@@ -828,11 +856,31 @@ impl EmailChannel {
         email: ParsedEmail,
         tx: &mpsc::Sender<ChannelMessage>,
     ) -> Result<bool> {
+        if let Some(reason) = email.automatic {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                    .with_attrs(::serde_json::json!({
+                        "channel": "email",
+                        "alias": self.alias,
+                        "sender": email.sender,
+                        "reason": reason,
+                    })),
+                "Ignoring automatic email (RFC 3834)"
+            );
+            return Ok(true);
+        }
         if !self.is_sender_allowed(&email.sender) {
             ::zeroclaw_log::record!(
                 WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "channel": "email",
+                        "alias": self.alias,
+                        "sender": email.sender,
+                        "reason": "not_allowlisted",
+                    })),
                 &format!("Blocked email from {}", email.sender)
             );
             return Ok(true);
@@ -894,6 +942,9 @@ impl EmailChannel {
     /// that lands while a batch is fetched is announced by an `EXISTS` that
     /// arrives outside IDLE and never wakes the next IDLE, so without the
     /// re-check it would wait for the IDLE timeout.
+    ///
+    /// Active mode acknowledges evaluated messages only after dispatch accepts them;
+    /// this is queue acceptance, not confirmation that an agent has sent a reply.
     async fn process_new<S>(
         &self,
         session: &mut async_imap::Session<S>,
@@ -911,9 +962,21 @@ impl EmailChannel {
                 return Ok(uid_threshold);
             }
 
-            for email in messages {
-                if !self.dispatch_email(email, tx).await? {
+            for (uid, email) in messages {
+                if let Some(email) = email
+                    && !self.dispatch_email(email, tx).await?
+                {
                     return Ok(new_threshold); // channel closed
+                }
+                if !self.config.observer_mode {
+                    // Rejected, duplicate, or unparseable mail has also been
+                    // evaluated. A failed STORE propagates; existing in-memory
+                    // dedupe prevents a second dispatch while the process lives.
+                    // Check the tagged completion explicitly: async-imap's streamed
+                    // uid_store API discards NO/BAD completion status.
+                    session
+                        .run_command_and_check_ok(format!("UID STORE {uid} +FLAGS.SILENT (\\Seen)"))
+                        .await?;
                 }
             }
             uid_threshold = new_threshold;
@@ -1122,6 +1185,8 @@ impl EmailChannel {
 
 /// Internal struct for parsed email data
 struct ParsedEmail {
+    /// Set for automatic mail (see `automatic_mail_reason`), which is dropped.
+    automatic: Option<&'static str>,
     msg_id: String,
     sender: String,
     reply_to: Option<String>,
@@ -1271,6 +1336,33 @@ fn markdown_to_html(md: &str, image_domains: &[String]) -> String {
     let mut html_output = String::new();
     html::push_html(&mut html_output, events);
     html_output
+}
+
+/// The keyword of a structured header value, lowercased: RFC 822 comments
+/// (nested, with quoted pairs) and whitespace removed, parameters after the
+/// first `;` dropped. `"No (by hand) ; x=1"` gives `"no"`.
+fn header_keyword(value: &str) -> String {
+    let mut keyword = String::new();
+    let mut depth = 0u32;
+    let mut escaped = false;
+    for c in value.chars() {
+        if depth > 0 {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+        } else if c == '(' {
+            depth = 1;
+        } else if c == ';' {
+            break;
+        } else if !c.is_whitespace() {
+            keyword.push(c.to_ascii_lowercase());
+        }
+    }
+    keyword
 }
 
 fn is_line_break_tag(raw: &str) -> bool {
@@ -1732,6 +1824,310 @@ mod tests {
         assert!(!super::EmailConfig::default().observer_mode);
     }
 
+    #[derive(Clone, Copy)]
+    enum ImapFailure {
+        None,
+        SecondFetch,
+        PartialFetch,
+        FirstStore,
+        UnsolicitedFlags,
+    }
+
+    struct ImapMailbox {
+        unseen: HashSet<u32>,
+        commands: Vec<String>,
+        queued_at_store: Vec<usize>,
+    }
+
+    /// The server owns UID/Seen state. RFC822 fetches mutate it before sending
+    /// literals, while PEEK fetches cannot consume mail on a broken response.
+    async fn live_mail_session(
+        uids: &[u32],
+        failure: ImapFailure,
+        tx: mpsc::Sender<ChannelMessage>,
+    ) -> (
+        async_imap::Session<tokio::io::DuplexStream>,
+        Arc<std::sync::Mutex<ImapMailbox>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let state = Arc::new(std::sync::Mutex::new(ImapMailbox {
+            unseen: uids.iter().copied().collect(),
+            commands: Vec::new(),
+            queued_at_store: Vec::new(),
+        }));
+        let mailbox = state.clone();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let task = zeroclaw_spawn::spawn!(async move {
+            let (read, mut write) = tokio::io::split(server_io);
+            let mut lines = BufReader::new(read).lines();
+            let mut fetches = 0;
+            let mut stores = 0;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let (tag, command) = line.split_once(' ').unwrap();
+                mailbox.lock().unwrap().commands.push(command.to_string());
+                let mut reply = String::new();
+                if let Some(range) = command.strip_prefix("UID SEARCH UID ") {
+                    let threshold: u32 = range.trim_end_matches(":*").parse().unwrap();
+                    let mut hits: Vec<u32> = mailbox
+                        .lock()
+                        .unwrap()
+                        .unseen
+                        .iter()
+                        .copied()
+                        .filter(|uid| *uid >= threshold)
+                        .collect();
+                    hits.sort_unstable();
+                    reply.push_str(&format!(
+                        "* SEARCH {}\r\n",
+                        hits.iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ));
+                } else if let Some(rest) = command.strip_prefix("UID FETCH ") {
+                    fetches += 1;
+                    if matches!(failure, ImapFailure::UnsolicitedFlags) {
+                        reply.push_str("* 99 FETCH (FLAGS (\\Flagged))\r\n");
+                        reply.push_str("* 99 FETCH (UID 99 FLAGS (\\Flagged))\r\n");
+                    }
+                    if matches!(failure, ImapFailure::SecondFetch) && fetches == 2 {
+                        write
+                            .write_all(b"* 11 FETCH (UID 11 BODY[] {100}\r\nfr")
+                            .await
+                            .unwrap();
+                        write.shutdown().await.unwrap();
+                        return;
+                    }
+                    let (uid_set, item) = rest.split_once(' ').unwrap();
+                    let uids: Vec<u32> =
+                        uid_set.split(',').map(|uid| uid.parse().unwrap()).collect();
+                    if item.contains("RFC822") {
+                        let mut mailbox = mailbox.lock().unwrap();
+                        for uid in &uids {
+                            mailbox.unseen.remove(uid);
+                        }
+                    } else {
+                        assert_eq!(item, "BODY.PEEK[]");
+                    }
+                    for uid in uids {
+                        let raw = format!(
+                            "From: sender@example.invalid\r\nMessage-ID: <{uid}@example.invalid>\r\nSubject: m{uid}\r\n\r\nbody {uid}\r\n"
+                        );
+                        reply.push_str(&format!(
+                            "* {uid} FETCH (UID {uid} BODY[] {{{}}}\r\n{raw})\r\n",
+                            raw.len()
+                        ));
+                        if matches!(failure, ImapFailure::PartialFetch) {
+                            reply.push_str("* 2 FETCH (UID 2 BODY[] {100}\r\nfr");
+                            write.write_all(reply.as_bytes()).await.unwrap();
+                            write.shutdown().await.unwrap();
+                            return;
+                        }
+                    }
+                } else if let Some(rest) = command.strip_prefix("UID STORE ") {
+                    stores += 1;
+                    let (uid, flags) = rest.split_once(' ').unwrap();
+                    assert_eq!(flags, "+FLAGS.SILENT (\\Seen)");
+                    mailbox
+                        .lock()
+                        .unwrap()
+                        .queued_at_store
+                        .push(tx.max_capacity() - tx.capacity());
+                    if matches!(failure, ImapFailure::FirstStore) && stores == 1 {
+                        write
+                            .write_all(format!("{tag} NO store failed\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    mailbox.lock().unwrap().unseen.remove(&uid.parse().unwrap());
+                } else {
+                    assert!(
+                        command.starts_with("LOGIN "),
+                        "unexpected command: {command}"
+                    );
+                }
+                reply.push_str(&format!("{tag} OK done\r\n"));
+                write.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let session = async_imap::Client::new(client_io)
+            .login("fixture@example.invalid", "synthetic-password")
+            .await
+            .map_err(|(error, _)| error)
+            .unwrap();
+        (session, state, task)
+    }
+
+    fn live_mail_channel(observer_mode: bool, allow_sender: bool) -> EmailChannel {
+        EmailChannel::new(
+            EmailConfig {
+                observer_mode,
+                ..mailbox_identity_config()
+            },
+            "email_fixture",
+            if allow_sender {
+                resolver_from(vec!["@example.invalid".to_string()])
+            } else {
+                empty_resolver()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn live_mail_marks_seen_only_after_active_dispatch() {
+        for observer in [false, true] {
+            let channel = live_mail_channel(observer, true);
+            let (tx, mut rx) = mpsc::channel(4);
+            let (mut session, state, server) =
+                live_mail_session(&[1, 2], ImapFailure::None, tx.clone()).await;
+            assert_eq!(
+                channel
+                    .process_new(&mut session, &tx, 1, Some(1))
+                    .await
+                    .unwrap(),
+                3
+            );
+            assert_eq!(rx.recv().await.unwrap().id, "1@example.invalid");
+            assert_eq!(rx.recv().await.unwrap().id, "2@example.invalid");
+            {
+                let state = state.lock().unwrap();
+                assert_eq!(state.unseen.len(), if observer { 2 } else { 0 });
+                assert_eq!(
+                    state.queued_at_store,
+                    if observer { vec![] } else { vec![1, 2] }
+                );
+                assert!(
+                    state
+                        .commands
+                        .iter()
+                        .any(|command| command == "UID FETCH 1,2 BODY.PEEK[]")
+                );
+            }
+            drop(session);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn live_mail_fetch_failures_leave_undelivered_messages_unseen() {
+        for failure in [ImapFailure::SecondFetch, ImapFailure::PartialFetch] {
+            let channel = live_mail_channel(false, true);
+            let uids: Vec<u32> = (1..=11).collect();
+            let (tx, mut rx) = mpsc::channel(16);
+            let (mut session, state, server) = live_mail_session(&uids, failure, tx.clone()).await;
+            assert!(
+                channel
+                    .process_new(&mut session, &tx, 1, Some(1))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "no partially collected batch reaches dispatch"
+            );
+            {
+                let state = state.lock().unwrap();
+                assert_eq!(
+                    state.unseen,
+                    uids.iter().copied().collect(),
+                    "a reconnect UNSEEN drain can recover every message"
+                );
+                assert!(state.queued_at_store.is_empty());
+            }
+            drop(session);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn live_mail_marks_rejected_messages_seen_only_in_active_mode() {
+        for observer in [false, true] {
+            let channel = live_mail_channel(observer, false);
+            let (tx, mut rx) = mpsc::channel(4);
+            let (mut session, state, server) =
+                live_mail_session(&[1], ImapFailure::None, tx.clone()).await;
+            channel
+                .process_new(&mut session, &tx, 1, Some(1))
+                .await
+                .unwrap();
+            assert!(rx.try_recv().is_err());
+            assert_eq!(state.lock().unwrap().unseen.len(), usize::from(observer));
+            drop(session);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn live_mail_store_failure_propagates_without_redispatch() {
+        let channel = live_mail_channel(false, true);
+        let (tx, mut rx) = mpsc::channel(4);
+        let (mut session, state, server) =
+            live_mail_session(&[1], ImapFailure::FirstStore, tx.clone()).await;
+        assert!(
+            channel
+                .process_new(&mut session, &tx, 1, Some(1))
+                .await
+                .is_err()
+        );
+        assert_eq!(state.lock().unwrap().unseen.len(), 1);
+        channel
+            .process_new(&mut session, &tx, 1, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap().id, "1@example.invalid");
+        assert!(
+            rx.try_recv().is_err(),
+            "the existing process dedupe survives the failed STORE"
+        );
+        assert!(state.lock().unwrap().unseen.is_empty());
+        drop(session);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_mail_closed_dispatch_leaves_messages_unseen() {
+        let channel = live_mail_channel(false, true);
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+        let (mut session, state, server) =
+            live_mail_session(&[1], ImapFailure::None, tx.clone()).await;
+        channel
+            .process_new(&mut session, &tx, 1, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().unseen.len(), 1);
+        assert!(state.lock().unwrap().queued_at_store.is_empty());
+        drop(session);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_mail_does_not_acknowledge_unsolicited_flag_updates() {
+        let channel = live_mail_channel(false, true);
+        let (tx, mut rx) = mpsc::channel(4);
+        let (mut session, state, server) =
+            live_mail_session(&[1], ImapFailure::UnsolicitedFlags, tx.clone()).await;
+        channel
+            .process_new(&mut session, &tx, 1, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap().id, "1@example.invalid");
+        assert_eq!(state.lock().unwrap().queued_at_store, vec![1]);
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .any(|command| command.starts_with("UID STORE 99 "))
+        );
+        drop(session);
+        server.await.unwrap();
+    }
+
     fn default_imap_port() -> u16 {
         993
     }
@@ -1851,11 +2247,11 @@ mod tests {
         let ca_key = KeyPair::generate().unwrap();
         let mut ca_params = CertificateParams::new(vec!["Email test CA".into()]).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_cert = rcgen::CertifiedIssuer::self_signed(ca_params, &ca_key).unwrap();
         let server_key = KeyPair::generate().unwrap();
         let server_cert = CertificateParams::new(vec!["localhost".into()])
             .unwrap()
-            .signed_by(&server_key, &ca_cert, &ca_key)
+            .signed_by(&server_key, &ca_cert)
             .unwrap();
         let ca_file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(ca_file.path(), ca_cert.pem()).unwrap();
@@ -2925,6 +3321,156 @@ mod tests {
     }
 
     #[test]
+    fn automatic_mail_reason_flags_rfc3834_and_list_headers() {
+        let reason = |headers: &str| {
+            let raw = format!("From: a@example.invalid\r\n{headers}Subject: s\r\n\r\nbody");
+            let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+            EmailChannel::automatic_mail_reason(&parsed)
+        };
+        assert_eq!(reason(""), None);
+        assert_eq!(reason("Auto-Submitted: no\r\n"), None);
+        assert_eq!(reason("Auto-Submitted: No ; comment\r\n"), None);
+        assert_eq!(
+            reason("Auto-Submitted: auto-replied\r\n"),
+            Some("auto_submitted")
+        );
+        assert_eq!(
+            reason("Auto-Submitted: auto-generated\r\n"),
+            Some("auto_submitted")
+        );
+        assert_eq!(reason("Precedence: Bulk\r\n"), Some("precedence"));
+        assert_eq!(reason("Precedence: junk\r\n"), Some("precedence"));
+        assert_eq!(reason("Precedence: first-class\r\n"), None);
+        assert_eq!(reason("Auto-Submitted: no (sent by a person)\r\n"), None);
+        assert_eq!(reason("Auto-Submitted: (a (nested) note) NO\r\n"), None);
+        assert_eq!(reason("Auto-Submitted: no (a \\) b)\r\n"), None);
+        assert_eq!(
+            reason("Auto-Submitted: auto-replied (vacation)\r\n"),
+            Some("auto_submitted")
+        );
+        assert_eq!(
+            reason("Precedence: bulk (newsletter)\r\n"),
+            Some("precedence")
+        );
+        assert_eq!(reason("Precedence: (x) List\r\n"), Some("precedence"));
+        assert_eq!(
+            reason("List-Id: <news.example.invalid>\r\n"),
+            Some("mailing_list")
+        );
+        assert_eq!(
+            reason("List-Unsubscribe: <mailto:u@example.invalid>\r\n"),
+            Some("mailing_list")
+        );
+    }
+
+    /// Dispatches `raw` with the given allowlist and returns whether a
+    /// message reached the agent plus the first log record whose message
+    /// contains `log_needle`.
+    async fn dispatch_and_capture(
+        raw: &'static [u8],
+        peers: Vec<String>,
+        log_needle: &str,
+    ) -> (bool, Option<serde_json::Value>) {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let channel = EmailChannel::new(
+            mailbox_identity_config(),
+            "email_test_alias",
+            resolver_from(peers),
+        );
+        let parsed = parse_test_email(raw);
+        let email = channel.build_parsed_email(&parsed, 42, Some(1234));
+        let (tx, mut msg_rx) = mpsc::channel(1);
+        assert!(channel.dispatch_email(email, &tx).await.unwrap());
+        let delivered = msg_rx.try_recv().is_ok();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+                Ok(Ok(value))
+                    if value
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| m.contains(log_needle)) =>
+                {
+                    return (delivered, Some(value));
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                _ => {}
+            }
+        }
+        (delivered, None)
+    }
+
+    #[tokio::test]
+    async fn dispatch_email_drops_automatic_mail_from_an_allowed_sender() {
+        let (delivered, record) = dispatch_and_capture(
+            b"From: Sender <sender@example.invalid>\r\n\
+              Auto-Submitted: auto-replied\r\n\
+              Subject: Out of office\r\n\
+              \r\n\
+              away",
+            vec!["*".to_string()],
+            "Ignoring automatic email",
+        )
+        .await;
+
+        assert!(!delivered, "an auto-reply must not start a turn");
+        let record = record.expect("the drop must be logged");
+        assert_eq!(record["event"]["action"], "skip");
+        assert_eq!(record["attributes"]["reason"], "auto_submitted");
+        assert_eq!(record["attributes"]["channel"], "email");
+        assert_eq!(record["attributes"]["alias"], "email_test_alias");
+        assert_eq!(record["attributes"]["sender"], "sender@example.invalid");
+        assert!(record["attributes"].get("subject").is_none());
+        assert!(!record.to_string().contains("Out of office"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_email_delivers_mail_a_person_sent() {
+        let (delivered, record) = dispatch_and_capture(
+            b"From: Sender <sender@example.invalid>\r\n\
+              Auto-Submitted: no\r\n\
+              Subject: Question\r\n\
+              \r\n\
+              hello",
+            vec!["*".to_string()],
+            "Ignoring automatic email",
+        )
+        .await;
+
+        assert!(delivered);
+        assert!(record.is_none());
+    }
+
+    #[tokio::test]
+    async fn dispatch_email_rejects_blocked_sender_with_structured_attrs() {
+        let (delivered, record) = dispatch_and_capture(
+            b"From: Sender <sender@example.invalid>\r\n\
+              Subject: Hello\r\n\
+              \r\n\
+              hi",
+            vec!["@allowed.example.invalid".to_string()],
+            "Blocked email from",
+        )
+        .await;
+
+        assert!(!delivered);
+        let record = record.expect("the rejection must be logged");
+        assert_eq!(record["event"]["action"], "reject");
+        assert_eq!(record["attributes"]["reason"], "not_allowlisted");
+        assert_eq!(record["attributes"]["channel"], "email");
+        assert_eq!(record["attributes"]["alias"], "email_test_alias");
+        assert_eq!(record["attributes"]["sender"], "sender@example.invalid");
+        assert!(record["attributes"].get("subject").is_none());
+        assert!(!record.to_string().contains("Hello"));
+    }
+
+    #[test]
     fn build_email_message_includes_references_header_with_real_ids() {
         let channel = EmailChannel::new(
             mailbox_identity_config(),
@@ -3650,6 +4196,11 @@ mod tests {
                         ));
                     }
                     mailbox.append(&mut arrives_during_fetch);
+                } else if let Some(rest) = command.strip_prefix("UID STORE ") {
+                    let (uid, flags) = rest.split_once(' ').unwrap();
+                    assert_eq!(flags, "+FLAGS.SILENT (\\Seen)");
+                    let uid: u32 = uid.parse().unwrap();
+                    assert!(mailbox.contains(&uid), "STORE must name a fetched message");
                 }
                 reply.push_str(&format!("{tag} OK done\r\n"));
                 write.write_all(reply.as_bytes()).await.unwrap();
@@ -3959,6 +4510,8 @@ mod tests {
             force_voice: false,
             error_notice: false,
             unfurl: Default::default(),
+            allowed_mentions: None,
+            routed_peer: None,
         }
     }
 

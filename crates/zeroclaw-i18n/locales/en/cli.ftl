@@ -511,6 +511,11 @@ command-config-description = Show current configuration
 command-thinking-description = Show or set the reasoning effort
 channel-whatsapp-web-delivery-failure-note-one = (note: I could not deliver {$count} WhatsApp media attachment.)
 channel-whatsapp-web-delivery-failure-note-many = (note: I could not deliver {$count} WhatsApp media attachments.)
+channel-whatsapp-web-voice-drop-not-configured = ⚠️ Audio message skipped: audio messages cannot be transcribed here. Please send your message as text.
+channel-whatsapp-web-voice-drop-too-long = ⚠️ Audio message skipped: it is longer than the { $limit_secs }s limit. Send a shorter recording or split it into parts.
+channel-whatsapp-web-voice-drop-download-failed = ⚠️ Audio message skipped: the recording could not be downloaded from WhatsApp. Please send it again.
+channel-whatsapp-web-voice-drop-transcription-failed = ⚠️ Audio message skipped: the recording could not be transcribed. Please try again, or send your message as text.
+channel-whatsapp-web-voice-drop-empty-transcript = ⚠️ Audio message skipped: nothing could be recognized in the recording. Please try again with a clearer recording.
 channel-signal-delivery-failure-note-one = (note: I couldn't deliver {$count} file.)
 channel-signal-delivery-failure-note-many = (note: I couldn't deliver {$count} files.)
 channel-line-bind-success = ✅ Paired! You can now chat.
@@ -682,6 +687,7 @@ cli-sop-valid = ✅ {$name} — valid
 cli-sop-deleted = Deleted SOP: {$name}
 cli-sop-renamed = Renamed SOP {$from} to {$to}
 cli-sop-warnings = ⚠️  {$name} — {$count} warning(s):
+cli-sop-unknown-step-bullet = Step {$step}: unknown step bullet '{$key}'
 cli-sop-all-passed = All SOPs passed validation.
 cli-sop-load-failed = ❌ {$name} — failed to load: {$error}
 cli-sop-load-failed-summary = {$count} SOP(s) failed to load.
@@ -839,10 +845,12 @@ cli-quickstart-peer-groups-prompt = Peer groups (Enter on a row to remove, + Add
 cli-quickstart-channel-to-authorize-prompt = Channel to authorize
 cli-quickstart-external-peers-prompt = External peers (comma- or newline-separated, blank for none)
 cli-quickstart-agent-alias-prompt = Agent alias
-cli-quickstart-edit-system-prompt = Edit system prompt in $EDITOR? (blank if you skip)
-cli-quickstart-personality-start-template = Start with template (open in $EDITOR)
-cli-quickstart-personality-start-current = Start from current content (open in $EDITOR)
-cli-quickstart-personality-start-scratch = Start from scratch (open in $EDITOR)
+cli-quickstart-editor-unavailable = No text editor was found. Continuing without changes. Set VISUAL or EDITOR before running Quickstart to edit these files.
+cli-quickstart-editor-failed = Could not edit the text: { $error }. Continuing without changes. Check VISUAL or EDITOR if this keeps happening.
+cli-quickstart-edit-system-prompt = Edit system prompt in a text editor? (blank if you skip)
+cli-quickstart-personality-start-template = Start with template (open in editor)
+cli-quickstart-personality-start-current = Start from current content (open in editor)
+cli-quickstart-personality-start-scratch = Start from scratch (open in editor)
 cli-quickstart-personality-skip = Skip
 cli-quickstart-esc-go-back = {" "}(Esc to go back)
 cli-quickstart-esc-return-checklist = {" "}(Esc to return to checklist)
@@ -1431,13 +1439,53 @@ cli-auth-gemini-per-user-quota-notice =
     and RFC 9449 DPoP device-bound tokens, routing requests through
     `POST /v1beta/interactions:createPerUserQuota`.
 
-    Requirements & Terms:
-      - Requires a Google-allowlisted Desktop OAuth `oauth_client_id`.
-      - Requires an eligible personal Google AI Ultra subscription.
+    Requirements & Terms (https://aistudio.google.com/docs/google-ai-plan-in-other-apps):
+      - Google restricts this pilot to listed eligible apps, eligible personal
+        Google AI Ultra accounts, and Google-allowlisted Desktop OAuth clients.
+        ZeroClaw is not currently on Google's listed eligible-apps roster.
+      - Proceeding does not confer Google approval or make an unlisted app eligible.
       - Pilot requests draw from a separate monthly third-party allowance and are
         governed by Google's Unpaid Services data terms (prompts/code may be used
         to improve models; do not route confidential enterprise code here).
     ================================================================================
+cli-auth-gemini-import-pilot-notice =
+    ================================================================================
+    WARNING: IMPORTING PERSONAL / PILOT GEMINI OAUTH TOKEN
+    ================================================================================
+    This token uses Google's personal per-user quota OAuth flow (`per_user_quota` /
+    DPoP) for the Google AI plan in other apps pilot:
+      https://aistudio.google.com/docs/google-ai-plan-in-other-apps
+
+    Before continuing, verify that:
+      - Google restricts this pilot to listed eligible apps as well as eligible
+        accounts and allowlisted OAuth clients; ZeroClaw is not currently on
+        Google's listed eligible-apps roster.
+      - Confirming this prompt (or passing `--yes`) is only your local
+        acknowledgement and does not grant Google approval or make an unlisted
+        app eligible under Google's terms.
+      - Pilot requests draw from a separate monthly allowance under Google's
+        Unpaid Services data terms (do not route confidential enterprise code
+        through personal pilot tokens).
+    ================================================================================
+cli-auth-gemini-import-personal-warning =
+    ================================================================================
+    WARNING: IMPORTING GEMINI OAUTH TOKEN WITHOUT CODE ASSIST ENTERPRISE SCOPE
+    ================================================================================
+    The imported file does not declare the `cloud-platform` Code Assist Enterprise
+    scope. Google restricts personal Google AI plan OAuth in third-party apps to
+    listed eligible apps and eligible accounts/clients under its active pilot
+    (ZeroClaw is not currently on Google's listed eligible-apps roster):
+      https://aistudio.google.com/docs/google-ai-plan-in-other-apps
+
+    Confirming this prompt (or passing `--yes`) does not confer vendor approval.
+    Continue only if you have confirmed app, account, and OAuth client eligibility
+    under Google's current terms.
+    ================================================================================
+cli-auth-gemini-import-confirm-prompt = Continue importing this Gemini OAuth token? [y/N]:
+cli-auth-gemini-import-aborted = Gemini OAuth import aborted; existing auth profiles were not modified.
+cli-auth-gemini-import-confirmation-required = Importing this personal/pilot Gemini OAuth token requires confirmation. Review https://aistudio.google.com/docs/google-ai-plan-in-other-apps (note: ZeroClaw is not currently on Google's listed eligible-apps roster, and `--yes` does not confer vendor approval) and re-run interactively or pass `--yes` (`zeroclaw auth login --model-provider gemini --profile {$profile} --import {$path} --yes`).
+cli-auth-gemini-import-confirm-read-failed = Failed to read Gemini import confirmation response from stdin
+cli-auth-gemini-import-confirm-task-failed = Failed to complete Gemini import confirmation prompt
 cli-auth-xai-device-code-started = xAI device-code login started.
 cli-auth-oauth-visit = Visit: {$uri}
 cli-auth-oauth-code = Code:  {$code}
@@ -1513,6 +1561,8 @@ turn-interrupted-by-user = [interrupted by user]
 # on this path, so the wording names the channel, not a user.
 turn-cancelled-client-rpc = [turn cancelled via client]
 turn-stream-interrupted = [stream interrupted]
+turn-interrupted-continue-text = The model stream stopped after partial output. Review the last visible text and ask to continue from there without repeating earlier work.
+turn-interrupted-verify-work = The model stream stopped after output began. Check which actions completed before continuing. Do not repeat any action whose result is still unknown.
 turn-single-tool-rounds-prompt = Use at most one tool call in each response. Wait for its result before choosing another tool call.
 turn-single-tool-rounds-unsupported = [Single-tool rounds are unavailable on the current provider route. Continuing with batch tool calls.]
 turn-single-tool-rounds-violation = The provider returned multiple tool calls under single-tool policy. No tools from this response were executed.
@@ -1768,6 +1818,8 @@ cli-daemon-started-gateway = Gateway:  {$url}
 cli-daemon-started-socket = Socket:   {$path}
 cli-daemon-started-pairing = Pairing:    enabled (see gateway output above for current status)
 cli-daemon-started-stop = Ctrl+C or SIGTERM to stop
+cli-daemon-log-destination = {$time} ZeroClaw daemon started. Log events are not written to this stream; they are recorded in {$path}
+cli-daemon-log-destination-none = {$time} ZeroClaw daemon started. Log events are not written to this stream, and log persistence is off (observability.log_persistence = "none").
 
 # ── daemon mTLS and enrollment operator output ──
 cli-relay-rotation-requested = Requested a relay node-id rotation. A running daemon will rotate within ~{$secs}s; the new id reaches clients in-band on their next certificate renewal.
@@ -1990,7 +2042,11 @@ channel-approval-opt-reject-with-edit = Reject with edit
 # ── Peer-agent delivery ──
 peer-delivery-control-plane-unavailable = in-process peer delivery requires an available durable task store: {$error}
 peer-delivery-registration-failed = peer delivery rejected: {$error}
-peer-delivery-discord-external-peer = target {$target} is a Discord external peer (a user ID), but Discord delivery needs a channel or thread ID, so this send cannot be delivered; bots cannot DM other bots, and peer groups carry no channel mapping. Post in a channel or thread the peer shares with this agent and mention the peer there instead
+peer-delivery-route-required = target {$target} is an external peer on {$channel} with no route, so this send cannot be delivered: {$channel} identifies external peers by user, not by a place to post. Configure where messages to this peer are posted with a route in a peer group that lists this agent, [peer_groups.<name>.routes."<peer>"] destination = "<where to post>", or post where the peer can read it and mention the peer there
+peer-delivery-routes-unsupported = target {$target} has a route on {$channel}, but {$channel} does not support peer routes; remove the route from the peer groups that list this agent so messages go to the peer directly
+peer-delivery-route-conflict = target {$target} is routed differently on {$channel} by peer groups {$groups}; make those routes agree or keep the route in one group
+peer-delivery-routed = delivered to external peer {$target} on {$channel} by posting in {$destination}, the channel or thread its route names (readable by everyone there)
+peer-delivery-routed-failed = could not deliver to external peer {$target} on {$channel} in {$destination}, the channel or thread its route names: {$error}
 peer-delivery-accepted = accepted for in-process delivery to peer agent "{$recipient}" (task_id={$task_id})
 tool-git-operations-error-docker-runtime-write-unsupported = Git write commands are unavailable with the Docker runtime because they cannot be confined to its container.
 tool-spawn-subagent-model-hint-description = Optional. Run the SubAgent on the model of an operator-declared route instead of this agent's own model, e.g. a lighter or lower-reasoning one for broad, mechanical passes. Omit to use this agent's model.
@@ -2104,3 +2160,24 @@ cli-plugin-interrupted-command-unavailable = Could not update '{$name}': {$error
 cli-channels-xmpp-live-required = XMPP delivery requires the running xmpp.default channel. Start or reload the daemon and retry.
 cli-channels-xmpp-account-live-required = XMPP delivery requires the running account {$account}. Start or reload the daemon and retry.
 cli-log-flush-at-exit-failed = warning: the trace log may be missing events: {$error}
+
+# Local workspace identity recovery
+cli-history-terminal = Identity history requires a private interactive terminal.
+cli-history-key = Enter the offline recovery key
+cli-history-save = Save this recovery key privately outside the agent's reach. It will only be shown once. Re-enter it to enable capture.
+cli-history-enabled = Identity history enabled. Retention is 30 days and 1 MiB per workspace.
+cli-history-disabled = Identity history disabled. Existing versions still expire.
+cli-history-error = Cannot complete identity history operation. Check the agent, permissions, file, size and recovery key. Preview again if the file or history changed.
+cli-history-restore = Replace this file with the previewed version and save the current version for undo?
+cli-history-restored = Restored. List versions to undo this change.
+cli-history-purge = Permanently remove all saved versions for both files and disable capture?
+cli-history-purged = History purged. Capture is off.
+cli-history-prune-error = Could not prune identity history. Check private storage permissions and integrity.
+
+# A scoped tool process must report its result before an independent operator
+# terminates the daemon. This is an accident guard, not an authorization boundary.
+service-control-active-turn-refused = Service stop, restart, or uninstall was not performed because this command is running inside an active agent turn. Finish and report the current result first, then have an independent operator run the service command. Do not unset the session marker or use another termination command to bypass this guard.
+
+# Durable transcript recovery record only; hydration does not send a message or
+# automatically replay tools. The preceding durable user row owns the request.
+channel-runtime-interrupted-request = [Request interrupted before a final result was recorded. Your preceding request is preserved. Some actions may already have completed; their outcomes are unverified here. Ask to continue from that request, first checking current state and operation receipts before repeating any external action. No automatic retry was started.]
