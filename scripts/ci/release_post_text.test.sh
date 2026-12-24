@@ -256,4 +256,13 @@ grep -Fq 'truncating at a word boundary' "$work/stderr" || fail "overlong manual
 [ "$(x_weight "$fitted")" -le 280 ] || fail "fitted middle-URL text is $(x_weight "$fitted"), over 280"
 grep -Fq 'https://www.example.com/p' <<<"$fitted" || fail "truncation must keep a URL that is not last"
 
+# 17. Filenames whose ending is not a real TLD are ordinary text, not 23-weight URLs.
+[ "$(x_weight 'zeroclaw-runtime-config.toml')" -eq 28 ] || fail "toml filename must weigh 28, got $(x_weight 'zeroclaw-runtime-config.toml')"
+filename_payload="$(python3 -c "print(('a' * 230) + ' zeroclaw-runtime-config.toml\n\nhttps://www.example.com/p', end='')")"
+[ "$(x_weight "$filename_payload")" -eq 284 ] || fail "filename fixture must weigh 284, got $(x_weight "$filename_payload")"
+fitted="$(printf '%s' "$filename_payload" | python3 "$weight_tool" fit --limit 280 2>"$work/stderr")"
+grep -Fq 'truncating at a word boundary' "$work/stderr" || fail "284-weight filename payload must truncate"
+[ "$(x_weight "$fitted")" -le 280 ] || fail "fitted filename payload is $(x_weight "$fitted"), over 280"
+grep -Fq 'https://www.example.com/p' <<<"$fitted" || fail "filename truncation must keep the release link"
+
 echo "release_post_text.test.sh: all checks passed"
