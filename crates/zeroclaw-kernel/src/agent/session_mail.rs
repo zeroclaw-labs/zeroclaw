@@ -21,8 +21,11 @@ pub(crate) fn context() -> anyhow::Result<Option<ChatMessage>> {
         context.map(|mut message| {
             // The envelope is JSON text supplied by the RPC receiver. JSON
             // escaping preserves its decoded contents while preventing a peer
-            // body from becoming a provider image attachment.
-            message.content = message.content.replace("[IMAGE:", "\\u005bIMAGE:");
+            // body from becoming a provider image or video attachment.
+            message.content = message
+                .content
+                .replace("[IMAGE:", "\\u005bIMAGE:")
+                .replace("[VIDEO:", "\\u005bVIDEO:");
             message
         })
     })
@@ -82,7 +85,7 @@ mod tests {
         use zeroclaw_api::media::{MarkerKind, RenderedMarker};
         use zeroclaw_providers::multimodal::{parse_image_markers, provider_image_ids};
 
-        let body = "peer mentions [IMAGE:data:image/png;base64,AAAA] and [IMAGE:/tmp/private.png]";
+        let body = "peer mentions [IMAGE:data:image/png;base64,AAAA] and [IMAGE:/tmp/private.png] and [VIDEO:/tmp/private.mp4] and [VIDEO:data:video/mp4;base64,AAAA]";
         let message = ChatMessage::user(
             serde_json::json!({"trust": "untrusted-peer-context", "body": body}).to_string(),
         );
@@ -100,6 +103,10 @@ mod tests {
             .scope(Some(mail), async { context().unwrap().unwrap() })
             .await;
         assert!(parse_image_markers(&staged.content).1.is_empty());
+        assert!(
+            !staged.content.contains("[VIDEO:"),
+            "peer video markers must stay literal provider text"
+        );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&staged.content).unwrap()["body"],
             body
