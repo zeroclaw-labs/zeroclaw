@@ -2084,7 +2084,7 @@ rpc-cron-agent-principal-required = Agent cron jobs do not carry principal restr
 cron-rpc-requested-agent-forbidden = The principal is not entitled to the requested agent.
 
 tool-shell-memory-unsupported = The shell memory watchdog requires a native Linux, macOS, or Windows command without a Docker sandbox. Use the container runtime's memory limit for containers.
-tool-shell-memory-exceeded = Command exceeded its { $limit } MiB resident-memory threshold (observed { $rss } MiB) and was stopped.
+tool-shell-memory-exceeded = Command exceeded its { $limit } MiB memory limit (observed { $rss } MiB) and was stopped.
 tool-shell-memory-unavailable = Command stopped because resident-memory monitoring failed: { $error }
 skill-http-request-timeout = HTTP request timed out
 sop-store-busy = SOP storage is busy or unavailable; retry the request.

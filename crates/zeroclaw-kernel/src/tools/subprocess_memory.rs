@@ -19,6 +19,7 @@ pub(super) struct ManagedChild {
     child: Child,
     #[cfg(windows)]
     child: WindowsChild,
+    ceiling: Option<super::memory_ceiling::MemoryCeiling>,
 }
 
 #[cfg(windows)]
@@ -49,6 +50,10 @@ impl ManagedChild {
     pub(super) fn spawn(mut command: Command, memory_mb: u64) -> io::Result<Self> {
         command.kill_on_drop(true);
         #[cfg(windows)]
+        let mut ceiling = super::memory_ceiling::MemoryCeiling::prepare(&mut command, memory_mb)?;
+        #[cfg(not(windows))]
+        let ceiling = super::memory_ceiling::MemoryCeiling::prepare(&mut command, memory_mb)?;
+        #[cfg(windows)]
         {
             use process_wrap::tokio::{CommandWrap, JobObject, KillOnDrop};
             let child = if memory_mb == 0 {
@@ -61,13 +66,16 @@ impl ManagedChild {
                     .wrap(JobObject);
                 WindowsChild::Job(command.spawn()?)
             };
-            Ok(Self { child })
+            if let (Some(ceiling), Some(pid)) = (ceiling.as_mut(), child_id(&child)) {
+                ceiling.bind_windows_process(pid);
+            }
+            Ok(Self { child, ceiling })
         }
         #[cfg(not(windows))]
         {
-            let _ = memory_mb;
             Ok(Self {
                 child: command.spawn()?,
+                ceiling,
             })
         }
     }
@@ -170,7 +178,7 @@ impl ManagedChild {
         let mut root_start_time = None;
         loop {
             if self.try_wait().map_err(MemoryWaitError::Io)?.is_some() {
-                return self.wait().await.map_err(MemoryWaitError::Io);
+                return self.finish_memory_wait(memory_mb).await;
             }
             let cancelled = Arc::clone(&cancellation.0);
             // Do not poll/reap the root while sampling. On Unix its unreaped PID cannot
@@ -181,7 +189,7 @@ impl ManagedChild {
             .await;
             // A missing/zombie root is normal completion when the owned wait confirms it.
             if self.try_wait().map_err(MemoryWaitError::Io)?.is_some() {
-                return self.wait().await.map_err(MemoryWaitError::Io);
+                return self.finish_memory_wait(memory_mb).await;
             }
             let (rss_bytes, start_time) = sample
                 .map_err(|error| MemoryWaitError::Unavailable {
@@ -199,6 +207,29 @@ impl ManagedChild {
             }
             tokio::time::sleep(SAMPLE_INTERVAL).await;
         }
+    }
+
+    async fn finish_memory_wait(&mut self, memory_mb: u64) -> Result<ExitStatus, MemoryWaitError> {
+        let status = self.wait().await.map_err(MemoryWaitError::Io)?;
+        if let Some(rss_bytes) = self
+            .ceiling
+            .as_ref()
+            .and_then(super::memory_ceiling::MemoryCeiling::exceeded_rss_bytes)
+        {
+            return Err(MemoryWaitError::Exceeded {
+                limit_mb: memory_mb,
+                rss_bytes,
+            });
+        }
+        Ok(status)
+    }
+}
+
+#[cfg(windows)]
+fn child_id(child: &WindowsChild) -> Option<u32> {
+    match child {
+        WindowsChild::Ordinary(child) => child.id(),
+        WindowsChild::Job(child) => child.id(),
     }
 }
 
@@ -873,7 +904,7 @@ mod tests {
             Err(MemoryWaitError::Exceeded {
                 limit_mb: 128,
                 rss_bytes,
-            }) if rss_bytes > 128 * BYTES_PER_MB
+            }) if rss_bytes >= 128 * BYTES_PER_MB
         ));
     }
 
@@ -885,7 +916,7 @@ mod tests {
             Err(MemoryWaitError::Exceeded {
                 limit_mb: 224,
                 rss_bytes,
-            }) if rss_bytes > 224 * BYTES_PER_MB
+            }) if rss_bytes >= 224 * BYTES_PER_MB
         ));
     }
 
@@ -903,6 +934,33 @@ mod tests {
     #[tokio::test]
     async fn ordinary_completion_under_budget() {
         assert!(run_fixture("ordinary", 128).await.unwrap().success());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hard_ceiling_stops_burst_allocation_without_waiting_for_sample() {
+        let result = run_fixture("burst", 128).await;
+        if linux_cgroup_ceiling_available() {
+            assert!(
+                matches!(result, Err(MemoryWaitError::Exceeded { limit_mb: 128, .. })),
+                "delegated memory cgroup did not stop the burst: {result:?}"
+            );
+            return;
+        }
+        match result {
+            Err(MemoryWaitError::Exceeded { limit_mb: 128, .. }) => {}
+            Ok(status) if status.success() => {}
+            other => panic!("burst allocation was not bounded: {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_cgroup_ceiling_available() -> bool {
+        let mut command = Command::new("true");
+        matches!(
+            super::super::memory_ceiling::MemoryCeiling::prepare(&mut command, 128),
+            Ok(Some(ceiling)) if ceiling.linux_installed()
+        )
     }
 
     #[cfg(windows)]
@@ -942,12 +1000,12 @@ mod tests {
     }
 
     fn hold_resident_memory(memory_mb: usize) {
+        println!("MEMORY_FIXTURE_READY");
         let mut allocation = vec![0_u8; memory_mb * BYTES_PER_MB as usize];
         for page in allocation.chunks_mut(4096) {
             // SAFETY: every chunk is nonempty and belongs to the live allocation.
             unsafe { std::ptr::write_volatile(page.as_mut_ptr(), 1) };
         }
-        println!("MEMORY_FIXTURE_READY");
         std::thread::sleep(Duration::from_secs(2));
         std::hint::black_box(allocation);
     }
@@ -1020,6 +1078,15 @@ mod tests {
             "ordinary" => {
                 println!("MEMORY_FIXTURE_READY");
                 std::thread::sleep(Duration::from_millis(300));
+            }
+            "burst" => {
+                println!("MEMORY_FIXTURE_READY");
+                let mut allocation = vec![0_u8; 256 * BYTES_PER_MB as usize];
+                for page in allocation.chunks_mut(4096) {
+                    // SAFETY: every chunk is nonempty and belongs to the live allocation.
+                    unsafe { std::ptr::write_volatile(page.as_mut_ptr(), 1) };
+                }
+                std::hint::black_box(allocation);
             }
             _ => panic!("unknown owned memory fixture"),
         }

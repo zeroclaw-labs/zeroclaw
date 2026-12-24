@@ -1690,7 +1690,7 @@ mod tests {
             .env("ZEROCLAW_RESIDENT_MEMORY_FIXTURE", "resident");
         let result = run_shell_command(command, 10, 128).await;
         assert!(!result.success);
-        assert!(result.error.unwrap().contains("resident-memory threshold"));
+        assert!(result.error.unwrap().contains("memory limit"));
     }
 
     #[tokio::test]
