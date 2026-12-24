@@ -19662,7 +19662,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn non_streamed_turn_forwards_session_agent_to_task_helper() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         if let Some(capture) = std::env::var_os("ZEROCLAW_TEST_NONSTREAMED_SSH_CAPTURE") {
             let provider = Box::new(TranscriptCaptureModelProvider {
@@ -19712,9 +19711,15 @@ mod tests {
         }
         // Run with an isolated process environment: other tests must never
         // inherit the synthetic helper or either session's agent socket.
+        // Symlink to a checked-in helper instead of writing a fresh executable
+        // inside this already-multithreaded test process: a concurrently forked
+        // child can inherit the write descriptor and make the subsequent exec
+        // fail with ETXTBSY. Creating a symlink does not open an executable
+        // for writing, so it removes that race.
         let helper = directory.path().join("helper");
-        std::fs::write(&helper, "#!/bin/sh\nprintf '%s' \"$SSH_AUTH_SOCK\" > \"$ZEROCLAW_TEST_NONSTREAMED_SSH_CAPTURE\"\nprintf '{\"ready\":true,\"state_dir\":\"/tmp\"}\\n'\ncat >/dev/null\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ssh-task-helper.sh");
+        std::os::unix::fs::symlink(&fixture, &helper).expect("symlink ssh task helper fixture");
         let (_, module) = module_path!().split_once("::").unwrap();
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
         child

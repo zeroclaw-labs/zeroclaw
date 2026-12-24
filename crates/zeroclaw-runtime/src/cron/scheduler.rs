@@ -6532,12 +6532,9 @@ mod tests {
         let launcher_dir = tempfile::tempdir().expect("launcher tempdir");
         #[cfg(unix)]
         let (runtime, expected) = {
-            use std::os::unix::fs::PermissionsExt;
-
             let launcher = launcher_dir.path().join("docker");
-            std::fs::write(&launcher, "#!/bin/sh\n").expect("write Docker launcher");
-            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
-                .expect("make Docker launcher executable");
+            // Resolve an existing executable instead of writing a fresh one.
+            std::os::unix::fs::symlink("/bin/sh", &launcher).expect("symlink Docker launcher");
             let path = std::env::join_paths([launcher_dir.path()]).expect("launcher PATH");
             let runtime =
                 crate::platform::create_runtime_with_path(&config.runtime, Some(path.as_os_str()))

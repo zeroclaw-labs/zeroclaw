@@ -91,7 +91,6 @@ impl Workspace {
 #[cfg(unix)]
 mod without_daemon {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     struct DockerFixture(TempDir);
 
@@ -99,7 +98,9 @@ mod without_daemon {
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let launcher = root.path().join("docker");
-            std::fs::copy(
+            // Symlink to the checked-in fixture instead of copying and chmodding
+            // a fresh executable inode in this test process.
+            std::os::unix::fs::symlink(
                 concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/fixtures/docker-lifecycle.sh"
@@ -107,7 +108,6 @@ mod without_daemon {
                 &launcher,
             )
             .unwrap();
-            std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
             Self(root)
         }
 
