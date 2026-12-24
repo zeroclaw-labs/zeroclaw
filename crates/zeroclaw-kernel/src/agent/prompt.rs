@@ -120,7 +120,11 @@ pub(crate) const SESSION_PROMPT_TEXT_RESULT_MARKER: &str = "\n[Session-prompt to
 /// They are provider input, not diagnostic, hook, or telemetry content.
 pub(crate) fn redact_session_prompt_attachments_for_export(prompt: &str) -> Cow<'_, str> {
     let section = zeroclaw_infra::session_prompts::SESSION_PROMPTS_SECTION_PREFIX;
-    let Some((host, _)) = prompt.split_once(section) else {
+    let section_with_separator = format!("\n\n{section}");
+    let Some((host, _)) = prompt
+        .split_once(&section_with_separator)
+        .or_else(|| prompt.split_once(section))
+    else {
         return Cow::Borrowed(prompt);
     };
     Cow::Owned(format!("{host}{SESSION_PROMPTS_EXPORT_MARKER}"))
@@ -142,6 +146,14 @@ pub(crate) fn provider_messages_carry_session_prompt_content(
     messages: &[ChatMessage],
     session_prompts_enabled: bool,
 ) -> bool {
+    if messages.iter().any(|message| {
+        message
+            .tool_result
+            .as_ref()
+            .is_some_and(|result| result.session_prompt_tool_result)
+    }) {
+        return true;
+    }
     redact_session_prompt_history_for_export(messages, session_prompts_enabled)
         .iter()
         .zip(messages)
