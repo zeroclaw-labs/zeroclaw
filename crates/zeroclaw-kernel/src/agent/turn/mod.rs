@@ -3717,18 +3717,27 @@ async fn run_tool_call_loop_scoped<'a>(
             // are settled but never accepted — project them before retrying
             // with a fresh vec or returning the fallback.
             emit_rejected_attempt_usage(ctx.event_tx, &attempts).await;
-            // The stream normalizer drops a newline tail. Restore one break
-            // before the retry or diagnostic, but leave a forwarded space alone.
+            // The stream normalizer drops the newline tail. Restore the
+            // original visible separator before the retry or diagnostic, but
+            // leave a forwarded space alone.
             let prose = streamed_visible_text.trim_end();
+            let raw_separator_len = response_text
+                .strip_prefix(prose)
+                .map(|tail| {
+                    tail.chars()
+                        .take_while(|character| matches!(character, '\n' | '\r'))
+                        .count()
+                        .min(2)
+                })
+                .unwrap_or(0);
             if !prose.is_empty()
                 && !streamed_visible_text.ends_with(['\n', '\r'])
-                && streamed_visible_text
-                    .strip_prefix(prose)
-                    .is_some_and(|tail| tail.contains(['\n', '\r']))
+                && raw_separator_len > 0
             {
-                events::emit_posthoc_turn_chunk(event_tx.as_ref(), "\n").await;
+                let separator = "\n".repeat(raw_separator_len);
+                events::emit_posthoc_turn_chunk(event_tx.as_ref(), &separator).await;
                 if let Some(tx) = &on_delta {
-                    let _ = tx.send(StreamDelta::Text("\n".to_string())).await;
+                    let _ = tx.send(StreamDelta::Text(separator)).await;
                 }
             }
             malformed_tool_protocol_retries += 1;

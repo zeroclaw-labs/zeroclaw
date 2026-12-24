@@ -396,7 +396,7 @@ async fn consume_provider_streaming_response_inner(
                     let partial_text = if delivered.trim().is_empty() {
                         String::new()
                     } else {
-                        super::redact::scrub_credentials(&crate::security::scrub(delivered))
+                        delivered.to_owned()
                     };
                     let message = err.to_string();
                     let cause = zeroclaw_providers::ReliableProviderTerminalFailure::from_error(
