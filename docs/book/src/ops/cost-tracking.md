@@ -271,6 +271,14 @@ that host can enable Goal execution. Post-turn memory consolidation runs in
 a separate task outside the tool-local guard; receiving hosts must likewise
 account for its model calls or prevent them during Goal execution.
 
+Before enabling a Goal host, also resolve Bedrock prompt-cache accounting:
+the current adapter does not include cache-read and cache-write counters in
+its usage report, so Goal totals can undercount cached requests. The host must
+not admit those requests until their usage is accounted for or safely refused.
+External reranking and embedding requests can also bypass the Goal accounting
+path. Their inclusion, accounting, or refusal needs a decision and verified
+implementation before enabling them for Goal work.
+
 The execution contracts described here do not by themselves enable a Goal
 host. Before enabling one, the host must durably fence a tool phase until its
 validated history is saved. Otherwise a crash after a tool runs but before its
