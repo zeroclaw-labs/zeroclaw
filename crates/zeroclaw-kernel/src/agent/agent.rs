@@ -3690,7 +3690,7 @@ impl Agent {
             && security.is_tool_allowed("knowledge")
         {
             live_registry::RegistryRecipe::capture(
-                config,
+                &tool_config,
                 agent_alias,
                 &runtime,
                 capabilities,

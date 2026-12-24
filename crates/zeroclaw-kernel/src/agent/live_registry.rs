@@ -1,7 +1,9 @@
 //! Rebuild the native tool surface for a published knowledge setting.
 //!
 //! The session keeps its history, policy (including action budgets), memory,
-//! workspace and approvals. Store the construction inputs that no other owned
+//! workspace and approvals. A rebuild starts again from the settings the
+//! session opened with and changes only the knowledge switch, so every other
+//! edit waits for the reload. Store the construction inputs that no other owned
 //! field can supply. Only the ordinary unowned RPC recipe is replayable.
 //! Dynamic sources need their own resource handover and stay on reload.
 use super::{Agent, AgentChannelHandles};
@@ -19,9 +21,8 @@ use zeroclaw_config::live::{ConfigRevision, LiveConfigHandle};
 use zeroclaw_config::schema::Config;
 use zeroclaw_memory::Memory;
 
-/// Fingerprint the inputs to the original native recipe. This deliberately
-/// refuses to fold unrelated structural changes into a one-field refresh.
-/// It never stores settings or credentials alongside the registry.
+/// Fingerprint every setting that could decide whether this session may gain
+/// the tool. What is not removed here counts, so a new setting is covered.
 fn recipe_key(config: &Config) -> Option<[u8; 32]> {
     let mut value = serde_json::to_value(config).ok()?;
     let sections = value.as_object_mut()?;
@@ -63,6 +64,8 @@ fn recipe_key(config: &Config) -> Option<[u8; 32]> {
 
 #[derive(Clone)]
 pub(super) struct RegistryRecipe {
+    // The settings the session's tools were built from.
+    opened: Arc<Config>,
     owner: [u8; 32],
     runtime: Arc<dyn RuntimeAdapter>,
     capabilities: RuntimeCapabilities,
@@ -72,7 +75,7 @@ pub(super) struct RegistryRecipe {
 
 impl RegistryRecipe {
     pub(super) fn capture(
-        config: &Config,
+        config: &Arc<Config>,
         alias: &str,
         runtime: &Arc<dyn RuntimeAdapter>,
         capabilities: &RuntimeCapabilities,
@@ -88,12 +91,20 @@ impl RegistryRecipe {
             return None;
         }
         Some(Self {
+            opened: config.clone(),
             owner: recipe_key(config)?,
             runtime: runtime.clone(),
             capabilities: capabilities.clone(),
             execution: execution?.clone(),
             acp_sessions: acp_sessions.cloned(),
         })
+    }
+
+    /// A session may always give the tool up. It may gain the tool only while
+    /// nothing else has changed since it opened: any other edit could be the
+    /// one that denies it, moves its database or asks for an approval first.
+    fn may_take_up(&self, config: &Config) -> bool {
+        !config.knowledge.enabled || recipe_key(config) == Some(self.owner)
     }
 }
 
@@ -129,10 +140,14 @@ impl Agent {
             && self.tools.iter().any(|tool| tool.name() == "knowledge")
     }
 
+    /// `None` when the switch has to wait for the reload in this session.
     #[doc(hidden)]
     pub fn registry_matches(&self, config: &Config) -> Option<bool> {
-        self.registry_recipe.as_ref()?;
-        Some(self.tools.iter().any(|t| t.name() == "knowledge") == config.knowledge.enabled)
+        let source = self.registry_recipe.as_ref()?;
+        if self.tools.iter().any(|t| t.name() == "knowledge") == config.knowledge.enabled {
+            return Some(true);
+        }
+        source.may_take_up(config).then_some(false)
     }
 
     #[doc(hidden)]
@@ -172,14 +187,14 @@ impl Agent {
         config: Arc<Config>,
         memory: Arc<dyn Memory>,
     ) -> Result<Replacement> {
-        ensure!(
-            recipe_key(&config) == Some(source.owner),
-            "tool assembly inputs changed"
-        );
+        ensure!(source.may_take_up(&config), "tool assembly inputs changed");
         ensure!(
             self.memory_principal.is_none() && self.inject_memory,
             "unsupported memory scope"
         );
+        let enabled = config.knowledge.enabled;
+        let mut config = source.opened.clone();
+        Arc::make_mut(&mut config).knowledge.enabled = enabled;
         let request = ToolRequest {
             config: &config,
             agent_alias: &self.agent_alias,
