@@ -386,6 +386,8 @@ struct Node {
     suppressed: bool,
     finalized: bool,
     native_incomplete: bool,
+    /// Successful stream usage with incomplete native counters is a lower bound.
+    stream_usage_untrusted: bool,
     outcome: Option<AttemptUsageOutcome>,
     stream: Option<Box<StructuredStream>>,
     cap_walk: bool,
@@ -797,6 +799,7 @@ impl AttemptLease {
                     suppressed: false,
                     finalized: false,
                     native_incomplete: false,
+                    stream_usage_untrusted: false,
                     outcome: None,
                     chain: None,
                     stream,
@@ -959,6 +962,7 @@ impl AttemptLease {
         if let Some(node) = state.nodes.get_mut(self.node.0)
             && !node.finalized
             && !node.native_incomplete
+            && !node.stream_usage_untrusted
         {
             node.outcome = Some(outcome);
         }
@@ -999,6 +1003,27 @@ impl NativeIncompleteObserver {
 
     pub(crate) fn record(&self, usage: Option<TokenUsage>) {
         observe_native_incomplete(&self.collector, self.node, usage, true);
+    }
+
+    /// Retain a successful stream's known usage without certifying completeness.
+    pub(crate) fn record_untrusted_stream_usage(&self, usage: Option<TokenUsage>) {
+        let mut state = self.collector.lock();
+        if state.closed {
+            return;
+        }
+        if let Some(node) = state.nodes.get_mut(self.node.0)
+            && !node.finalized
+            && !node.native_incomplete
+        {
+            node.stream_usage_untrusted = true;
+            node.outcome = Some(AttemptUsageOutcome::OutcomeUnknown {
+                observed: usage.or_else(|| {
+                    node.outcome
+                        .as_ref()
+                        .and_then(AttemptUsageOutcome::observed_usage)
+                }),
+            });
+        }
     }
 }
 
@@ -1206,6 +1231,7 @@ fn with_current_open_leaf(action: impl FnOnce(&mut Node)) {
             && !current.suppressed
             && !current.finalized
             && !current.native_incomplete
+            && !current.stream_usage_untrusted
         {
             action(current);
         }
@@ -1227,6 +1253,7 @@ pub(crate) fn record_stream_interruption_usage(usage: TokenUsage) {
             .rev()
             .find(|node| !node.composite && !node.finalized)
             && !node.native_incomplete
+            && !node.stream_usage_untrusted
         {
             node.outcome = Some(match classify_usage(Some(usage)) {
                 AttemptUsageOutcome::Complete(usage) => AttemptUsageOutcome::OutcomeUnknown {
@@ -1254,7 +1281,9 @@ pub(crate) fn record_stream_semantic_rejection_usage(usage: TokenUsage) {
             return;
         }
         state.logical_success = false;
-        if let Some(node) = state.nodes.iter_mut().rev().find(|node| !node.composite) {
+        if let Some(node) = state.nodes.iter_mut().rev().find(|node| !node.composite)
+            && !node.stream_usage_untrusted
+        {
             node.outcome = Some(match classify_usage(Some(usage)) {
                 AttemptUsageOutcome::Complete(usage) => AttemptUsageOutcome::OutcomeUnknown {
                     observed: Some(usage),
@@ -1405,6 +1434,33 @@ mod tests {
                 observation: Some(chain_usage(30, 3)),
                 chargeability: AttemptChargeability::Billable,
             },
+        }
+    }
+
+    #[tokio::test]
+    async fn untrusted_stream_accounting_keeps_initial_lower_bound() {
+        for semantic_rejection in [false, true] {
+            let collector = CallAccountingCollector::default();
+            collector
+                .scope(async {
+                    let lease = AttemptLease::begin("provider".into(), "model".into()).unwrap();
+                    let observer = lease.poll_scope(NativeIncompleteObserver::current).unwrap();
+                    observer.record_untrusted_stream_usage(Some(chain_usage(8, 3)));
+                    lease.observe_stream_usage(chain_usage(20, 10));
+                    record_stream_interruption_usage(TokenUsage::default());
+                    lease.poll_scope(|| {
+                        finish_current_attempt_after_completed_response(Some(chain_usage(20, 10)))
+                    });
+                    lease.finish_stream();
+                    if semantic_rejection {
+                        record_stream_semantic_rejection_usage(TokenUsage::default());
+                    }
+                })
+                .await;
+            let (attempts, _) = collector.close();
+            assert!(matches!(attempts.as_slice(), [attempt]
+                if matches!(attempt.outcome(), AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                    if usage.input_tokens == Some(8) && usage.output_tokens == Some(3))));
         }
     }
 

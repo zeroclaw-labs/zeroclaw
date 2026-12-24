@@ -827,8 +827,21 @@ struct AnthropicUsage {
 impl AnthropicUsage {
     // A delta supplies snapshots, not increments. Missing fields do not
     // erase snapshots from the opening event or an earlier delta.
-    fn observe_sse(&mut self, usage: Option<&serde_json::Value>) {
-        let Some(usage) = usage else { return };
+    fn observe_sse(&mut self, usage: Option<&serde_json::Value>) -> bool {
+        let Some(usage) = usage else { return false };
+        let malformed = !usage.is_object()
+            || [
+                "input_tokens",
+                "output_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            ]
+            .iter()
+            .any(|name| {
+                usage.get(name).is_some_and(|value| {
+                    value.as_u64().is_none() && (!value.is_null() || *name == "output_tokens")
+                })
+            });
         let observed = |name| usage.get(name).and_then(serde_json::Value::as_u64);
         self.input_tokens = observed("input_tokens").or(self.input_tokens);
         self.output_tokens = observed("output_tokens").or(self.output_tokens);
@@ -836,6 +849,7 @@ impl AnthropicUsage {
             observed("cache_read_input_tokens").or(self.cache_read_input_tokens);
         self.cache_creation_input_tokens =
             observed("cache_creation_input_tokens").or(self.cache_creation_input_tokens);
+        malformed
     }
 }
 
@@ -2706,6 +2720,25 @@ impl AnthropicModelProvider {
         if top.is_none() && entry.is_none() {
             return None;
         }
+        // Keep a complete top-level observation coherent: cache fields from
+        // a conflicting iteration can otherwise exceed its input total and
+        // discard a usable lower bound during downstream validation.
+        if let Some(top) = top
+            && top.input_tokens.is_some()
+            && top.output_tokens.is_some()
+        {
+            let mut observation = top.clone();
+            observation.reasoning_tokens = observation
+                .reasoning_tokens
+                .or_else(|| entry.and_then(|u| u.reasoning_tokens));
+            observation.provider_total_tokens = observation
+                .provider_total_tokens
+                .or_else(|| entry.and_then(|u| u.provider_total_tokens));
+            observation.provider_cost_usd = observation
+                .provider_cost_usd
+                .or_else(|| entry.and_then(|u| u.provider_cost_usd));
+            return Some(observation);
+        }
         Some(TokenUsage {
             input_tokens: top
                 .and_then(|u| u.input_tokens)
@@ -3016,6 +3049,7 @@ impl AnthropicModelProvider {
         }
         if !chain.terminal.settled {
             let reason = match iterations {
+                None if fallback_blocks == 0 => "incomplete_top_level_usage",
                 None => "handoff_without_iterations",
                 Some(iterations)
                     if iterations.is_empty()
@@ -3535,6 +3569,7 @@ impl AnthropicModelProvider {
         let mut cache_creation_input_tokens: Option<u64> = None;
 
         let mut incomplete_usage = AnthropicUsage::default();
+        let mut usage_untrusted = false;
         let mut incomplete = None;
         let mut received_opening = false;
         let mut recovery_veto = native_thinking;
@@ -3695,7 +3730,7 @@ impl AnthropicModelProvider {
                         .and_then(|m| m.as_str())
                         .unwrap_or("unknown");
                     let usage = event.get("message").and_then(|m| m.get("usage"));
-                    incomplete_usage.observe_sse(usage);
+                    usage_untrusted |= incomplete_usage.observe_sse(usage);
                     let observed_input = usage
                         .and_then(|u| u.get("input_tokens"))
                         .and_then(|t| t.as_u64());
@@ -3873,7 +3908,7 @@ impl AnthropicModelProvider {
                     }
                 }
                 "message_delta" => {
-                    incomplete_usage.observe_sse(event.get("usage"));
+                    usage_untrusted |= incomplete_usage.observe_sse(event.get("usage"));
                     if incomplete == Some(AnthropicIncompleteReason::OutputLimit)
                         && let Some(observer) = &observation
                     {
@@ -3997,28 +4032,18 @@ impl AnthropicModelProvider {
                             "stream: message_stop"
                         );
                     }
-                    if input_tokens.is_some()
-                        || output_tokens.is_some()
-                        || cached_input_tokens.is_some()
-                        || cache_creation_input_tokens.is_some()
-                    {
-                        let uncached = input_tokens.unwrap_or(0);
-                        let cache_read = cached_input_tokens.unwrap_or(0);
-                        let cache_create = cache_creation_input_tokens.unwrap_or(0);
-                        let normalized_input = Some(
-                            uncached
-                                .saturating_add(cache_read)
-                                .saturating_add(cache_create),
-                        );
-                        let _ = tx
-                            .send(Ok(StreamEvent::Usage(TokenUsage {
-                                input_tokens: normalized_input,
-                                output_tokens,
-                                cached_input_tokens,
-                                cache_creation_input_tokens,
-                                ..Default::default()
-                            })))
-                            .await;
+                    if let Some(mut usage) = Self::incomplete_usage(Some(&incomplete_usage)) {
+                        let lower_bound = Self::normalize_usage(Some(&incomplete_usage));
+                        usage.output_tokens = output_tokens;
+                        if (usage_untrusted
+                            || incomplete_usage.input_tokens.is_none()
+                            || usage.input_tokens.is_none()
+                            || output_tokens.is_none())
+                            && let Some(observer) = &observation
+                        {
+                            observer.record_untrusted_stream_usage(lower_bound);
+                        }
+                        let _ = tx.send(Ok(StreamEvent::Usage(usage))).await;
                     }
                     let _ = tx.send(Ok(StreamEvent::Final)).await;
                     return;
@@ -4631,6 +4656,7 @@ impl ModelProvider for AnthropicModelProvider {
             let requested_model = model.to_string();
 
             return stream::once(async move {
+                let observation = NativeIncompleteObserver::current();
                 let mut req = client
                     .post(&url)
                     .header("anthropic-version", "2023-06-01")
@@ -4680,6 +4706,23 @@ impl ModelProvider for AnthropicModelProvider {
                     .map_err(|refusal| StreamError::ModelRefusal(Box::new(refusal)))?;
                 Self::check_output_limit(&parsed, true)
                     .map_err(|incomplete| StreamError::AnthropicIncomplete(Box::new(incomplete)))?;
+                if let Some(usage) = parsed.usage.as_ref() {
+                    let complete_input = usage
+                        .input_tokens
+                        .and_then(|input| {
+                            input
+                                .checked_add(usage.cache_read_input_tokens.unwrap_or(0))
+                                .and_then(|sum| {
+                                    sum.checked_add(usage.cache_creation_input_tokens.unwrap_or(0))
+                                })
+                        })
+                        .is_some();
+                    if (!complete_input || usage.output_tokens.is_none())
+                        && let Some(observer) = &observation
+                    {
+                        observer.record_untrusted_stream_usage(Self::normalize_usage(Some(usage)));
+                    }
+                }
                 let safeguard_notice = Self::server_fallback_notice(&parsed, &requested_model);
                 let response = Self::parse_native_response(parsed);
                 if !response.is_semantically_empty_terminal() {
@@ -11891,6 +11934,131 @@ data: {\"type\":\"message_stop\"}\n\n";
                 Some(4),
                 Some(2),
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_refusal_keeps_coherent_top_level_usage_on_cache_mismatch() {
+        let mut body =
+            refusal_chain_fixture(serde_json::json!({"type":"refusal", "category":"cyber"}));
+        body["stop_reason"] = serde_json::json!("refusal");
+        body["usage"]["output_tokens"] = serde_json::json!(0);
+        body["usage"]["iterations"][1]["output_tokens"] = serde_json::json!(0);
+        body["usage"]["iterations"][1]["cache_read_input_tokens"] = serde_json::json!(5000);
+        let outcome = accounted_messages_response(body, true).await;
+        assert!(outcome.result.is_err());
+        let attempts = outcome.accounting.attempts();
+        assert_eq!(attempts.len(), 2);
+        assert_accounted_attempt(&attempts[1], "model-b", true, "unknown", Some(412), Some(0));
+        assert!(matches!(
+            attempts[1].outcome(),
+            crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.cached_input_tokens.is_none()
+        ));
+    }
+
+    #[tokio::test]
+    async fn successful_streams_keep_incomplete_native_input_unsettled() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+        use futures_util::StreamExt;
+
+        let cases: [(&str, serde_json::Value, bool, Option<u64>, u64); 5] = [
+            (
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"cache_read_input_tokens\":4}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                serde_json::json!({"cache_read_input_tokens":4,"output_tokens":2}),
+                false,
+                Some(4),
+                2,
+            ),
+            (
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":null,\"cache_creation_input_tokens\":4}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                serde_json::json!({"input_tokens":null,"cache_creation_input_tokens":4,"output_tokens":2}),
+                false,
+                Some(4),
+                2,
+            ),
+            (
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                serde_json::json!({"output_tokens":2}),
+                false,
+                None,
+                2,
+            ),
+            (
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":18446744073709551615,\"cache_read_input_tokens\":1}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                serde_json::json!({"input_tokens":u64::MAX,"cache_read_input_tokens":1,"output_tokens":0}),
+                false,
+                Some(u64::MAX),
+                0,
+            ),
+            (
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":4}}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                serde_json::json!({"input_tokens":0,"cache_read_input_tokens":4,"output_tokens":2}),
+                true,
+                Some(4),
+                2,
+            ),
+        ];
+        for (sse, usage, complete, input, output) in cases {
+            for thinking in [false, true] {
+                let (addr, server) = if thinking {
+                    spawn_messages_server(serde_json::json!({"model":"model-a", "content":[{"type":"text", "text":"done"}], "stop_reason":"end_turn", "usage": usage.clone()})).await
+                } else {
+                    spawn_messages_sse_server(sse).await
+                };
+                let provider = refusal_test_provider(addr);
+                let scope = AccountedChatScope::new();
+                let messages = [ChatMessage::user("hello")];
+                let events: Vec<_> = scope
+                    .scope(async {
+                        ProviderDispatch::from_ref(&provider)
+                            .stream_chat(
+                                ProviderChatRequest {
+                                    messages: &messages,
+                                    tools: None,
+                                    thinking: thinking.then_some(
+                                        zeroclaw_api::model_provider::NativeThinkingParams {
+                                            budget_tokens: 1024,
+                                            display: None,
+                                        },
+                                    ),
+                                    thinking_level: None,
+                                },
+                                "model-a",
+                                None,
+                                StreamOptions::new(true),
+                            )
+                            .collect()
+                            .await
+                    })
+                    .await;
+                assert!(
+                    matches!(events.last(), Some(Ok(StreamEvent::Final))),
+                    "{events:?}"
+                );
+                let report = scope.take();
+                let [attempt] = report.attempts() else {
+                    panic!("expected one attempt")
+                };
+                match attempt.outcome() {
+                    AttemptUsageOutcome::Complete(observed) if complete => {
+                        assert_eq!(
+                            (observed.input_tokens, observed.output_tokens),
+                            (input, Some(output))
+                        );
+                    }
+                    AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(observed),
+                    } if !complete => {
+                        assert_eq!(
+                            (observed.input_tokens, observed.output_tokens),
+                            (input, Some(output))
+                        );
+                    }
+                    other => panic!("unexpected stream accounting: {other:?}"),
+                }
+                server.abort();
+            }
         }
     }
 
