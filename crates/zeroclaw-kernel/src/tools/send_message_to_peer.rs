@@ -612,6 +612,7 @@ impl Tool for SendMessageToPeerTool {
                                         zeroclaw_api::ingress::TurnOrigin::AgentDirect,
                                         admission,
                                         internal_principal,
+                                        Some(cancelled.clone()),
                                     ),
                                 ),
                                 None => Box::pin(
@@ -624,6 +625,7 @@ impl Tool for SendMessageToPeerTool {
                                         zeroclaw_api::ingress::TurnOrigin::AgentDirect,
                                         admission,
                                         internal_principal,
+                                        Some(cancelled.clone()),
                                     ),
                                 ),
                             };
@@ -1225,7 +1227,7 @@ fn format_prompt_list(values: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use crate::control_plane::{SqliteTaskStore, TaskSnapshot};
     use zeroclaw_config::multi_agent::{AgentAlias, PeerGroupConfig, PeerUsername};
@@ -3478,6 +3480,13 @@ mod tests {
             requests: Arc<AtomicUsize>,
             entered: Arc<tokio::sync::Notify>,
             release: Arc<tokio::sync::Notify>,
+            first_dropped: Arc<AtomicBool>,
+        }
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
         }
         async fn hang_first_request(
             State(state): State<RequestState>,
@@ -3485,6 +3494,7 @@ mod tests {
         ) -> Json<serde_json::Value> {
             let request = state.requests.fetch_add(1, Ordering::SeqCst);
             if request == 0 {
+                let _dropped = DropFlag(Arc::clone(&state.first_dropped));
                 state.entered.notify_one();
                 state.release.notified().await;
             }
@@ -3494,6 +3504,7 @@ mod tests {
         let requests = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
+        let first_dropped = Arc::new(AtomicBool::new(false));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let router = Router::new()
@@ -3502,6 +3513,7 @@ mod tests {
                 requests: Arc::clone(&requests),
                 entered: Arc::clone(&entered),
                 release: Arc::clone(&release),
+                first_dropped: Arc::clone(&first_dropped),
             });
         let server = zeroclaw_spawn::spawn!(async move {
             axum::serve(listener, router).await.expect("local provider");
@@ -3616,6 +3628,13 @@ mod tests {
         .expect("cancelled peer task reaches a terminal state");
         assert_eq!(terminal.task.status, TaskStatus::Cancelled);
         assert!(terminal.output.is_none());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !first_dropped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelling the peer task must drop the recipient's provider call");
 
         release.notify_waiters();
         let again = sender

@@ -186,10 +186,16 @@ macro_rules! spawn {
         let __zc_inherited_wake_depth = $crate::current_plugin_wake_depth();
         let __zc_inherited_task_id = $crate::current_durable_task_id();
         let __zc_task_started_at = $crate::__private::tokio::time::Instant::now();
+        // Box the caller's future before wrapping it. The extra durable-task
+        // scope otherwise embeds that future in every spawn temporary, and
+        // large turn and lifecycle futures already sit near the debug test
+        // stack limit. Boxing the wrapper afterwards still constructs the
+        // oversized temporary first.
+        let __zc_body = ::std::boxed::Box::pin(async move { { $body }.await });
         let __zc_task_future = $crate::scope_plugin_wake_depth(
             __zc_inherited_wake_depth,
             $crate::scope_durable_task_id(__zc_inherited_task_id, async move {
-                let __zc_task_output = { $body }.await;
+                let __zc_task_output = __zc_body.await;
                 $crate::record_task_complete(
                     $crate::__private::tracing::Level::$level,
                     __ZC_TASK_MODULE,
