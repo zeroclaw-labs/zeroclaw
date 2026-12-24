@@ -388,9 +388,14 @@ async fn save_inbound_lark_bytes(
         if attempt == 0 {
             match fs::symlink_metadata(&path).await {
                 Ok(meta) if meta.file_type().is_file() && meta.len() == data.len() as u64 => {
-                    // A webhook retry for the same message/resource reuses the
-                    // completed save instead of accumulating numbered copies.
-                    return Ok((path, safe_name));
+                    if let Ok(existing) = fs::read(&path).await
+                        && existing.as_slice() == data
+                    {
+                        // A webhook retry for the same message/resource reuses
+                        // the unmodified completed save instead of accumulating
+                        // numbered copies.
+                        return Ok((path, safe_name));
+                    }
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -7173,10 +7178,34 @@ mod tests {
                 .expect("expected document marker"),
         );
         assert_eq!(std::fs::read(&saved).expect("read saved pdf"), pdf_bytes);
+
+        // A same-length edit to the saved file must not be mistaken for the
+        // original attachment on a later retry.
+        let mut edited = pdf_bytes.clone();
+        edited[0] = b'X';
+        std::fs::write(&saved, &edited).expect("edit saved pdf without changing length");
+        let retry_after_edit = ch
+            .download_file_as_content("om_retry", "fk_retry", "invoice.pdf")
+            .await
+            .expect("retry after edit should persist a fresh copy");
+        assert_ne!(retry_after_edit, first, "edited file must not be reused");
+        let fresh_path = PathBuf::from(
+            retry_after_edit
+                .strip_prefix("[Document: invoice.pdf] ")
+                .expect("expected document marker"),
+        );
+        assert_eq!(
+            std::fs::read(&fresh_path).expect("read fresh pdf"),
+            pdf_bytes
+        );
         let entries: Vec<_> = std::fs::read_dir(workspace.path().join(LARK_FILES_SUBDIR))
             .expect("read lark_files")
             .collect();
-        assert_eq!(entries.len(), 1, "retry must not leave duplicate files");
+        assert_eq!(
+            entries.len(),
+            2,
+            "only the edited save should produce a second copy"
+        );
     }
 
     #[tokio::test]
