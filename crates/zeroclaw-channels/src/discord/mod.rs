@@ -137,10 +137,10 @@ pub struct DiscordChannel {
     /// each `guild_ids` entry (instant propagation); empty `guild_ids` falls
     /// back to global at reconcile time.
     slash_command_scope: zeroclaw_config::schema::SlashCommandScope,
-    /// Whether the built-in `/ask` joins the registered command set, wired
-    /// from `DiscordConfig.slash_builtin_ask` (default true). Reloads rebuild
-    /// the channel, so config stays the source of truth.
-    slash_builtin_ask: bool,
+    /// Resolves whether the built-in `/ask` joins the registered command set.
+    /// READY calls this when it builds the command list, matching the skill
+    /// slash-command resolver: live config stays the source of truth.
+    slash_builtin_ask: DiscordSlashBuiltinAskResolver,
     /// Live interaction credentials, held channel-locally so the bearer
     /// token never enters reply targets, logs, session keys, or memory
     /// rows. Keyed by interaction id; swept on insert; entries expire with
@@ -201,7 +201,7 @@ impl DiscordChannel {
             gateway_session: Mutex::new(DiscordGatewaySession::default()),
             slash_commands: false,
             slash_command_scope: zeroclaw_config::schema::SlashCommandScope::Global,
-            slash_builtin_ask: true,
+            slash_builtin_ask: Arc::new(|| true),
             pending_interactions: Arc::new(Mutex::new(HashMap::new())),
             pending_components: Arc::new(Mutex::new(pending::PendingComponents::default())),
             slash_command_resolver: None,
@@ -232,12 +232,30 @@ impl DiscordChannel {
         self
     }
 
-    /// Include or omit the built-in `/ask` in the registered command set,
-    /// wired from `DiscordConfig.slash_builtin_ask`. Only consulted when slash
-    /// commands are enabled.
+    /// Include or omit the built-in `/ask` in the registered command set.
+    /// Direct constructions that have no live config use this constant.
+    /// Only consulted when slash commands are enabled.
     pub fn with_slash_builtin_ask(mut self, enabled: bool) -> Self {
-        self.slash_builtin_ask = enabled;
+        self.slash_builtin_ask = Arc::new(move || enabled);
         self
+    }
+
+    /// Resolve `/ask` registration from live config on each READY.
+    pub fn with_slash_builtin_ask_resolver(
+        mut self,
+        resolver: DiscordSlashBuiltinAskResolver,
+    ) -> Self {
+        self.slash_builtin_ask = resolver;
+        self
+    }
+
+    /// Command list READY registers. Reads `slash_builtin_ask` at call time.
+    #[cfg(test)]
+    pub(crate) fn ready_slash_registration_body(
+        &self,
+        specs: &[DiscordSlashCommandSpec],
+    ) -> serde_json::Value {
+        slash_command_registration_body(specs, (self.slash_builtin_ask)())
     }
 
     /// Set a per-channel proxy URL that overrides the global proxy config.
@@ -2446,7 +2464,7 @@ impl Channel for DiscordChannel {
                                     let resolver = self.slash_command_resolver.clone();
                                     let workspace_dir = self.workspace_dir.clone();
                                     let slash_command_scope = self.slash_command_scope;
-                                    let slash_builtin_ask = self.slash_builtin_ask;
+                                    let slash_builtin_ask = self.slash_builtin_ask.clone();
                                     let guild_ids = self.guild_ids.clone();
                                     zeroclaw_spawn::spawn!(async move {
                                         let specs = match resolver {
@@ -2461,7 +2479,10 @@ impl Channel for DiscordChannel {
                                             }
                                             None => Vec::new(),
                                         };
-                                        let body = slash_command_registration_body(&specs, slash_builtin_ask);
+                                        let body = slash_command_registration_body(
+                                            &specs,
+                                            slash_builtin_ask(),
+                                        );
                                         let command_count = body.as_array().map_or(0, Vec::len);
                                         // Resolve the registration target: `guild` with no guild_ids
                                         // can't register anywhere, so fall back to global.
@@ -6668,6 +6689,82 @@ mod tests {
         });
         assert_eq!(interaction_string_option(&d, "input"), "check prod");
         assert_eq!(interaction_string_option(&d, "missing"), "");
+    }
+
+    fn slash_command_names(body: &serde_json::Value) -> Vec<&str> {
+        body.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|command| command.get("name").and_then(|name| name.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn ready_observes_published_slash_builtin_ask_without_channel_rebuild() {
+        // READY must read slash_builtin_ask from live config, not a
+        // construction-time copy. Publishing a new value without rebuilding
+        // the channel has to change the next READY command list.
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.discord.insert(
+            "community".to_string(),
+            zeroclaw_config::schema::DiscordConfig {
+                enabled: true,
+                bot_token: "test-token".into(),
+                slash_commands: true,
+                slash_builtin_ask: true,
+                ..Default::default()
+            },
+        );
+        let live = zeroclaw_config::live::LiveConfig::new(config);
+        let handle = live.handle();
+        let alias = "community".to_string();
+        let channel = DiscordChannel::new(
+            "test-token".into(),
+            vec![],
+            alias.clone(),
+            Arc::new(Vec::new),
+            false,
+            false,
+        )
+        .with_slash_commands(true)
+        .with_slash_builtin_ask_resolver({
+            let handle = handle.clone();
+            Arc::new(move || {
+                handle
+                    .read()
+                    .channels
+                    .discord
+                    .get(&alias)
+                    .map(|dc| dc.slash_builtin_ask)
+                    .unwrap_or(true)
+            })
+        });
+
+        let first = channel.ready_slash_registration_body(&[]);
+        assert!(
+            slash_command_names(&first).contains(&"ask"),
+            "initial READY body should include /ask"
+        );
+
+        let mut updated = live.snapshot();
+        updated
+            .channels
+            .discord
+            .get_mut("community")
+            .expect("discord alias")
+            .slash_builtin_ask = false;
+        let revision = live.next_revision().expect("next revision");
+        live.publish(revision, updated).expect("publish opt-out");
+
+        let second = channel.ready_slash_registration_body(&[]);
+        assert!(
+            !slash_command_names(&second).contains(&"ask"),
+            "published slash_builtin_ask=false must be observed on the next READY without rebuilding the channel"
+        );
+        assert!(
+            slash_command_names(&second).contains(&"model"),
+            "opting out of /ask must keep the built-in chat commands"
+        );
     }
 
     #[test]
