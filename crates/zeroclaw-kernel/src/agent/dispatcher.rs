@@ -1,6 +1,5 @@
 use crate::tools::{Tool, ToolSpec};
 use std::fmt::Write;
-use zeroclaw_api::media::AttachmentReference;
 use zeroclaw_api::tool_carrier::render_prompt_tool_carrier;
 use zeroclaw_providers::{ChatMessage, ConversationMessage};
 
