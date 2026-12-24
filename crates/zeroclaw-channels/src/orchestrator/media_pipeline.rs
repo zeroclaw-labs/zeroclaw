@@ -179,13 +179,12 @@ impl<'a> MediaPipeline<'a> {
 
 fn remove_last_channel_image_marker(text: &str, target: &str) -> String {
     let marker = format!("[IMAGE:{target}]");
-    let Some(start) = text.rfind(&marker) else {
+    let Some((before, after)) = text.rsplit_once(marker.as_str()) else {
         return text.to_string();
     };
-    let end = start + marker.len();
     let mut cleaned = String::with_capacity(text.len() - marker.len());
-    cleaned.push_str(&text[..start]);
-    cleaned.push_str(&text[end..]);
+    cleaned.push_str(before);
+    cleaned.push_str(after);
     cleaned
 }
 
@@ -539,6 +538,22 @@ mod tests {
         let result = remove_last_channel_image_marker(&original, url);
 
         assert_eq!(result, format!("[IMAGE:{url}] is part of the caption\n\n"));
+    }
+
+    #[test]
+    fn remove_last_channel_image_marker_keeps_multibyte_text_around_it() {
+        assert_eq!(
+            remove_last_channel_image_marker("写真[IMAGE:/a.png]と[IMAGE:/a.png]終", "/a.png"),
+            "写真[IMAGE:/a.png]と終"
+        );
+        assert_eq!(
+            remove_last_channel_image_marker("写真[IMAGE:/写.png]", "/写.png"),
+            "写真"
+        );
+        assert_eq!(
+            remove_last_channel_image_marker("写真だけ", "/a.png"),
+            "写真だけ"
+        );
     }
 
     #[tokio::test]
