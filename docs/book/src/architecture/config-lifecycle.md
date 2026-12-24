@@ -21,7 +21,7 @@ For the build order, tracked-output rules, and drift checks that turn the typed 
 | Bootstrap location | `ZEROCLAW_CONFIG_DIR`, `ZEROCLAW_DATA_DIR`, deprecated `ZEROCLAW_WORKSPACE` | Environment only | Before `Config` exists |
 | Schema-mirror overrides | `ZEROCLAW_<lowercase_path>` with `__` for dots | In-memory only | Each `Config::load_or_init()` |
 | Disk-only CLI config writes | Config and alias writes outside the daemon-routed paths below | `save_dirty()` to `config.toml` | Next load/reload unless the current command uses the new in-memory value. A running daemon may commit authorization edits at save time; see [Saved vs applied](#saved-vs-applied) |
-| Single CLI edits to [running settings](#changing-running-settings-from-the-cli) | With `agent-runtime`, `config set` for step timeout, history retention and daily or monthly cost limits | Daemon RPC while running, guarded disk writes when offline | Each consumer uses the published value at its next applicable boundary |
+| Single CLI edits to [running settings](#changing-running-settings-from-the-cli) | With `agent-runtime`, `config set` for step timeout, history retention and daily or monthly cost limits | Daemon RPC while running; `save_dirty()` when no daemon runs or it did not take the edit | Each consumer uses the published value at its next applicable boundary. An edit the daemon did not take is reported as pending until the next load/reload |
 | Daemon-routed CLI agent mutations | With `agent-runtime`, agent-targeting `config set` / `config init` and agent-alias create, rename, and delete | Daemon RPC (`config/*` and `agents/delete*`) while running; guarded disk writes when offline | The daemon coordinates the mutation; agent-targeting `config patch` refuses while the daemon owns config |
 | RPC and TUI config writes | `config/*` RPC methods used by zerocode | Admitted config commit: `save_dirty()` then publish | Published config pair and accepted authorization policy update before success; daemon-owned subsystems that need rebuilding still need reload |
 | Quickstart apply | Shared web, CLI, and zerocode apply path | Staged apply completed as a config commit (supervised surfaces) | Web and RPC can signal daemon reload; standalone CLI applies on next load/reload |
@@ -46,15 +46,32 @@ Provider streams use their own timeout policy.
 | `runtime_profiles.<alias>.max_history_messages` | When a structured agent using that profile next trims its history, including at turn completion. Lowering the limit can discard earlier turns. |
 | `cost.daily_limit_usd` and `cost.monthly_limit_usd` | At the next budget check by an existing cost tracker. The edit preserves recorded usage and does not enable tracking. |
 
-For supervised `config set` commands, including agent edits, the CLI checks
-the daemon's config path on the same connection before writing. If the
-daemon cannot identify the file, reports a different file or rejects the
-request, the CLI reports an error without retrying on disk. When the daemon
-is absent, the CLI acquires config ownership before writing to disk.
+The CLI hands these edits over the way it hands over
+[authorization edits](../security/authentication.md#when-authorization-edits-take-effect):
+it sends nothing until it has checked that the process at the endpoint is
+this configuration's daemon. The daemon then saves the value and publishes a
+revision. When no daemon runs, the CLI saves `config.toml` as it does for any
+other setting.
 
-These commands publish a revision. Other consumers may still report a
-queued reload. Batch edits and direct file changes keep their existing
-reload behavior.
+When a daemon runs but does not take the edit, the CLI saves `config.toml`
+itself and reports the edit as pending, with the reason. That covers a daemon
+that cannot be reached or verified, runs another release or refuses the
+caller at the handshake, and one that answers with an error that does not
+judge the edit, such as while it shuts down. The daemon keeps the previous
+value until it reloads or restarts, or takes the same command run again.
+
+The command fails and saves nothing when the daemon rejects the value, or
+identifies the caller and refuses it the edit. It also fails when the daemon
+is asked and never answers. Then the edit may have been applied, and the
+message names the property to check.
+
+With `--json`, the outcome is in the `daemon` member described for
+authorization edits. For these settings `applied` means that the daemon has
+the value, not that every component already uses it. The reason `not_taken`
+occurs only for them.
+
+Other consumers may still report a queued reload. Batch edits and direct file
+changes keep their existing reload behavior.
 
 ## Setup guidance
 

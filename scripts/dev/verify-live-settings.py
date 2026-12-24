@@ -108,18 +108,22 @@ def read_disk(path, prop):
     return value
 
 
-def set_value(args, home, env, prop, value, *, cwd=None):
+def set_value(args, home, env, prop, value, *, cwd=None, running=True):
     result = subprocess.run(
         [args.binary, "config", "set", prop, str(value), "--no-interactive", "--json"],
         cwd=cwd or home, env=env, capture_output=True, text=True, timeout=10,
     )
     check(result.returncode == 0, result.stderr)
-    check(float(json.loads(result.stdout)["value"]) == value, result.stdout)
+    envelope = json.loads(result.stdout)
+    check(float(envelope["value"]) == value, result.stdout)
+    applied = {"applied": True} if running and not args.expect_disk_only else None
+    check(envelope.get("daemon") == applied, result.stdout)
     check(read_disk(home / "config.toml", prop) == value, f"disk mismatch for {prop}")
 
 
-def wrong_installation(args, home, env):
-    # A socket override can reach another daemon running the same binary.
+def other_installation(args, home, env):
+    # A socket override can reach another daemon running the same binary. No
+    # daemon serves the selected file, so the CLI saves it and contacts none.
     other = home / "other"
     other.mkdir()
     local_env = {**env, "HOME": str(other), "ZEROCLAW_CONFIG_DIR": str(other),
@@ -127,14 +131,10 @@ def wrong_installation(args, home, env):
     owned = home / "config.toml"
     selected = other / "config.toml"
     selected.write_bytes(owned.read_bytes())
-    before = (owned.read_bytes(), selected.read_bytes())
-    result = subprocess.run(
-        [args.binary, "config", "set", "pacing.step_timeout_secs", "45", "--no-interactive"],
-        cwd=other, env=local_env, capture_output=True, text=True, timeout=10,
-    )
-    check(result.returncode and "daemon does not own the selected config file" in result.stderr, result)
-    check(before == (owned.read_bytes(), selected.read_bytes()), "cross-install write")
-    print("PASS: wrong installation refused, both files unchanged")
+    before = owned.read_bytes()
+    set_value(args, other, local_env, "pacing.step_timeout_secs", 45, running=False)
+    check(owned.read_bytes() == before, "cross-install write")
+    print("PASS: an edit for another installation stayed in its own file")
 
 
 def verify(args, server, daemon, stream, home, env):
@@ -202,9 +202,9 @@ def verify(args, server, daemon, stream, home, env):
         check(actual == (initial[prop] if args.expect_disk_only else value), prop)
     check(("marker-one" in last) == args.expect_disk_only, last)
     if not args.expect_disk_only:
-        wrong_installation(args, home, env)
+        other_installation(args, home, env)
         prop = "pacing.step_timeout_secs"
-        check(float(call("config/get", prop=prop)["value"]) == EDITS[prop], "wrong-install edit applied")
+        check(float(call("config/get", prop=prop)["value"]) == EDITS[prop], "cross-install edit applied")
     print("PASS: same daemon, session and RPC connection")
 
     # Change the limit only after establishing both sessions. The slow
@@ -264,7 +264,7 @@ def main():
                 except subprocess.TimeoutExpired:
                     daemon.kill()
                 server.shutdown()
-        set_value(args, home, env, "pacing.step_timeout_secs", 120)
+        set_value(args, home, env, "pacing.step_timeout_secs", 120, running=False)
         check(read_disk(home / "config.toml", "schema_version") == 4, "schema changed")
         print("PASS: offline edit after daemon shutdown, schema V4")
 

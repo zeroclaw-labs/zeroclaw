@@ -1,5 +1,5 @@
-//! Commit authorization edits made by `zeroclaw config` through the running
-//! daemon.
+//! Commit the edits made by `zeroclaw config` that the running daemon has to
+//! know about through that daemon: authorization edits, and live settings.
 //!
 //! The daemon compiles the policy it enforces from the `[users]`,
 //! `[permission_profiles]` and `[oidc]` sections and
@@ -48,6 +48,14 @@
 //! without the overrides compiles the file's. The persisted check runs on
 //! the writer's actual masked and merged document, including non-dirty file
 //! edits made while the command waited for the daemon.
+//!
+//! `config set` hands a live setting ([`is_live_setting`]) to the daemon the
+//! same way, so the daemon has the new value at once. When it takes effect is
+//! up to the component that reads it, so the notice does not say. One point
+//! differs from an authorization edit: an error that does not judge the edit,
+//! such as from a daemon that is closing, leaves it saved and pending, as it
+//! is for a daemon that cannot be reached. `config patch` and `config init`
+//! only write the file for these settings.
 
 use std::cell::OnceCell;
 use std::fmt;
@@ -56,6 +64,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use serde_json::Value;
+use zeroclaw_api::jsonrpc::error_codes::INVALID_PARAMS;
 use zeroclaw_runtime::daemon::{STATUS_FLUSH_SECONDS, state_file_path};
 use zeroclaw_runtime::live_config_authority::{ConfigOwnershipError, ConfigOwnershipGuard};
 use zeroclaw_runtime::rpc::auth::{auth_inputs, validate_accepted_auth_config};
@@ -82,6 +91,33 @@ fn is_auth_input_path(path: &str) -> bool {
     let section = path.split_once('.').map_or(path, |(section, _)| section);
     matches!(section, "oidc" | "users" | "permission_profiles")
         || path == "security.trust_daemon_uid"
+}
+
+/// Whether `config set` hands the setting at `path` to the running daemon,
+/// because something there reads it again while the daemon runs: from the
+/// configuration it publishes, or as an effect of the commit. A component
+/// that keeps its own copy uses the old value until the daemon reloads.
+///
+/// Single properties only: other settings of the same sections are copied
+/// when the component that uses them starts.
+fn is_live_setting(path: &str) -> bool {
+    matches!(
+        path,
+        "pacing.step_timeout_secs" | "cost.daily_limit_usd" | "cost.monthly_limit_usd"
+    ) || path
+        .strip_prefix("runtime_profiles.")
+        .and_then(|rest| rest.strip_suffix(".max_history_messages"))
+        .is_some_and(|alias| !alias.is_empty() && !alias.contains('.'))
+}
+
+/// What an edit the running daemon is asked to commit changes. Both kinds go
+/// through the same checks and the same call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditKind {
+    /// The authorization inputs.
+    Authorization,
+    /// A live setting: [`is_live_setting`].
+    LiveSetting,
 }
 
 /// The authorization inputs as they stood before a command staged its edit,
@@ -184,7 +220,7 @@ fn refuse_breaking_persisted(
     })
 }
 
-/// Why an authorization edit was saved without reaching the running daemon.
+/// Why an edit was saved without the running daemon having taken it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingReason {
     /// The daemon refused this caller at the handshake, binding no principal
@@ -217,6 +253,9 @@ pub(crate) enum PendingReason {
     /// masking a secret, creating a keyed list row, an oversized batch), so
     /// the CLI wrote config.toml itself.
     NotReplayable,
+    /// The daemon answered a live setting with an error that does not judge
+    /// the edit, such as while it is closing.
+    NotTaken,
 }
 
 impl PendingReason {
@@ -233,34 +272,38 @@ impl PendingReason {
             Self::OwnerUnconfirmed => "owner_unconfirmed",
             Self::OfflineCommand => "offline_command",
             Self::NotReplayable => "not_replayable",
+            Self::NotTaken => "not_taken",
         }
     }
 }
 
-/// What became of an edit's authorization inputs.
+/// What became of an edit the running daemon has to know about.
 #[derive(Debug)]
 pub(crate) enum Publication {
-    /// The edit neither writes nor changes the authorization inputs; the
-    /// daemon was not contacted.
+    /// The edit neither writes nor changes the authorization inputs, nor is it
+    /// a `config set` of a live setting; the daemon was not contacted.
     NotAuthorizationEdit,
     /// No daemon for this configuration is running, and none was contacted.
     /// Save locally; output unchanged.
     NoDaemon,
     /// The daemon validated, saved, swapped and published the edit. The
     /// caller must NOT save locally.
-    Applied,
+    Applied(EditKind),
     /// A daemon runs, or may be starting, but did not take the edit: it could
     /// not be asked, is not this configuration's, refused the caller at the
-    /// handshake, or was never asked because the write has no daemon path, no
+    /// handshake, answered a live setting with an error that does not judge
+    /// it, or was never asked because the write has no daemon path, no
     /// heartbeat confirms it, or a check of which process serves its named
     /// pipe could not be completed. Save locally and report pending reload.
     ///
-    /// `detail` is the evidence behind `reason`: the daemon's refusal, the
-    /// handshake failure, the identity mismatch, the connect error or the
-    /// check that could not be completed. For `VersionMismatch` it is the
-    /// daemon's version; for `OwnerUnconfirmed`, the ownership lock another
-    /// process holds; for `OfflineCommand` and `NotReplayable` it is empty.
+    /// `detail` is the evidence behind `reason`: the daemon's refusal or
+    /// error, the handshake failure, the identity mismatch, the connect error
+    /// or the check that could not be completed. For `VersionMismatch` it is
+    /// the daemon's version; for `OwnerUnconfirmed`, the ownership lock
+    /// another process holds; for `OfflineCommand` and `NotReplayable` it is
+    /// empty.
     Pending {
+        kind: EditKind,
         reason: PendingReason,
         detail: String,
     },
@@ -278,7 +321,7 @@ impl Publication {
         annotations: &[(String, String)],
     ) -> anyhow::Result<()> {
         match self {
-            Self::Applied => Ok(()),
+            Self::Applied(_) => Ok(()),
             Self::Pending { .. } => {
                 Box::pin(
                     config.save_dirty_with_validation(annotations, |before, candidate| {
@@ -299,7 +342,7 @@ impl Publication {
     pub(crate) fn envelope_field(&self) -> Option<Value> {
         match self {
             Self::NotAuthorizationEdit | Self::NoDaemon => None,
-            Self::Applied => Some(serde_json::json!({ "applied": true })),
+            Self::Applied(_) => Some(serde_json::json!({ "applied": true })),
             Self::Pending { reason, .. } => Some(serde_json::json!({
                 "applied": false,
                 "pending_reload": true,
@@ -324,11 +367,19 @@ impl Publication {
     fn notice(&self) -> Option<String> {
         match self {
             Self::NotAuthorizationEdit | Self::NoDaemon => None,
-            Self::Applied => Some(crate::t(
+            Self::Applied(EditKind::Authorization) => Some(crate::t(
                 "cli-config-auth-applied",
                 "Authorization change applied to the running daemon.",
             )),
-            Self::Pending { reason, detail } => {
+            Self::Applied(EditKind::LiveSetting) => Some(crate::t(
+                "cli-config-live-applied",
+                "The running daemon now has this value.",
+            )),
+            Self::Pending {
+                kind,
+                reason,
+                detail,
+            } => {
                 let reason = match reason {
                     PendingReason::Refused => crate::ta(
                         "cli-config-auth-reason-refused",
@@ -374,19 +425,31 @@ impl Publication {
                         "cli-config-auth-reason-not-replayable",
                         "this write is one the daemon's config methods do not take, so the CLI wrote config.toml itself",
                     ),
+                    PendingReason::NotTaken => crate::ta(
+                        "cli-config-live-reason-not-taken",
+                        &[("detail", detail)],
+                        "the daemon could not take this edit now",
+                    ),
                 };
-                Some(crate::ta(
-                    "cli-config-auth-pending",
-                    &[("reason", &reason)],
-                    "Saved to config.toml, but the running daemon still enforces the previous authorization policy.",
-                ))
+                Some(match kind {
+                    EditKind::Authorization => crate::ta(
+                        "cli-config-auth-pending",
+                        &[("reason", &reason)],
+                        "Saved to config.toml, but the running daemon still enforces the previous authorization policy.",
+                    ),
+                    EditKind::LiveSetting => crate::ta(
+                        "cli-config-live-pending",
+                        &[("reason", &reason)],
+                        "Saved to config.toml, but the running daemon still uses the previous value.",
+                    ),
+                })
             }
         }
     }
 }
 
-/// An authorization edit that failed in a way local saving must not paper
-/// over: the caller exits non-zero and saves nothing.
+/// An edit that failed in a way local saving must not paper over: the caller
+/// exits non-zero and saves nothing.
 #[derive(Debug)]
 pub(crate) enum CommitFailure {
     /// The daemon examined the edit and refused it; nothing was saved.
@@ -489,8 +552,9 @@ impl fmt::Display for CommitFailure {
 impl std::error::Error for CommitFailure {}
 
 /// Commit one staged `config set` edit through the daemon when it writes or
-/// changes the authorization inputs. `staged` is the CLI's config with the
-/// edit already applied in memory; `value` is the raw string the CLI staged.
+/// changes the authorization inputs, or is a live setting. `staged` is the
+/// CLI's config with the edit already applied in memory; `value` is the raw
+/// string the CLI staged.
 /// `holds_config_ownership` is set when the command itself holds the
 /// configuration's ownership lock, as an offline agent mutation does.
 pub(crate) async fn commit_set(
@@ -501,9 +565,13 @@ pub(crate) async fn commit_set(
     comment: Option<&str>,
     holds_config_ownership: bool,
 ) -> anyhow::Result<Publication> {
-    if !(before.changed_by(staged)? || is_auth_input_path(path)) {
+    let kind = if before.changed_by(staged)? || is_auth_input_path(path) {
+        EditKind::Authorization
+    } else if is_live_setting(path) {
+        EditKind::LiveSetting
+    } else {
         return Ok(Publication::NotAuthorizationEdit);
-    }
+    };
     let params = serde_json::to_value(ConfigSetParams {
         prop: path.to_owned(),
         value: Value::String(value.to_owned()),
@@ -516,6 +584,7 @@ pub(crate) async fn commit_set(
             .map(str::to_owned),
     })?;
     commit(
+        kind,
         before,
         staged,
         "config/set",
@@ -559,6 +628,7 @@ pub(crate) async fn commit_set_many(
     // have been checked against a different copy than the one it guards.
     let uncheckable_test = tested.first().map(String::as_str);
     commit(
+        EditKind::Authorization,
         before,
         staged,
         "config/set-many",
@@ -615,7 +685,11 @@ pub(crate) fn classify_local_save(
         DaemonPresence::Absent => return Ok(Publication::NoDaemon),
     };
     before.refuse_breaking(staged, suggest_patch)?;
-    Ok(Publication::Pending { reason, detail })
+    Ok(Publication::Pending {
+        kind: EditKind::Authorization,
+        reason,
+        detail,
+    })
 }
 
 /// What the CLI can tell, without contacting anything, about the daemon
@@ -835,12 +909,13 @@ fn nothing_listening(error: &DaemonCallError) -> bool {
     )
 }
 
-/// Send an authorization edit to the daemon and classify the outcome.
+/// Send an edit to the daemon and classify the outcome.
 /// `config` is the CLI's config with the edit staged; `check_path` is the
 /// property a caller should inspect when the outcome is unknown;
 /// `uncheckable_test` is the property a batch's first `test` op checked on
 /// `config`, if any.
 async fn commit(
+    kind: EditKind,
     before: &AuthSnapshot,
     config: &Config,
     method: &str,
@@ -859,6 +934,7 @@ async fn commit(
         DaemonPresence::OwnerUnconfirmed { lock } => {
             before.refuse_breaking(config, suggest_patch)?;
             return Ok(Publication::Pending {
+                kind,
                 reason: PendingReason::OwnerUnconfirmed,
                 detail: lock.display().to_string(),
             });
@@ -873,7 +949,7 @@ async fn commit(
         .into());
     }
     let (reason, detail) = match send(config, pid, method, params).await {
-        Ok(_) => return Ok(Publication::Applied),
+        Ok(_) => return Ok(Publication::Applied(kind)),
         #[cfg(windows)]
         Err(DaemonCallError::UnverifiableEndpoint { detail }) => {
             (PendingReason::UnverifiedEndpoint, detail)
@@ -893,6 +969,14 @@ async fn commit(
         Err(DaemonCallError::RequestRefused { message, .. }) => {
             return Err(CommitFailure::Forbidden { message }.into());
         }
+        // INVALID_PARAMS is the daemon's verdict on the edit. Any other error
+        // only says that it did not take the live setting now. Where it had
+        // saved the file before it failed, the file holds this same value.
+        Err(DaemonCallError::Rejected { code, message })
+            if kind == EditKind::LiveSetting && code != i64::from(INVALID_PARAMS) =>
+        {
+            (PendingReason::NotTaken, message)
+        }
         Err(DaemonCallError::Rejected { code, message }) => {
             return Err(CommitFailure::Rejected {
                 message,
@@ -911,7 +995,7 @@ async fn commit(
                         "path": check_path,
                         "detail": detail,
                     })),
-                "the daemon did not answer an authorization edit; its outcome is unknown"
+                "the daemon did not answer a config edit; its outcome is unknown"
             );
             return Err(CommitFailure::Unknown {
                 path: check_path.to_owned(),
@@ -925,15 +1009,20 @@ async fn commit(
     // edit that breaks a policy that compiles is refused here the way the
     // daemon would refuse it.
     before.refuse_breaking(config, suggest_patch)?;
-    Ok(Publication::Pending { reason, detail })
+    Ok(Publication::Pending {
+        kind,
+        reason,
+        detail,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-    use zeroclaw_api::jsonrpc::error_codes::INVALID_PARAMS;
-    use zeroclaw_config::schema::{OidcConfig, PermissionProfileConfig, UserConfig};
+    use zeroclaw_config::schema::{
+        OidcConfig, PermissionProfileConfig, RuntimeProfileConfig, UserConfig,
+    };
 
     /// A config whose heartbeat and endpoint live in a fresh, empty directory.
     /// On Unix the directory sits under /tmp because macOS caps a socket path
@@ -1047,6 +1136,40 @@ mod tests {
                 !is_auth_input_path(path),
                 "{path} is not an authorization input"
             );
+        }
+    }
+
+    /// The list names single properties of the schema, and nothing beside,
+    /// above or below one of them.
+    #[test]
+    fn is_live_setting_names_single_properties_of_the_schema() {
+        let mut config = Config::default();
+        config
+            .runtime_profiles
+            .insert("morning-shift".into(), RuntimeProfileConfig::default());
+        let known: BTreeSet<String> = config.prop_fields().into_iter().map(|f| f.name).collect();
+        for path in [
+            "pacing.step_timeout_secs",
+            "cost.daily_limit_usd",
+            "cost.monthly_limit_usd",
+            "runtime_profiles.morning-shift.max_history_messages",
+        ] {
+            assert!(is_live_setting(path), "{path}");
+            assert!(known.contains(path), "{path} is not a property");
+        }
+        for path in [
+            "runtime_profiles..max_history_messages",
+            "runtime_profiles.a.b.max_history_messages",
+            "runtime_profiles.a.max_history_messages.extra",
+            "runtime_profiles.default.max_tool_iterations",
+            "cost.enabled",
+            "cost.daily_limit_usd.extra",
+            "pacing",
+            "pacing.loop_detection_enabled",
+            "plugins.entries.a.config.step_timeout_secs",
+            "agents.research.model_provider",
+        ] {
+            assert!(!is_live_setting(path), "{path}");
         }
     }
 
@@ -1424,6 +1547,7 @@ mod tests {
     async fn pending_local_save_validates_new_file_against_the_default_policy() {
         let (_dir, config) = scratch_config();
         let publication = Publication::Pending {
+            kind: EditKind::Authorization,
             reason: PendingReason::OfflineCommand,
             detail: String::new(),
         };
@@ -1480,7 +1604,7 @@ mod tests {
         assert_eq!(Publication::NotAuthorizationEdit.envelope_field(), None);
         assert_eq!(Publication::NoDaemon.envelope_field(), None);
         assert_eq!(
-            Publication::Applied.envelope_field(),
+            Publication::Applied(EditKind::Authorization).envelope_field(),
             Some(serde_json::json!({ "applied": true }))
         );
         for (reason, code) in [
@@ -1494,8 +1618,10 @@ mod tests {
             (PendingReason::OwnerUnconfirmed, "owner_unconfirmed"),
             (PendingReason::OfflineCommand, "offline_command"),
             (PendingReason::NotReplayable, "not_replayable"),
+            (PendingReason::NotTaken, "not_taken"),
         ] {
             let pending = Publication::Pending {
+                kind: EditKind::Authorization,
                 reason,
                 detail: "evidence".into(),
             };
@@ -1516,10 +1642,13 @@ mod tests {
     fn notices_carry_their_evidence() {
         assert!(Publication::NoDaemon.notice().is_none());
         assert!(Publication::NotAuthorizationEdit.notice().is_none());
-        let applied = Publication::Applied.notice().expect("applied has a notice");
+        let applied = Publication::Applied(EditKind::Authorization)
+            .notice()
+            .expect("applied has a notice");
         assert!(!applied.contains("{cli-"), "{applied}");
 
         let version = Publication::Pending {
+            kind: EditKind::Authorization,
             reason: PendingReason::VersionMismatch,
             detail: "0.0.1".into(),
         }
@@ -1534,10 +1663,12 @@ mod tests {
             PendingReason::Handshake,
             PendingReason::Unreachable,
             PendingReason::OtherDaemon,
+            PendingReason::NotTaken,
             #[cfg(windows)]
             PendingReason::UnverifiedEndpoint,
         ] {
             let notice = Publication::Pending {
+                kind: EditKind::Authorization,
                 reason,
                 detail: "the daemon's own words".into(),
             }
@@ -1547,6 +1678,7 @@ mod tests {
             assert!(!notice.contains("{cli-"), "{notice}");
         }
         let unconfirmed = Publication::Pending {
+            kind: EditKind::Authorization,
             reason: PendingReason::OwnerUnconfirmed,
             detail: "/data/config-lifecycle.lock".into(),
         }
@@ -1560,6 +1692,7 @@ mod tests {
         let mut local_notices = BTreeSet::new();
         for reason in [PendingReason::OfflineCommand, PendingReason::NotReplayable] {
             let notice = Publication::Pending {
+                kind: EditKind::Authorization,
                 reason,
                 detail: String::new(),
             }
@@ -1573,6 +1706,36 @@ mod tests {
             2,
             "each reason without evidence says why: {local_notices:?}"
         );
+    }
+
+    /// A live setting is no authorization policy, and its notices say so.
+    #[test]
+    fn notices_for_a_live_setting_do_not_speak_of_authorization() {
+        let applied = Publication::Applied(EditKind::LiveSetting)
+            .notice()
+            .expect("applied has a notice");
+        let pending = Publication::Pending {
+            kind: EditKind::LiveSetting,
+            reason: PendingReason::Unreachable,
+            detail: "the daemon's own words".into(),
+        }
+        .notice()
+        .expect("pending has a notice");
+        assert!(pending.contains("the daemon's own words"), "{pending}");
+        for notice in [applied, pending] {
+            assert!(!notice.contains("{cli-"), "{notice}");
+            assert!(!notice.to_lowercase().contains("authorization"), "{notice}");
+        }
+    }
+
+    /// The daemon's answer does not say whether every component that uses the
+    /// setting has the new value.
+    #[test]
+    fn the_notice_for_an_applied_live_setting_does_not_rule_out_a_reload() {
+        let notice = Publication::Applied(EditKind::LiveSetting)
+            .notice()
+            .expect("applied has a notice");
+        assert!(!notice.contains("reload"), "{notice}");
     }
 
     #[test]
@@ -1819,7 +1982,7 @@ mod tests {
             assert!(
                 matches!(
                     publication,
-                    Publication::Pending { reason: pending, ref detail }
+                    Publication::Pending { kind: EditKind::Authorization, reason: pending, ref detail }
                         if pending == reason && detail.is_empty()
                 ),
                 "a running daemon still enforces the old policy: {publication:?}"
@@ -2141,6 +2304,52 @@ mod tests {
         );
     }
 
+    /// Only `config set` offers the daemon a live setting. `config patch` and
+    /// `config init` write the file, and contact nothing, as they do for any
+    /// setting outside the authorization inputs.
+    #[tokio::test]
+    async fn only_config_set_offers_a_live_setting_to_the_daemon() {
+        let (_dir, config) = scratch_config();
+        let (config, _endpoint) = unconnectable_endpoint(&config);
+        let before = AuthSnapshot::capture(&config).expect("encodes");
+        record_running_daemon(&config);
+        let mut staged = config.clone();
+        staged.cost.daily_limit_usd = 17.5;
+        let path = "cost.daily_limit_usd".to_owned();
+
+        let publication = commit_set(&before, &staged, &path, "17.5", None, false)
+            .await
+            .expect("classifies");
+        assert!(
+            matches!(
+                publication,
+                Publication::Pending {
+                    kind: EditKind::LiveSetting,
+                    reason: PendingReason::Unreachable,
+                    ..
+                }
+            ),
+            "{publication:?}"
+        );
+        let sets = [(path.clone(), "17.5".to_owned())];
+        let publication = commit_set_many(&before, &staged, &sets, &[], false)
+            .await
+            .expect("classifies");
+        assert!(
+            matches!(publication, Publication::NotAuthorizationEdit),
+            "{publication:?}"
+        );
+        for reason in [PendingReason::OfflineCommand, PendingReason::NotReplayable] {
+            let touched = std::slice::from_ref(&path);
+            let publication = classify_local_save(&before, &staged, touched, reason, true, false)
+                .expect("classifies");
+            assert!(
+                matches!(publication, Publication::NotAuthorizationEdit),
+                "{publication:?}"
+            );
+        }
+    }
+
     /// With no heartbeat, the ownership lock is probed and released: a free
     /// lock is no daemon, and it is free again afterwards.
     #[tokio::test]
@@ -2206,6 +2415,7 @@ mod tests {
             matches!(
                 publication,
                 Publication::Pending {
+                    kind: EditKind::Authorization,
                     reason: PendingReason::OwnerUnconfirmed,
                     detail,
                 } if *detail == lock
@@ -2427,6 +2637,7 @@ mod tests {
             Publication::Pending {
                 reason: PendingReason::Unreachable,
                 detail,
+                ..
             } => assert!(detail.contains(&endpoint), "{detail}"),
             other => panic!("expected Pending(Unreachable), got {other:?}"),
         }
@@ -2543,7 +2754,7 @@ mod tests {
         .await
         .expect("classifies");
         assert!(
-            matches!(publication, Publication::Applied),
+            matches!(publication, Publication::Applied(_)),
             "{publication:?}"
         );
         assert!(
@@ -2586,6 +2797,7 @@ mod tests {
             Publication::Pending {
                 reason: PendingReason::OtherDaemon,
                 detail,
+                ..
             } => {
                 assert!(
                     detail.contains(&format!("server as pid {}", std::process::id())),

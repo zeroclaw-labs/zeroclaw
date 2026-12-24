@@ -2415,6 +2415,52 @@ mod tests {
         }
     }
 
+    /// What `config set` prints about a setting it handed to the running
+    /// daemon, or could not hand over. No locale may drop the evidence or
+    /// fall back to English.
+    #[test]
+    fn live_setting_outcomes_are_translated_in_every_locale() {
+        const ARGS: [(&str, &str); 5] = [
+            ("reason", "@@reason@@"),
+            ("detail", "@@detail@@"),
+            ("path", "@@path@@"),
+            ("daemon", "@@daemon@@"),
+            ("cli", "@@cli@@"),
+        ];
+        let interpolated = |text: &str| ARGS.map(|(_, sentinel)| text.contains(sentinel));
+        for key in [
+            "cli-config-live-applied",
+            "cli-config-live-pending",
+            "cli-config-live-reason-not-taken",
+            "cli-config-auth-rejected",
+            "cli-config-auth-rejected-hint",
+            "cli-config-auth-forbidden",
+            "cli-config-auth-unknown",
+            "cli-config-auth-reason-refused",
+            "cli-config-auth-reason-version",
+            "cli-config-auth-reason-handshake",
+            "cli-config-auth-reason-unreachable",
+            "cli-config-auth-reason-other-daemon",
+            "cli-config-auth-reason-owner-unconfirmed",
+            "cli-config-auth-reason-unverified",
+        ] {
+            let english = get_english_cli_string_with_args(key, &ARGS);
+            for (source, locale) in committed_locale_sources() {
+                let text = format_ftl_message(source, locale, key, &ARGS)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                assert_eq!(
+                    interpolated(&text),
+                    interpolated(&english),
+                    "{key} in {locale} must carry what English does: {text}"
+                );
+                assert!(
+                    locale == "en" || text != english,
+                    "{key} in {locale} is the English text"
+                );
+            }
+        }
+    }
+
     #[test]
     fn plugin_config_entry_key_formats_in_every_builtin_locale() {
         let args = [("capability", "Tool"), ("key", "zpi1_fixture")];
