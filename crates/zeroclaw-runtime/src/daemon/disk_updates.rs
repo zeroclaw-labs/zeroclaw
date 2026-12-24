@@ -1411,6 +1411,54 @@ log_persistence_max_entries = 250
     }
 
     #[tokio::test]
+    async fn disk_updates_accept_a_correction_to_every_setting() {
+        let (_tmp, _, _, settings) = named_fixture();
+        for key in settings.keys().filter(|key| !key.ends_with(".adaptive")) {
+            for left_out in [false, true] {
+                let (_tmp, authority, mut watcher, mut file) = named_fixture();
+                if left_out {
+                    file.remove(key);
+                    std::fs::write(&watcher.path, render(&file)).unwrap();
+                    watcher = Observer::arm(watcher.path.clone(), &authority).unwrap();
+                }
+                let publish = |key: &str, value: &str| {
+                    let mut newer = authority.snapshot_config();
+                    newer.set_prop(key, value).unwrap();
+                    authority.publish_for_test(newer)
+                };
+                publish(key, "19");
+                assert_eq!(
+                    save(&mut watcher, &authority, &render(&file)).await,
+                    Err("concurrent edit"),
+                    "{key}, left out: {left_out}"
+                );
+                // The other writer moves on to another setting. Nobody has
+                // touched this one since the refusal, so a new value counts.
+                let other = if key == "reliability.scheduler_retries" {
+                    "scheduler.max_tasks"
+                } else {
+                    "reliability.scheduler_retries"
+                };
+                let moved = publish(other, "30");
+                file.insert(other.to_owned(), "30".to_owned());
+                file.insert(key.clone(), "17".to_owned());
+                assert_eq!(
+                    save(&mut watcher, &authority, &render(&file)).await,
+                    Ok(()),
+                    "{key}, left out: {left_out}"
+                );
+                let config = authority.snapshot_config();
+                assert_eq!(config.get_prop(key).unwrap(), "17", "{key}");
+                assert_eq!(config.get_prop(other).unwrap(), "30", "{key}");
+                assert_eq!(
+                    authority.published_revision().sequence(),
+                    moved.sequence() + 1
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn disk_updates_settle_a_conflict_before_the_interval_range() {
         let (_tmp, authority, mut watcher) = fixture();
         let pair = |min, max| {
@@ -1664,6 +1712,10 @@ log_persistence_max_entries = 250
         std::fs::write(&watcher.path, lowest(121)).unwrap();
         wait().await;
         assert_eq!(refusals(), ["invalid heartbeat interval range"]);
+        // Another writer's publication does not make it a new refusal.
+        authority.publish_for_test(authority.snapshot_config());
+        wait().await;
+        assert_eq!(refusals(), [""; 0]);
         // Trying the same file again would now fail for another reason.
         private(tmp.path(), 0o300);
         let blocked = std::fs::File::open(tmp.path()).is_err();
