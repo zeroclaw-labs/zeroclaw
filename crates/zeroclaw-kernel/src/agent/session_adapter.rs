@@ -3,8 +3,6 @@
 use super::*;
 use zeroclaw_api::session_events::capture::{ContextSnapshot, ContextSummaryExecutor};
 
-pub(super) use zeroclaw_providers::factory::SessionModelProvider;
-
 pub fn build_session_model_provider_with_capabilities(
     capabilities: &crate::composition::RuntimeCapabilities,
     config: &zeroclaw_config::schema::Config,
@@ -68,15 +66,13 @@ impl Agent {
     /// Install a complete route and return the actual previous binding for
     /// callers that need turn-local restoration.
     fn install_model_binding(&mut self, binding: SessionModelProvider) -> SessionModelProvider {
-        SessionModelProvider {
-            provider: std::mem::replace(&mut self.model_provider, binding.provider),
-            provider_ref: std::mem::replace(&mut self.model_provider_name, binding.provider_ref),
-            model: std::mem::replace(&mut self.model_name, binding.model),
-            route_resolver: std::mem::replace(
-                &mut self.model_route_resolver,
-                binding.route_resolver,
-            ),
-        }
+        let (provider, provider_ref, model, route_resolver) = binding;
+        (
+            std::mem::replace(&mut self.model_provider, provider),
+            std::mem::replace(&mut self.model_provider_name, provider_ref),
+            std::mem::replace(&mut self.model_name, model),
+            std::mem::replace(&mut self.model_route_resolver, route_resolver),
+        )
     }
 
     pub(super) async fn apply_observed_model_switch(
@@ -87,8 +83,8 @@ impl Agent {
         model: String,
         turn_base: Option<&mut Option<SessionModelProvider>>,
     ) -> Result<Option<String>> {
+        use crate::session::model_selection::ResolvedModelSelection;
         use zeroclaw_api::session_events::capture::{ModelChangeDisposition, ModelRouteMode};
-        use zeroclaw_kernel::session::model_selection::ResolvedModelSelection;
         let selection = ResolvedModelSelection {
             provider_ref: provider.clone(),
             model: model.clone(),
@@ -139,8 +135,8 @@ impl Agent {
         &mut self,
         selection: zeroclaw_api::session_events::capture::ModelOverrideSelection,
     ) -> Result<()> {
+        use crate::session::model_selection::ResolvedModelSelection;
         use zeroclaw_api::session_events::capture::ModelRouteMode;
-        use zeroclaw_kernel::session::model_selection::ResolvedModelSelection;
         self.sync_config_generation();
         let selection = ResolvedModelSelection::resolve(selection, || {
             let config = self
@@ -171,7 +167,7 @@ impl Agent {
     fn prepare_model_switch(
         &self,
         current_effective_model: Option<&str>,
-        selection: &zeroclaw_kernel::session::model_selection::ResolvedModelSelection,
+        selection: &crate::session::model_selection::ResolvedModelSelection,
     ) -> Result<Option<SessionModelProvider>> {
         let new_model_provider = selection.provider_ref.as_str();
         let new_model = selection.model.as_str();
@@ -201,32 +197,19 @@ impl Agent {
             } else {
                 bound.capabilities.providers.model_provider(&request)?
             };
-            return Ok(Some(SessionModelProvider {
-                provider: Box::new(provider),
-                provider_ref: new_model_provider.into(),
-                model: new_model.into(),
-                route_resolver: zeroclaw_providers::model_route_resolver(
+            return Ok(Some((
+                Box::new(provider),
+                new_model_provider.into(),
+                new_model.into(),
+                zeroclaw_providers::model_route_resolver(
                     new_model_provider,
                     &config.model_routes,
                     new_model,
                 ),
-            }));
+            )));
         }
-        if selection.route_credentials {
-            zeroclaw_providers::factory::build_switched_model_provider(
-                config,
-                &self.agent_alias,
-                new_model_provider,
-                new_model,
-            )
-        } else {
-            zeroclaw_providers::factory::build_session_model_provider(
-                config,
-                new_model_provider,
-                Some(new_model),
-            )
-        }
-        .map(Some)
+        crate::agent::build_session_model_provider(config, new_model_provider, Some(new_model))
+            .map(Some)
     }
 
     /// Manual native compaction uses the existing provider dispatch and lane.
