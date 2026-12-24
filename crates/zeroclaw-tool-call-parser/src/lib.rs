@@ -666,12 +666,14 @@ impl ProseContext {
             }
         })
         .filter(|&value_start| value_start < cut);
+        let value_end = (previous_end > cut).then_some(previous_end);
         let in_string = (previous_end <= cut).then(|| read_stretch(&mut self, previous_end, cut));
         if let Some(value_start) = unfinished {
             line_starts.retain(|&line_start| line_start <= value_start);
         }
         ProseRead {
             last_line_start: line_starts.last().copied(),
+            value_end,
             after_mid_line_cut: in_string.map(|in_string| Self {
                 brackets: if unfinished.is_some() {
                     NEVER_CLOSED
@@ -747,6 +749,9 @@ struct ProseRead {
     /// The last start of a line where nothing before it is still open: no
     /// bracket, and no JSON value that later text could complete.
     last_line_start: Option<usize>,
+    /// Where the complete value that the cut falls inside ends, if it falls
+    /// inside one.
+    value_end: Option<usize>,
     /// What is open when the piece is dropped although it ends inside a line.
     /// What that line left open is taken as unknown, so nothing on the rest of
     /// it frames an object. If a value in the piece has not ended yet, there is
