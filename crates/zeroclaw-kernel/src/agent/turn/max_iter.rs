@@ -219,11 +219,17 @@ pub(crate) async fn finish_after_max_iterations(
             )
             .await?
             .messages;
+            let modifying_hooks = super::modifying_llm_hooks_for_request(
+                hooks,
+                &messages,
+                turn_id,
+                config.is_none_or(|c| c.channels.session_prompts_enabled),
+            );
             let prepared_message_count = messages.len();
             messages.push(summary_prompt_mirror.clone());
             let pre_hook_messages = messages.clone();
             let mut selected_model = model.to_string();
-            if let Some(hooks) = hooks.filter(|hooks| !hooks.is_empty())
+            if let Some(hooks) = modifying_hooks
                 && let crate::hooks::HookResult::Cancel(reason) = hooks
                     .run_before_llm_call(&mut messages, &mut selected_model)
                     .await
