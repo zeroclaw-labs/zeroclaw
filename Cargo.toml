@@ -3,6 +3,7 @@ members = [
   ".",
   "crates/zeroclaw-api",
   "crates/zeroclaw-buildinfo",
+  "crates/zeroclaw-desktop-proto",
   "crates/zeroclaw-rpc-proto",
   "crates/zeroclaw-rpc-client",
   "crates/zeroclaw-infra",
@@ -241,6 +242,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 # Interactive CLI prompts (memory CLI uses dialoguer unconditionally)
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
+shell-words = { version = "1.1", optional = true }
 similar = { version = "3.2", optional = true, default-features = false, features = ["text", "std"] }
 zeroize = { version = "1.8", optional = true }
 console = "0.16"
@@ -375,6 +377,7 @@ agent-runtime = [
     "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
     "dep:rusqlite",
     "dep:which",
+    "dep:shell-words",
     "dep:glob",
     "dep:regex",
     "dep:crossterm",
