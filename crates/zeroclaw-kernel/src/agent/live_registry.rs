@@ -1,7 +1,9 @@
 //! Rebuild the native tool surface for a knowledge toggle or local store change.
 //!
 //! The session keeps its history, policy (including action budgets),
-//! workspace and approvals. Store the construction inputs that no other owned
+//! workspace and approvals. A rebuild starts again from the settings the
+//! session opened with and changes only these two switches, so every other
+//! edit waits for the reload. Store the construction inputs that no other owned
 //! field can supply. Only the ordinary unowned RPC recipe is replayable.
 //! Dynamic sources need their own resource handover and stay on reload.
 use super::{Agent, AgentChannelHandles};
@@ -47,9 +49,8 @@ fn store_identity(_: &Config) -> Option<(u64, u64)> {
     None
 }
 
-/// Fingerprint the inputs to the original native recipe. This deliberately
-/// refuses to fold unrelated structural changes into a one-field refresh.
-/// It never stores settings or credentials alongside the registry.
+/// Fingerprint every setting that could decide whether this session may gain
+/// the tool. What is not removed here counts, so a new setting is covered.
 fn recipe_key(config: &Config) -> Option<[u8; 32]> {
     let mut value = serde_json::to_value(config).ok()?;
     let sections = value.as_object_mut()?;
@@ -95,6 +96,8 @@ fn recipe_key(config: &Config) -> Option<[u8; 32]> {
 
 #[derive(Clone)]
 pub(super) struct RegistryRecipe {
+    // The settings the session's tools were built from.
+    opened: Arc<Config>,
     owner: [u8; 32],
     // Only the store already authorized and opened by the native constructor
     // can be resumed. No opening, importing, or minting an agent ID during
@@ -118,7 +121,7 @@ struct InstalledStore {
 
 impl RegistryRecipe {
     pub(super) fn capture(
-        config: &Config,
+        config: &Arc<Config>,
         alias: &str,
         runtime: &Arc<dyn RuntimeAdapter>,
         memory: &Arc<dyn Memory>,
@@ -135,6 +138,7 @@ impl RegistryRecipe {
             return None;
         }
         Some(Self {
+            opened: config.clone(),
             owner: recipe_key(config)?,
             original_store: (local_backend(config, alias)
                 && config.memory.backend == "sqlite"
@@ -154,6 +158,13 @@ impl RegistryRecipe {
             execution: execution?.clone(),
             acp_sessions: acp_sessions.cloned(),
         })
+    }
+
+    /// A session may always give the tool up. It may gain the tool only while
+    /// nothing else has changed since it opened: any other edit could be the
+    /// one that denies it, moves its database or asks for an approval first.
+    fn may_take_up(&self, config: &Config) -> bool {
+        !config.knowledge.enabled || recipe_key(config) == Some(self.owner)
     }
 }
 
@@ -213,18 +224,18 @@ impl Agent {
         assert!(result.success, "{:?}", result.error);
     }
 
+    /// `None` when the switch has to wait for the reload in this session.
     #[doc(hidden)]
     pub fn registry_matches(&self, config: &Config) -> Option<bool> {
-        self.registry_recipe.as_ref()?;
-        if (!config.tools.is_enabled("knowledge") || !self.security.is_tool_allowed("knowledge"))
-            && !self.store_needs_handoff(config)
-        {
-            return None;
+        let source = self.registry_recipe.as_ref()?;
+        if self.store_needs_handoff(config) {
+            return Some(false);
         }
-        Some(
-            self.tools.iter().any(|t| t.name() == "knowledge") == self.wants_knowledge(config)
-                && !self.store_needs_handoff(config),
-        )
+        if self.knowledge_matches(config) {
+            return Some(true);
+        }
+        let held = self.tools.iter().any(|t| t.name() == "knowledge");
+        (held != self.wants_knowledge(config) && source.may_take_up(config)).then_some(false)
     }
 
     fn wants_knowledge(&self, config: &Config) -> bool {
@@ -235,7 +246,9 @@ impl Agent {
 
     #[doc(hidden)]
     pub fn knowledge_matches(&self, config: &Config) -> bool {
-        config.tools.is_enabled("knowledge")
+        self.registry_recipe
+            .as_ref()
+            .is_some_and(|source| source.opened.tools.is_enabled("knowledge"))
             && self.security.is_tool_allowed("knowledge")
             && self.tools.iter().any(|t| t.name() == "knowledge") == config.knowledge.enabled
     }
@@ -362,8 +375,10 @@ impl Agent {
         live: &LiveConfigHandle,
         config: Arc<Config>,
     ) -> Result<Replacement> {
+        let handoff = self.store_needs_handoff(&config);
+        // Changing the store still needs every other setting as it was.
         ensure!(
-            recipe_key(&config) == Some(source.owner),
+            source.may_take_up(&config) && (!handoff || recipe_key(&config) == Some(source.owner)),
             "tool assembly inputs changed"
         );
         ensure!(
@@ -375,7 +390,7 @@ impl Agent {
             self.memory_principal.is_none() && self.inject_memory,
             "unsupported memory scope"
         );
-        let memory = if self.store_needs_handoff(&config) {
+        let memory = if handoff {
             ensure!(
                 local_backend(&config, &self.agent_alias),
                 "unsupported memory transition"
@@ -397,6 +412,11 @@ impl Agent {
         } else {
             self.memory.clone()
         };
+        let (enabled, backend) = (config.knowledge.enabled, config.memory.backend.clone());
+        let mut config = source.opened.clone();
+        let inputs = Arc::make_mut(&mut config);
+        inputs.knowledge.enabled = enabled;
+        inputs.memory.backend = backend;
         let request = ToolRequest {
             config: &config,
             agent_alias: &self.agent_alias,

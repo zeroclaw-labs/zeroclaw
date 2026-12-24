@@ -3690,7 +3690,7 @@ impl Agent {
                 || (live_registry::local_backend(config, agent_alias) && memory.name() == "sqlite"))
         {
             live_registry::RegistryRecipe::capture(
-                config,
+                &tool_config,
                 agent_alias,
                 &runtime,
                 &memory,
