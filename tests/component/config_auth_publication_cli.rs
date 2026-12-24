@@ -49,7 +49,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A private config dir whose roster maps a uid, usually this process's, to
 /// `users.me`.
-struct Fixture {
+pub(super) struct Fixture {
     dir: tempfile::TempDir,
     /// The uid `users.me` maps.
     uid: u32,
@@ -61,7 +61,7 @@ impl Fixture {
     /// permission profile: `admin` may do anything, `reader` may read config
     /// but not write it, and a profile the file does not define leaves a
     /// policy that does not compile.
-    fn new(me_profile: &str) -> Self {
+    pub(super) fn new(me_profile: &str) -> Self {
         Self::with_roster_uid(me_profile, peer_uid())
     }
 
@@ -110,7 +110,7 @@ permission_profiles = ["{me_profile}"]
         Self { dir, uid, port }
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         self.dir.path()
     }
 
@@ -125,13 +125,13 @@ permission_profiles = ["{me_profile}"]
         self.data_dir().join("daemon.sock")
     }
 
-    fn config_text(&self) -> String {
+    pub(super) fn config_text(&self) -> String {
         std::fs::read_to_string(self.path().join("config.toml")).expect("read config.toml")
     }
 
     /// Replace `config.toml` by hand, as an operator editing the file while
     /// the daemon runs would.
-    fn write_config_text(&self, text: &str) {
+    pub(super) fn write_config_text(&self, text: &str) {
         std::fs::write(self.path().join("config.toml"), text).expect("write config.toml");
     }
 
@@ -194,7 +194,7 @@ fn zeroclaw_command(config_dir: &Path) -> Command {
 
 /// A `zeroclaw daemon` serving one fixture. Dropping it kills and reaps the
 /// process, so a failed assertion never leaks a daemon.
-struct Daemon {
+pub(super) struct Daemon {
     child: Child,
     socket: PathBuf,
     log: PathBuf,
@@ -211,7 +211,7 @@ enum Handshake {
 
 impl Daemon {
     /// A daemon whose `initialize` binds this process to `users.me`.
-    fn start(fixture: &Fixture) -> Self {
+    pub(super) fn start(fixture: &Fixture) -> Self {
         Self::start_expecting(fixture, Handshake::BindsMe)
     }
 
@@ -284,7 +284,7 @@ impl Daemon {
     }
 
     /// A new connection, bound through `initialize` as `users.me`.
-    fn probe(&self) -> RpcProbe {
+    pub(super) fn probe(&self) -> RpcProbe {
         let mut probe = RpcProbe::connect(&self.socket)
             .unwrap_or_else(|error| panic!("connect {}: {error}", self.socket.display()));
         let handshake = probe.initialize();
@@ -368,7 +368,7 @@ fn health_ok(port: u16) -> bool {
 /// newline-delimited frame per message. The connection stays open for the
 /// probe's lifetime, so a test can observe how an established binding behaves
 /// after the policy changes underneath it.
-struct RpcProbe {
+pub(super) struct RpcProbe {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     next_id: u64,
@@ -388,7 +388,7 @@ impl RpcProbe {
 
     /// Send one request and return its `result` (`Ok`) or its `error` object
     /// (`Err`). Frames with any other id, such as notifications, are skipped.
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+    pub(super) fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
         let id = self.next_id;
         self.next_id += 1;
         let mut frame =
@@ -434,7 +434,7 @@ impl RpcProbe {
         self.call("config/get", json!({"prop": prop}))
     }
 
-    fn config_set(&mut self, prop: &str, value: &str) -> Result<Value, Value> {
+    pub(super) fn config_set(&mut self, prop: &str, value: &str) -> Result<Value, Value> {
         self.call("config/set", json!({"prop": prop, "value": value}))
     }
 }
