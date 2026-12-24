@@ -11798,6 +11798,8 @@ pub struct ChatState {
     model: Option<String>,
     /// Observed serving identity, independent of the selected profile and its catalog.
     last_served: Option<(String, String)>,
+    /// The selection changed after the last completed reply.
+    selection_changed: bool,
     session_provider_override: bool,
     session_model_override: bool,
     default_change: Option<provider_default::Change>,
@@ -12017,6 +12019,7 @@ impl ChatState {
             model_provider_ref: None,
             model: None,
             last_served: None,
+            selection_changed: false,
             session_provider_override: false,
             session_model_override: false,
             default_change: None,
@@ -13634,22 +13637,25 @@ impl ChatState {
 
     fn title_parts(&self) -> Vec<(Option<TitleHitTarget>, String)> {
         let short = self.session_id.get(..7).unwrap_or(self.session_id.as_str());
-        let mut parts: Vec<(Option<TitleHitTarget>, String)> = Vec::with_capacity(5);
+        let mut parts: Vec<(Option<TitleHitTarget>, String)> = Vec::with_capacity(8);
         parts.push((Some(TitleHitTarget::Agent), self.agent_alias.clone()));
         if let Some(ref name) = self.session_name {
             parts.push((None, format!("— {name}")));
         }
         parts.push((None, short.to_string()));
+        // A reply can show that an older selection is out of date: another
+        // client may have changed the agent, or a fallback may have answered.
+        if self.selection_changed || self.last_served.is_none() {
+            if let Some(ref provider) = self.model_provider_ref {
+                parts.push((Some(TitleHitTarget::ModelProvider), provider.clone()));
+            }
+            if let Some(ref model) = self.model {
+                parts.push((Some(TitleHitTarget::Model), model.clone()));
+            }
+        }
         if let Some((provider, model)) = &self.last_served {
             parts.push((None, crate::i18n::t("zc-chat-provider-last")));
             parts.push((Some(TitleHitTarget::ModelProvider), provider.clone()));
-            parts.push((Some(TitleHitTarget::Model), model.clone()));
-            return parts;
-        }
-        if let Some(ref provider) = self.model_provider_ref {
-            parts.push((Some(TitleHitTarget::ModelProvider), provider.clone()));
-        }
-        if let Some(ref model) = self.model {
             parts.push((Some(TitleHitTarget::Model), model.clone()));
         }
         parts
@@ -13699,7 +13705,7 @@ impl ChatState {
     }
 
     pub fn set_model_identity(&mut self, model_provider_ref: Option<&str>, model: Option<&str>) {
-        self.last_served = None;
+        self.selection_changed = true;
         if let Some(r) = model_provider_ref {
             if self.model_provider_ref.as_deref() != Some(r) {
                 self.model = None;
@@ -14249,6 +14255,7 @@ impl ChatState {
                 match outcome {
                     TurnEndOutcome::Completed => {
                         self.last_served = served;
+                        self.selection_changed = false;
                         self.last_error = None;
                         self.commit_turn(content, true);
                     }
@@ -15031,6 +15038,9 @@ impl ChatState {
         self.first_message = None;
         self.transcript_layout.reset();
         self.clear_transcript_selection();
+        // The lost updates may include a reply, and history does not say who
+        // served one.
+        self.last_served = None;
         self.load_history(messages, strip_runtime_enrichment);
         let notice_text = match notice {
             ResyncNotice::TurnFinished => crate::i18n::t("zc-chat-resynced-turn-finished"),
@@ -15263,6 +15273,19 @@ impl ChatState {
 
         // All fallible anchor checks precede the replacement.
         let old_ranges = self.transcript_layout.view().cached_screen_ranges.clone();
+        // History does not say who served a reply, so keep the known identity
+        // only while its reply is still the latest.
+        let latest_reply = |rows: &[ChatEntry]| {
+            rows.iter().rposition(|row| {
+                matches!(
+                    row,
+                    ChatEntry::AgentMessage(_) | ChatEntry::AgentMessageContinuation(_)
+                )
+            })
+        };
+        if latest_reply(&self.entries).and_then(|index| mapped[index]) != latest_reply(&entries) {
+            self.last_served = None;
+        }
         let retain_prefix_cache = append_only
             && start == self.transcript_layout.view().cached_render_start
             && self.entry_times.as_slice() == &entry_times[..self.entries.len()];
@@ -15533,6 +15556,7 @@ impl ChatState {
         self.model_provider_ref = None;
         self.model = None;
         self.last_served = None;
+        self.selection_changed = false;
         self.session_provider_override = false;
         self.session_model_override = false;
         self.default_change = None;
@@ -21506,10 +21530,22 @@ mod tests {
         s.apply_update(complete(s.turn_generation));
         assert_eq!(s.model_provider_ref.as_deref(), Some("custom.primary"));
         assert_eq!(s.model.as_deref(), Some("primary"));
-        let title = s.title_parts();
-        assert!(title.iter().any(|(_, text)| text == "custom.fallback"));
-        assert!(title.iter().any(|(_, text)| text == "served"));
-        assert!(!title.iter().any(|(_, text)| text == "custom.primary"));
+        let area = Rect::new(0, 0, 120, 1);
+        assert_eq!(
+            s.layout_title(area).to_string(),
+            "◆ myagent  sess-1  Last reply  custom.fallback  served"
+        );
+        // A new selection does not change who served the last reply.
+        s.set_model_identity(Some("custom.next"), Some("next"));
+        assert_eq!(
+            s.layout_title(area).to_string(),
+            "◆ myagent  sess-1  custom.next  next  Last reply  custom.fallback  served"
+        );
+        s.apply_update(complete(s.turn_generation));
+        assert_eq!(
+            s.layout_title(area).to_string(),
+            "◆ myagent  sess-1  Last reply  custom.fallback  served"
+        );
         s.reset_for_session("other".into(), None, Default::default());
         assert!(s.last_served.is_none());
     }
@@ -21567,7 +21603,10 @@ mod tests {
         );
         assert_eq!(s.model_provider_ref.as_deref(), Some("custom.second"));
         assert_eq!(s.model.as_deref(), Some("alternate"));
-        assert!(s.last_served.is_none());
+        assert_eq!(
+            s.last_served,
+            Some(("custom.fallback".into(), "served".into()))
+        );
         assert!(s.input_bar.model_catalog().is_empty());
         assert!(s.session_model_override && !s.session_provider_override);
     }
@@ -21946,6 +21985,41 @@ mod tests {
             assert_eq!(shown, notice, "{case}");
             assert_eq!(daemon.lock().unwrap().writes.len(), 1, "{case}");
         }
+    }
+
+    /// Stored history does not say who served a reply.
+    #[test]
+    fn provider_default_last_reply_is_dropped_when_its_reply_is_not_the_latest() {
+        let served = || Some(("custom.first".to_string(), "first".to_string()));
+        let own = [("user", "ask"), ("assistant", "answer")];
+        let newer = [
+            own[0],
+            own[1],
+            ("user", "elsewhere"),
+            ("assistant", "answer"),
+        ];
+        let mut s = state();
+        s.load_history(refresh_messages(&own), false);
+        s.push_entry(ChatEntry::SystemMessage("local notice".into()));
+        for (case, rows, expected) in [
+            ("same reply", &own[..], served()),
+            ("another client's reply", &newer[..], None),
+            ("reply removed", &own[..], None),
+        ] {
+            s.last_served = served();
+            s.refresh_history(refresh_messages(rows), false).unwrap();
+            assert_eq!(s.last_served, expected, "{case}");
+        }
+        s.last_served = served();
+        s.replace_history_after_notification_resync(
+            refresh_messages(&own),
+            false,
+            ResyncNotice::Idle,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(s.last_served, None, "updates were lost");
     }
 
     #[test]
