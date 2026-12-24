@@ -517,6 +517,7 @@ mod tests {
     fn row(pane: PaneKind, id: &str, alias: &str, focused: bool) -> SidebarSessionSummary {
         SidebarSessionSummary {
             session_id: id.to_string(),
+            session_name: None,
             agent_alias: alias.to_string(),
             message_count: 3,
             status: SidebarStatus::Ready,

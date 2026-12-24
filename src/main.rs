@@ -1091,6 +1091,8 @@ mod i18n;
 #[cfg(feature = "agent-runtime")]
 mod identity;
 #[cfg(feature = "agent-runtime")]
+mod identity_history;
+#[cfg(feature = "agent-runtime")]
 mod integrations;
 #[cfg(feature = "agent-runtime")]
 mod memory;
@@ -1671,6 +1673,16 @@ Examples:
     Peripheral {
         #[command(subcommand)]
         peripheral_command: zeroclaw::PeripheralCommands,
+    },
+
+    /// Manage private history for workspace-root SOUL.md and AGENTS.md
+    #[cfg(feature = "agent-runtime")]
+    IdentityHistory {
+        /// Configured agent whose workspace to use
+        #[arg(long)]
+        agent: String,
+        #[command(subcommand)]
+        action: identity_history::Action,
     },
 
     /// Manage agent memory (list, get, stats, clear)
@@ -9227,6 +9239,9 @@ enum AuthCommands {
         /// Supports `openai-codex` (`~/.codex/auth.json`), `gemini` (`~/.gemini/oauth_creds.json`), and `xai` (`~/.grok/auth.json`).
         #[arg(long, value_name = "PATH", conflicts_with = "device_code")]
         import: Option<PathBuf>,
+        /// Skip interactive confirmation prompt when importing a personal/pilot OAuth token
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Complete OAuth by pasting redirect URL or auth code
     PasteRedirect {
@@ -10798,6 +10813,14 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     } else {
         None
     };
+    #[cfg(feature = "agent-runtime")]
+    if matches!(
+        cli.command,
+        Commands::Daemon { .. } | Commands::Agent { .. }
+    ) {
+        let data = config.data_dir.clone();
+        ::zeroclaw_spawn::spawn!(async move { identity_history::maintain(data).await });
+    }
     // Enrollment's contract is that stdout carries exactly the token and
     // nothing else, so the `oidc` commands are dispatched before any
     // startup prelude that may print: the OTP prelude below discloses a
@@ -13180,15 +13203,20 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // Standalone channel mode owns the live-pricing refresher.
                 zeroclaw_runtime::daemon::spawn_pricing_refresher(&config);
 
-                let result = Box::pin(channels::start_channels_with_authority(
+                let channels = Box::pin(channels::start_channels_with_authority(
                     authority,
                     None,
                     cancel,
                     sop_engine,
                     sop_audit,
                     sop_driver_sink,
-                ))
-                .await;
+                ));
+                // Only standalone channel start owns this loop. The daemon
+                // already maintains history across channel generations.
+                let result = tokio::select! {
+                    result = channels => result,
+                    never = identity_history::maintain(config.data_dir.clone()) => never,
+                };
 
                 // `channel start` runs one configuration generation and exits,
                 // but drivers still hold the engine; drain them before the
@@ -13243,6 +13271,9 @@ Add pricing to the active provider profile or supply a catalog entry."
             migration::handle_command(migrate_command, &config).await
         }
 
+        Commands::IdentityHistory { agent, action } => {
+            Box::pin(identity_history::run(&config, &agent, action)).await
+        }
         Commands::Memory { memory_command } => {
             memory::cli::handle_command(memory_command, &config).await
         }
@@ -16184,6 +16215,7 @@ async fn run_inline_provider_auth(auth: InlineProviderAuth, config: &mut Config)
                 profile: "default".to_string(),
                 device_code: false,
                 import: codex_import,
+                yes: false,
             };
             handle_auth_command(cmd, config).await
         }
@@ -16502,6 +16534,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
             profile,
             device_code,
             import,
+            yes,
         } => {
             let provider: auth::AuthProvider = model_provider.parse()?;
             let client = reqwest::Client::new();
@@ -16510,6 +16543,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: yes,
             };
             provider
                 .flow()
@@ -16529,6 +16563,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: false,
             };
             let input_str: Option<String> = match input {
                 Some(value) => Some(value),
@@ -16626,6 +16661,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: false,
             };
             let status = provider
                 .flow()

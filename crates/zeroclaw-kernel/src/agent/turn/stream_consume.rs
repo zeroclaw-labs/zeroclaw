@@ -86,11 +86,12 @@ pub(crate) struct StreamProviderFailure {
 pub(crate) fn safe_incomplete_text(
     text: &str,
     guard_tools: Option<&[crate::tools::ToolSpec]>,
+    known_tool_names: &std::collections::HashSet<String>,
 ) -> Option<String> {
     let plain = StreamThinkTagStripper::default().push(text);
     let response = StreamTerminalMarkerStripper::new().push(&plain);
     // Never flush ambiguous fragments from a response without a valid end.
-    let released = StreamTextGuard::new(guard_tools).push(&response)?;
+    let released = StreamTextGuard::new(guard_tools, known_tool_names).push(&response)?;
     let cleaned = super::redact::scrub_credentials(&crate::security::scrub(&released));
     (!cleaned.trim().is_empty()).then_some(cleaned)
 }
@@ -154,6 +155,7 @@ pub(crate) async fn consume_provider_streaming_response(
     model_provider: &dyn ModelProvider,
     messages: &[ChatMessage],
     request_tools: Option<&[crate::tools::ToolSpec]>,
+    known_tool_names: &std::collections::HashSet<String>,
     model: &str,
     temperature: Option<f64>,
     cancellation_token: Option<&CancellationToken>,
@@ -183,6 +185,7 @@ pub(crate) async fn consume_provider_streaming_response(
         draft_reasoning,
         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
         guard_tools,
+        known_tool_names,
         #[cfg(feature = "session-messages")]
         false,
         // Test-only raw path: this wrapper exists so the protocol-buffering
@@ -215,6 +218,7 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
     draft_reasoning: StreamReasoningMode,
     policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     guard_tools: Option<&[crate::tools::ToolSpec]>,
+    known_tool_names: &std::collections::HashSet<String>,
     #[cfg(feature = "session-messages")] mail_attached: bool,
 ) -> Result<StreamedChatOutcome> {
     consume_provider_streaming_response_inner(
@@ -229,6 +233,7 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
         draft_reasoning,
         policy,
         guard_tools,
+        known_tool_names,
         #[cfg(feature = "session-messages")]
         mail_attached,
         true,
@@ -252,6 +257,7 @@ async fn consume_provider_streaming_response_inner(
     draft_reasoning: StreamReasoningMode,
     policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     guard_tools: Option<&[crate::tools::ToolSpec]>,
+    known_tool_names: &std::collections::HashSet<String>,
     #[cfg(feature = "session-messages")] mail_attached: bool,
     normalize: bool,
 ) -> Result<StreamedChatOutcome> {
@@ -301,7 +307,7 @@ async fn consume_provider_streaming_response_inner(
     let mut text_guard = if strict_tool_parsing {
         StreamTextGuard::for_strict_text()
     } else {
-        StreamTextGuard::new(guard_tools)
+        StreamTextGuard::new(guard_tools, known_tool_names)
     };
     // Correlates PreExecutedToolCall events with their later results so both
     // TurnEvents share a stable id (FIFO per tool name).
@@ -442,7 +448,9 @@ async fn consume_provider_streaming_response_inner(
                 let replay_safe =
                     recovery_eligible && !replay_blocking_activity && !delivered_draft && !had_text;
                 let preview = (!delivered_draft && released_text)
-                    .then(|| safe_incomplete_text(&outcome.response_text, guard_tools))
+                    .then(|| {
+                        safe_incomplete_text(&outcome.response_text, guard_tools, known_tool_names)
+                    })
                     .flatten();
                 let error = anyhow::Error::new(StreamProviderFailure {
                     source: err,
@@ -1180,6 +1188,7 @@ mod tests {
             &provider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1213,6 +1222,7 @@ mod tests {
             &EmptyStreamProvider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1243,6 +1253,7 @@ mod tests {
             &provider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             Some(&cancellation),
@@ -1285,6 +1296,7 @@ mod tests {
             &provider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             Some(&cancellation),
@@ -1320,6 +1332,7 @@ mod tests {
             &ThinkingSplitProvider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1367,6 +1380,7 @@ mod tests {
             &ThinkingSplitProvider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1390,6 +1404,7 @@ mod tests {
             &ThinkingSplitProvider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1417,6 +1432,7 @@ mod tests {
             &ReasoningProvider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1446,6 +1462,7 @@ mod tests {
             &ReasoningProvider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1480,6 +1497,7 @@ mod tests {
             &ReasoningProvider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1612,6 +1630,7 @@ mod tests {
             &provider,
             &[ChatMessage::user("go")],
             Some(&exposed),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1651,6 +1670,7 @@ mod tests {
             &provider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1678,6 +1698,7 @@ mod tests {
             &provider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1788,6 +1809,7 @@ mod tests {
             &provider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1836,6 +1858,7 @@ mod tests {
             &provider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1862,6 +1885,7 @@ mod tests {
             &provider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -1888,6 +1912,7 @@ mod tests {
             &provider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -2001,6 +2026,7 @@ mod tests {
                 &provider,
                 &[ChatMessage::user("go")],
                 None,
+                &std::collections::HashSet::new(),
                 "mock-model",
                 Some(0.0),
                 None,
@@ -2125,6 +2151,7 @@ mod tests {
             &provider,
             &[ChatMessage::user("go")],
             None,
+            &std::collections::HashSet::new(),
             "claude-sonnet-4-6",
             Some(0.0),
             None,
@@ -2273,6 +2300,7 @@ mod tests {
             StreamReasoningMode::Status,
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             None,
+            &std::collections::HashSet::new(),
             #[cfg(feature = "session-messages")]
             false,
         )
@@ -2311,6 +2339,7 @@ mod tests {
             StreamReasoningMode::Status,
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             None,
+            &std::collections::HashSet::new(),
             #[cfg(feature = "session-messages")]
             false,
         )
@@ -2343,6 +2372,7 @@ mod tests {
             StreamReasoningMode::Status,
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             None,
+            &std::collections::HashSet::new(),
             #[cfg(feature = "session-messages")]
             false,
         )

@@ -121,6 +121,15 @@ The row above records a possible later home, which would first need D5 amended.
 [tier 2](#tier-2-host-coupled) because they run through the runtime's shared
 sandbox; externalization remains a later candidate.
 
+One-shot coding CLIs need shell access, a writable workspace and a sandbox
+that preserves the working directory and requested environment. For example,
+use a native Linux runtime with a working Landlock backend. If the selected
+sandbox is Docker or Bubblewrap, the registry omits these three tools and
+logs the backend and reason, including when selected by `auto`. This check
+uses the resolved sandbox, not the runtime name. A Docker **runtime** with
+a writable workspace mount and no additional sandbox can still run them.
+The separate `claude_code_runner` is unaffected.
+
 ## No Action Yet
 
 Leave these surfaces in place until another design slice produces better

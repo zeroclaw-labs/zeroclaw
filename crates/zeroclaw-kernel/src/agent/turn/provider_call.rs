@@ -313,6 +313,7 @@ pub(crate) async fn call_provider(
     policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     iteration: usize,
     guard_tools: Option<&[ToolSpec]>,
+    known_tool_names: &std::collections::HashSet<String>,
     #[cfg(feature = "session-messages")] mail_context: Option<&ChatMessage>,
 ) -> Result<ProviderCallOutcome> {
     // The caller stages and fits this exact provider-only context before
@@ -367,6 +368,7 @@ pub(crate) async fn call_provider(
                         ctx.draft_reasoning,
                         policy,
                         guard_tools,
+                        known_tool_names,
                         #[cfg(feature = "session-messages")]
                         mail_context.is_some(),
                     )
@@ -755,7 +757,9 @@ pub(crate) async fn call_provider(
         }
         let preview = zeroclaw_providers::anthropic_incomplete_from_error(&error)
             .and_then(|failure| failure.buffered_text())
-            .and_then(|text| super::stream_consume::safe_incomplete_text(text, guard_tools));
+            .and_then(|text| {
+                super::stream_consume::safe_incomplete_text(text, guard_tools, known_tool_names)
+            });
         match preview {
             Some(text) => error.context(super::outcome::NativeIncompletePreview(text)),
             None => error,
@@ -1531,6 +1535,7 @@ mod streaming_fallback_tests {
                     ToolRoundPolicy::Batch,
                     0,
                     None,
+                    &std::collections::HashSet::new(),
                     staged.as_ref(),
                 )
                 .await
@@ -1702,6 +1707,7 @@ mod streaming_fallback_tests {
                         ToolRoundPolicy::Batch,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                         #[cfg(feature = "session-messages")]
                         None,
                     ),
@@ -1789,6 +1795,7 @@ mod streaming_fallback_tests {
             ctx.cancellation_token = Some(&token);
             let original = [ChatMessage::user("[IMAGE:data:image/png;base64,aGVsbG8=]")];
             let recovery = [ChatMessage::user("image omitted")];
+            let known_tool_names = std::collections::HashSet::new();
             let call = call_provider(
                 &ctx,
                 &provider,
@@ -1809,6 +1816,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &known_tool_names,
                 #[cfg(feature = "session-messages")]
                 None,
             );
@@ -1865,6 +1873,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
                 #[cfg(feature = "session-messages")]
                 None,
             ),
@@ -2448,6 +2457,7 @@ mod streaming_fallback_tests {
                         policy,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                         #[cfg(feature = "session-messages")]
                         None,
                     ),
@@ -2564,6 +2574,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
             #[cfg(feature = "session-messages")]
             None,
         )
@@ -2632,6 +2643,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
             #[cfg(feature = "session-messages")]
             None,
         )
@@ -2781,6 +2793,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
                 #[cfg(feature = "session-messages")]
                 None,
             )
@@ -2915,6 +2928,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
             #[cfg(feature = "session-messages")]
             None,
         )
@@ -3057,6 +3071,7 @@ mod streaming_fallback_tests {
             ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
             #[cfg(feature = "session-messages")]
             None,
         )
@@ -4059,6 +4074,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
                 #[cfg(feature = "session-messages")]
                 None,
             )
@@ -4176,6 +4192,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
             #[cfg(feature = "session-messages")]
             None,
         )
@@ -4261,6 +4278,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
             #[cfg(feature = "session-messages")]
             None,
         )
@@ -4347,6 +4365,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
             #[cfg(feature = "session-messages")]
             None,
         )
@@ -4499,6 +4518,7 @@ mod streaming_fallback_tests {
                         ToolRoundPolicy::Batch,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                         #[cfg(feature = "session-messages")]
                         None,
                     ),
@@ -4695,6 +4715,7 @@ mod streaming_fallback_tests {
                     policy,
                     0,
                     None,
+                    &std::collections::HashSet::new(),
                     #[cfg(feature = "session-messages")]
                     None,
                 )
@@ -4883,6 +4904,7 @@ mod streaming_fallback_tests {
         let original = [ChatMessage::user("[IMAGE:data:image/png;base64,AAAA]")];
         let recovery = [ChatMessage::user("[image removed]")];
 
+        let known_tool_names = std::collections::HashSet::new();
         let call = call_provider(
             &ctx,
             &provider,
@@ -4903,6 +4925,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &known_tool_names,
             #[cfg(feature = "session-messages")]
             None,
         );
@@ -4965,6 +4988,7 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
             #[cfg(feature = "session-messages")]
             None,
         )
@@ -5022,6 +5046,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
                 #[cfg(feature = "session-messages")]
                 None,
             )
@@ -5146,6 +5171,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
                 #[cfg(feature = "session-messages")]
                 None,
             )
@@ -5207,6 +5233,7 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                &std::collections::HashSet::new(),
                 #[cfg(feature = "session-messages")]
                 None,
             )
@@ -5377,6 +5404,7 @@ mod streaming_fallback_tests {
                         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                         #[cfg(feature = "session-messages")]
                         None,
                     ),
@@ -5496,6 +5524,7 @@ mod streaming_fallback_tests {
                         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                         #[cfg(feature = "session-messages")]
                         None,
                     ),
@@ -5770,6 +5799,7 @@ mod streaming_fallback_tests {
                         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                         #[cfg(feature = "session-messages")]
                         None,
                     ),
@@ -5860,6 +5890,7 @@ mod streaming_fallback_tests {
                         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                         0,
                         None,
+                        &std::collections::HashSet::new(),
                         #[cfg(feature = "session-messages")]
                         None,
                     ),
