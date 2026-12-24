@@ -40290,9 +40290,11 @@ BTC is currently around $65,000 based on latest tool output."#
             Some("[No reply sent]")
         );
         assert!(
-            turns
-                .iter()
-                .any(|t| t.role == "assistant" && t.content.contains("mock_price")),
+            turns.iter().any(|t| {
+                t.role == "assistant"
+                    && (t.content.contains("mock_price")
+                        || t.tool_calls.iter().any(|call| call.name == "mock_price"))
+            }),
             "the tool call is kept, got {turns:?}"
         );
     }
@@ -72814,13 +72816,13 @@ Done."#;
                             .filter(|(index, m)| {
                                 if role == "tool" {
                                     m.role == "tool"
-                                        && history[..*index]
-                                            .iter()
-                                            .rev()
-                                            .find(|previous| previous.role == "assistant")
-                                            .is_some_and(|previous| previous.content.contains(id))
+                                        && m.tool_result
+                                            .as_ref()
+                                            .is_some_and(|result| result.tool_call_id == id)
                                 } else {
-                                    m.role == role && m.content.contains(id)
+                                    m.role == role
+                                        && (m.content.contains(id)
+                                            || m.tool_calls.iter().any(|call| call.id == id))
                                 }
                             })
                             .count(),

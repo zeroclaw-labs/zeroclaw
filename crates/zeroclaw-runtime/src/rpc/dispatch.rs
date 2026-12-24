@@ -25891,20 +25891,15 @@ mod tests {
             .unwrap()
             .clone()
             .expect("the prompt executed shell env");
-        let shell_environment: serde_json::Value =
-            serde_json::from_str(&tool_result).expect("shell result must be valid JSON");
-        let shell_environment = shell_environment["content"]
-            .as_str()
-            .expect("shell result must contain its output");
         assert!(
-            shell_environment
+            tool_result
                 .lines()
                 .any(|line| line == "ZEROCLAW_SESSION_ID=rpc_alpha"),
-            "the real shell must receive the raw caller ID, not its namespaced storage key: {shell_environment}"
+            "the real shell must receive the raw caller ID, not its namespaced storage key: {tool_result}"
         );
         assert!(
-            !shell_environment.contains("ZEROCLAW_ENV_SENTINEL"),
-            "demoted owner recovered forwarded values: {shell_environment}"
+            !tool_result.contains("ZEROCLAW_ENV_SENTINEL"),
+            "demoted owner recovered forwarded values: {tool_result}"
         );
         assert!(
             !session_shell_env(&ctx, sid)
