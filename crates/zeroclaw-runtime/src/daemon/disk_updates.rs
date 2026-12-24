@@ -534,6 +534,57 @@ mod tests {
         (tmp, authority, observer)
     }
 
+    async fn save(
+        watcher: &mut Observer,
+        authority: &LiveConfigAuthority,
+        text: &str,
+    ) -> Check<()> {
+        std::fs::write(&watcher.path, text).unwrap();
+        let saved = identity(&watcher.path, watcher.root).unwrap();
+        watcher.refresh(authority, saved).await
+    }
+
+    fn render(settings: &BTreeMap<String, String>) -> String {
+        settings
+            .iter()
+            .fold("schema_version = 4\n".to_owned(), |text, (key, value)| {
+                text + &format!("{key} = {value}\n")
+            })
+    }
+
+    /// A daemon started from a file that names every watched setting.
+    fn named_fixture() -> (
+        tempfile::TempDir,
+        LiveConfigAuthority,
+        Observer,
+        BTreeMap<String, String>,
+    ) {
+        let (tmp, authority, watcher) = fixture();
+        let mut config = authority.snapshot_config();
+        config
+            .runtime_profiles
+            .insert("work".into(), Default::default());
+        let settings: BTreeMap<_, _> = SECTIONS
+            .iter()
+            .copied()
+            .chain([("runtime_profiles.work", PROFILE_FIELDS)])
+            .flat_map(|(section, fields)| fields.iter().map(move |f| format!("{section}.{f}")))
+            .map(|key| {
+                let value = match key.as_str() {
+                    "heartbeat.adaptive" => "false",
+                    "heartbeat.min_interval_minutes" => "10",
+                    _ => "20",
+                };
+                config.set_prop(&key, value).unwrap();
+                (key, value.to_owned())
+            })
+            .collect();
+        std::fs::write(&watcher.path, render(&settings)).unwrap();
+        let authority = LiveConfigAuthority::for_tests(config);
+        let observer = Observer::arm(watcher.path.clone(), &authority).unwrap();
+        (tmp, authority, observer, settings)
+    }
+
     #[tokio::test]
     async fn disk_updates_keep_special_values_opaque_and_skip_unchanged_defaults() {
         let (_tmp, authority, _) = fixture();
@@ -1224,6 +1275,127 @@ log_persistence_max_entries = 250
         }
     }
 
+    #[tokio::test]
+    async fn disk_updates_hold_every_setting_to_the_same_conflict_rules() {
+        let (_tmp, _, _, settings) = named_fixture();
+        assert_eq!(settings.len(), 19);
+        for key in settings.keys() {
+            let other = if key == "knowledge.max_nodes" {
+                "scheduler.max_tasks"
+            } else {
+                "knowledge.max_nodes"
+            };
+            let theirs = if key == "heartbeat.adaptive" {
+                "true"
+            } else {
+                "19"
+            };
+            let (_tmp, authority, mut watcher, mut file) = named_fixture();
+            let running = |key: &str| authority.snapshot_config().get_prop(key).unwrap();
+            let mut newer = authority.snapshot_config();
+            newer.set_prop(key, theirs).unwrap();
+            let active = authority.publish_for_test(newer);
+
+            // An editor saves the file as it was, with an edit to another
+            // setting. Nobody wrote that edit beside the other writer's value.
+            file.insert(other.to_owned(), "30".to_owned());
+            let stale = render(&file);
+            for _ in 0..2 {
+                assert_eq!(
+                    save(&mut watcher, &authority, &stale).await,
+                    Err("concurrent edit"),
+                    "{key}"
+                );
+            }
+            assert_eq!(authority.published_revision(), active, "{key}");
+            assert_eq!((running(key), running(other)), (theirs.into(), "20".into()));
+            assert_eq!(std::fs::read_to_string(&watcher.path).unwrap(), stale);
+
+            // The same edit publishes once the file has the other value.
+            file.insert(key.clone(), theirs.to_owned());
+            let agreed = save(&mut watcher, &authority, &render(&file)).await;
+            assert_eq!(agreed, Ok(()), "{key}");
+            assert_eq!((running(key), running(other)), (theirs.into(), "30".into()));
+            assert_eq!(
+                authority.published_revision().sequence(),
+                active.sequence() + 1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_updates_need_a_new_value_for_a_setting_another_writer_moved() {
+        let (_tmp, _, _, settings) = named_fixture();
+        // Every number. A boolean has no third value to offer.
+        for key in settings.keys().filter(|key| !key.ends_with(".adaptive")) {
+            let (_tmp, authority, mut watcher, mut file) = named_fixture();
+            let running = |key: &str| authority.snapshot_config().get_prop(key).unwrap();
+            let mut newer = authority.snapshot_config();
+            newer.set_prop(key, "19").unwrap();
+            let active = authority.publish_for_test(newer);
+
+            // This edit lost to the other writer, so saving it again beside
+            // some other change is not a request to publish it.
+            file.insert(key.clone(), "18".to_owned());
+            assert_eq!(
+                save(&mut watcher, &authority, &render(&file)).await,
+                Err("concurrent edit"),
+                "{key}"
+            );
+            let other = if key == "reliability.scheduler_retries" {
+                "scheduler.max_tasks"
+            } else {
+                "reliability.scheduler_retries"
+            };
+            file.insert(other.to_owned(), "30".to_owned());
+            assert_eq!(
+                save(&mut watcher, &authority, &render(&file)).await,
+                Err("concurrent edit"),
+                "{key}"
+            );
+            assert_eq!(authority.published_revision(), active, "{key}");
+            assert_eq!((running(key), running(other)), ("19".into(), "20".into()));
+
+            file.insert(key.clone(), "17".to_owned());
+            let edited = save(&mut watcher, &authority, &render(&file)).await;
+            assert_eq!(edited, Ok(()), "{key}");
+            assert_eq!((running(key), running(other)), ("17".into(), "30".into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_updates_settle_a_conflict_before_the_interval_range() {
+        let (_tmp, authority, mut watcher) = fixture();
+        let pair = |min, max| {
+            format!(
+                "{CONFIG}\n[heartbeat]\nmin_interval_minutes = {min}\nmax_interval_minutes = {max}\n"
+            )
+        };
+        save(&mut watcher, &authority, &pair(5, 8)).await.unwrap();
+        let mut newer = authority.snapshot_config();
+        newer.heartbeat.min_interval_minutes = 7;
+        let active = authority.publish_for_test(newer);
+        // Each writer has a valid range. Only the mix of 7 and 6 is not.
+        assert_eq!(
+            save(&mut watcher, &authority, &pair(5, 6)).await,
+            Err("concurrent edit")
+        );
+        assert_eq!(authority.published_revision(), active);
+        assert_eq!(
+            save(&mut watcher, &authority, &pair(7, 6)).await,
+            Err("invalid heartbeat interval range")
+        );
+        save(&mut watcher, &authority, &pair(6, 6)).await.unwrap();
+        let heartbeat = authority.snapshot_config().heartbeat;
+        assert_eq!(
+            (
+                heartbeat.min_interval_minutes,
+                heartbeat.max_interval_minutes
+            ),
+            (6, 6)
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn disk_updates_retry_a_file_that_could_not_be_read() {
         let (tmp, authority, watcher) = fixture();
@@ -1238,7 +1410,8 @@ log_persistence_max_entries = 250
         // The file can still be examined but not opened, and restoring access
         // to its directory leaves the file's own stamp alone.
         private(tmp.path(), 0o300);
-        std::fs::write(&watcher.path, CONFIG.replace("45", "90")).unwrap();
+        let edit = CONFIG.replace("45", "90") + "[knowledge]\nmax_nodes = 620\n";
+        std::fs::write(&watcher.path, edit).unwrap();
         let blocked = std::fs::File::open(tmp.path()).is_err();
         tokio::time::sleep(Duration::from_secs(10)).await;
         if blocked {
@@ -1247,6 +1420,58 @@ log_persistence_max_entries = 250
         private(tmp.path(), 0o700);
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert_eq!(timeout(), Some(90));
+        assert_eq!(authority.snapshot_config().knowledge.max_nodes, 620);
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(start_paused = true)]
+    async fn disk_updates_report_a_refused_file_once_and_leave_it_alone() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut events = zeroclaw_log::subscribe_or_install();
+        let mut refusals = move || {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter(|event| {
+                    event["message"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("Disk config change not applied"))
+                })
+                .map(|event| event["attributes"]["reason"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let (tmp, authority, watcher) = fixture();
+        let mut config = authority.snapshot_config();
+        config.loaded_from = Some(watcher.path.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = start(authority.clone(), &config, cancel.clone())
+            .await
+            .unwrap();
+
+        // Time is paused, so two saves can share a timestamp. Consecutive files
+        // below differ in length and always get a stamp of their own.
+        let lowest = |minutes| format!("{CONFIG}\n[heartbeat]\nmin_interval_minutes = {minutes}\n");
+        let wait = || tokio::time::sleep(Duration::from_secs(10));
+        std::fs::write(&watcher.path, lowest(121)).unwrap();
+        wait().await;
+        assert_eq!(refusals(), ["invalid heartbeat interval range"]);
+        // Trying the same file again would now fail for another reason.
+        private(tmp.path(), 0o300);
+        let blocked = std::fs::File::open(tmp.path()).is_err();
+        wait().await;
+        assert_eq!(refusals(), [""; 0]);
+        // A new file is tried until it can be read, and reported once.
+        std::fs::write(&watcher.path, lowest(6)).unwrap();
+        wait().await;
+        if blocked {
+            assert_eq!(refusals(), [UNREADABLE]);
+        }
+        private(tmp.path(), 0o700);
+        wait().await;
+        let lowest_running = || authority.snapshot_config().heartbeat.min_interval_minutes;
+        assert_eq!(lowest_running(), 6);
         cancel.cancel();
         task.await.unwrap();
     }
