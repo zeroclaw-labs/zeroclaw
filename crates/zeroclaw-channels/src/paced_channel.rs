@@ -1502,6 +1502,51 @@ mod tests {
         assert_eq!(inner.polls.load(Ordering::SeqCst), 0);
     }
 
+    /// Retirement also ends a delivery that has already started, whether it
+    /// was sent at once or by the queue worker.
+    #[tokio::test(start_paused = true)]
+    async fn supervised_retirement_ends_a_delivery_under_way() {
+        for (queued, progress) in [(false, false), (true, false), (true, true)] {
+            let inner = Arc::new(GatedChannel {
+                calls: AtomicUsize::new(0),
+                sends: AtomicUsize::new(0),
+                gate: tokio::sync::Semaphore::new(usize::from(queued)),
+            });
+            let retired = CancellationToken::new();
+            let cfg = PacingFixture {
+                interval_secs: 1,
+                depth: 4,
+            };
+            let sender = PacedChannel::wrap_supervised(inner.clone(), &cfg, retired.clone());
+            let message = SendMessage::new("test", "fixture");
+            if queued {
+                // This send uses the only permit. The next one waits for the
+                // worker and then blocks in the channel.
+                sender.send(&message).await.unwrap();
+            }
+            let delivery = async {
+                if progress {
+                    scope_progress_send(sender.send(&message)).await
+                } else {
+                    sender.send(&message).await
+                }
+            };
+            tokio::pin!(delivery);
+            assert!(futures_util::poll!(&mut delivery).is_pending());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let started = inner.calls.load(Ordering::SeqCst);
+            assert_eq!(started, usize::from(queued) + 1);
+            retired.cancel();
+            // Both the delivery and its retirement can now make progress.
+            inner.gate.add_permits(1);
+            assert!(
+                delivery.await.is_err(),
+                "outlived its listener (queued: {queued}, progress: {progress})"
+            );
+            assert_eq!(inner.sends.load(Ordering::SeqCst), usize::from(queued));
+        }
+    }
+
     #[tokio::test]
     async fn supervised_zero_interval_revokes_old_handles_without_delaying_a_successor() {
         let inner = Arc::new(GatedChannel {
