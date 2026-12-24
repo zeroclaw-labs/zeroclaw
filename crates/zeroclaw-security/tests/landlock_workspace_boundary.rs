@@ -103,7 +103,7 @@ fn find_outside_dir() -> PathBuf {
             continue;
         }
 
-        // Execution test — copy /bin/true, set +x, and run it.
+        // Execution test — copy /usr/bin/true, set +x, and run it.
         // If the filesystem is mounted `noexec`, this fails and we
         // continue to the next candidate instead of returning a
         // directory where execution denial cannot be proven.
@@ -111,7 +111,7 @@ fn find_outside_dir() -> PathBuf {
         let exec_ok = {
             #[cfg(unix)]
             {
-                copy_executable("/bin/true", &exec_probe)
+                copy_executable("/usr/bin/true", &exec_probe)
                     && Command::new(&exec_probe)
                         .status()
                         .map(|s| s.success())
@@ -263,7 +263,7 @@ fn landlock_workspace_boundary() {
 
     // Baseline 2: execution from the outside path.
     //
-    // The parent copies `/bin/true` to the outside path and executes
+    // The parent copies `/usr/bin/true` to the outside path and executes
     // it. If the filesystem is mounted `noexec`, execution will fail
     // — in that case, we FAIL the test rather than silently skipping
     // the execution denial assertion.
@@ -273,8 +273,8 @@ fn landlock_workspace_boundary() {
     // was never exercised. We now try multiple directories and fail loud
     // if none of them support execution.
     assert!(
-        copy_executable("/bin/true", &outside_exec),
-        "parent must be able to copy /bin/true to outside path"
+        copy_executable("/usr/bin/true", &outside_exec),
+        "parent must be able to copy /usr/bin/true to outside path"
     );
     assert!(
         Command::new(&outside_exec)
@@ -358,11 +358,11 @@ fn landlock_workspace_boundary() {
     let inside_dir = ws.join("inside_dir");
     let inside_exec = ws.join("inside_exec");
 
-    // Parent copies /bin/true into the workspace so the child can
+    // Parent copies /usr/bin/true into the workspace so the child can
     // exercise its granted Execute right on a workspace binary.
     assert!(
-        copy_executable("/bin/true", &inside_exec),
-        "parent must be able to copy /bin/true into workspace"
+        copy_executable("/usr/bin/true", &inside_exec),
+        "parent must be able to copy /usr/bin/true into workspace"
     );
 
     let mut script = String::new();

@@ -19577,7 +19577,7 @@ mod tests {
     #[test]
     fn discover_desktop_app_honours_precedence_masking_and_executability() {
         fn write_exec(path: &Path) {
-            std::os::unix::fs::symlink("/bin/true", path).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
         fn write_entry(dir: &Path, id: &str, exec: &Path) {
             let apps = dir.join("applications");
@@ -19627,7 +19627,7 @@ mod tests {
         std::fs::create_dir_all(&apps).unwrap();
 
         fn write_exec(path: &Path) {
-            std::os::unix::fs::symlink("/bin/true", path).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
 
         // A lexically earlier entry (`000...`) with a ZeroClaw Name but a
@@ -19663,7 +19663,7 @@ mod tests {
     #[test]
     fn discover_desktop_app_higher_precedence_hidden_masks_lower_valid() {
         fn write_exec(path: &Path) {
-            std::os::unix::fs::symlink("/bin/true", path).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
         fn write_entry(dir: &Path, body: &str) {
             let apps = dir.join("applications");
@@ -19755,7 +19755,7 @@ mod tests {
         assert_eq!(read_desktop_entry(&oversized), None);
 
         let real = dir.path().join("zeroclaw-desktop");
-        std::os::unix::fs::symlink("/bin/true", &real).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", &real).unwrap();
         std::fs::write(
             apps.join("zzz-real.desktop"),
             format!(
@@ -19836,7 +19836,7 @@ mod tests {
     #[test]
     fn discover_desktop_app_masks_nested_desktop_file_ids() {
         fn write_exec(path: &Path) {
-            std::os::unix::fs::symlink("/bin/true", path).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", path).unwrap();
         }
         fn write_nested_entry(dir: &Path, rel_id: &str, exec: &Path) {
             let full = dir.join("applications").join(rel_id);

@@ -284,7 +284,7 @@ mod tests {
         // fresh executable, and `--version` still succeeds.
         let copied = Command::new("/bin/sh")
             .args(["-c", r#"cp "$1" "$2" && chmod 755 "$2""#, "sh"])
-            .arg("/bin/true")
+            .arg("/usr/bin/true")
             .arg(&launcher)
             .status()
             .unwrap();

@@ -1509,7 +1509,7 @@ mod tests {
         let first = dir.path().join("first");
         let second = dir.path().join("second");
         std::os::unix::fs::symlink("/bin/sh", &first).unwrap();
-        std::os::unix::fs::symlink("/bin/true", &second).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", &second).unwrap();
         let link = dir.path().join("sh");
         std::os::unix::fs::symlink(&first, &link).unwrap();
         let configured = link.to_str().unwrap().to_owned();

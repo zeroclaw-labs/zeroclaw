@@ -863,7 +863,7 @@ mod tests {
         #[cfg(unix)]
         {
             let bin = dir.path().join("tool");
-            std::os::unix::fs::symlink("/bin/true", &bin).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", &bin).unwrap();
             assert!(may_launch(&bin));
         }
 

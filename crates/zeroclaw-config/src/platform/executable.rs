@@ -242,7 +242,7 @@ mod tests {
             // a fresh executable, and the result stays a regular file.
             let copied = std::process::Command::new("/bin/sh")
                 .args(["-c", r#"cp "$1" "$2" && chmod 755 "$2""#, "sh"])
-                .arg("/bin/true")
+                .arg("/usr/bin/true")
                 .arg(&path)
                 .status()
                 .unwrap();
