@@ -12,6 +12,7 @@ Use this page when a change adds scheduled or autonomous work, introduces a wait
 | SOP run | `SopEngine` and `SopRunStore` | Process memory by default; `data/sop/runs.db` when durable SQLite initialization succeeds |
 | Background delegation | Durable task control plane | A required task row in `data/control_plane.db`; output content in `<workspace>/delegate_results/<task-id>.json` |
 | Runtime-spawned subagent | Spawn site, with control-plane supervision when available | A best-effort task row in `data/control_plane.db` under a booted daemon |
+| Peer-agent turn | `send_message_to_peer` and the durable task control plane | A required `PeerInbox` row in `data/control_plane.db` |
 
 Durable metadata is not the same as durable execution. A result file or task row can preserve what was known and let recovery mark work lost, timed out, or terminal without preserving the process-local future that was doing the work.
 
@@ -38,6 +39,8 @@ Approval and checkpoint states are durable control states only when the run stor
 Subagents inherit their parent's effective security boundary. Policy and memory overrides may narrow the parent envelope but cannot widen it, and child action accounting uses the parent's tracker so spawning children cannot bypass the parent's action budget.
 
 The `spawn_subagent` path is synchronous: the parent waits for the child run to finish, and this path has no local timeout or background cancellation handle.
+
+In-process `send_message_to_peer` delivery registers one `PeerInbox` task before the recipient turn starts. The row records sender, recipient, and channel identity, and `parent_id` plus `depth` come from the sending turn's runtime-owned durable task when that turn is itself running under a control-plane row. The model cannot supply or reset that parent link. Root user turns have no parent task, so those rows keep `parent_id` empty. The recipient still runs under its own policy, tools, workspace, memory, provider, and budget.
 
 The delegate tool can run synchronously or start a background task and return a UUID. A background task starts only after it can open the durable control plane, resolve its owning agent alias, and register its task row. The row is the single lifecycle authority for running, terminal, error, and recovery state. Completed output content is written atomically under the workspace passed to the tool; the task row stores its artifact reference instead of duplicating the content.
 

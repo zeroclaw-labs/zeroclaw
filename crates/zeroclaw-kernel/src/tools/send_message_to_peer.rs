@@ -405,45 +405,49 @@ impl Tool for SendMessageToPeerTool {
             // Sibling tools (`delegate`, `spawn_subagent`) already carry the
             // active step scope across the same spawn edge.
             let parent_step_scope = crate::ports::sop::active_step_scope();
+            let recipient_task_id = task.id.clone();
             zeroclaw_spawn::spawn!(async move {
-                let result = crate::ports::sop::with_inherited_step_scope(
-                    parent_step_scope,
-                    async {
-                        let internal_principal =
-                            Some(zeroclaw_api::ingress::InternalPrincipal::PeerAgent {
-                                sender_alias: sender.clone(),
-                            });
-                        let turn: Pin<Box<dyn Future<Output = Result<String>> + Send + '_>> =
-                            match bound {
-                            Some(bound) => Box::pin(
-                                crate::agent::loop_::process_message_shared_with_capabilities(
-                                    cfg,
-                                    live_config,
-                                    bound.capabilities,
-                                    bound.principal,
-                                    &turn_recipient_alias,
-                                    &body,
-                                    None,
-                                    zeroclaw_api::ingress::TurnOrigin::AgentDirect,
-                                    admission,
-                                    internal_principal,
+                let result = zeroclaw_spawn::scope_durable_task_id(
+                    Some(recipient_task_id),
+                    crate::ports::sop::with_inherited_step_scope(
+                        parent_step_scope,
+                        async {
+                            let internal_principal =
+                                Some(zeroclaw_api::ingress::InternalPrincipal::PeerAgent {
+                                    sender_alias: sender.clone(),
+                                });
+                            let turn: Pin<Box<dyn Future<Output = Result<String>> + Send + '_>> =
+                                match bound {
+                                Some(bound) => Box::pin(
+                                    crate::agent::loop_::process_message_shared_with_capabilities(
+                                        cfg,
+                                        live_config,
+                                        bound.capabilities,
+                                        bound.principal,
+                                        &turn_recipient_alias,
+                                        &body,
+                                        None,
+                                        zeroclaw_api::ingress::TurnOrigin::AgentDirect,
+                                        admission,
+                                        internal_principal,
+                                    ),
                                 ),
-                            ),
-                            None => Box::pin(
-                                crate::agent::loop_::process_message_shared_with_live_config_and_admission_and_principal(
-                                    cfg,
-                                    live_config,
-                                    &turn_recipient_alias,
-                                    &body,
-                                    None,
-                                    zeroclaw_api::ingress::TurnOrigin::AgentDirect,
-                                    admission,
-                                    internal_principal,
+                                None => Box::pin(
+                                    crate::agent::loop_::process_message_shared_with_live_config_and_admission_and_principal(
+                                        cfg,
+                                        live_config,
+                                        &turn_recipient_alias,
+                                        &body,
+                                        None,
+                                        zeroclaw_api::ingress::TurnOrigin::AgentDirect,
+                                        admission,
+                                        internal_principal,
+                                    ),
                                 ),
-                            ),
-                        };
-                        run_peer_turn_with_panic_recovery(cost_ctx, turn_usage, turn).await
-                    },
+                            };
+                            run_peer_turn_with_panic_recovery(cost_ctx, turn_usage, turn).await
+                        },
+                    ),
                 )
                 .await;
                 if let Err(error) = settle_peer_inbox_task(
@@ -649,6 +653,7 @@ where
         owner_pid: std::process::id(),
         owner_boot_id: owner_boot_id.to_string(),
     };
+    let (parent_id, depth) = crate::control_plane::current_parent_link(registry).await;
     registry
         .create(TaskRecord {
             id: task.id.clone(),
@@ -658,8 +663,8 @@ where
             owner_pid: task.owner_pid,
             owner_boot_id: task.owner_boot_id.clone(),
             heartbeat_at: None,
-            depth: 0,
-            parent_id: None,
+            depth,
+            parent_id,
             originator_route: Some(channel.to_string()),
             originator_chain: Vec::new(),
             delivered: false,
@@ -1183,10 +1188,86 @@ mod tests {
         assert_eq!(record.principal_id.as_deref(), Some("sender"));
         assert_eq!(record.originator_route.as_deref(), Some("telegram.prod"));
         assert!(record.parent_id.is_none());
+        assert_eq!(record.depth, 0);
         assert!(record.idem_key.is_none());
         assert!(record.session_id.is_none());
         assert_eq!(record.execution_epoch, 0);
         assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn peer_inbox_registration_links_the_sending_durable_task() {
+        let registry = MockRegistry::accepting();
+        registry
+            .create(TaskRecord {
+                id: "parent-peer".into(),
+                kind: TaskKind::PeerInbox,
+                agent: "sender".into(),
+                status: TaskStatus::Running,
+                owner_pid: 7,
+                owner_boot_id: "boot-test".into(),
+                heartbeat_at: None,
+                depth: 2,
+                parent_id: None,
+                originator_route: Some("telegram.prod".into()),
+                originator_chain: Vec::new(),
+                delivered: false,
+                idem_key: None,
+                principal_id: Some("root".into()),
+                session_id: None,
+                execution_epoch: 0,
+                started_at: "2026-06-18T00:00:00Z".into(),
+                finished_at: None,
+            })
+            .await
+            .expect("parent row");
+
+        let task = zeroclaw_spawn::scope_durable_task_id(Some("parent-peer".into()), async {
+            admit_peer_inbox_task(
+                Some(&registry),
+                "boot-test",
+                "sender",
+                "recipient",
+                "telegram.prod",
+                || {},
+            )
+            .await
+        })
+        .await
+        .expect("registration should succeed");
+
+        let created = registry.created.lock();
+        let record = created
+            .iter()
+            .find(|row| row.id == task.id)
+            .expect("child registration record");
+        assert_eq!(record.parent_id.as_deref(), Some("parent-peer"));
+        assert_eq!(record.depth, 3);
+        assert_eq!(record.principal_id.as_deref(), Some("sender"));
+    }
+
+    #[tokio::test]
+    async fn peer_inbox_parent_link_ignores_missing_parent_row_but_keeps_the_id() {
+        let registry = MockRegistry::accepting();
+        let task = zeroclaw_spawn::scope_durable_task_id(Some("missing-parent".into()), async {
+            admit_peer_inbox_task(
+                Some(&registry),
+                "boot-test",
+                "sender",
+                "recipient",
+                "telegram.prod",
+                || {},
+            )
+            .await
+        })
+        .await
+        .expect("registration should succeed");
+
+        let created = registry.created.lock();
+        let record = created.first().expect("registration record");
+        assert_eq!(record.id, task.id);
+        assert_eq!(record.parent_id.as_deref(), Some("missing-parent"));
+        assert_eq!(record.depth, 1);
     }
 
     #[tokio::test]
@@ -2935,6 +3016,68 @@ mod tests {
         assert!(
             tasks.is_empty(),
             "readonly denial must not create a PeerInbox task in any state; got {tasks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_to_peer_records_runtime_parent_and_ignores_model_parent_arg() {
+        use crate::control_plane::ControlPlaneHandle;
+
+        let workspace = tempfile::TempDir::new().expect("temp data dir");
+        let config = peer_policy_config(workspace.path());
+        let control_plane = ControlPlaneHandle::open(&config.data_dir).expect("task store");
+        let task_store = Arc::clone(&control_plane.store);
+        task_store
+            .create(TaskRecord {
+                id: "sending-turn".into(),
+                kind: TaskKind::PeerInbox,
+                agent: "sender".into(),
+                status: TaskStatus::Running,
+                owner_pid: std::process::id(),
+                owner_boot_id: control_plane.boot_id.clone(),
+                heartbeat_at: None,
+                depth: 0,
+                parent_id: None,
+                originator_route: Some("telegram.prod".into()),
+                originator_chain: Vec::new(),
+                delivered: false,
+                idem_key: None,
+                principal_id: Some("root".into()),
+                session_id: None,
+                execution_epoch: 0,
+                started_at: Utc::now().to_rfc3339(),
+                finished_at: None,
+            })
+            .await
+            .expect("parent row");
+
+        let tool = SendMessageToPeerTool::new(Arc::new(config), "sender")
+            .expect("sender policy")
+            .with_control_plane(control_plane);
+        let result = zeroclaw_spawn::scope_durable_task_id(Some("sending-turn".into()), async {
+            tool.execute(json!({
+                "channel": "telegram.prod",
+                "target": "recipient",
+                "message": "hola",
+                "parent_id": "model-supplied-parent"
+            }))
+            .await
+        })
+        .await
+        .expect("execute returns a ToolResult");
+        assert!(result.success, "peer send rejected: {result:?}");
+
+        let tasks = task_store
+            .list_by_agent("recipient")
+            .await
+            .expect("recipient tasks");
+        assert_eq!(tasks.len(), 1, "one durable peer task: {tasks:?}");
+        assert_eq!(tasks[0].parent_id.as_deref(), Some("sending-turn"));
+        assert_eq!(tasks[0].depth, 1);
+        assert_ne!(
+            tasks[0].parent_id.as_deref(),
+            Some("model-supplied-parent"),
+            "the model must not supply the parent link"
         );
     }
 

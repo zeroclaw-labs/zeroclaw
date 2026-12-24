@@ -354,6 +354,10 @@ async fn standalone_peer_send_registers_before_acceptance_and_rejects_an_unopena
     assert_eq!(task.kind, TaskKind::PeerInbox);
     assert_eq!(task.agent, "beta");
     assert_eq!(task.principal_id.as_deref(), Some("alpha"));
+    assert!(
+        task.parent_id.is_none(),
+        "a root peer send has no parent task: {task:?}"
+    );
 
     let blocked_path = data_dir.path().join("not-a-directory");
     std::fs::write(&blocked_path, b"occupied").expect("block the store directory");

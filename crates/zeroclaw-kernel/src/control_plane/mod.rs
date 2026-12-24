@@ -26,3 +26,20 @@ pub use task_registry::{
     TaskKind, TaskProgress, TaskProgressTool, TaskRecord, TaskRegistry, TaskSnapshot, TaskStatus,
 };
 pub use task_store_sqlite::SqliteTaskStore;
+
+/// Resolve the durable parent task for a newly admitted child row.
+///
+/// The identity comes from the runtime-owned task-local installed around the
+/// sending turn, never from tool arguments. When the parent row is still
+/// readable, the child depth is one hop below it; a missing parent still
+/// records the causal id so lineage is not dropped.
+pub(crate) async fn current_parent_link(registry: &dyn TaskRegistry) -> (Option<String>, u32) {
+    let Some(parent_id) = zeroclaw_spawn::current_durable_task_id() else {
+        return (None, 0);
+    };
+    let depth = match registry.get(&parent_id).await {
+        Ok(Some(parent)) => parent.depth.saturating_add(1),
+        Ok(None) | Err(_) => 1,
+    };
+    (Some(parent_id), depth)
+}

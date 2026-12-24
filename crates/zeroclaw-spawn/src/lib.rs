@@ -19,6 +19,7 @@ pub mod __private {
 
 tokio::task_local! {
     static ACTIVE_PLUGIN_WAKE_DEPTH: u32;
+    static ACTIVE_DURABLE_TASK_ID: Option<String>;
 }
 
 /// Plugin wake-dispatch hops already taken by the current execution lineage.
@@ -45,6 +46,30 @@ pub fn scope_plugin_wake_depth<F: Future>(
     future: F,
 ) -> tokio::task::futures::TaskLocalFuture<u32, F> {
     ACTIVE_PLUGIN_WAKE_DEPTH.scope(depth, future)
+}
+
+/// Durable control-plane task currently executing on this lineage, if any.
+///
+/// Returns `None` for root turns and unrelated tasks. Because [`spawn!`]
+/// captures and restores this task-local across every detached Tokio task it
+/// creates, child work launched from inside a supervised turn inherits the
+/// parent's task identity rather than resetting to an unlinked root.
+#[must_use]
+pub fn current_durable_task_id() -> Option<String> {
+    ACTIVE_DURABLE_TASK_ID.try_with(Clone::clone).ok().flatten()
+}
+
+/// Run `future` with `task_id` installed as the active durable task identity.
+///
+/// Passing `None` installs an explicit empty scope, masking any enclosing
+/// identity. Returns the `TaskLocalFuture` directly rather than an `async fn`
+/// so large turn futures are not copied onto an extra coroutine frame in
+/// debug builds.
+pub fn scope_durable_task_id<F: Future>(
+    task_id: Option<String>,
+    future: F,
+) -> tokio::task::futures::TaskLocalFuture<Option<String>, F> {
+    ACTIVE_DURABLE_TASK_ID.scope(task_id, future)
 }
 
 /// Stable event name for spawn-lifecycle records emitted by [`spawn!`].
@@ -153,14 +178,17 @@ macro_rules! spawn {
 
         // Wrap the user's future so we can stamp a Complete record when
         // it resolves, and carry any active plugin wake-dispatch hop depth
-        // into the detached task so spawned child turns cannot reset it.
+        // and durable task identity into the detached task so spawned child
+        // turns cannot reset them.
         // The wrapper is itself `.in_current_span()`d, so the completion
         // record inherits the same attribution context the caller had at
         // spawn time.
         let __zc_inherited_wake_depth = $crate::current_plugin_wake_depth();
+        let __zc_inherited_task_id = $crate::current_durable_task_id();
         let __zc_task_started_at = $crate::__private::tokio::time::Instant::now();
-        let __zc_task_future =
-            $crate::scope_plugin_wake_depth(__zc_inherited_wake_depth, async move {
+        let __zc_task_future = $crate::scope_plugin_wake_depth(
+            __zc_inherited_wake_depth,
+            $crate::scope_durable_task_id(__zc_inherited_task_id, async move {
                 let __zc_task_output = { $body }.await;
                 $crate::record_task_complete(
                     $crate::__private::tracing::Level::$level,
@@ -170,7 +198,8 @@ macro_rules! spawn {
                     __zc_task_started_at,
                 );
                 __zc_task_output
-            });
+            }),
+        );
 
         #[expect(
             clippy::disallowed_methods,
@@ -346,6 +375,37 @@ mod tests {
         .await;
 
         assert_eq!(crate::current_plugin_wake_depth(), 0);
+    }
+
+    #[tokio::test]
+    async fn spawn_propagates_durable_task_id_and_explicit_none_masks_parent() {
+        assert_eq!(crate::current_durable_task_id(), None);
+
+        crate::scope_durable_task_id(Some("parent-task".into()), async {
+            assert_eq!(
+                crate::current_durable_task_id().as_deref(),
+                Some("parent-task")
+            );
+
+            let inherited = crate::spawn!(async {
+                tokio::task::yield_now().await;
+                crate::current_durable_task_id()
+            })
+            .await
+            .unwrap();
+            assert_eq!(inherited.as_deref(), Some("parent-task"));
+
+            let masked = crate::scope_durable_task_id(None, async {
+                crate::spawn!(async { crate::current_durable_task_id() })
+                    .await
+                    .unwrap()
+            })
+            .await;
+            assert_eq!(masked, None);
+        })
+        .await;
+
+        assert_eq!(crate::current_durable_task_id(), None);
     }
 
     #[tokio::test(flavor = "current_thread")]

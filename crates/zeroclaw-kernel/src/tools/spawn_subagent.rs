@@ -565,8 +565,9 @@ impl Tool for SpawnSubagentTool {
         let parent_alias = subagent_ctx.parent_alias.clone();
 
         let cp_task_id = run_id.clone();
+        let mut registered_subagent_task = false;
         if let Some(cp) = crate::control_plane::control_plane() {
-            let _ = cp
+            registered_subagent_task = cp
                 .store
                 .create(crate::control_plane::TaskRecord {
                     id: cp_task_id.clone(),
@@ -588,7 +589,8 @@ impl Tool for SpawnSubagentTool {
                     started_at: chrono::Utc::now().to_rfc3339(),
                     finished_at: None,
                 })
-                .await;
+                .await
+                .is_ok();
         }
 
         // A bound parent passes its capabilities and principal to the child,
@@ -646,6 +648,13 @@ impl Tool for SpawnSubagentTool {
         ));
         let scoped_turn =
             zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(false, subagent_turn);
+        let scoped_turn = async {
+            if registered_subagent_task {
+                zeroclaw_spawn::scope_durable_task_id(Some(cp_task_id.clone()), scoped_turn).await
+            } else {
+                scoped_turn.await
+            }
+        };
         let run_result =
             run_with_subagent_timeout(scoped_turn, &self.parent_alias, timeout_secs).await;
 
