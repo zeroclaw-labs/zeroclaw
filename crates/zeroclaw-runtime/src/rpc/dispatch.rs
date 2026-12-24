@@ -48651,11 +48651,65 @@ mod tests {
                 result.unwrap();
                 assert_eq!(receipt["outcome"], "applied_live");
             } else {
-                assert_eq!(result.unwrap_err().code, INVALID_PARAMS);
-                assert_eq!(server.received_requests().await.unwrap().len(), before);
+                result.expect("a session that never had a store keeps running");
+                assert_eq!(server.received_requests().await.unwrap().len(), before + 1);
                 assert_eq!(receipt["outcome"], "queued_for_reload");
             }
         }
+    }
+
+    /// Moving memory to another backend waits for the reload. Until then the
+    /// session keeps the store it has, and it can still be paused.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_keeps_running_while_memory_moves_to_another_backend() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"choices":[{"message":{"role":"assistant","content":"done"}}]}),
+            ))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (dispatcher, _rx, sessions) =
+            make_dispatcher_with_capture(live_store_fixture(&tmp, &server.uri()));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let store = agent.lock().await.retained_store_for_test();
+        for (backend, prompt, outcome, last_saved) in [
+            (
+                "markdown",
+                "after the move",
+                "queued_for_reload",
+                "after the move",
+            ),
+            ("none", "while paused", "applied_live", "after the move"),
+            ("sqlite", "after resuming", "applied_live", "after resuming"),
+        ] {
+            dispatcher
+                .handle_config_set(&json!({"prop":"memory.backend","value":backend}))
+                .await
+                .unwrap();
+            dispatcher
+                .handle_session_prompt(&json!({"session_id":sid,"prompt":prompt}))
+                .await
+                .unwrap();
+            assert_eq!(
+                live_store_receipt(&dispatcher, &sid).await["outcome"],
+                outcome,
+                "{backend}"
+            );
+            assert_eq!(
+                store.get("user_msg").await.unwrap().unwrap().content,
+                last_saved,
+                "{backend}"
+            );
+        }
+        assert!(Arc::ptr_eq(
+            &agent.lock().await.retained_store_for_test(),
+            &store
+        ));
     }
 
     #[tokio::test]
@@ -49166,6 +49220,43 @@ mod tests {
             store.get("user_msg").await.unwrap().unwrap().content,
             "allowed again"
         );
+    }
+
+    /// Memory can also be turned off for this agent alone, or for everyone
+    /// while the agent moves to files of its own. The session cannot follow
+    /// either, and must not go on writing to the shared database.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_stops_when_its_agent_no_longer_uses_the_shared_store() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+        let server = answering_model().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = live_store_fixture(&tmp, &server.uri());
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config.clone());
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let store = agent.lock().await.retained_store_for_test();
+        for (shared, own) in [
+            ("sqlite", MemoryBackendKind::None),
+            ("none", MemoryBackendKind::Markdown),
+        ] {
+            dispatcher
+                .ctx
+                .config_authority
+                .publish_for_test(config.clone());
+            edit_after_opening(&dispatcher, |config| {
+                config.memory.backend = shared.into();
+                config.agents.get_mut("test-agent").unwrap().memory.backend = own;
+            });
+            let refused = answer(&dispatcher, &sid).await.unwrap_err();
+            assert_eq!(refused.code, INVALID_PARAMS, "{own:?}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(store.get("user_msg").await.unwrap().is_none());
+
+        dispatcher.ctx.config_authority.publish_for_test(config);
+        answer(&dispatcher, &sid).await.unwrap();
+        assert!(store.get("user_msg").await.unwrap().is_some());
     }
 
     /// A pause saved in the web dashboard needs the same session outcome as one
