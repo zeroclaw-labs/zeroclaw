@@ -15327,7 +15327,7 @@ fn maybe_restart_managed_daemon_service() -> Result<bool> {
 /// Unlike [`Config::channel_workspace_dir`], this does not fall back to the
 /// shared `data_dir`, so approval-only or orphan aliases cannot persist
 /// inbound attachments outside an agent workspace.
-#[cfg(any(test, feature = "channel-lark"))]
+#[cfg(feature = "channel-lark")]
 #[must_use]
 pub(crate) fn owning_agent_channel_workspace_dir(
     config: &Config,
