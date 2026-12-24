@@ -48,6 +48,7 @@ run=false
 while IFS= read -r path; do
     case "$path" in
         crates/zeroclaw-plugins/*|\
+        crates/zeroclaw-kernel/*|\
         crates/zeroclaw-runtime/*|\
         crates/zeroclaw-config/*|\
         tests/channel_websocket_e2e.rs|\
@@ -74,6 +75,7 @@ while IFS= read -r path; do
         Cargo.toml|Cargo.lock|\
         .github/workflows/ci.yml|\
         scripts/ci/plugin_backend_change_filter*.sh|\
+        scripts/ci/ensure_ci_base*.sh|\
         scripts/ci/plugin_artifact_smoke*.sh|\
         scripts/ci/plugin_smoke_provider*.py|\
         scripts/ci/build_plugin_smoke_packages.sh)

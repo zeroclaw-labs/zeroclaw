@@ -36,10 +36,12 @@ macro_rules! catalog {
 catalog! {
     // Core
     InitializeParams, CommandDescriptor, InitializeResult, StatusResult, DoctorSummary,
+    // Auth
+    OidcDeviceAuthParams, OidcRefreshResult, OidcSignOutResult,
     // TUI
     TuiListEntry, TuiListResult,
     // Sessions
-    SessionIdParams, ChatMode, SessionNewResult, SessionCloseResult, SessionKillParams,
+    SessionIdParams, SessionDeleteParams, ChatMode, SessionNewResult, SessionCloseResult, SessionKillParams,
     SessionKillResult, SessionPromptParams, SessionPromptResult, SessionPromptAck,
     SessionConfigureParams,
     SessionConfigureResult, SessionCancelResult, SessionGitBranchResult, SessionReloadContextResult, SessionListParams,

@@ -488,13 +488,13 @@ impl McpServer {
         self.inner.lock().await.capabilities.clone()
     }
 
-    /// Health-check the underlying transport without sending a real request.
-    /// Returns `true` when the transport is alive, `false` otherwise.
+    /// Check whether this connection can accept requests without sending one.
+    /// Returns `false` if the transport is dead or a failed recovery poisoned it.
     ///
     /// This reads transport-owned atomic connection state and does not acquire
     /// the async server metadata lock.
     pub fn health_check(&self) -> bool {
-        self.transport.health_check()
+        !self.recovery.is_poisoned() && self.transport.health_check()
     }
 
     /// Identity comparison on the underlying transport handle. Two
@@ -1326,6 +1326,23 @@ impl McpRegistry {
         names
     }
 
+    /// Whether the registry knows `prefixed_name` and, if so, whether it is
+    /// routed to `server_name`.
+    ///
+    /// Ownership comes from the same index that dispatches the call. This
+    /// matters when configured server names overlap: `team__ordinary__read`
+    /// can be a `read` tool on `team__ordinary`, rather than an
+    /// `ordinary__read` tool on `team`. `None` means the registry does not
+    /// know the callable at all.
+    pub fn tool_is_from_server(&self, prefixed_name: &str, server_name: &str) -> Option<bool> {
+        let (owner_idx, _) = self.tool_index.get(prefixed_name)?;
+        Some(
+            self.server_index
+                .get(server_name)
+                .is_some_and(|server_idx| server_idx == owner_idx),
+        )
+    }
+
     /// Tool definition for a given prefixed name (cloned).
     pub async fn get_tool_def(&self, prefixed_name: &str) -> Option<McpToolDef> {
         let (server_idx, original_name) = self.tool_index.get(prefixed_name)?;
@@ -1885,6 +1902,42 @@ mod tests {
         assert_eq!(reverse, expected);
     }
 
+    #[test]
+    fn tool_server_ownership_uses_registry_index_for_prefix_collisions() {
+        let registry = McpRegistry {
+            servers: Vec::new(),
+            tool_index: HashMap::from([
+                ("team__read".to_string(), (0usize, "read".to_string())),
+                (
+                    "team__ordinary__read".to_string(),
+                    (1usize, "read".to_string()),
+                ),
+            ]),
+            server_index: HashMap::from([
+                ("team".to_string(), 0usize),
+                ("team__ordinary".to_string(), 1usize),
+            ]),
+        };
+
+        assert_eq!(
+            registry.tool_is_from_server("team__read", "team"),
+            Some(true)
+        );
+        assert_eq!(
+            registry.tool_is_from_server("team__ordinary__read", "team"),
+            Some(false),
+            "the shorter server name is only a text prefix, not the owner"
+        );
+        assert_eq!(
+            registry.tool_is_from_server("team__ordinary__read", "team__ordinary"),
+            Some(true)
+        );
+        assert_eq!(
+            registry.tool_is_from_server("team__missing__read", "team"),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn empty_registry_get_tool_def_returns_none() {
         let registry = McpRegistry::connect_all(&[])
@@ -2148,6 +2201,18 @@ mod tests {
         async fn close(&self) -> Result<()> {
             bail!("cleanup failed")
         }
+    }
+
+    #[tokio::test]
+    async fn poisoned_recovery_is_reported_as_unhealthy_to_registry() {
+        let transport: Arc<dyn SharedMcpTransportConn> = Arc::new(FakeTransport {
+            result: json!({"ok": true}),
+        });
+        let server = server_with_transport("poisoned", transport, 5);
+        assert!(server.health_check());
+        server.recovery.arm(0);
+        server.recovery.poison();
+        assert!(!server.health_check());
     }
 
     #[tokio::test]
@@ -2429,6 +2494,49 @@ mod tests {
             "expected fail-closed error, got: {detail}"
         );
         // Only the first (cancelled) call ever wrote a tool request.
+        assert_eq!(tool_writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn poisoned_http_recovery_is_evicted_without_replaying_unknown_tool() {
+        let tool_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_entered = Arc::new(tokio::sync::Notify::new());
+        let transport: Arc<dyn SharedMcpTransportConn> = Arc::new(FailedRehandshakeTransport {
+            tool_writes: Arc::clone(&tool_writes),
+            first_entered: Arc::clone(&first_entered),
+        });
+        let server = server_with_serialized_transport("flaky", transport, 5);
+        let mut registry = McpRegistry {
+            servers: vec![server.clone()],
+            tool_index: HashMap::from([(
+                "flaky__side_effect".to_string(),
+                (0usize, "side_effect".to_string()),
+            )]),
+            server_index: HashMap::from([("flaky".to_string(), 0usize)]),
+        };
+
+        let first_server = server.clone();
+        let call = zeroclaw_spawn::spawn!(async move {
+            first_server.call_tool("side_effect", json!({})).await
+        });
+        first_entered.notified().await;
+        call.abort();
+        let _ = call.await;
+
+        // The failed background handshake must be visible to registry health
+        // even when the remote transport's own health_check still returns true.
+        timeout(Duration::from_secs(3), async {
+            while registry.health_check_all().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed recovery must be reported unhealthy");
+
+        assert_eq!(registry.health_check_all(), vec!["flaky"]);
+        assert_eq!(tool_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(registry.kill_dead_connections().await, vec!["flaky"]);
+        assert!(registry.is_empty());
         assert_eq!(tool_writes.load(Ordering::SeqCst), 1);
     }
 
