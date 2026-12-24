@@ -493,7 +493,11 @@ impl Installation {
             .iter()
             .map(|entry| composite_channel_key(entry.channel.name(), entry.alias.as_deref()))
             .collect();
-        let owners = build_owner_by_channel_key(&config, &enabled_agent_aliases(&config), &labels);
+        // An agent saved since this supervisor started isn't running in it.
+        // It can own channels after the reload.
+        let mut agents = enabled_agent_aliases(&config);
+        agents.retain(|alias| self.router.by_agent.contains_key(alias));
+        let owners = build_owner_by_channel_key(&config, &agents, &labels);
         let (available, lease) = publish_cron_channel_registry(&self.channels);
         self.registry = Some(lease);
         self.authority.refresh_local_listener_handles(|alias| {
@@ -601,13 +605,16 @@ mod tests {
     }
 
     /// A running supervisor with two Telegram bots, `kept` and `switched`, on
-    /// a loopback Bot API that records the path of each request.
+    /// a loopback server that records the path of each request. It stands in for
+    /// the Bot API and for the model provider.
     #[cfg(feature = "channel-telegram")]
     struct Bots {
         authority: LiveConfigAuthority,
         /// The config the daemon started with. A scheduled job keeps it.
         started_with: Config,
         requests: Arc<parking_lot::Mutex<Vec<String>>>,
+        /// The bot whose next poll returns a message.
+        messaged: Arc<parking_lot::Mutex<Option<&'static str>>>,
         cancel: CancellationToken,
         channels: tokio::task::JoinHandle<anyhow::Result<()>>,
         _server: wiremock::MockServer,
@@ -623,8 +630,9 @@ mod tests {
             use zeroclaw_config::schema::{AliasedAgentConfig, CustomModelProviderConfig};
 
             let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let messaged = Arc::new(parking_lot::Mutex::new(None::<&'static str>));
             let server = MockServer::start().await;
-            let seen = requests.clone();
+            let (seen, waiting) = (requests.clone(), messaged.clone());
             Mock::given(any())
                 .respond_with(move |request: &Request| {
                     let path = request.url.path();
@@ -635,7 +643,18 @@ mod tests {
                     let (note, delay) = if first { ("?first", 500) } else { ("", 20) };
                     seen.lock().push(format!("{path}{note}"));
                     let result = if path.ends_with("/getUpdates") {
-                        serde_json::json!([])
+                        let bot = waiting
+                            .lock()
+                            .take_if(|bot| path.contains(&format!(":{bot}/")));
+                        let update = |_| {
+                            serde_json::json!([{"update_id": 1, "message": {
+                                "message_id": 1,
+                                "from": {"id": 7, "username": "alice"},
+                                "chat": {"id": 7, "type": "private"},
+                                "text": "hello",
+                            }}])
+                        };
+                        bot.map_or(serde_json::json!([]), update)
                     } else {
                         let id = if path.contains(":kept/") { 41 } else { 42 };
                         serde_json::json!({"id": id, "is_bot": true, "message_id": 1})
@@ -709,6 +728,7 @@ mod tests {
                 started_with: authority.snapshot_config(),
                 authority,
                 requests,
+                messaged,
                 cancel,
                 channels,
                 _server: server,
@@ -762,7 +782,8 @@ mod tests {
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 loop {
                     let status = self.authority.application_status();
-                    let outcome = status.records[0].outcome;
+                    let of_a_channel = status.records.iter().find(|r| r.path[0] == "channels");
+                    let outcome = of_a_channel.unwrap().outcome;
                     if outcome != ConfigApplicationOutcome::Pending {
                         return outcome;
                     }
@@ -834,6 +855,56 @@ mod tests {
         assert_eq!(bots.count("switched", "sendMessage"), 2);
         assert_eq!(bots.count("switched", "getUpdates?first"), 2);
         assert_eq!(bots.count("kept", "getUpdates?first"), 1, "restarted");
+        bots.stop().await;
+    }
+
+    /// While no agent lists a channel, the first enabled agent answers on all of
+    /// them. A switch must not hand them to one that only the reload will start.
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    async fn a_switch_leaves_unlisted_channels_with_the_running_agent() {
+        use super::super::tests::{CronChannelRegistryRestore, STARTUP_REGISTRY_TEST_LOCK};
+        use zeroclaw_config::multi_agent::{PeerGroupConfig, PeerUsername};
+
+        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+        let previous = super::super::CRON_CHANNEL_REGISTRY.read().unwrap().clone();
+        let _restore = CronChannelRegistryRestore(previous);
+        let bots = Bots::start(|config| {
+            config.agents.get_mut("worker").unwrap().channels.clear();
+            config.peer_groups.insert(
+                "anyone".into(),
+                PeerGroupConfig {
+                    channel: "telegram".into(),
+                    external_peers: vec![PeerUsername::new("*")],
+                    ..Default::default()
+                },
+            );
+        })
+        .await;
+        bots.polls("kept", 1).await;
+
+        let commit = bots.authority.begin_config_commit().await.unwrap();
+        let mut next = commit.current_config();
+        let added = next.agents["worker"].clone();
+        next.agents.insert("added".into(), added);
+        commit
+            .publish(commit.next_revision().unwrap(), next)
+            .unwrap();
+        drop(commit);
+        bots.save("switched", false).await;
+        bots.applied().await;
+
+        // The start-up only fetches the model list. An agent asks for a chat.
+        let asked = |path: &String| path.ends_with("/chat/completions");
+        assert!(!bots.requests.lock().iter().any(asked));
+        *bots.messaged.lock() = Some("kept");
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !bots.requests.lock().iter().any(asked) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no agent took the message");
         bots.stop().await;
     }
 
