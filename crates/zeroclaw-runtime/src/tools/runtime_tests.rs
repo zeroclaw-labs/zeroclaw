@@ -851,6 +851,7 @@ async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<Str
     // The scoped assembly mints `execute_pipeline` and the MCP capability
     // tools. `acp_delivery` keeps `deliver_file`, which only ACP turns admit.
     let assembled = scoped::ScopedToolRegistry::assemble(scoped::ScopedAssembly {
+        interactive: false,
         config: &cfg,
         agent_alias: "test-agent",
         security: &security,
@@ -1798,6 +1799,7 @@ async fn colliding_plugin_tools_taking_late_host_tool_names_are_refused_in_assem
         location: None,
     };
     let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+        interactive: false,
         config: &config,
         agent_alias: "late",
         security: &security,
@@ -1936,6 +1938,7 @@ fn session_prompt_tools_are_direct_only_through_production_assembly() {
         .unwrap();
     rt.block_on(async {
         let assembled = scoped::ScopedToolRegistry::assemble(scoped::ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "test-agent",
             security: &security,
