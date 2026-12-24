@@ -463,6 +463,7 @@ channel-whatsapp-web-feature-missing-error = WhatsApp Web channel requires the '
 channel-voice-call-unimplemented = Voice Call is not implemented: production send and listen are unavailable.
 channel-voice-call-unimplemented-send = Voice Call send is not implemented.
 channel-voice-call-unimplemented-listen = Voice Call listen is not implemented.
+channel-voice-call-unavailable = is configured but production send and listen are not implemented.
 
 channel-wecom-ws-stream-bootstrap = Working on it, please wait.
 channel-wecom-ws-stop-ack = Stopped the current message.
