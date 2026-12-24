@@ -566,6 +566,7 @@ pub(crate) async fn handle_ws_acp(
     State(state): State<AppState>,
     dashboard: Option<Extension<Arc<DashboardAuth>>>,
     core: Option<Extension<CoreRpc>>,
+    #[cfg(test)] extensions: axum::http::Extensions,
     Query(params): Query<AcpQuery>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -580,18 +581,20 @@ pub(crate) async fn handle_ws_acp(
         ws
     };
 
+    let mut auth_subject = None;
     let mut session_watch = None;
     let mut scoped = None;
 
     if state.pairing.require_pairing() {
         if let Some(token) = extract_ws_token(&headers, params.token.as_deref()) {
-            if !state.pairing.is_authenticated(token) {
+            let Some(hash) = state.pairing.authenticate_and_hash(token) else {
                 return (
                     axum::http::StatusCode::UNAUTHORIZED,
                     "Unauthorized - provide Authorization header, Sec-WebSocket-Protocol bearer, or ?token= query param",
                 )
                     .into_response();
-            }
+            };
+            auth_subject = Some(hash);
         } else if let Some(caller) = crate::dashboard_session::current_caller() {
             match (caller, dashboard) {
                 (DashboardCaller::Session(session), Some(Extension(auth))) => {
@@ -694,20 +697,62 @@ pub(crate) async fn handle_ws_acp(
         ws
     };
 
-    ws.on_upgrade(move |socket| {
-        handle_socket(socket, state, params.agent, session_watch, scoped, turn_hub)
-    })
-    .into_response()
+    #[cfg(test)]
+    let codex_usage_lookup = extensions
+        .get::<Arc<dyn crate::api_codex_usage::CodexUsageLookup>>()
+        .cloned();
+
+    let caller = AcpSocketCaller {
+        auth_subject,
+        session_watch,
+        scoped,
+        #[cfg(test)]
+        codex_usage_lookup,
+    };
+
+    let mut response = ws
+        .on_upgrade(move |socket| handle_socket(socket, state, params.agent, caller, turn_hub))
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
+
+struct AcpSocketCaller {
+    auth_subject: Option<String>,
+    session_watch: Option<SessionWatch>,
+    scoped: Option<ScopedAcpChat>,
+    #[cfg(test)]
+    codex_usage_lookup: Option<Arc<dyn crate::api_codex_usage::CodexUsageLookup>>,
+}
+
+type PendingCodexUsage = (
+    serde_json::Value,
+    std::pin::Pin<Box<dyn std::future::Future<Output = (String, serde_json::Value)> + Send>>,
+);
 
 async fn handle_socket(
     socket: WebSocket,
     state: AppState,
     default_agent: Option<String>,
-    mut session_watch: Option<SessionWatch>,
-    scoped: Option<ScopedAcpChat>,
+    caller: AcpSocketCaller,
     turn_hub: Arc<AcpTurnHub>,
 ) {
+    let AcpSocketCaller {
+        auth_subject,
+        mut session_watch,
+        scoped,
+        #[cfg(test)]
+        codex_usage_lookup,
+    } = caller;
+    #[cfg(test)]
+    let codex_usage_lookup: Arc<dyn crate::api_codex_usage::CodexUsageLookup> =
+        codex_usage_lookup.unwrap_or_else(|| Arc::new(crate::api_codex_usage::NativeCodexUsage));
+    #[cfg(not(test))]
+    let codex_usage_lookup: Arc<dyn crate::api_codex_usage::CodexUsageLookup> =
+        Arc::new(crate::api_codex_usage::NativeCodexUsage);
     let principal_id = scoped.as_ref().map(|scope| scope.principal_id.clone());
     let scoped_grants = scoped.as_ref().map(|scope| Arc::clone(&scope.grants));
     let (mut sender, mut receiver) = socket.split();
@@ -885,11 +930,13 @@ async fn handle_socket(
     let revoked_token = CancellationToken::new();
     // A socket has at most one replay reader per admitted session.
     let mut attached_sessions = HashMap::<String, Option<tokio::task::JoinHandle<()>>>::new();
+    let mut pending_codex_usage: Option<PendingCodexUsage> = None;
 
     let mut revoked = false;
     loop {
         tokio::select! {
             code = session_lost(&mut session_watch, &state) => {
+                pending_codex_usage = None;
                 revoked = true;
                 revoked_token.cancel();
                 server.cancel_active_turns();
@@ -900,10 +947,48 @@ async fn handle_socket(
             }
             changed = shutdown_rx.changed() => {
                 if changed.is_ok() && *shutdown_rx.borrow() {
+                    pending_codex_usage = None;
                     revoked_token.cancel();
                     *close_code.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some((1012, "gateway shutting down"));
                     close_signal.notify_one();
+                    break;
+                }
+            }
+            usage_done = async {
+                match pending_codex_usage.as_mut() {
+                    Some((_, fut)) => fut.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some((req_id, _)) = pending_codex_usage.take() else { continue; };
+                let (sid, mut reply) = usage_done;
+                if let Err(code) = crate::dashboard_session::session_admits_now(&mut session_watch, &state).await {
+                    revoked = true;
+                    revoked_token.cancel();
+                    server.cancel_active_turns();
+                    *close_code.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((code, if code == WS_CLOSE_SESSION_ENDED { "dashboard session ended" } else { "access revoked" }));
+                    close_signal.notify_one();
+                    break;
+                }
+                if *shutdown_rx.borrow() {
+                    revoked_token.cancel();
+                    *close_code.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((1012, "gateway shutting down"));
+                    close_signal.notify_one();
+                    break;
+                }
+                if !server.has_gateway_session(&sid).await
+                    || turn_hub.operator_running_turn(&sid).is_some()
+                {
+                    reply = crate::api_codex_usage::unavailable(1, "route_unavailable");
+                }
+                if wire_tx.send(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": reply,
+                }).to_string()).await.is_err() {
                     break;
                 }
             }
@@ -1051,6 +1136,131 @@ async fn handle_socket(
                         }
                         continue;
                     }
+                    if method == "_zeroclaw/session/codex_usage" {
+                        let req_id = parsed.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                        if req_id.is_null() || parsed["jsonrpc"] != "2.0" {
+                            let _ = wire_tx.send(serde_json::json!({
+                                "jsonrpc":"2.0","id":req_id,
+                                "error":{"code":INVALID_REQUEST,"message":"Codex usage check requires a JSON-RPC 2.0 request id"}
+                            }).to_string()).await;
+                            continue;
+                        }
+                        if let Some((old_id, _)) = pending_codex_usage.take() {
+                            let _ = wire_tx.send(serde_json::json!({
+                                "jsonrpc":"2.0","id":old_id,
+                                "result":crate::api_codex_usage::unavailable(1, "unavailable")
+                            }).to_string()).await;
+                        }
+                        let admin = scoped.is_none()
+                            && session_watch
+                                .as_ref()
+                                .is_some_and(crate::dashboard_session::SessionWatch::is_operator);
+                        if !crate::api_codex_usage::operator(&state.pairing, auth_subject.as_deref(), admin) {
+                            let _ = wire_tx.send(serde_json::json!({
+                                "jsonrpc":"2.0","id":req_id,
+                                "result":crate::api_codex_usage::unavailable(1, "not_permitted")
+                            }).to_string()).await;
+                            continue;
+                        }
+                        let requested_sid = parsed
+                            .get("params")
+                            .and_then(|p| p.get("sessionId").or_else(|| p.get("session_id")))
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|sid| turn_hub.operator_running_turn(sid).is_none())
+                            .map(str::to_owned);
+                        let snapshot = match requested_sid {
+                            Some(ref sid) => {
+                                server
+                                    .inspect_idle_gateway_session(
+                                        sid,
+                                        |agent, alias, config_revision, alias_generation| {
+                                            let (cfg, route) =
+                                                crate::codex_usage_route::installed(agent)?;
+                                            Some((
+                                                sid.clone(),
+                                                alias.to_owned(),
+                                                cfg.clone(),
+                                                route.to_owned(),
+                                                config_revision,
+                                                alias_generation,
+                                            ))
+                                        },
+                                    )
+                                    .await
+                                    .flatten()
+                            }
+                            None => None,
+                        };
+                        let Some((sid, agent_alias, route_config, route, revision, generation)) =
+                            snapshot
+                        else {
+                            let _ = wire_tx.send(serde_json::json!({
+                                "jsonrpc":"2.0","id":req_id,
+                                "result":crate::api_codex_usage::unavailable(1, "route_unavailable")
+                            }).to_string()).await;
+                            continue;
+                        };
+                        let Ok(reservation) = state.agent_lifecycle.reserve_admission(&agent_alias)
+                        else {
+                            let _ = wire_tx.send(serde_json::json!({
+                                "jsonrpc":"2.0","id":req_id,
+                                "result":crate::api_codex_usage::unavailable(1, "route_unavailable")
+                            }).to_string()).await;
+                            continue;
+                        };
+                        let usage_state = state.clone();
+                        let usage_auth = auth_subject.clone();
+                        let usage_lookup = Arc::clone(&codex_usage_lookup);
+                        pending_codex_usage = Some((
+                            req_id,
+                            Box::pin(async move {
+                                let _reservation = reservation;
+                                let is_current = || {
+                                    if usage_state.agent_lifecycle.alias_generation(&agent_alias)
+                                        != generation
+                                    {
+                                        return false;
+                                    }
+                                    let published = usage_state.config.read();
+                                    Some(published.revision()) == revision
+                                        && published
+                                            .agent(&agent_alias)
+                                            .is_some_and(|agent| agent.enabled)
+                                };
+                                let is_operator = || {
+                                    crate::api_codex_usage::operator(
+                                        &usage_state.pairing,
+                                        usage_auth.as_deref(),
+                                        admin,
+                                    )
+                                };
+                                let reply = crate::api_codex_usage::check(
+                                    1,
+                                    is_operator,
+                                    || is_current().then_some((&route_config, route.as_str())),
+                                    usage_lookup.as_ref(),
+                                )
+                                .await;
+                                let final_reply = if !is_operator() {
+                                    crate::api_codex_usage::unavailable(1, "not_permitted")
+                                } else if !is_current() {
+                                    crate::api_codex_usage::unavailable(1, "route_unavailable")
+                                } else {
+                                    reply
+                                };
+                                (sid, final_reply)
+                            }),
+                        ));
+                        continue;
+                    }
+                    if matches!(method, "session/prompt" | "session/close" | "session/stop")
+                        && let Some((old_id, _)) = pending_codex_usage.take()
+                    {
+                        let _ = wire_tx.send(serde_json::json!({
+                            "jsonrpc":"2.0","id":old_id,
+                            "result":crate::api_codex_usage::unavailable(1, "unavailable")
+                        }).to_string()).await;
+                    }
                     if method == "_zeroclaw/session/steer" && scoped.is_some() {
                         if let Some(id) = parsed.get("id") {
                             let _ = wire_tx.send(serde_json::json!({
@@ -1174,6 +1384,7 @@ async fn handle_socket(
         }
     }
 
+    drop(pending_codex_usage);
     for reader in attached_sessions.into_values().flatten() {
         reader.abort();
     }
@@ -1669,7 +1880,16 @@ mod tests {
                 assert!(status["turn_id"].is_string());
                 assert!(status["turn_started_at"].is_string());
                 let running = get_json(&client, &format!("{sessions_url}/running")).await;
+                assert_eq!(running["busy"], true);
                 assert_eq!(running["sessions"][0]["session_id"], "team_alpha");
+                assert_eq!(
+                    get_json(
+                        &client,
+                        &format!("{sessions_url}/running?activity_only=true")
+                    )
+                    .await["busy"],
+                    true
+                );
 
                 if delete {
                     let deleted = client
@@ -1712,7 +1932,16 @@ mod tests {
                 .unwrap();
                 assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
                 let running = get_json(&client, &format!("{sessions_url}/running")).await;
+                assert_eq!(running["busy"], false);
                 assert_eq!(running["sessions"], serde_json::json!([]));
+                assert_eq!(
+                    get_json(
+                        &client,
+                        &format!("{sessions_url}/running?activity_only=true")
+                    )
+                    .await["busy"],
+                    false
+                );
             }
             let response = client.get(&state_url).send().await.unwrap();
             assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);

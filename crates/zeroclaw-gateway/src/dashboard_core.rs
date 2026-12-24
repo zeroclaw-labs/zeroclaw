@@ -2040,6 +2040,7 @@ pub(crate) async fn sessions_running(
             .await
             .into_response();
     }
+    let busy_state = state.clone();
     webchat_store_result(&state, &headers, store, move |store| {
         let sessions: Vec<_> = store
             .operator_webchats()?
@@ -2054,7 +2055,10 @@ pub(crate) async fn sessions_running(
                 })
             })
             .collect();
-        Ok(Some(json!({"sessions": sessions})))
+        Ok(Some(json!({
+            "busy": crate::api::runtime_work_is_busy(&busy_state),
+            "sessions": sessions,
+        })))
     })
     .await
 }
@@ -8552,5 +8556,269 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_still_charged(&fixture, &caller, before, held_from, (0, 1)).await;
         assert_charge_returned(&fixture, &caller).await;
+    }
+
+    #[derive(Default)]
+    struct ParkedAcpUsageLookup {
+        calls: std::sync::atomic::AtomicUsize,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        dropped: CancellationToken,
+    }
+
+    struct UsageDropGuard(CancellationToken);
+    impl Drop for UsageDropGuard {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::api_codex_usage::CodexUsageLookup for ParkedAcpUsageLookup {
+        async fn lookup(
+            &self,
+            _config: &Config,
+            _route: &str,
+        ) -> Result<
+            zeroclaw_providers::openai_codex::usage::CodexUsage,
+            zeroclaw_providers::openai_codex::usage::CodexUsageError,
+        > {
+            use zeroclaw_providers::openai_codex::usage::{CodexUsage, CodexUsageWindow};
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _guard = UsageDropGuard(self.dropped.clone());
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(CodexUsage {
+                five_hour: Some(CodexUsageWindow {
+                    used_percent: Some(37.5),
+                    resets_at: None,
+                }),
+                weekly: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_codex_usage_enforces_operator_auth_live_route_and_revocation() {
+        let fixture = Fixture::new().await;
+        let lookup = Arc::new(ParkedAcpUsageLookup::default());
+        let lookup_ext: Arc<dyn crate::api_codex_usage::CodexUsageLookup> = lookup.clone();
+        let addr = serve(fixture.router().layer(Extension(lookup_ext))).await;
+
+        // Scoped users cannot inspect the shared server Codex subscription.
+        let (alice_cookie, _) = fixture.sign_in("alice").await;
+        let mut scoped_ws = open_scoped_acp(addr, &alice_cookie, Some("support"), None)
+            .await
+            .unwrap();
+        let _ = call_acp(
+            &mut scoped_ws,
+            1,
+            "initialize",
+            json!({"protocolVersion": 1}),
+        )
+        .await;
+        let scoped_sid =
+            call_acp(&mut scoped_ws, 2, "session/new", json!({})).await["result"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let denied = call_acp(
+            &mut scoped_ws,
+            3,
+            "_zeroclaw/session/codex_usage",
+            json!({"sessionId": scoped_sid}),
+        )
+        .await;
+        assert_eq!(denied["result"]["status"], "unavailable");
+        assert_eq!(denied["result"]["reason"], "not_permitted");
+        assert_eq!(lookup.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Signed-in administrators check the live ACP session's route, supersede
+        // older checks, and drop results if the route changes in flight.
+        let (root_cookie, _) = fixture.sign_in("root").await;
+        let mut admin_ws = open_scoped_acp(addr, &root_cookie, Some("support"), None)
+            .await
+            .unwrap();
+        let _ = call_acp(
+            &mut admin_ws,
+            1,
+            "initialize",
+            json!({"protocolVersion": 1}),
+        )
+        .await;
+        let admin_sid = call_acp(
+            &mut admin_ws,
+            2,
+            "session/new",
+            json!({"agentAlias": "support", "interactionSurface": "webchat"}),
+        )
+        .await["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        send_acp(
+            &mut admin_ws,
+            10,
+            "_zeroclaw/session/codex_usage",
+            json!({"sessionId": admin_sid, "route": "caller.ignored"}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(3), lookup.entered.notified())
+            .await
+            .expect("first lookup entered");
+        send_acp(
+            &mut admin_ws,
+            11,
+            "_zeroclaw/session/codex_usage",
+            json!({"sessionId": admin_sid}),
+        )
+        .await;
+        let superseded = receive_acp(&mut admin_ws, 10).await;
+        assert_eq!(superseded["result"]["status"], "unavailable");
+        assert_eq!(superseded["result"]["reason"], "unavailable");
+        tokio::time::timeout(Duration::from_secs(3), lookup.entered.notified())
+            .await
+            .expect("second lookup entered");
+        lookup.release.notify_one();
+        let ok = receive_acp(&mut admin_ws, 11).await;
+        assert_eq!(ok["result"]["status"], "ok", "{ok}");
+        assert_eq!(ok["result"]["route"], "openai.test-provider");
+        assert_eq!(ok["result"]["five_hour"]["used_percent"], 37.5);
+
+        send_acp(
+            &mut admin_ws,
+            12,
+            "_zeroclaw/session/codex_usage",
+            json!({"sessionId": admin_sid}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(3), lookup.entered.notified())
+            .await
+            .expect("third lookup entered");
+        fixture.state.publish_test_config(|config| {
+            let provider = config
+                .providers
+                .models
+                .ensure("openai", "replacement")
+                .unwrap();
+            provider.api_key = Some("test-key".into());
+            provider.model = Some("test-model".into());
+            config.agents.get_mut("support").unwrap().model_provider = "openai.replacement".into();
+        });
+        lookup.release.notify_one();
+        let stale = receive_acp(&mut admin_ws, 12).await;
+        assert_eq!(stale["result"]["status"], "unavailable");
+        assert_eq!(stale["result"]["reason"], "route_unavailable");
+
+        // Revoking administrator privilege mid-lookup withholds the completed
+        // usage reply and closes the socket with 4403.
+        let fixture = Fixture::new().await;
+        let lookup = Arc::new(ParkedAcpUsageLookup::default());
+        let lookup_ext: Arc<dyn crate::api_codex_usage::CodexUsageLookup> = lookup.clone();
+        let router = fixture.router().layer(Extension(lookup_ext));
+        let addr = serve(router.clone()).await;
+        let (root_cookie, _) = fixture.sign_in("root").await;
+        let mut admin_ws = open_scoped_acp(addr, &root_cookie, Some("support"), None)
+            .await
+            .unwrap();
+        let _ = call_acp(
+            &mut admin_ws,
+            1,
+            "initialize",
+            json!({"protocolVersion": 1}),
+        )
+        .await;
+        let admin_sid = call_acp(
+            &mut admin_ws,
+            2,
+            "session/new",
+            json!({"agentAlias": "support", "interactionSurface": "webchat"}),
+        )
+        .await["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        send_acp(
+            &mut admin_ws,
+            13,
+            "_zeroclaw/session/codex_usage",
+            json!({"sessionId": admin_sid}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(3), lookup.entered.notified())
+            .await
+            .expect("revoked lookup entered");
+        fixture.narrow_profile("admin", |profile| profile.admin = false);
+        lookup.release.notify_one();
+        let close_code = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(msg) = admin_ws.next().await {
+                match msg.unwrap() {
+                    ClientMessage::Close(frame) => return frame.map(|f| f.code.into()),
+                    ClientMessage::Text(text) => {
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        assert_ne!(frame["id"], 13, "revoked socket must not receive usage");
+                    }
+                    _ => {}
+                }
+            }
+            None
+        })
+        .await
+        .expect("socket should close on admin revocation");
+        assert_eq!(close_code, Some(4403_u16));
+
+        // Signing out while a lookup is still parked aborts the lookup future
+        // immediately and closes the socket with 4401.
+        let lookup = Arc::new(ParkedAcpUsageLookup::default());
+        let lookup_ext: Arc<dyn crate::api_codex_usage::CodexUsageLookup> = lookup.clone();
+        let fixture = Fixture::new().await;
+        let addr = serve(fixture.router().layer(Extension(lookup_ext))).await;
+        let (root_cookie, root_session) = fixture.sign_in("root").await;
+        let mut admin_ws = open_scoped_acp(addr, &root_cookie, Some("support"), None)
+            .await
+            .unwrap();
+        let _ = call_acp(
+            &mut admin_ws,
+            1,
+            "initialize",
+            json!({"protocolVersion": 1}),
+        )
+        .await;
+        let admin_sid = call_acp(
+            &mut admin_ws,
+            2,
+            "session/new",
+            json!({"agentAlias": "support", "interactionSurface": "webchat"}),
+        )
+        .await["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        send_acp(
+            &mut admin_ws,
+            14,
+            "_zeroclaw/session/codex_usage",
+            json!({"sessionId": admin_sid}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(3), lookup.entered.notified())
+            .await
+            .expect("signed-out lookup entered");
+        fixture.auth.end(&root_session);
+        tokio::time::timeout(Duration::from_secs(3), lookup.dropped.cancelled())
+            .await
+            .expect("lookup future must be dropped immediately on sign-out");
+        let close_code = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(msg) = admin_ws.next().await {
+                if let ClientMessage::Close(frame) = msg.unwrap() {
+                    return frame.map(|f| f.code.into());
+                }
+            }
+            None
+        })
+        .await
+        .expect("socket should close on sign-out");
+        assert_eq!(close_code, Some(4401_u16));
     }
 }

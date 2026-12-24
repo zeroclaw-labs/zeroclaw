@@ -3,7 +3,13 @@ import test from 'node:test';
 import { Window } from 'happy-dom';
 import type { WsMessage } from '@/types/api';
 
-Object.defineProperty(globalThis, 'window', { value: new Window({ url: 'http://localhost' }) });
+const domWindow = new Window({ url: 'http://localhost' });
+Object.assign(globalThis, {
+  window: domWindow,
+  localStorage: domWindow.localStorage,
+  Event: domWindow.Event,
+  CustomEvent: domWindow.CustomEvent,
+});
 
 const {
   AcpChatSocket,
@@ -361,5 +367,85 @@ test('ACP reconnect requests the turn cursor and keeps a single tool card', asyn
     assert.equal(sockets.length, count);
     assert.equal(staleChat.connected, false);
     assert.deepEqual(errors, [{ type: 'error', code: 'AGENT_INIT_FAILED', message }]);
+  });
+
+  await t.test('Codex usage requests the live ACP session, drops superseded replies, and binds socket credentials', async (t) => {
+    const auth = await import('./auth.ts');
+    t.after(() => {
+      auth.clearToken();
+      auth.setOidcSession(null);
+    });
+
+    auth.setToken('synthetic-device');
+    const paired = new AcpChatSocket({ agentAlias: 'test', sessionId: 'usage-chat', autoReconnect: false });
+    t.after(() => paired.disconnect());
+    const pairedEvents: WsMessage[] = [];
+    paired.onMessage = (message) => pairedEvents.push(message);
+    paired.connect();
+    const socket = sockets[sockets.length - 1]!;
+    socket.open();
+    socket.reply('initialize', { protocolVersion: 1 });
+    await Promise.resolve();
+    socket.reply('session/resume', { messageCount: 0 });
+    await Promise.resolve();
+    socket.reply('_zeroclaw/session/reattach', { inFlight: false });
+    await Promise.resolve();
+    pairedEvents.length = 0;
+
+    assert.equal(await paired.checkCodexUsage('other-chat'), null);
+    assert.equal(socket.sent.filter((f) => f.method === '_zeroclaw/session/codex_usage').length, 0);
+
+    const firstCheck = paired.checkCodexUsage('usage-chat');
+    const secondCheck = paired.checkCodexUsage('usage-chat');
+    assert.equal(await firstCheck, null);
+    const usageCalls = socket.sent.filter((f) => f.method === '_zeroclaw/session/codex_usage');
+    assert.equal(usageCalls.length, 2);
+    assert.deepEqual(usageCalls[0]!.params, { sessionId: 'usage-chat' });
+    assert.deepEqual(usageCalls[1]!.params, { sessionId: 'usage-chat' });
+
+    socket.receive({ id: usageCalls[0]!.id, result: { status: 'ok', route: 'openai.codex' } });
+    const reply = { status: 'unavailable', reason: 'route_unavailable' };
+    socket.receive({ id: usageCalls[1]!.id, result: reply });
+    assert.deepEqual(await secondCheck, reply);
+    assert.deepEqual(pairedEvents, []);
+
+    const staleTokenCheck = paired.checkCodexUsage('usage-chat');
+    const tokenCall = socket.sent[socket.sent.length - 1]!;
+    auth.setToken('synthetic-new-device');
+    socket.receive({ id: tokenCall.id, result: { status: 'ok', route: 'openai.codex' } });
+    assert.equal(await staleTokenCheck, null);
+    assert.equal(await paired.checkCodexUsage('usage-chat'), null);
+    paired.disconnect();
+
+    auth.clearToken();
+    const adminSession = {
+      kind: 'oidc' as const,
+      provider: 'oidc.corp',
+      principal_id: 'oidc:corp:admin',
+      display_name: 'Ada',
+      admin: true,
+      expires_at: 2_000_000_000,
+      csrf_token: 'csrf-1',
+      features: { chat: true, operator_pages: true },
+    };
+    auth.setOidcSession(adminSession);
+    const signedIn = new AcpChatSocket({ agentAlias: 'test', sessionId: 'admin-chat', autoReconnect: false });
+    t.after(() => signedIn.disconnect());
+    signedIn.connect();
+    const adminSocket = sockets[sockets.length - 1]!;
+    adminSocket.open();
+    adminSocket.reply('initialize', { protocolVersion: 1 });
+    await Promise.resolve();
+    adminSocket.reply('session/resume', { messageCount: 0 });
+    await Promise.resolve();
+    adminSocket.reply('_zeroclaw/session/reattach', { inFlight: false });
+    await Promise.resolve();
+
+    const oldAdmin = signedIn.checkCodexUsage('admin-chat');
+    const adminCall = adminSocket.sent[adminSocket.sent.length - 1]!;
+    auth.setOidcSession({ ...adminSession, admin: false, features: { chat: true, operator_pages: false } });
+    adminSocket.receive({ id: adminCall.id, result: { status: 'ok', route: 'openai.codex' } });
+    assert.equal(await oldAdmin, null);
+    assert.equal(await signedIn.checkCodexUsage('admin-chat'), null);
   });
 });

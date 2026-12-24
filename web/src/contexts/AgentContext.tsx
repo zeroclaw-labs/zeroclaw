@@ -1604,13 +1604,13 @@ export function AgentProvider({
     }
   }, [foldTurnStream, perSocket]);
 
-  const abortLiveSession = useCallback(async (target: string | null) => {
-    if (!target) return;
+  const abortLiveSession = useCallback(async (target: string | null): Promise<{ status: string } | undefined> => {
+    if (!target) return undefined;
     const socket = wsRef.current;
     if (socket?.connected && socket.abortSession) {
       try {
         await socket.abortSession();
-        return;
+        return undefined;
       } catch (error) {
         if (socket.connected) throw error;
       }

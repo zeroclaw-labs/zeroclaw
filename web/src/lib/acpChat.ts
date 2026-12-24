@@ -17,6 +17,7 @@ import {
   isReauthPending,
 } from '@/lib/auth';
 import {
+  bindSocketCodexCredential,
   routeSessionClose,
   WS_CLOSE_CONVERSATION_LIMIT,
   type WebSocketClientOptions,
@@ -196,6 +197,8 @@ export class AcpChatSocket {
   private activePrompt = false;
   private interruptedPrompt = false;
   private cursor: { turnId: string; afterSeq: number } | null = null;
+  private codexUsage: { finish: (value: unknown) => void } | null = null;
+  private codexCredentialCurrent: (() => boolean) | null = null;
   private readonly permissions = new Map<string, PendingPermission>();
   private readonly agentAlias: string;
   private readonly sessionId: string;
@@ -221,6 +224,8 @@ export class AcpChatSocket {
     this.ready = false;
     this.activePrompt = false;
     this.permissions.clear();
+    this.codexUsage?.finish(null);
+    this.codexCredentialCurrent = bindSocketCodexCredential();
 
     let client: AcpWebSocketClient;
     client = new AcpWebSocketClient({
@@ -231,6 +236,7 @@ export class AcpChatSocket {
       },
       onClose: (event) => {
         if (this.generation !== generation) return;
+        this.codexUsage?.finish(null);
         this.interruptedPrompt ||= this.activePrompt;
         this.ready = false;
         this.permissions.clear();
@@ -247,7 +253,10 @@ export class AcpChatSocket {
         this.scheduleReconnect();
       },
       onError: (event) => {
-        if (this.generation === generation) this.onError?.(event);
+        if (this.generation === generation) {
+          this.codexUsage?.finish(null);
+          this.onError?.(event);
+        }
       },
       onFrame: (frame) => {
         if (this.generation === generation && !('method' in frame)) {
@@ -298,6 +307,8 @@ export class AcpChatSocket {
 
   disconnect(): void {
     this.intentionallyClosed = true;
+    this.codexUsage?.finish(null);
+    this.codexCredentialCurrent = null;
     this.haltedForAuth = false;
     this.clearReconnectTimer();
     window.removeEventListener(AUTH_EVENTS.resumed, this.handleAuthResumed);
@@ -337,6 +348,7 @@ export class AcpChatSocket {
       });
       return;
     }
+    this.codexUsage?.finish(null);
     this.activePrompt = true;
     void client.request<AcpSessionPromptResult>('session/prompt', {
       sessionId: this.sessionId,
@@ -357,6 +369,39 @@ export class AcpChatSocket {
         type: 'error',
         code,
         message: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+
+  /** Ask this chat's server-side ACP Agent, not a caller-supplied route. */
+  checkCodexUsage(expectedSessionId: string): Promise<unknown> {
+    const client = this.client;
+    const credentialCurrent = this.codexCredentialCurrent;
+    if (expectedSessionId !== this.sessionId || !this.connected || !client ||
+        this.activePrompt || !credentialCurrent?.()) {
+      return Promise.resolve(null);
+    }
+    this.codexUsage?.finish(null);
+    const generation = this.generation;
+    return new Promise((resolve) => {
+      const current = {
+        finish: (value: unknown) => {
+          if (this.codexUsage !== current) return;
+          this.codexUsage = null;
+          resolve(value);
+        },
+      };
+      this.codexUsage = current;
+      void client.request('_zeroclaw/session/codex_usage', {
+        sessionId: this.sessionId,
+      }, 12_000).then((reply) => {
+        current.finish(
+          this.generation === generation && !this.activePrompt && credentialCurrent()
+            ? reply
+            : null,
+        );
+      }).catch(() => {
+        current.finish(null);
       });
     });
   }

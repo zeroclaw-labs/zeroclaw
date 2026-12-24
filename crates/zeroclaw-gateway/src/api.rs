@@ -2614,7 +2614,7 @@ pub async fn handle_api_session_rename(
 
 // Config owns the current aliases; deletion cannot retire an alias with active
 // work. Lifecycle leases own activity, independent of transport or persistence.
-fn runtime_work_is_busy(state: &AppState) -> bool {
+pub(crate) fn runtime_work_is_busy(state: &AppState) -> bool {
     use zeroclaw_runtime::live_config_authority::AgentDeleteBlocker;
     state.config.read().agents.keys().any(|alias| {
         state.agent_lifecycle.active_turn_count(alias) > 0

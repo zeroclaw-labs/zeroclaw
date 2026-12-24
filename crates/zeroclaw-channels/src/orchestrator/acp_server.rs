@@ -21,7 +21,9 @@ use zeroclaw_api::jsonrpc::{
 use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage, ToolCall};
 use zeroclaw_api::plan::PlanEntry;
 use zeroclaw_config::schema::{Config, ResolvedContextLimits};
-use zeroclaw_infra::acp_session_store::{AcpSessionData, AcpSessionRestore, AcpSessionStore};
+use zeroclaw_infra::acp_session_store::{
+    AcpSessionData, AcpSessionRestore, AcpSessionStore, FAILURE_TURN_SENTINEL,
+};
 use zeroclaw_memory::Memory;
 use zeroclaw_providers::SafeguardFallbackNotice;
 use zeroclaw_providers::turn_accounting::{
@@ -50,16 +52,6 @@ const CANCELLATION_EVENT_TOOL_ID: &str = "zeroclaw.acp.turn-cancelled.v1";
 /// discriminator so a real tool call with the reserved name but genuine
 /// arguments is not misclassified.
 const CANCELLATION_EVENT_TOOL_ARGS: &str = "{}";
-
-/// Durable failed-turn marker. A transcript stores this reserved,
-/// locale-independent sentinel where the failure boundary is; the localized
-/// `[turn failed]` text is projected when the transcript is restored (client
-/// replay and provider seed separately). Persisting the localized rendering
-/// instead would make failed-turn recognition depend on the process locale: a
-/// session saved under one locale and reloaded under another would no longer
-/// recognize its own failed turns, and a provider-rejected attachment would
-/// re-enter the next provider request.
-const FAILURE_TURN_SENTINEL: &str = "zeroclaw.acp.turn-failed.v1";
 
 /// One provider-seed row paired with the index of the stored client row it
 /// came from. The single derived view `session/load` uses to align client
@@ -187,6 +179,10 @@ struct Session {
     consolidation_memory: Option<Arc<dyn Memory>>,
     agent: Agent,
     _lifecycle_lease: zeroclaw_runtime::live_config_authority::AgentSessionLease,
+    /// `LiveConfig` revision that constructed `agent` (`None` in standalone mode).
+    config_revision: Option<zeroclaw_config::live::ConfigRevision>,
+    /// Lifecycle alias generation reserved when `agent` was constructed.
+    alias_generation: u64,
     last_active: Instant,
     /// Agent alias (e.g. `"clamps"`) for attributable span logs.
     agent_alias: String,
@@ -422,11 +418,20 @@ impl AcpServer {
         }
     }
 
-    fn config_snapshot(&self) -> Config {
+    fn config_snapshot_with_revision(
+        &self,
+    ) -> (Config, Option<zeroclaw_config::live::ConfigRevision>) {
         match &self.config_source {
-            ConfigSource::Standalone(config) => config.as_ref().clone(),
-            ConfigSource::Live(config) => config.read().clone(),
+            ConfigSource::Standalone(config) => (config.as_ref().clone(), None),
+            ConfigSource::Live(config) => {
+                let (snapshot, revision) = config.snapshot_with_revision();
+                (snapshot, Some(revision))
+            }
         }
+    }
+
+    fn config_snapshot(&self) -> Config {
+        self.config_snapshot_with_revision().0
     }
 
     fn client_elicitation_capabilities(&self) -> ElicitationCapabilities {
@@ -1120,7 +1125,7 @@ impl AcpServer {
     }
 
     async fn handle_session_new(&self, params: &Value) -> RpcResult {
-        let config = self.config_snapshot();
+        let (config, config_revision) = self.config_snapshot_with_revision();
         let session_policy = self.resolve_new_session_policy(params)?;
 
         // WebChat operator sessions surface a structured `NEEDS_ONBOARDING`
@@ -1190,6 +1195,7 @@ impl AcpServer {
             .agent_lifecycle
             .reserve_admission(agent_alias.clone())
             .map_err(Self::agent_admission_error)?;
+        let alias_generation = self.agent_lifecycle.alias_generation(&agent_alias);
 
         // Default workspace is the per-agent directory. An explicit
         // `cwd`/`workspaceDir`/`workspace_dir` is the session's file-access
@@ -1433,6 +1439,8 @@ impl AcpServer {
                     agent,
                     consolidation_memory,
                     _lifecycle_lease: lifecycle_lease,
+                    config_revision,
+                    alias_generation,
                     last_active: now,
                     agent_alias: agent_alias.clone(),
                     model_provider: config
@@ -1690,7 +1698,7 @@ impl AcpServer {
         };
 
         let workspace_dir = std::path::PathBuf::from(&data.workspace_dir);
-        let config = self.config_snapshot();
+        let (config, config_revision) = self.config_snapshot_with_revision();
 
         // Restore the agent the session was created with — its alias is
         // persisted on the session row. Fall back to the operator-controlled
@@ -1707,6 +1715,7 @@ impl AcpServer {
                 return Err(Self::agent_admission_error(error));
             }
         };
+        let alias_generation = self.agent_lifecycle.alias_generation(&restore_alias);
 
         // Restore runtime policy from persisted `interaction_surface` (e.g.
         // `"webchat"` restores memory, MCP bundles, and external channels;
@@ -1865,6 +1874,8 @@ impl AcpServer {
                     agent,
                     consolidation_memory,
                     _lifecycle_lease: lifecycle_lease,
+                    config_revision,
+                    alias_generation,
                     last_active: now,
                     agent_alias: restore_alias.clone(),
                     model_provider: config
@@ -2022,7 +2033,7 @@ impl AcpServer {
         };
 
         let workspace_dir = std::path::PathBuf::from(&data.workspace_dir);
-        let config = self.config_snapshot();
+        let (config, config_revision) = self.config_snapshot_with_revision();
 
         // Restore the agent the session was created with — its alias is
         // persisted on the session row. Fall back to the operator-controlled
@@ -2039,6 +2050,7 @@ impl AcpServer {
                 return Err(Self::agent_admission_error(error));
             }
         };
+        let alias_generation = self.agent_lifecycle.alias_generation(&restore_alias);
 
         // Restore runtime policy from persisted `interaction_surface` (e.g.
         // `"webchat"` restores memory, MCP bundles, and external channels;
@@ -2157,6 +2169,8 @@ impl AcpServer {
                     agent,
                     consolidation_memory,
                     _lifecycle_lease: lifecycle_lease,
+                    config_revision,
+                    alias_generation,
                     last_active: now,
                     agent_alias: restore_alias.clone(),
                     model_provider: config
@@ -2359,6 +2373,23 @@ impl AcpServer {
         self.sessions.lock().await.contains_key(id)
     }
 
+    /// Observe an idle session's live `Agent` and construction provenance
+    /// without reading persisted storage or blocking an in-flight turn.
+    pub async fn inspect_idle_gateway_session<R>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&Agent, &str, Option<zeroclaw_config::live::ConfigRevision>, u64) -> R,
+    ) -> Option<R> {
+        let session_arc = self.sessions.lock().await.get(id).cloned()?;
+        let session = session_arc.try_lock().ok()?;
+        Some(f(
+            &session.agent,
+            &session.agent_alias,
+            session.config_revision,
+            session.alias_generation,
+        ))
+    }
+
     /// Dispatch an admitted gateway turn with the same cancellation token that reconnect uses.
     pub async fn gateway_prompt(
         &self,
@@ -2490,6 +2521,21 @@ impl AcpServer {
             }
         }
 
+        let (turn_lifecycle_alias, turn_lifecycle_generation) = {
+            let session = session_arc.lock().await;
+            (session.agent_alias.clone(), session.alias_generation)
+        };
+        let lifecycle_turn = match self
+            .agent_lifecycle
+            .reserve_turn_at(turn_lifecycle_alias, turn_lifecycle_generation)
+        {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.remove_cancel_token(&session_id);
+                return Err(Self::agent_admission_error(error));
+            }
+        };
+
         let prompt = match Self::materialize_prompt(
             params,
             if workspace_dir.is_empty() {
@@ -2554,6 +2600,7 @@ impl AcpServer {
         let persist_session_id = session_id.clone();
         let user_prompt_for_consolidation = prompt.clone();
         let turn_handle = zeroclaw_spawn::spawn!(async move {
+            let _lifecycle_turn = lifecycle_turn;
             let mut session = session_arc.lock().await;
             let (turn_alias, turn_provider, turn_model) = session.agent.attribution_fields();
             let history_trim_generation_before_turn = session.agent.history_trim_generation();
@@ -8441,10 +8488,11 @@ mod tests {
             Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
         let session_id = "sess-failed-turn-persist";
         store
-            .create_session(
+            .create_session_with_interaction_surface(
                 session_id,
                 "test-agent",
                 &cwd.path().to_string_lossy(),
+                Some("webchat"),
                 None,
             )
             .unwrap();
@@ -8470,6 +8518,7 @@ mod tests {
                 content: "port = 8080".to_string(),
                 tool_name: "read_file".to_string(),
             }]),
+            ConversationMessage::Chat(ChatMessage::assistant("The configured port is")),
         ];
 
         AcpServer::replace_transcript(
@@ -8527,6 +8576,20 @@ mod tests {
             }
             other => panic!("expected trailing failure sentinel, got {other:?}"),
         }
+
+        // The dashboard binds replayed thinking to the final assistant reply.
+        // The failure boundary must stay in ACP storage and out of that view.
+        let visible = store.operator_webchat_history(session_id).unwrap();
+        assert_eq!(
+            visible
+                .iter()
+                .map(|row| (row.message.role.as_str(), row.message.content.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("user", "read the config file"),
+                ("assistant", "The configured port is"),
+            ]
+        );
     }
 
     #[test]

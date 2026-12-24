@@ -13,6 +13,11 @@ use zeroclaw_log::{Action, EventOutcome};
 
 const MAX_PERSISTED_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 
+/// Reserved assistant row marking a failed ACP turn. Keeping it independent
+/// of locale lets ACP restore recognize failures and omit rejected attachments
+/// from the next provider request. WebChat displays the error separately.
+pub const FAILURE_TURN_SENTINEL: &str = "zeroclaw.acp.turn-failed.v1";
+
 /// The requested ACP session ID is already in use or reserved for import.
 #[derive(Debug)]
 pub struct AcpSessionIdConflict;
@@ -1785,10 +1790,10 @@ impl AcpSessionStore {
              FROM acp_messages m JOIN acp_sessions s ON s.id = m.session_id
              WHERE s.session_uuid = ?1 AND s.principal_id IS NULL AND s.killed_at IS NULL
                AND s.interaction_surface = 'webchat'
-               AND (m.role = 'user' OR (m.role = 'assistant' AND m.content <> ''))
+               AND (m.role = 'user' OR (m.role = 'assistant' AND m.content NOT IN ('', ?2)))
              ORDER BY m.id",
         )?;
-        let rows = query.query_map([id], |row| {
+        let rows = query.query_map(params![id, FAILURE_TURN_SENTINEL], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -5372,9 +5377,22 @@ mod tests {
                 .append_operator_webchat_message("operator", "reply")
                 .unwrap()
         );
+        // Assistant failure sentinels stay hidden from dashboard history, while
+        // identical literal text typed by the user remains visible.
+        store
+            .append_turn(
+                "operator",
+                &[
+                    ConversationMessage::Chat(ChatMessage::assistant(FAILURE_TURN_SENTINEL)),
+                    ConversationMessage::Chat(ChatMessage::user(FAILURE_TURN_SENTINEL)),
+                ],
+            )
+            .unwrap();
         let rows = store.operator_webchat_history("operator").unwrap();
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].message.content, "reply");
+        assert_eq!(rows[1].message.role, "user");
+        assert_eq!(rows[1].message.content, FAILURE_TURN_SENTINEL);
         let sessions = store.operator_webchats().unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].0.session_uuid, "operator");
