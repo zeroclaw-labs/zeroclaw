@@ -94,9 +94,9 @@ impl DiagItem {
 /// Config-only diagnostics: degraded sections and config semantics.
 ///
 /// Unlike [`diagnose`], this never probes host PATH, workspace tools, or the
-/// daemon process table, so first-run tests can assert the config view without
-/// hanging on an unbounded `Command::output()` against a wedged host binary.
-pub fn diagnose_config(config: &Config) -> Vec<DiagResult> {
+/// daemon process table. Kept crate-private so first-run coverage can stay on
+/// the existing public [`diagnose`] surface.
+fn diagnose_config(config: &Config) -> Vec<DiagResult> {
     let mut items: Vec<DiagItem> = Vec::new();
 
     check_degraded_sections(config, &mut items);

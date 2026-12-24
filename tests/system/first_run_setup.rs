@@ -27,9 +27,9 @@
 //! adapter is covered by `crates/zeroclaw-gateway/src/api_quickstart.rs`.
 //!
 //! **Not covered.** Telegram `channel doctor` needs a live bot token and
-//! belongs in `tests/live/`. In-process doctor agreement uses
-//! [`zeroclaw_runtime::doctor::diagnose_config`], which inspects the config
-//! view without probing host PATH.
+//! belongs in `tests/live/`. Doctor agreement uses the `zeroclaw doctor`
+//! binary with an empty PATH and a deadline, so the suite never probes host
+//! tools unbounded.
 //!
 //! In-process reloads use `migration::migrate_to_current`, which is the exact
 //! parse `load_or_init` performs on the file body but *not* the whole loader:
@@ -65,8 +65,9 @@
 //! belongs in `tests/live/`, ignored by default.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 #[cfg(unix)]
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -90,7 +91,6 @@ use zeroclaw_runtime::quickstart::{self, FieldSection, Surface};
 struct FirstRun {
     dir: TempDir,
     submission: BuilderSubmission,
-    applied: Config,
     reloaded: Config,
     raw: toml::Value,
 }
@@ -128,7 +128,6 @@ impl FirstRun {
         Self {
             dir,
             submission,
-            applied: config,
             reloaded,
             raw,
         }
@@ -140,18 +139,6 @@ impl FirstRun {
 
     fn reloaded(&self) -> &Config {
         &self.reloaded
-    }
-
-    /// The reloaded config with the runtime-only path fields restored, the way
-    /// `Config::load_or_init` stamps them after parsing. Needed by any consumer
-    /// that touches the install root (doctor's workspace/daemon checks) so the
-    /// test never reaches outside its temp dir.
-    fn reloaded_with_paths(&self) -> Config {
-        Config {
-            config_path: self.applied.config_path.clone(),
-            data_dir: self.applied.data_dir.clone(),
-            ..self.reloaded.clone()
-        }
     }
 
     /// Rewrite the persisted config on disk, then re-read it exactly as
@@ -569,8 +556,14 @@ fn rpc_initialize_ok(socket: &Path) -> bool {
 }
 
 /// A CLI-only build has no HTTP gateway, so readiness is the local RPC
-/// socket. Builds that include the gateway also require that port to accept.
-fn daemon_is_ready(install_root: &Path, port: u16, stdout_log: &Path) -> bool {
+/// socket plus the configured webhook listener. Builds that include the
+/// gateway also require that port to accept.
+fn daemon_is_ready(
+    install_root: &Path,
+    gateway_port: u16,
+    webhook_port: u16,
+    stdout_log: &Path,
+) -> bool {
     #[cfg(unix)]
     {
         let _ = stdout_log;
@@ -585,7 +578,23 @@ fn daemon_is_ready(install_root: &Path, port: u16, stdout_log: &Path) -> bool {
             return false;
         }
     }
-    !cfg!(feature = "gateway") || TcpStream::connect(("127.0.0.1", port)).is_ok()
+    if TcpStream::connect(("127.0.0.1", webhook_port)).is_err() {
+        return false;
+    }
+    !cfg!(feature = "gateway") || TcpStream::connect(("127.0.0.1", gateway_port)).is_ok()
+}
+
+fn rewrite_webhook_port_for_startup(run: &FirstRun, port: u16) {
+    let path = run.install_root().join("config.toml");
+    let mut doc: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&path).expect("read first-run config"))
+            .expect("first-run config is TOML");
+    doc["channels"]["webhook"]["hooks"]["port"] = toml::Value::Integer(i64::from(port));
+    std::fs::write(
+        &path,
+        toml::to_string(&doc).expect("serialize webhook rewrite"),
+    )
+    .expect("write webhook rewrite");
 }
 
 fn rewrite_gateway_for_startup(run: &FirstRun, port: u16) {
@@ -1031,7 +1040,12 @@ async fn first_run_daemon_starts_from_the_generated_config() {
     run.assert_config_validates();
 
     let port = free_local_port();
+    let mut webhook_port = free_local_port();
+    while webhook_port == port {
+        webhook_port = free_local_port();
+    }
     rewrite_gateway_for_startup(&run, port);
+    rewrite_webhook_port_for_startup(&run, webhook_port);
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_zeroclaw"));
     for (key, _) in std::env::vars_os() {
@@ -1063,7 +1077,7 @@ async fn first_run_daemon_starts_from_the_generated_config() {
         if child.try_wait().expect("poll daemon").is_some() {
             break;
         }
-        if daemon_is_ready(run.install_root(), port, &stdout_log) {
+        if daemon_is_ready(run.install_root(), port, webhook_port, &stdout_log) {
             ready = true;
             break;
         }
@@ -1088,9 +1102,8 @@ async fn first_run_daemon_starts_from_the_generated_config() {
 /// report it as credential-less. The motivating failure had these disagree —
 /// doctor counted a channel while the channel runtime had nothing usable.
 ///
-/// In-process doctor agreement uses [`zeroclaw_runtime::doctor::diagnose_config`]
-/// so the suite never probes host PATH. The binary `zeroclaw doctor` path is
-/// covered separately with an empty PATH and a deadline.
+/// The binary runs with an empty PATH and a deadline so host probes cannot
+/// hang the suite.
 #[tokio::test]
 async fn first_run_doctor_agrees_the_channel_is_configured() {
     let run = FirstRun::quickstart(submission(
@@ -1102,26 +1115,27 @@ async fn first_run_doctor_agrees_the_channel_is_configured() {
         )],
     ))
     .await;
+    let empty_path = tempfile::tempdir().expect("empty PATH dir");
 
-    let report = zeroclaw_runtime::doctor::diagnose_config(&run.reloaded_with_paths());
-    let config_items: Vec<&str> = report
-        .iter()
-        .filter(|item| item.category == "config")
-        .map(|item| item.message.as_str())
-        .collect();
+    let output = run_zeroclaw_with_timeout(
+        run.install_root(),
+        &["doctor"],
+        Duration::from_secs(45),
+        Some(empty_path.path()),
+    );
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     assert!(
-        config_items
-            .iter()
-            .any(|message| message.contains("at least one channel configured")),
-        "doctor must see the channel the first run configured; config items: {config_items:?}",
+        report.contains("at least one channel configured"),
+        "doctor must see the channel the first run configured; got:\n{report}",
     );
     assert!(
-        !config_items
-            .iter()
-            .any(|message| message.contains("bot_token is unset")),
-        "doctor must not report the freshly configured channel as credential-less; \
-         config items: {config_items:?}",
+        !report.contains("bot_token is unset"),
+        "doctor must not report the freshly configured channel as credential-less; got:\n{report}",
     );
 }
 
@@ -1433,17 +1447,21 @@ async fn guard_doctor_reports_an_enabled_channel_with_no_credential() {
             .insert("bot_token".into(), toml::Value::String(String::new()));
     });
 
-    let report = zeroclaw_runtime::doctor::diagnose_config(&run.reloaded_with_paths());
-    let config_items: Vec<&str> = report
-        .iter()
-        .filter(|item| item.category == "config")
-        .map(|item| item.message.as_str())
-        .collect();
+    let empty_path = tempfile::tempdir().expect("empty PATH dir");
+    let output = run_zeroclaw_with_timeout(
+        run.install_root(),
+        &["doctor"],
+        Duration::from_secs(45),
+        Some(empty_path.path()),
+    );
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(
-        config_items
-            .iter()
-            .any(|message| message.contains("bot_token is unset")),
-        "doctor must flag an enabled channel with no credential; config items: {config_items:?}",
+        report.contains("bot_token is unset"),
+        "doctor must flag an enabled channel with no credential; got:\n{report}",
     );
 }
 

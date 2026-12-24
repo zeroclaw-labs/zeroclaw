@@ -180,6 +180,11 @@ fn launch_quickstart(dir: &std::path::Path) -> Terminal {
 #[test]
 fn first_run_cli_quickstart_persists_provider_webhook_and_agent() {
     let dir = tempfile::tempdir().expect("temp install root");
+    let webhook_port = TcpListener::bind(("127.0.0.1", 0))
+        .expect("bind an ephemeral webhook port")
+        .local_addr()
+        .expect("ephemeral webhook port")
+        .port();
     let mut terminal = launch_quickstart(dir.path());
 
     terminal.expect("Open a selector");
@@ -202,7 +207,7 @@ fn first_run_cli_quickstart_persists_provider_webhook_and_agent() {
     terminal.expect("Alias for Webhook");
     terminal.send(b"hooks\r");
     terminal.expect("port");
-    terminal.send(b"9137\r");
+    terminal.send(format!("{webhook_port}\r").as_bytes());
     // Drain the secret-field help, which itself contains `.secret`, then wait
     // for the SecretInput prompt before typing the value.
     terminal.expect("Shared secret for webhook signature verification");
@@ -244,7 +249,7 @@ fn first_run_cli_quickstart_persists_provider_webhook_and_agent() {
         .webhook
         .get("hooks")
         .expect("webhook block persisted");
-    assert_eq!(webhook.port, 9137);
+    assert_eq!(webhook.port, webhook_port);
     assert!(webhook.enabled);
     let store = SecretStore::new(dir.path(), true);
     let secret = webhook.secret.as_deref().expect("webhook secret persisted");
@@ -390,24 +395,38 @@ fn rpc_initialize_ok(socket: &Path) -> bool {
 }
 
 /// A CLI-only build has no HTTP gateway, so readiness is the local RPC
-/// socket. Builds that include the gateway also require that port to accept.
-fn daemon_is_ready(install_root: &Path, port: u16) -> bool {
+/// socket plus the configured webhook listener. Builds that include the
+/// gateway also require that port to accept.
+fn daemon_is_ready(install_root: &Path, gateway_port: u16, webhook_port: u16) -> bool {
     if !rpc_initialize_ok(&install_root.join("data").join("daemon.sock")) {
         return false;
     }
-    !cfg!(feature = "gateway") || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    if std::net::TcpStream::connect(("127.0.0.1", webhook_port)).is_err() {
+        return false;
+    }
+    !cfg!(feature = "gateway") || std::net::TcpStream::connect(("127.0.0.1", gateway_port)).is_ok()
 }
 
 fn assert_daemon_starts(install_root: &Path) {
-    let port = TcpListener::bind(("127.0.0.1", 0))
-        .expect("bind an ephemeral port")
-        .local_addr()
-        .expect("ephemeral port")
-        .port();
     let path = install_root.join("config.toml");
     let mut doc: toml::Value =
         toml::from_str(&std::fs::read_to_string(&path).expect("read CLI first-run config"))
             .expect("CLI first-run config is TOML");
+    let webhook_port = doc["channels"]["webhook"]["hooks"]["port"]
+        .as_integer()
+        .expect("CLI first-run webhook port") as u16;
+    let mut port = TcpListener::bind(("127.0.0.1", 0))
+        .expect("bind an ephemeral port")
+        .local_addr()
+        .expect("ephemeral port")
+        .port();
+    while port == webhook_port {
+        port = TcpListener::bind(("127.0.0.1", 0))
+            .expect("bind an ephemeral port")
+            .local_addr()
+            .expect("ephemeral port")
+            .port();
+    }
     let gateway = doc
         .as_table_mut()
         .expect("config table")
@@ -453,7 +472,7 @@ fn assert_daemon_starts(install_root: &Path) {
         if child.try_wait().expect("poll daemon").is_some() {
             break;
         }
-        if daemon_is_ready(install_root, port) {
+        if daemon_is_ready(install_root, port, webhook_port) {
             ready = true;
             break;
         }
