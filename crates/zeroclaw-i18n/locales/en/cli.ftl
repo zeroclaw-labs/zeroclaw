@@ -511,6 +511,11 @@ command-config-description = Show current configuration
 command-thinking-description = Show or set the reasoning effort
 channel-whatsapp-web-delivery-failure-note-one = (note: I could not deliver {$count} WhatsApp media attachment.)
 channel-whatsapp-web-delivery-failure-note-many = (note: I could not deliver {$count} WhatsApp media attachments.)
+channel-whatsapp-web-voice-drop-not-configured = ⚠️ Audio message skipped: audio messages cannot be transcribed here. Please send your message as text.
+channel-whatsapp-web-voice-drop-too-long = ⚠️ Audio message skipped: it is longer than the { $limit_secs }s limit. Send a shorter recording or split it into parts.
+channel-whatsapp-web-voice-drop-download-failed = ⚠️ Audio message skipped: the recording could not be downloaded from WhatsApp. Please send it again.
+channel-whatsapp-web-voice-drop-transcription-failed = ⚠️ Audio message skipped: the recording could not be transcribed. Please try again, or send your message as text.
+channel-whatsapp-web-voice-drop-empty-transcript = ⚠️ Audio message skipped: nothing could be recognized in the recording. Please try again with a clearer recording.
 channel-signal-delivery-failure-note-one = (note: I couldn't deliver {$count} file.)
 channel-signal-delivery-failure-note-many = (note: I couldn't deliver {$count} files.)
 channel-line-bind-success = ✅ Paired! You can now chat.
@@ -682,6 +687,7 @@ cli-sop-valid = ✅ {$name} — valid
 cli-sop-deleted = Deleted SOP: {$name}
 cli-sop-renamed = Renamed SOP {$from} to {$to}
 cli-sop-warnings = ⚠️  {$name} — {$count} warning(s):
+cli-sop-unknown-step-bullet = Step {$step}: unknown step bullet '{$key}'
 cli-sop-all-passed = All SOPs passed validation.
 cli-sop-load-failed = ❌ {$name} — failed to load: {$error}
 cli-sop-load-failed-summary = {$count} SOP(s) failed to load.
@@ -839,10 +845,12 @@ cli-quickstart-peer-groups-prompt = Peer groups (Enter on a row to remove, + Add
 cli-quickstart-channel-to-authorize-prompt = Channel to authorize
 cli-quickstart-external-peers-prompt = External peers (comma- or newline-separated, blank for none)
 cli-quickstart-agent-alias-prompt = Agent alias
-cli-quickstart-edit-system-prompt = Edit system prompt in $EDITOR? (blank if you skip)
-cli-quickstart-personality-start-template = Start with template (open in $EDITOR)
-cli-quickstart-personality-start-current = Start from current content (open in $EDITOR)
-cli-quickstart-personality-start-scratch = Start from scratch (open in $EDITOR)
+cli-quickstart-editor-unavailable = No text editor was found. Continuing without changes. Set VISUAL or EDITOR before running Quickstart to edit these files.
+cli-quickstart-editor-failed = Could not edit the text: { $error }. Continuing without changes. Check VISUAL or EDITOR if this keeps happening.
+cli-quickstart-edit-system-prompt = Edit system prompt in a text editor? (blank if you skip)
+cli-quickstart-personality-start-template = Start with template (open in editor)
+cli-quickstart-personality-start-current = Start from current content (open in editor)
+cli-quickstart-personality-start-scratch = Start from scratch (open in editor)
 cli-quickstart-personality-skip = Skip
 cli-quickstart-esc-go-back = {" "}(Esc to go back)
 cli-quickstart-esc-return-checklist = {" "}(Esc to return to checklist)
@@ -1552,6 +1560,8 @@ turn-interrupted-by-user = [interrupted by user]
 # on this path, so the wording names the channel, not a user.
 turn-cancelled-client-rpc = [turn cancelled via client]
 turn-stream-interrupted = [stream interrupted]
+turn-interrupted-continue-text = The model stream stopped after partial output. Review the last visible text and ask to continue from there without repeating earlier work.
+turn-interrupted-verify-work = The model stream stopped after output began. Check which actions completed before continuing. Do not repeat any action whose result is still unknown.
 turn-single-tool-rounds-prompt = Use at most one tool call in each response. Wait for its result before choosing another tool call.
 turn-single-tool-rounds-unsupported = [Single-tool rounds are unavailable on the current provider route. Continuing with batch tool calls.]
 turn-single-tool-rounds-violation = The provider returned multiple tool calls under single-tool policy. No tools from this response were executed.
@@ -2031,7 +2041,11 @@ channel-approval-opt-reject-with-edit = Reject with edit
 # ── Peer-agent delivery ──
 peer-delivery-control-plane-unavailable = in-process peer delivery requires an available durable task store: {$error}
 peer-delivery-registration-failed = peer delivery rejected: {$error}
-peer-delivery-discord-external-peer = target {$target} is a Discord external peer (a user ID), but Discord delivery needs a channel or thread ID, so this send cannot be delivered; bots cannot DM other bots, and peer groups carry no channel mapping. Post in a channel or thread the peer shares with this agent and mention the peer there instead
+peer-delivery-route-required = target {$target} is an external peer on {$channel} with no route, so this send cannot be delivered: {$channel} identifies external peers by user, not by a place to post. Configure where messages to this peer are posted with a route in a peer group that lists this agent, [peer_groups.<name>.routes."<peer>"] destination = "<where to post>", or post where the peer can read it and mention the peer there
+peer-delivery-routes-unsupported = target {$target} has a route on {$channel}, but {$channel} does not support peer routes; remove the route from the peer groups that list this agent so messages go to the peer directly
+peer-delivery-route-conflict = target {$target} is routed differently on {$channel} by peer groups {$groups}; make those routes agree or keep the route in one group
+peer-delivery-routed = delivered to external peer {$target} on {$channel} by posting in {$destination}, the channel or thread its route names (readable by everyone there)
+peer-delivery-routed-failed = could not deliver to external peer {$target} on {$channel} in {$destination}, the channel or thread its route names: {$error}
 peer-delivery-accepted = accepted for in-process delivery to peer agent "{$recipient}" (task_id={$task_id})
 tool-git-operations-error-docker-runtime-write-unsupported = Git write commands are unavailable with the Docker runtime because they cannot be confined to its container.
 tool-spawn-subagent-model-hint-description = Optional. Run the SubAgent on the model of an operator-declared route instead of this agent's own model, e.g. a lighter or lower-reasoning one for broad, mechanical passes. Omit to use this agent's model.
@@ -2161,3 +2175,11 @@ cli-history-prune-error = Could not prune identity history. Check private storag
 delegate-goal-usage-unavailable = Single-call delegation is temporarily unavailable during a Goal because its usage cannot yet be accounted. No request was sent; the Goal can continue.
 delegate-goal-spawn-unavailable = Parallel and background delegation are unavailable during a Goal. No request was sent; the Goal can continue.
 peer-agent-goal-unavailable = Sending to an agent peer is unavailable during a Goal. No request was sent; the Goal can continue.
+
+# A scoped tool process must report its result before an independent operator
+# terminates the daemon. This is an accident guard, not an authorization boundary.
+service-control-active-turn-refused = Service stop, restart, or uninstall was not performed because this command is running inside an active agent turn. Finish and report the current result first, then have an independent operator run the service command. Do not unset the session marker or use another termination command to bypass this guard.
+
+# Durable transcript recovery record only; hydration does not send a message or
+# automatically replay tools. The preceding durable user row owns the request.
+channel-runtime-interrupted-request = [Request interrupted before a final result was recorded. Your preceding request is preserved. Some actions may already have completed; their outcomes are unverified here. Ask to continue from that request, first checking current state and operation receipts before repeating any external action. No automatic retry was started.]

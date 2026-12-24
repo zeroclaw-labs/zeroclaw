@@ -115,6 +115,8 @@ mod tests {
                 force_voice: false,
                 error_notice: false,
                 unfurl: Default::default(),
+                allowed_mentions: None,
+                routed_peer: None,
             })
             .await;
         assert!(result.is_ok());
@@ -138,6 +140,8 @@ mod tests {
                 force_voice: false,
                 error_notice: false,
                 unfurl: Default::default(),
+                allowed_mentions: None,
+                routed_peer: None,
             })
             .await;
         assert!(result.is_ok());

@@ -2518,6 +2518,48 @@ mod streaming_fallback_tests {
     }
 
     #[tokio::test]
+    async fn visible_stream_failure_after_tool_work_asks_for_verification() {
+        let non_stream_calls = Arc::new(AtomicUsize::new(0));
+        let provider = VisibleThenServerStreamFailureProvider {
+            non_stream_calls: Arc::clone(&non_stream_calls),
+        };
+        for history in [
+            ChatMessage::tool("done"),
+            ChatMessage::user("  [Tool results]\nwrite: done"),
+            ChatMessage::assistant(ChatMessage::pruned_tool_exchange_summary(1)),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let error = crate::agent::turn::stream_consume::consume_provider_streaming_response(
+                &provider,
+                &[ChatMessage::user("go"), history],
+                None,
+                &std::collections::HashSet::new(),
+                "test-model",
+                None,
+                None,
+                None,
+                Some(&tx),
+                false,
+                StreamReasoningMode::Status,
+                None,
+            )
+            .await
+            .expect_err("interruption after visible output");
+            assert!(
+                matches!(rx.recv().await, Some(zeroclaw_api::agent::TurnEvent::Chunk { delta }) if delta == "visible")
+            );
+            let guidance = crate::agent::terminal_completion_error_message(&error, None);
+            assert_eq!(
+                guidance,
+                Some(crate::i18n::get_required_cli_string(
+                    "turn-interrupted-verify-work"
+                ))
+            );
+        }
+        assert_eq!(non_stream_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn visible_stream_failure_preserves_partial_text_and_typed_server_cause_without_replay() {
         let non_stream_calls = Arc::new(AtomicUsize::new(0));
         let provider = VisibleThenServerStreamFailureProvider {
@@ -2608,7 +2650,7 @@ mod streaming_fallback_tests {
         assert_eq!(
             crate::agent::terminal_completion_error_message(&error, None),
             Some(crate::i18n::get_required_cli_string(
-                "cli-agent-error-provider-server"
+                "turn-interrupted-continue-text"
             ))
         );
         assert_eq!(non_stream_calls.load(Ordering::Relaxed), 0);
