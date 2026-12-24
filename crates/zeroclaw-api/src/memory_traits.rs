@@ -604,6 +604,13 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
         Ok(())
     }
 
+    /// Whether a write replaces the row found by an owner-scoped key lookup.
+    /// Opt in only if that row can reuse its slot in each unchanged quota
+    /// scope. Scope counting is independent (see [`Self::count_in_scope`]).
+    fn upserts_by_owner_and_key(&self) -> bool {
+        false
+    }
+
     /// Count rows within a namespace/category scope.
     ///
     /// Default is zero so quota enforcement remains opt-in until a backend
@@ -819,8 +826,8 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
     /// Store a memory entry attributed to an explicit agent UUID.
     /// Every backend must implement this explicitly so the agent_id
     /// is never silently dropped at storage time. Backends with
-    /// native agent_id columns (SqliteMemory, PostgresMemory,
-    /// LucidMemory) persist the attribution in SQL; MarkdownMemory
+    /// native agent_id columns (SqliteMemory, PostgresMemory)
+    /// persist the attribution in SQL; MarkdownMemory
     /// attributes via the per-agent directory path; QdrantMemory
     /// persists in the vector payload; NoneMemory is a no-op stub.
     /// `AgentScopedMemory` is the canonical caller.
@@ -867,8 +874,8 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
     /// Look up (or create) the identifier the backend uses to refer
     /// to the agent named by `alias`.
     ///
-    /// Backends with an `agents` table (SqliteMemory, PostgresMemory,
-    /// LucidMemory) return the row's UUID, inserting if absent.
+    /// Backends with an `agents` table (SqliteMemory, PostgresMemory)
+    /// return the row's UUID, inserting if absent.
     /// Backends without (MarkdownMemory, QdrantMemory, NoneMemory)
     /// return the alias verbatim — there is no UUID indirection at
     /// the storage layer, so the alias serves as the agent_id.

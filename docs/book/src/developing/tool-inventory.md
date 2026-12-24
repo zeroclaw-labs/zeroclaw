@@ -67,7 +67,7 @@ product integrations.
 | `cron_add`, `cron_list`, `cron_remove`, `cron_update`, `cron_run`, `cron_runs`, `schedule` | Scheduling affects autonomous execution, ownership, and run history; keep it policy-visible in core. |
 | `spawn_subagent`, `delegate`, `send_message_to_peer` | Delegation is part of the agent execution model and must share risk profiles, tools, memory, and parent/child constraints. |
 | `ask_user`, `escalate_to_human`, `reaction`, `poll`, `channel_room` | These are channel-bridging operator interaction primitives with late-bound channel handles and receipts. |
-| `sessions_current`, `sessions_list`, `sessions_history`, `sessions_send` | Session visibility and history access share the daemon/gateway session backend and agent ownership boundaries. `sessions_send` is a deprecated legacy Chat-history append: it does not notify or run a session. Use `send_message_to_peer` for agent-to-agent messaging. |
+| `sessions_current`, `sessions_list`, `sessions_history`, `sessions_send`, `session_prompt_list`, `session_prompt_set`, `session_prompt_delete` | Session visibility, history access, and persistent prompt management share the daemon/gateway session backend and agent ownership boundaries. `sessions_send` is a deprecated legacy Chat-history append: it does not notify or run a session. Use `send_message_to_peer` for agent-to-agent messaging. |
 | `model_routing_config`, `model_switch`, `proxy_config` | These expose the current model/proxy routing control plane and should not drift from config-source behavior. |
 | `TodoWrite` | Maintains the agent's structured task list inside the runtime tool surface; keep its stable tool name and lifecycle behavior in core. |
 | `read_skill` and skill-defined tools with `kind = "shell"`, `kind = "http"`, or `kind = "builtin"` | Skills are an intended extension surface, but the runtime bridge that turns installed skills into tools is core. |
@@ -89,7 +89,7 @@ boundaries because they add platform, dependency, network, or UI surface area.
 | `knowledge` | Config-gated knowledge surface. | Keep gated while relationship memory and graph workflows are still being promoted into user-facing docs and skills. |
 | `file_upload`, `file_upload_bundle`, `file_download` | Config-gated data movement. | Keep gated; these are policy-sensitive data movement tools and need an explicit replacement before externalization. |
 | `backup`, `data_management` | Backup mutates local state; data management currently exposes retention preview and storage statistics only. | Keep explicit config boundaries. Re-enable confirmed data-management purge only after its owned categories, confirmation/audit behavior, and rollback contract are defined. |
-| `screenshot`, `image_info`, `canvas` | Visual/UI tool surface. | Keep for now; classify with the visual/UI tool surface once plugin and dashboard boundaries settle. |
+| `screenshot`, `image_info`, `read_image`, `canvas` | Visual/UI tool surface. | Keep for now; classify with the visual/UI tool surface once plugin and dashboard boundaries settle. |
 | `llm_task` | Provider-dependent subtask execution. | Keep until provider-scoped subtask execution has a separate contract from delegation. |
 | `security_ops` | Config-gated security operations. | Keep gated; security operations need first-party policy visibility until a plugin can advertise equivalent permissions, receipts, and rollback. |
 | `verifiable_intent` | Config-gated trust policy. **The `vi_verify` tool is temporarily withheld from the model-visible registry.** | Keep gated and first-party; intent issuance and verification affect trust policy and should stay first-party until the credential boundary is stable. No chain verifier exists yet, so `vi_verify` is not registered even when `verifiable_intent.enabled = true`; enabling the section now only emits a warning naming that gap, traced at process startup, again on each daemon reload, and once more when a `zeroclaw config patch` turns the section from disabled to enabled, and reported by `zeroclaw doctor` and the config API as the `verifiable_intent_tool_withheld` validation warning so it survives `observability.log_persistence = "none"`. Withholding the tool does not remove the issuance and verification library paths, which remain available to embedders. Restore registration only behind a verify-and-evaluate path that consumes a verified chain result, retiring both channels in that same change. |
@@ -210,6 +210,7 @@ keeps constructing them.
 | Control plane | `model_switch`, `model_routing_config`, `proxy_config` | The turn-scoped model-switch state that the runtime tool loop installs. The last two mutate config: both rewrite the config file, and `proxy_config` also sets the process-wide runtime proxy that the HTTP request and web fetch tools read. They can be built from the tier-test inputs, so keeping them runtime-owned is a judgment call recorded here. |
 | Channel bridging | `ask_user`, `escalate_to_human`, `reaction`, `poll`, `channel_room`, `send_via`, `git_forge` | Late-bound channel maps that assembly returns to its caller, which fills them afterwards; `reaction` and `git_forge` share one map, `ask_user` and `send_via` share another. |
 | Sessions | `sessions_current`, `sessions_list`, `sessions_history`, `sessions_send` | The ACP session read view, which only the ACP agent path passes; the session backend itself is opened from config. |
+| Session prompts | `session_prompt_list`, `session_prompt_set`, `session_prompt_delete` | Opt-in SQLite Chat-session attachments. The runtime binds their access to the admitted session owner and applies name-keyed exact mutation approval, hook exclusion and sensitive-result handling; unsupported turn types cannot acquire that capability. |
 | SOP | `sop_list`, `sop_execute`, `sop_advance`, `sop_approve`, `sop_status`, `sop_workshop` | The SOP engine and audit logger. |
 | Skills | `read_skill` | The skills loader, and the channel prompt path selects the skills prompt mode by whether `read_skill` is available. |
 | Task list | `TodoWrite` | The runtime emits plan events only for this name, and that is the sole feed of the ZeroCode task tracker. |
@@ -233,7 +234,7 @@ application-owned tool source and for an optional-tools feature (proposed as
 
 | Family | Tools | Registered on a default config |
 |---|---|---|
-| Utilities | `calculator`, `weather`, `pushover`, `screenshot`, `image_info` | Always |
+| Utilities | `calculator`, `weather`, `pushover`, `screenshot`, `image_info`, `read_image` | Always |
 | Browser | `browser_open`, `browser`, `browser_delegate`, `text_browser` | `browser_open` yes, because the browser section is enabled by default; the others no |
 | Network | `http_request`, `web_search_tool` | Yes, both default to enabled |
 | SaaS integrations | `notion`, `jira`, `linkedin`, `composio`, `google_workspace`, `microsoft365` | No |
@@ -247,16 +248,16 @@ application-owned tool source and for an optional-tools feature (proposed as
 Registration on a default config follows the config defaults:
 `[browser].enabled`, `[http_request].enabled`, `[web_search].enabled`, and
 `[backup].enabled` default to true, while `[browser].automation_enabled` and
-every other gate in this table is off or unset. Nine tier 3 tools therefore
+every other gate in this table is off or unset. Ten tier 3 tools therefore
 register on a default config: `calculator`, `weather`, `pushover`,
-`screenshot`, `image_info`, `browser_open`, `http_request`, `web_search_tool`,
-and `backup`. Existing configs receive these nine tools without opting in, so
-any later gating must first migrate them.
+`screenshot`, `image_info`, `read_image`, `browser_open`, `http_request`,
+`web_search_tool`, and `backup`. Existing configs receive these ten tools
+without opting in, so any later gating must first migrate them.
 
 ### Deviation from the FND-001 baseline
 
 FND-001 D5 names eleven kernel tools and says "Everything else is registered by
-installed plugins." This classification deviates from that: 51 tools stay
+installed plugins." This classification deviates from that: 54 tools stay
 runtime-constructed beyond the eleven. Most need a runtime handle that
 `ToolRequest` does not carry, or have runtime behavior keyed on their names.
 The rest pass the tier test and are kept by judgment: `cron_list` and

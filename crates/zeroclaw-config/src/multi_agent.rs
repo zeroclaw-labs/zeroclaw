@@ -97,9 +97,6 @@ pub enum MemoryBackendKind {
     /// Markdown files in the agent's workspace
     /// (`crates/zeroclaw-memory/src/markdown.rs`).
     Markdown,
-    /// Hybrid local SQLite + external Lucid CLI
-    /// (`crates/zeroclaw-memory/src/lucid.rs`).
-    Lucid,
 }
 
 /// Per-agent workspace and cross-agent access configuration.
@@ -126,7 +123,7 @@ pub struct AgentWorkspaceConfig {
 }
 
 /// Per-agent memory backend selection and its persistence contract.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "agent_memory"]
 #[serde(default)]
@@ -134,6 +131,21 @@ pub struct AgentMemoryConfig {
     /// The backend kind this agent uses. Defaults to `Sqlite` for new
     /// agents; once an agent has on-disk data the value is locked.
     pub backend: MemoryBackendKind,
+    /// Whether recalled memories are injected into this agent's turns as a
+    /// `[Memory context]` block. `false` turns the block off for this agent
+    /// on every turn origin. The memory tools (`memory_recall`,
+    /// `memory_store`, ...), autosave and the workspace `MEMORY.md` are not
+    /// affected. Default `true`.
+    pub auto_recall: bool,
+}
+
+impl Default for AgentMemoryConfig {
+    fn default() -> Self {
+        Self {
+            backend: MemoryBackendKind::default(),
+            auto_recall: true,
+        }
+    }
 }
 
 /// Preferred output modality for a peer group.
@@ -232,7 +244,7 @@ pub struct A2aServerSection {
 /// a non-goal (peers are explicitly configured, not auto-discovered).
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[prefix = "a2a_client"]
+#[prefix = "a2a.client"]
 #[serde(default)]
 pub struct A2aClientConfig {
     /// Master switch for the outbound A2A client. Default `false`: no
@@ -376,6 +388,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn agent_memory_auto_recall_defaults_on() {
+        assert!(AgentMemoryConfig::default().auto_recall);
+        // A table that names only the backend keeps recall on.
+        let cfg: AgentMemoryConfig = toml::from_str("backend = \"sqlite\"").unwrap();
+        assert!(cfg.auto_recall);
+        let cfg: AgentMemoryConfig = toml::from_str("").unwrap();
+        assert!(cfg.auto_recall);
+    }
+
+    #[test]
+    fn agent_memory_auto_recall_can_be_turned_off() {
+        let cfg: AgentMemoryConfig = toml::from_str("auto_recall = false").unwrap();
+        assert!(!cfg.auto_recall);
+        assert_eq!(cfg.backend, MemoryBackendKind::default());
+    }
+
+    #[test]
     fn agent_alias_round_trips_through_serde() {
         // TOML's root must be a table; in real usage AgentAlias lives inside
         // structs. Round-tripping through JSON exercises the same serde path
@@ -434,7 +463,6 @@ external_peers = ["@user_1", "@user_2"]
             (MemoryBackendKind::Postgres, "\"postgres\""),
             (MemoryBackendKind::Qdrant, "\"qdrant\""),
             (MemoryBackendKind::Markdown, "\"markdown\""),
-            (MemoryBackendKind::Lucid, "\"lucid\""),
         ];
         for (kind, expected) in cases {
             let json = serde_json::to_string(&kind).unwrap();
@@ -442,6 +470,22 @@ external_peers = ["@user_1", "@user_2"]
             let back: MemoryBackendKind = serde_json::from_str(&json).unwrap();
             assert_eq!(back, kind);
         }
+    }
+
+    /// The Lucid backend was removed, so `lucid` no longer names a variant
+    /// and a config holding it fails to deserialize. Load replaces it with
+    /// `sqlite` before deserializing (`migration::RETIRED_VALUES`); without
+    /// that, the resilient load would drop the whole `[agents]` section.
+    #[test]
+    fn memory_backend_kind_no_longer_accepts_lucid() {
+        for spelled in ["\"lucid\"", "\"Lucid\""] {
+            assert!(
+                serde_json::from_str::<MemoryBackendKind>(spelled).is_err(),
+                "{spelled}"
+            );
+        }
+        let agent: Result<AgentMemoryConfig, _> = toml::from_str("backend = \"lucid\"\n");
+        assert!(agent.is_err(), "{agent:?}");
     }
 
     #[test]
