@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeroclaw_api::channel::{
-    Channel, ChannelMessage, ChannelModelPickerRequest, ListenerHealth, ProgressEvent, SendMessage,
+    Channel, ChannelMessage, ChannelModelPickerRequest, ListenerHealth, ProgressEvent,
+    SendDelivery, SendMessage,
 };
 use zeroclaw_config::schema::{
     Config, DEFAULT_MULTI_MESSAGE_DELAY_MS, StreamMode, TELEGRAM_OFFICIAL_API_BASE_URL,
@@ -6080,6 +6081,14 @@ impl TelegramChannel {
             || self.destination_is_voice_peer(recipient)
     }
 
+    /// Whether [`Self::queue_voice_reply`] would actually enqueue a voice note.
+    fn voice_reply_would_queue(&self, recipient: &str, content: &str, force: bool) -> bool {
+        if !force && !self.is_voice_chat(recipient) {
+            return false;
+        }
+        self.tts_manager.is_some() && crate::util::voice_reply_skip_reason(content).is_none()
+    }
+
     fn discard_voice_draft(&self, recipient: &str, draft_id: &str) {
         self.voice_drafts
             .lock()
@@ -11739,6 +11748,20 @@ impl Channel for TelegramChannel {
             .await
             .map(|_| ())
             .map_err(|e| e.source)
+    }
+
+    async fn send_with_delivery(&self, message: &SendMessage) -> anyhow::Result<SendDelivery> {
+        let content = strip_tool_call_tags(&message.content);
+        let voice_only = !message.suppress_voice
+            && (self.destination_is_voice_peer(&message.recipient) || message.force_voice);
+        let voice_would_queue =
+            self.voice_reply_would_queue(&message.recipient, &content, message.force_voice);
+        self.send(message).await?;
+        if voice_only && !voice_would_queue {
+            Ok(SendDelivery::NotDelivered)
+        } else {
+            Ok(SendDelivery::Delivered)
+        }
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {

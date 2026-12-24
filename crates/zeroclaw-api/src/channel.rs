@@ -921,6 +921,15 @@ impl ChannelMessage {
     }
 }
 
+/// Whether a successful channel send produced equivalent user-visible output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendDelivery {
+    /// The body reached the destination as text, voice, or another equivalent form.
+    Delivered,
+    /// The adapter accepted the call but did not deliver the body.
+    NotDelivered,
+}
+
 impl SendMessage {
     pub fn reply_to(msg: &ChannelMessage, content: impl Into<String>) -> Self {
         let mut references = msg.references.clone();
@@ -1156,6 +1165,17 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
 
     /// Send a message through this channel
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()>;
+
+    /// Send a message and report whether equivalent user-visible output landed.
+    ///
+    /// `Ok(())` from [`Self::send`] is not always proof of delivery: some
+    /// adapters return success after dropping or skipping the body. Callers
+    /// that treat a send as a completed delivery, such as the same-turn
+    /// `send_via` duplicate guard, must use this method. The default maps a
+    /// successful [`Self::send`] to [`SendDelivery::Delivered`].
+    async fn send_with_delivery(&self, message: &SendMessage) -> anyhow::Result<SendDelivery> {
+        self.send(message).await.map(|()| SendDelivery::Delivered)
+    }
 
     /// Send the completed assistant response for a turn.
     ///

@@ -13,7 +13,7 @@ use zeroclaw_api::attribution::{Attributable, Role};
 use zeroclaw_api::channel::{
     Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage,
     ChannelModelPickerRequest, DraftProgress, PollRequest, ProgressEvent, RoomCreationOptions,
-    SendMessage,
+    SendDelivery, SendMessage,
 };
 use zeroclaw_config::schema::{DEFAULT_REPLY_QUEUE_DEPTH, HasReplyPacing, PACING_RECIPIENT_CAP};
 
@@ -69,28 +69,33 @@ impl PacedOp {
     }
 
     /// Dispatch to the correct inner-channel method for this op.
-    async fn dispatch(self, inner: &Arc<dyn Channel>) -> Result<()> {
+    async fn dispatch(self, inner: &Arc<dyn Channel>) -> Result<SendDelivery> {
         match self {
-            Self::Send(message) => inner.send(&message).await,
-            Self::SendFinal(message) => inner.send_final(&message).await,
-            Self::SendPoll(poll) => inner.send_poll(&poll).await,
+            Self::Send(message) => inner.send_with_delivery(&message).await,
+            Self::SendFinal(message) => inner
+                .send_final(&message)
+                .await
+                .map(|()| SendDelivery::Delivered),
+            Self::SendPoll(poll) => inner
+                .send_poll(&poll)
+                .await
+                .map(|()| SendDelivery::Delivered),
             Self::FinalizeDraft {
                 recipient,
                 message_id,
                 text,
                 suppress_voice,
                 force_voice,
-            } => {
-                inner
-                    .finalize_draft_with_modality(
-                        &recipient,
-                        &message_id,
-                        &text,
-                        suppress_voice,
-                        force_voice,
-                    )
-                    .await
-            }
+            } => inner
+                .finalize_draft_with_modality(
+                    &recipient,
+                    &message_id,
+                    &text,
+                    suppress_voice,
+                    force_voice,
+                )
+                .await
+                .map(|()| SendDelivery::Delivered),
         }
     }
 }
@@ -101,7 +106,7 @@ struct PendingSend {
     /// One-shot back-channel for delivering the eventual send result to
     /// the caller. The caller awaits this so a paced `send()` still
     /// returns the inner channel's result rather than swallowing it.
-    reply: oneshot::Sender<Result<()>>,
+    reply: oneshot::Sender<Result<SendDelivery>>,
     expires_with_caller: bool,
 }
 
@@ -218,7 +223,7 @@ impl PacedChannel {
         })
     }
 
-    async fn paced_dispatch(&self, op: PacedOp) -> Result<()> {
+    async fn paced_dispatch(&self, op: PacedOp) -> Result<SendDelivery> {
         let recipient_key = op.recipient().to_string();
         let expires_with_caller = EPHEMERAL_PROGRESS.try_with(|_| ()).is_ok();
 
@@ -252,7 +257,7 @@ impl PacedChannel {
                     .position(|pending| pending.expires_with_caller)
                     .and_then(|index| state.queue.remove(index))
                 {
-                    let _ = superseded.reply.send(Ok(()));
+                    let _ = superseded.reply.send(Ok(SendDelivery::Delivered));
                 }
             }
             // A cancelled poll no longer needs a slot. Scan only on pressure.
@@ -450,12 +455,19 @@ impl Channel for PacedChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> Result<()> {
+        self.paced_dispatch(PacedOp::Send(message.clone()))
+            .await
+            .map(|_| ())
+    }
+
+    async fn send_with_delivery(&self, message: &SendMessage) -> Result<SendDelivery> {
         self.paced_dispatch(PacedOp::Send(message.clone())).await
     }
 
     async fn send_final(&self, message: &SendMessage) -> Result<()> {
         self.paced_dispatch(PacedOp::SendFinal(message.clone()))
             .await
+            .map(|_| ())
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
@@ -643,6 +655,7 @@ impl Channel for PacedChannel {
             force_voice: false,
         })
         .await
+        .map(|_| ())
     }
 
     fn supports_voice_draft_finalization(&self) -> bool {
@@ -665,6 +678,7 @@ impl Channel for PacedChannel {
             force_voice,
         })
         .await
+        .map(|_| ())
     }
 
     async fn cancel_draft(&self, recipient: &str, message_id: &str) -> Result<()> {
@@ -724,7 +738,9 @@ impl Channel for PacedChannel {
         if !self.inner.supports_native_polls() {
             return self.inner.send_poll(poll).await;
         }
-        self.paced_dispatch(PacedOp::SendPoll(poll.clone())).await
+        self.paced_dispatch(PacedOp::SendPoll(poll.clone()))
+            .await
+            .map(|_| ())
     }
 
     /// Must be forwarded explicitly: the trait default returns `None`, so
