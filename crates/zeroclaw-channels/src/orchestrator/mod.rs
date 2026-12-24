@@ -17019,7 +17019,19 @@ fn build_configured_discord_channel(
     .with_approval_timeout_secs(dc.approval_timeout_secs)
     .with_slash_commands(dc.slash_commands)
     .with_slash_command_scope(dc.slash_command_scope)
-    .with_slash_builtin_ask(dc.slash_builtin_ask)
+    .with_slash_builtin_ask_resolver({
+        let cfg_arc = config_arc.clone();
+        let alias = alias.to_string();
+        Arc::new(move || {
+            cfg_arc
+                .read()
+                .channels
+                .discord
+                .get(&alias)
+                .map(|dc| dc.slash_builtin_ask)
+                .unwrap_or(true)
+        })
+    })
     .with_intents_mask(dc.intents_mask)
     .with_reaction_notifications(dc.reaction_notifications);
 
@@ -61163,6 +61175,77 @@ This is an example JSON object for profile settings."#;
         media_server.verify().await;
         whisper_server.verify().await;
         decoy_server.verify().await;
+    }
+
+    /// Production Discord wiring must resolve `slash_builtin_ask` from live
+    /// config when READY builds the command list. A published change without
+    /// rebuilding the channel has to be visible on the next READY.
+    #[cfg(feature = "channel-discord")]
+    #[test]
+    fn configured_discord_ready_reads_live_slash_builtin_ask() {
+        let mut config = Config::default();
+        config.channels.discord.insert(
+            "community".to_string(),
+            zeroclaw_config::schema::DiscordConfig {
+                enabled: true,
+                bot_token: "test-token".into(),
+                slash_commands: true,
+                slash_builtin_ask: true,
+                ..Default::default()
+            },
+        );
+        let authority = zeroclaw_runtime::LiveConfigAuthority::for_tests(config);
+        let config_arc = authority.live_handle();
+        let channel = {
+            let config = config_arc.read();
+            build_configured_discord_channel(
+                &config_arc,
+                &config,
+                "community",
+                config
+                    .channels
+                    .discord
+                    .get("community")
+                    .expect("configured Discord alias"),
+            )
+        };
+
+        let first = channel.ready_slash_registration_body(&[]);
+        let first_names: Vec<&str> = first
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|command| command.get("name").and_then(|name| name.as_str()))
+            .collect();
+        assert!(
+            first_names.contains(&"ask"),
+            "initial READY body should include /ask"
+        );
+
+        let mut updated = authority.snapshot_config();
+        updated
+            .channels
+            .discord
+            .get_mut("community")
+            .expect("discord alias")
+            .slash_builtin_ask = false;
+        authority.publish_for_test(updated);
+
+        let second = channel.ready_slash_registration_body(&[]);
+        let second_names: Vec<&str> = second
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|command| command.get("name").and_then(|name| name.as_str()))
+            .collect();
+        assert!(
+            !second_names.contains(&"ask"),
+            "published slash_builtin_ask=false must be observed on the next READY without rebuilding the channel"
+        );
+        assert!(
+            second_names.contains(&"model"),
+            "opting out of /ask must keep the built-in chat commands"
+        );
     }
 
     // Regression: Voice Wake bound its transcription manager to its own
