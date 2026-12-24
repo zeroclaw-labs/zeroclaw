@@ -4158,6 +4158,22 @@ mod tests {
     }
 
     #[test]
+    fn turn_model_refusals_are_translated_in_every_locale() {
+        let args = [("profile", "openai.green"), ("error", "no API key")];
+        for key in ["rpc-turn-model-unavailable", "rpc-turn-model-overtaken"] {
+            let english = get_english_cli_string_with_args(key, &args);
+            for (source, locale) in committed_locale_sources() {
+                let refusal = format_ftl_message(source, locale, key, &args)
+                    .unwrap_or_else(|| panic!("{locale}: {key} should format"));
+                assert!(refusal.contains("`openai.green`"), "{locale}: {refusal}");
+                assert_eq!(refusal == english, locale == "en", "{locale}: {refusal}");
+                let gives_cause = refusal.contains("no API key");
+                assert_eq!(gives_cause, key.ends_with("unavailable"), "{refusal}");
+            }
+        }
+    }
+
+    #[test]
     fn terminal_completion_messages_are_owned_by_each_locale() {
         for (source, locale) in committed_locale_sources() {
             for key in [

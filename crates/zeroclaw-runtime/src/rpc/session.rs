@@ -1522,16 +1522,10 @@ impl SessionStore {
                 }
             }
         }
-        let refusal = match failure {
-            Some(error) => format!(
-                "cannot set up provider profile `{model_provider}` for this session; fix it or \
-                 choose another model, then retry: {error}"
-            ),
+        let (refusal, error) = match &failure {
+            Some(error) => ("rpc-turn-model-unavailable", error.as_str()),
             // Another write overtook each attempt. The profile can be fine.
-            None => format!(
-                "the config changed while provider profile `{model_provider}` was being set up \
-                 for this session; retry"
-            ),
+            None => ("rpc-turn-model-overtaken", "the config kept changing"),
         };
         ::zeroclaw_log::record!(
             WARN,
@@ -1540,12 +1534,15 @@ impl SessionStore {
                 .with_attrs(::serde_json::json!({
                     "session_id": id,
                     "model_provider": model_provider,
-                    "error": refusal,
+                    "error": error,
                 })),
             "Could not rebuild the model this turn selected with the saved provider settings; \
              the session refuses prompts until that works or another model is chosen"
         );
-        Err(refusal)
+        Err(crate::i18n::get_required_cli_string_with_args(
+            refusal,
+            &[("profile", &model_provider), ("error", error)],
+        ))
     }
 
     /// Hold this guard for the turn to exclude profile, batch, route and

@@ -1870,6 +1870,10 @@ cli-agent-error-provider-refusal = The model's safety system declined this reque
 cli-agent-error-provider-output-limit = The provider reached its output token limit before completing the response. Raise max_tokens on this provider profile and try again.
 cli-agent-error-provider-invalid-terminal = The provider sent invalid terminal metadata. The response is incomplete.
 cli-agent-error-provider-partial-response = Partial response:
+# A session refuses prompts until the model its last turn chose can be set up
+# with the saved config. Every RPC client shows these. The log stays in English.
+rpc-turn-model-unavailable = Could not set up provider profile `{$profile}` for this session. Fix it or choose another model, then retry: {$error}
+rpc-turn-model-overtaken = The config changed while provider profile `{$profile}` was being set up for this session. Retry.
 cli-doctor-context-window-ok = {$provider_ref}: context window: {$context_window} tokens
 cli-doctor-context-window-zero = {$provider_ref}: context_window is 0 (invalid; set it to the model's real context limit)
 cli-doctor-context-window-unset = {$provider_ref}: no context_window set — will use {$fallback} token fallback when selected; likely far below this model's real limit; set context_window on this profile

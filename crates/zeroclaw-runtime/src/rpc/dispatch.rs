@@ -49538,8 +49538,11 @@ mod tests {
         // The profile works, so the message must not ask for a repair.
         let refused = ended(next).await.unwrap_err();
         assert_eq!(refused.code, SESSION_BUSY, "{}", refused.message);
-        let reason = "the config changed while";
-        assert!(refused.message.starts_with(reason), "{}", refused.message);
+        let overtaken = crate::i18n::get_required_cli_string_with_args(
+            "rpc-turn-model-overtaken",
+            &[("profile", "custom.slow")],
+        );
+        assert_eq!(refused.message, overtaken);
         assert_outcome(&dispatcher, &sid, "blue.max_tokens", PENDING).await;
 
         slow.let_next_pass();
