@@ -3663,9 +3663,10 @@ async fn run_tool_call_loop_scoped<'a>(
                     // for recovery advice without changing provider exposure.
                     interrupted.check_tool_effects |= !iteration_tool_specs.tool_specs.is_empty();
                     if !interrupted.partial_text.is_empty() {
+                        let partial_text = scrub_credentials(&interrupted.partial_text);
                         let msg = ChatMessage::assistant(format!(
                             "{}\n\n{}",
-                            interrupted.partial_text,
+                            partial_text,
                             crate::i18n::get_required_cli_string("turn-stream-interrupted")
                         ));
                         turn_state.push_dual(msg);
@@ -10039,20 +10040,26 @@ mod sop_step_reassembly_tests {
             ChatMessage::system("ordinary system"),
             ChatMessage::user("initial request"),
         ];
+        let calls = vec![zeroclaw_providers::ToolCall {
+            id: "private-call".into(),
+            name: "session_prompt_list".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        }];
         history_append::append_tool_round_to_history(
             &mut history,
-            String::from("listing complete"),
-            &[],
+            ChatMessage::assistant_tool_calls("listing complete", calls.clone(), None),
+            &calls,
             &[results_collect::ToolRoundResult {
                 success: false,
                 tool_name: String::new(),
-                tool_call_id: None,
+                tool_call_id: Some("private-call".into()),
                 output: "LIST_CANARY".into(),
                 attachments: Vec::new(),
                 sensitive_session_prompt: true,
             }],
             "LIST_CANARY",
-            false,
+            true,
         );
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider = CaptureProvider {

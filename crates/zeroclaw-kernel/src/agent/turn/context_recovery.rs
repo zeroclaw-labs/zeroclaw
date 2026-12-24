@@ -259,18 +259,10 @@ pub(crate) async fn try_recover_context_overflow(
     .await;
     if let Some(capture) = capture {
         if outcome.recovered() {
-            let messages = injected_memory_preamble.as_ref().map_or_else(
-                || crate::agent::Agent::replay_loop_messages_for_retention(history),
-                |target| {
-                    crate::agent::Agent::replay_loop_messages_with_memory(
-                        history,
-                        &target.preamble,
-                        target.index,
-                    )
-                },
-            );
+            let retained =
+                super::retained_context_snapshot(injected_memory_preamble, history, *crumb_present);
             let snapshot = zeroclaw_api::session_events::capture::ContextSnapshot {
-                messages,
+                messages: retained.retained_messages,
                 history_has_trim_breadcrumb: Some(*crumb_present),
             };
             capture
@@ -543,7 +535,7 @@ mod tests {
             };
             let mut history = vec![
                 ChatMessage::system("private system"),
-                ChatMessage::system("committed context summary"),
+                ChatMessage::user("committed context summary"),
                 ChatMessage::user("old ".repeat(4000)),
                 ChatMessage::assistant("old reply"),
                 ChatMessage::user(format!("{preamble}current request")),
