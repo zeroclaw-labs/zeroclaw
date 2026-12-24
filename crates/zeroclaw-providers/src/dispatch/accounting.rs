@@ -1317,8 +1317,12 @@ pub(crate) fn current_billable_usage() -> Option<TokenUsage> {
                         } => usage,
                         _ => continue,
                     };
-                    let input = usage.input_tokens?;
-                    let output = usage.output_tokens?;
+                    // An incomplete observation cannot participate in this
+                    // compatibility total, but must not erase other attempts.
+                    let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens)
+                    else {
+                        continue;
+                    };
                     let cached = usage.cached_input_tokens.unwrap_or(0);
                     let creation = usage.cache_creation_input_tokens.unwrap_or(0);
                     match &mut total {
@@ -2181,6 +2185,33 @@ mod tests {
                 assert_eq!(
                     (total.input_tokens, total.output_tokens),
                     (Some(37), Some(4))
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn incomplete_stream_observation_does_not_erase_other_usage() {
+        let collector = CallAccountingCollector::default();
+        collector
+            .scope(async {
+                let first = AttemptLease::begin("provider".into(), "first".into()).unwrap();
+                first.poll_scope(|| {
+                    finish_current_attempt_after_completed_response(Some(chain_usage(10, 2)));
+                });
+                let second = AttemptLease::begin("provider".into(), "second".into()).unwrap();
+                second.poll_scope(|| {
+                    NativeIncompleteObserver::current()
+                        .unwrap()
+                        .record_untrusted_stream_usage(Some(TokenUsage {
+                            output_tokens: Some(3),
+                            ..TokenUsage::default()
+                        }));
+                });
+                let total = current_billable_usage().expect("first attempt remains observable");
+                assert_eq!(
+                    (total.input_tokens, total.output_tokens),
+                    (Some(10), Some(2))
                 );
             })
             .await;
