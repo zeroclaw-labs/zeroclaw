@@ -8,7 +8,9 @@ use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, watch};
 use zeroclaw_config::schema::Config;
-use zeroclaw_runtime::live_config_authority::{GatewayPortActivation, GatewayPortOwner};
+use zeroclaw_runtime::live_config_authority::{
+    GatewayPortActivation, GatewayPortOwner, only_gateway_port_changed,
+};
 
 /// The accept loop owns this guard. A concurrent status read or prepare
 /// temporarily borrowing the slot must not hold the port open past shutdown.
@@ -24,9 +26,50 @@ pub(super) struct GatewayListener {
     socket: Mutex<Option<TcpListener>>,
     changed: Notify,
     stopping: watch::Receiver<bool>,
-    // The installed transport, not a later edit to the host or TLS policy.
+    scope: MoveScope,
+}
+
+/// Where a gateway may take a new port without a reload. It keeps what the
+/// gateway was started with, so a later edit to the host, the transport or the
+/// prefix can't widen it.
+struct MoveScope {
     eligible: bool,
     prefix: Option<String>,
+}
+
+impl MoveScope {
+    fn new(installed: &Config, addr: SocketAddr, pinned: bool) -> Self {
+        Self {
+            eligible: !pinned
+                && installed.gateway.port == addr.port()
+                && supports_rebind(installed, addr),
+            prefix: installed.gateway.path_prefix.clone(),
+        }
+    }
+
+    fn allows(&self, candidate: &Config, addr: SocketAddr) -> bool {
+        self.eligible
+            && supports_rebind(candidate, addr)
+            && candidate.gateway.path_prefix == self.prefix
+    }
+}
+
+/// Where a starting gateway listens. One that couldn't bind has no listener to
+/// move, so its next attempt takes a saved port under the rules of a live move.
+/// Anything else that was saved waits for the reload.
+pub(super) fn start_addr(
+    installed: &Config,
+    addr: SocketAddr,
+    pinned: bool,
+    saved: &Config,
+) -> SocketAddr {
+    if only_gateway_port_changed(installed, saved)
+        && MoveScope::new(installed, addr, pinned).allows(saved, addr)
+    {
+        SocketAddr::new(addr.ip(), saved.gateway.port)
+    } else {
+        addr
+    }
 }
 
 fn supports_rebind(config: &Config, addr: SocketAddr) -> bool {
@@ -54,10 +97,7 @@ impl GatewayListener {
             socket: Mutex::new(Some(listener)),
             changed: Notify::new(),
             stopping,
-            eligible: !pinned
-                && config.gateway.port == addr.port()
-                && supports_rebind(config, addr),
-            prefix: config.gateway.path_prefix.clone(),
+            scope: MoveScope::new(config, addr, pinned),
         })
     }
 
@@ -111,10 +151,7 @@ impl GatewayPortOwner for GatewayListener {
         else {
             return Ok(None);
         };
-        if !self.eligible
-            || !supports_rebind(candidate, active)
-            || candidate.gateway.path_prefix != self.prefix
-        {
+        if !self.scope.allows(candidate, active) {
             return Ok(None);
         }
         ensure!(!*self.stopping.borrow(), "gateway listener is stopping");
@@ -176,6 +213,41 @@ mod tests {
         (config, listener, stop)
     }
 
+    /// Settings that keep the gateway on its port until a reload.
+    const RELOAD_ONLY: [&str; 9] = [
+        "host",
+        "tls",
+        "port",
+        "tunnel",
+        "runner",
+        "webauthn",
+        "oidc",
+        "environment",
+        "prefix",
+    ];
+
+    fn change(config: &mut Config, setting: &str) {
+        match setting {
+            "host" => config.gateway.host = "127.0.0.2".into(),
+            "tls" => {
+                config.gateway.tls = Some(zeroclaw_config::schema::GatewayTlsConfig {
+                    enabled: true,
+                    ..Default::default()
+                })
+            }
+            "port" => config.gateway.port = 0,
+            "tunnel" => config.tunnel.tunnel_provider = "custom".into(),
+            "runner" => config.claude_code_runner.enabled = true,
+            "webauthn" => config.security.webauthn.enabled = true,
+            "oidc" => config.gateway.dashboard_sign_in.oidc.push("local".into()),
+            "environment" => {
+                config.env_overridden_paths.insert("gateway.port".into());
+            }
+            "prefix" => config.gateway.path_prefix = Some("/other".into()),
+            _ => unreachable!(),
+        }
+    }
+
     #[tokio::test]
     async fn gateway_port_handoff_reselects_a_still_bound_port_without_rebinding() {
         let (config, listener, _stop) = fixture(false).await;
@@ -210,44 +282,62 @@ mod tests {
         let override_port =
             GatewayListener::new(other, actual, &config, false, listener.stopping.clone());
         assert!(override_port.prepare(&config).unwrap().is_none());
-        for field in [
-            "host",
-            "tls",
-            "port",
-            "tunnel",
-            "runner",
-            "webauthn",
-            "oidc",
-            "environment",
-            "prefix",
-        ] {
+        for setting in RELOAD_ONLY {
             let mut edited = config.clone();
-            match field {
-                "host" => edited.gateway.host = "127.0.0.2".into(),
-                "tls" => {
-                    edited.gateway.tls = Some(zeroclaw_config::schema::GatewayTlsConfig {
-                        enabled: true,
-                        ..Default::default()
-                    })
-                }
-                "port" => edited.gateway.port = 0,
-                "tunnel" => edited.tunnel.tunnel_provider = "custom".into(),
-                "runner" => edited.claude_code_runner.enabled = true,
-                "webauthn" => edited.security.webauthn.enabled = true,
-                "oidc" => edited.gateway.dashboard_sign_in.oidc.push("local".into()),
-                "environment" => {
-                    edited.env_overridden_paths.insert("gateway.port".into());
-                }
-                "prefix" => edited.gateway.path_prefix = Some("/other".into()),
-                _ => unreachable!(),
-            }
+            change(&mut edited, setting);
             assert!(
                 listener.clone().prepare(&edited).unwrap().is_none(),
-                "{field}"
+                "{setting}"
             );
         }
         let (cli, pinned, _stop) = fixture(true).await;
         assert!(pinned.prepare(&cli).unwrap().is_none());
+    }
+
+    #[test]
+    fn gateway_port_handoff_start_attempt_follows_the_live_move_rules() {
+        let own = SocketAddr::from(([127, 0, 0, 1], 41000));
+        let saved = SocketAddr::from(([127, 0, 0, 1], 41001));
+        let save_port = |config: &Config| {
+            let mut config = config.clone();
+            config.gateway.port = saved.port();
+            config
+        };
+        let mut config = Config::default();
+        config.gateway.host = own.ip().to_string();
+        config.gateway.port = own.port();
+        assert_eq!(start_addr(&config, own, false, &config), own);
+        assert_eq!(start_addr(&config, own, false, &save_port(&config)), saved);
+        assert_eq!(start_addr(&config, own, true, &save_port(&config)), own);
+        for setting in RELOAD_ONLY {
+            let mut mixed = save_port(&config);
+            change(&mut mixed, setting);
+            assert_eq!(start_addr(&config, own, false, &mixed), own, "{setting}");
+            // The same setting from the start, then only a port edit. A move
+            // keeps the prefix, so only a change of it has to wait.
+            let mut started = config.clone();
+            change(&mut started, setting);
+            let expected = if setting == "prefix" { saved } else { own };
+            assert_eq!(
+                start_addr(&started, own, false, &save_port(&started)),
+                expected,
+                "started with {setting}"
+            );
+            // Undoing it later can't make this gateway able to move.
+            assert!(
+                !MoveScope::new(&started, own, false).allows(&save_port(&config), own),
+                "started with {setting}, since undone"
+            );
+        }
+        let mut mixed = save_port(&config);
+        mixed.gateway.require_pairing = !config.gateway.require_pairing;
+        assert_eq!(start_addr(&config, own, false, &mixed), own);
+        let everywhere = SocketAddr::from(([0, 0, 0, 0], own.port()));
+        config.gateway.host = "0.0.0.0".into();
+        assert_eq!(
+            start_addr(&config, everywhere, false, &save_port(&config)),
+            everywhere
+        );
     }
 
     #[tokio::test]
@@ -326,6 +416,60 @@ mod tests {
         assert_eq!(&message, b"open");
     }
 
+    /// A connection outlives the listener that accepted it and keeps that port
+    /// in use. On Linux, binding the port again needs address reuse on both the
+    /// closed listener and the new one. `std` and Tokio set it everywhere
+    /// except on Windows.
+    #[tokio::test]
+    async fn gateway_port_handoff_returns_to_a_port_with_an_open_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (original, listener, _stop) = fixture(false).await;
+        let first = SocketAddr::from(([127, 0, 0, 1], original.gateway.port));
+        let mut client = TcpStream::connect(first).await.unwrap();
+        let (mut held, _) = listener.accept(None).await.unwrap();
+        let mut moved = original.clone();
+        moved.gateway.port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let leave = listener.clone().prepare(&moved).unwrap().unwrap();
+        assert!(leave());
+        assert_eq!(listener.bound_port(), Some(moved.gateway.port));
+        // Control: the open connection blocks a new socket without that option.
+        #[cfg(unix)]
+        assert_eq!(
+            tokio::net::TcpSocket::new_v4()
+                .unwrap()
+                .bind(first)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        let come_back = listener.clone().prepare(&original).unwrap().unwrap();
+        assert!(come_back());
+        assert_eq!(listener.bound_port(), Some(first.port()));
+        let mut fresh = TcpStream::connect(first).await.unwrap();
+        let (mut served, peer) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept(None))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(peer, fresh.local_addr().unwrap());
+        assert_eq!(served.local_addr().unwrap(), first);
+        // The connection from before both moves works, and so does the new one.
+        for (near, far) in [(&mut client, &mut held), (&mut fresh, &mut served)] {
+            let mut message = [0u8; 4];
+            near.write_all(b"ping").await.unwrap();
+            far.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"ping");
+            far.write_all(b"pong").await.unwrap();
+            near.read_exact(&mut message).await.unwrap();
+            assert_eq!(&message, b"pong");
+        }
+    }
+
     #[tokio::test]
     async fn gateway_port_handoff_scopes_and_retires_one_owner() {
         let (mut candidate, listener, _stop) = fixture(false).await;
@@ -373,6 +517,10 @@ mod tests {
     #[tokio::test]
     async fn gateway_port_handoff_local_rpc_refuses_busy_and_moves_on_retry() {
         use zeroclaw_runtime::rpc::{context::RpcContext, local, session::SessionStore};
+        assert!(
+            std::env::var_os("ZEROCLAW_SOCKET").is_none(),
+            "ZEROCLAW_SOCKET would point this test at a live daemon; unset it"
+        );
         let tmp = tempfile::tempdir().unwrap();
         let (mut config, listener, _stop) = fixture(false).await;
         config.config_path = tmp.path().join("config.toml");
@@ -407,7 +555,15 @@ mod tests {
             )
         };
         let before = authority.published_revision();
-        assert!(edit().await.is_err());
+        let refusal = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+            "gateway-port-unavailable",
+            &[("port", &port.to_string())],
+        );
+        assert!(refusal.contains(&port.to_string()), "{refusal}");
+        match edit().await.unwrap_err() {
+            local::LocalRpcCallError::Remote { message, .. } => assert_eq!(message, refusal),
+            other => panic!("the daemon must refuse the edit itself: {other}"),
+        }
         assert_eq!(authority.published_revision(), before);
         assert_eq!(authority.bound_gateway_port(), Some(config.gateway.port));
         assert!(!config.config_path.exists());

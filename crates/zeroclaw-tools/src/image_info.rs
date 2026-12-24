@@ -86,6 +86,41 @@ impl ImageInfoTool {
                 }
             }
             "jpeg" => Self::jpeg_dimensions(bytes),
+            "webp" => Self::webp_dimensions(bytes),
+            _ => None,
+        }
+    }
+
+    /// Read the canvas size from the first chunk of a WebP file, which is
+    /// `VP8 ` (lossy), `VP8L` (lossless) or `VP8X` (extended).
+    fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+        match bytes.get(12..16)? {
+            b"VP8 " => {
+                // Frame tag (3 bytes), then the start code 9d 01 2a, then
+                // 14-bit width and height (little-endian, top 2 bits scale).
+                if bytes.get(23..26)? != [0x9D, 0x01, 0x2A] {
+                    return None;
+                }
+                let w = u16::from_le_bytes([*bytes.get(26)?, *bytes.get(27)?]) & 0x3FFF;
+                let h = u16::from_le_bytes([*bytes.get(28)?, *bytes.get(29)?]) & 0x3FFF;
+                Some((u32::from(w), u32::from(h)))
+            }
+            b"VP8L" => {
+                // Signature 0x2f, then 14-bit width-1 and 14-bit height-1.
+                if *bytes.get(20)? != 0x2F {
+                    return None;
+                }
+                let b = bytes.get(21..25)?;
+                let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+            }
+            b"VP8X" => {
+                // Flags (4 bytes), then 24-bit canvas width-1 and height-1.
+                let b = bytes.get(24..30)?;
+                let w = u32::from_le_bytes([b[0], b[1], b[2], 0]) + 1;
+                let h = u32::from_le_bytes([b[3], b[4], b[5], 0]) + 1;
+                Some((w, h))
+            }
             _ => None,
         }
     }
@@ -486,6 +521,46 @@ mod tests {
         bytes[25] = 0x00;
         let dims = ImageInfoTool::extract_dimensions(&bytes, "bmp");
         assert_eq!(dims, Some((1024, 768)));
+    }
+
+    // The first 30 bytes of WebP files written by libwebp (through Pillow).
+    const WEBP_LOSSY_640X480: [u8; 30] = [
+        0x52, 0x49, 0x46, 0x46, 0x74, 0x02, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x20, 0x68, 0x02, 0x00, 0x00, 0x30, 0x44, 0x00, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0xE0, 0x01,
+    ];
+    const WEBP_LOSSLESS_1000X750: [u8; 30] = [
+        0x52, 0x49, 0x46, 0x46, 0x40, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x4C, 0x33, 0x00, 0x00, 0x00, 0x2F, 0xE7, 0x43, 0xBB, 0x00, 0x07, 0x10, 0xFD, 0x8F, 0xFE,
+    ];
+    const WEBP_EXTENDED_2000X1200: [u8; 30] = [
+        0x52, 0x49, 0x46, 0x46, 0x7E, 0x11, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x58, 0x0A, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0xCF, 0x07, 0x00, 0xAF, 0x04, 0x00,
+    ];
+
+    #[test]
+    fn webp_dimensions() {
+        for (bytes, expected) in [
+            (&WEBP_LOSSY_640X480, (640, 480)),
+            (&WEBP_LOSSLESS_1000X750, (1000, 750)),
+            (&WEBP_EXTENDED_2000X1200, (2000, 1200)),
+        ] {
+            assert_eq!(ImageInfoTool::detect_format(bytes), "webp");
+            assert_eq!(
+                ImageInfoTool::extract_dimensions(bytes, "webp"),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn webp_truncated_header_has_no_dimensions() {
+        for bytes in [
+            &WEBP_LOSSY_640X480[..28],
+            &WEBP_LOSSLESS_1000X750[..23],
+            &WEBP_EXTENDED_2000X1200[..27],
+        ] {
+            assert!(ImageInfoTool::extract_dimensions(bytes, "webp").is_none());
+        }
     }
 
     #[test]
