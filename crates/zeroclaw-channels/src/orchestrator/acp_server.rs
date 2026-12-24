@@ -230,8 +230,8 @@ pub struct AcpServer {
     /// store. This keeps a session non-loadable while a prompt is starting or
     /// persisting — even in the window after `session/close`/`session/stop` have
     /// removed the live map entry — so a concurrent restore cannot seed a
-    /// replacement agent from pre-append rows. Keyed by session id; entries are
-    /// tiny and bounded by the distinct sessions seen.
+    /// replacement agent from pre-append rows. Keyed by session id. Close, stop,
+    /// rejected restore, and idle reaping reclaim entries the map solely owns.
     session_gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     store: Option<Arc<AcpSessionStore>>,
     /// Shared canvas store from the gateway / daemon supervisor.  When set,
@@ -656,54 +656,12 @@ impl AcpServer {
         zeroclaw_spawn::spawn!(writer_task(writer_rx));
 
         // Spawn session reaper
-        let sessions = Arc::clone(&self.sessions);
-        let timeout = Duration::from_secs(self.acp_config.session_timeout_secs);
+        let reaper = Arc::clone(&self);
         zeroclaw_spawn::spawn!(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
                 interval.tick().await;
-                let mut sessions = sessions.lock().await;
-                let before = sessions.len();
-                sessions.retain(|id, session_arc| {
-                    // Never reap a session whose inner lock is held — it has an
-                    // active prompt turn in flight and is by definition not idle.
-                    match session_arc.try_lock() {
-                        Ok(session) => {
-                            let expired = session.last_active.elapsed() > timeout;
-                            if expired {
-                                ::zeroclaw_log::record!(
-                                    DEBUG,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_category(::zeroclaw_log::EventCategory::Channel)
-                                    .with_attrs(
-                                        ::serde_json::json!({
-                                            "id": id,
-                                            "agent_alias": session.agent_alias,
-                                            "model_provider": session.model_provider,
-                                            "model": session.model,
-                                        })
-                                    ),
-                                    "Session expired after inactivity"
-                                );
-                            }
-                            !expired
-                        }
-                        Err(_) => true,
-                    }
-                });
-                let reaped = before - sessions.len();
-                if reaped > 0 {
-                    ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_category(::zeroclaw_log::EventCategory::Channel)
-                            .with_attrs(::serde_json::json!({"reaped": reaped})),
-                        "Reaped expired session(s)"
-                    );
-                }
+                reaper.reap_expired_sessions().await;
             }
         });
 
@@ -3036,14 +2994,77 @@ impl AcpServer {
             .clone()
     }
 
+    /// Drop idle live sessions whose inactivity timeout has elapsed, then
+    /// reclaim each reaped session's finalization gate. Close and stop already
+    /// drop their gate references before reclaiming; the idle path must do the
+    /// same or `session_gates` grows with every expired session that is never
+    /// explicitly closed.
+    ///
+    /// Reaping holds the sessions lock only while removing expired entries.
+    /// Gate reclamation runs afterwards so a concurrent restore can take the
+    /// same gate: `reclaim_session_gate` leaves a still-referenced entry in
+    /// place, and a later close/stop/reap retries once the last borrower
+    /// leaves.
+    async fn reap_expired_sessions(&self) {
+        let timeout = Duration::from_secs(self.acp_config.session_timeout_secs);
+        let reaped_ids = {
+            let mut sessions = self.sessions.lock().await;
+            let before = sessions.len();
+            let mut reaped_ids = Vec::new();
+            sessions.retain(|id, session_arc| {
+                // Never reap a session whose inner lock is held — it has an
+                // active prompt turn in flight and is by definition not idle.
+                match session_arc.try_lock() {
+                    Ok(session) => {
+                        let expired = session.last_active.elapsed() > timeout;
+                        if expired {
+                            ::zeroclaw_log::record!(
+                                DEBUG,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_category(::zeroclaw_log::EventCategory::Channel)
+                                .with_attrs(::serde_json::json!({
+                                    "id": id,
+                                    "agent_alias": session.agent_alias,
+                                    "model_provider": session.model_provider,
+                                    "model": session.model,
+                                })),
+                                "Session expired after inactivity"
+                            );
+                            reaped_ids.push(id.clone());
+                        }
+                        !expired
+                    }
+                    Err(_) => true,
+                }
+            });
+            let reaped = before - sessions.len();
+            if reaped > 0 {
+                ::zeroclaw_log::record!(
+                    DEBUG,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_category(::zeroclaw_log::EventCategory::Channel)
+                        .with_attrs(::serde_json::json!({"reaped": reaped})),
+                    "Reaped expired session(s)"
+                );
+            }
+            reaped_ids
+        };
+        for session_id in reaped_ids {
+            self.reclaim_session_gate(&session_id);
+        }
+    }
+
     /// Reclaim a session's finalization gate so `session_gates` does not grow for
-    /// the process lifetime as sessions are closed and re-loaded. The entry is
-    /// dropped only when the map is its sole owner (`strong_count == 1`): if a
-    /// prompt or restore still holds (or is parked on) the gate, it is left in
-    /// place and reclaimed by a later `session/close`/`session/stop`. Because a
-    /// concurrent `session_gate()` create-on-miss serialises on the same
-    /// `session_gates` lock, a still-referenced gate is never split into two
-    /// independent locks.
+    /// the process lifetime as sessions are closed, stopped, or idle-reaped.
+    /// The entry is dropped only when the map is its sole owner
+    /// (`strong_count == 1`): if a prompt or restore still holds (or is parked
+    /// on) the gate, it is left in place and reclaimed by a later
+    /// `session/close`/`session/stop`/idle reap. Because a concurrent
+    /// `session_gate()` create-on-miss serialises on the same `session_gates`
+    /// lock, a still-referenced gate is never split into two independent locks.
     fn reclaim_session_gate(&self, session_id: &str) {
         let mut gates = self
             .session_gates
@@ -10340,6 +10361,176 @@ mod tests {
                 .unwrap()
                 .keys()
                 .collect::<Vec<_>>()
+        );
+    }
+
+    async fn live_session_with_prompt_gate(server: &AcpServer, cwd: &std::path::Path) -> String {
+        let session_id = server
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let session = server
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .expect("session must be registered");
+        session.lock().await.agent = acp_test_agent(cwd.to_path_buf());
+        let _ = server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": "hello" }),
+                &serde_json::json!(1),
+            )
+            .await;
+        session_id
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_reclaims_finalization_gate() {
+        // Close and stop already reclaim a session's gate. An idle timeout
+        // used to drop only the live map entry, leaving the gate behind for
+        // every expired session that was never explicitly closed.
+        let cwd = tempfile::tempdir().unwrap();
+        let server = Arc::new(AcpServer::new(
+            make_test_config(cwd.path()),
+            AcpServerConfig {
+                session_timeout_secs: 0,
+                ..Default::default()
+            },
+        ));
+        let session_id = live_session_with_prompt_gate(&server, cwd.path()).await;
+        assert!(
+            server
+                .session_gates
+                .lock()
+                .unwrap()
+                .contains_key(&session_id),
+            "a completed prompt must leave a finalization gate for the live session"
+        );
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        server.reap_expired_sessions().await;
+
+        assert!(
+            !server.sessions.lock().await.contains_key(&session_id),
+            "idle timeout must remove the expired live session"
+        );
+        assert!(
+            server.session_gates.lock().unwrap().is_empty(),
+            "idle reap must reclaim the finalization gate: {:?}",
+            server
+                .session_gates
+                .lock()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_keeps_gate_for_unexpired_session() {
+        let cwd = tempfile::tempdir().unwrap();
+        let server = Arc::new(AcpServer::new(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+        ));
+        let session_id = live_session_with_prompt_gate(&server, cwd.path()).await;
+
+        server.reap_expired_sessions().await;
+
+        assert!(
+            server.sessions.lock().await.contains_key(&session_id),
+            "a recently active session must survive idle reaping"
+        );
+        assert!(
+            server
+                .session_gates
+                .lock()
+                .unwrap()
+                .contains_key(&session_id),
+            "reaping must not drop the gate of a session that is still live"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_reaper_skips_session_with_in_flight_lock() {
+        let cwd = tempfile::tempdir().unwrap();
+        let server = Arc::new(AcpServer::new(
+            make_test_config(cwd.path()),
+            AcpServerConfig {
+                session_timeout_secs: 0,
+                ..Default::default()
+            },
+        ));
+        let session_id = live_session_with_prompt_gate(&server, cwd.path()).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let session_arc = server
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .expect("session must be active");
+        let _session_guard = session_arc.lock().await;
+        server.reap_expired_sessions().await;
+
+        assert!(
+            server.sessions.lock().await.contains_key(&session_id),
+            "a session whose inner lock is held is not idle and must not be reaped"
+        );
+        assert!(
+            server
+                .session_gates
+                .lock()
+                .unwrap()
+                .contains_key(&session_id),
+            "skipping a busy session must leave its finalization gate in place"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_reaped_session_can_reload_and_close_reclaims_gate() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let server = Arc::new(AcpServer::new_with_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig {
+                session_timeout_secs: 0,
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        let session_id = live_session_with_prompt_gate(&server, cwd.path()).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        server.reap_expired_sessions().await;
+        assert!(
+            server.session_gates.lock().unwrap().is_empty(),
+            "idle reap must reclaim the gate before a later restore"
+        );
+
+        server
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("a reaped session must still restore from the durable store");
+        server
+            .handle_session_close(&serde_json::json!({ "sessionId": session_id }))
+            .await
+            .expect("close after restore must succeed");
+        assert!(
+            server.session_gates.lock().unwrap().is_empty(),
+            "close after an idle-reaped restore must reclaim the replacement gate"
         );
     }
 
