@@ -31,7 +31,6 @@ type DeletionRow = (String, Option<String>, String);
 struct StoredRow {
     role: String,
     content: String,
-    payload: Option<String>,
     created_at: String,
 }
 
@@ -806,14 +805,13 @@ impl SqliteSessionBackend {
         let mut old = Vec::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT role, content, payload, created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
+                "SELECT role, content, created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
             )?;
             let rows = stmt.query_map(params![session_key], |row| {
                 Ok(StoredRow {
                     role: row.get(0)?,
                     content: row.get(1)?,
-                    payload: row.get(2)?,
-                    created_at: row.get(3)?,
+                    created_at: row.get(2)?,
                 })
             })?;
             for row in rows {
