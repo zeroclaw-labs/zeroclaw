@@ -2819,7 +2819,7 @@ async fn run_tool_call_loop_scoped<'a>(
         let (provider_history, provider_history_source_rows) = project_typed_history_for_provider(
             &collapsed.messages,
             &collapsed.source_rows,
-            use_native_tools,
+            iteration_tool_specs.use_native_tools,
         );
         let (prepared_messages, prepared_source_rows) =
             vision_route::prepare_messages_with_source_rows(
