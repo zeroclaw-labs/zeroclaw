@@ -3606,7 +3606,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     interpreted.response_text,
                     interpreted.parsed_text,
                     interpreted.tool_calls,
-                    interpreted.assistant_history_content,
+                    interpreted.assistant_history.content,
                     interpreted.native_tool_calls,
                     interpreted.parse_issue_detected,
                     streamed_protocol_suppressed,
@@ -3637,7 +3637,10 @@ async fn run_tool_call_loop_scoped<'a>(
                     &mut turn_state.crumb_present,
                 )
                 .await;
-                if recovered.recovered() {
+                if recovered
+                    .as_ref()
+                    .is_ok_and(|recovery| recovery.recovered())
+                {
                     continue;
                 }
                 // A stream that died after caller-visible output: persist the
@@ -3672,17 +3675,22 @@ async fn run_tool_call_loop_scoped<'a>(
                     ));
                     turn_state.push_dual(msg);
                 }
-                return Err(if recovered == ContextRecovery::Unrecoverable {
-                    zeroclaw_api::turn_stop::tag(
-                        e,
-                        zeroclaw_api::turn_stop::TurnStop::fatal(
-                            zeroclaw_api::turn_stop::TurnStopCode::ContextOverflow,
-                            "context window exceeded and history cannot be trimmed further",
-                        ),
-                    )
-                } else {
-                    e
-                });
+                return Err(
+                    if recovered
+                        .as_ref()
+                        .is_ok_and(|recovery| *recovery == ContextRecovery::Unrecoverable)
+                    {
+                        zeroclaw_api::turn_stop::tag(
+                            e,
+                            zeroclaw_api::turn_stop::TurnStop::fatal(
+                                zeroclaw_api::turn_stop::TurnStopCode::ContextOverflow,
+                                "context window exceeded and history cannot be trimmed further",
+                            ),
+                        )
+                    } else {
+                        e
+                    },
+                );
             }
         };
 
@@ -3952,7 +3960,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     .await?;
             }
 
-            let msg = ChatMessage::assistant(response_text.clone());
+            let msg = ChatMessage::assistant(response_text.to_string());
             turn_state.push_dual(msg);
             // Compaction runs whether or not the provider reported usage: its
             // own estimate decides the trigger when the measurement is absent.

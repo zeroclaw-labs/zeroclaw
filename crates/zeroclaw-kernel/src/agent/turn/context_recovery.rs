@@ -259,7 +259,7 @@ pub(crate) async fn try_recover_context_overflow(
     .await;
     if let Some(capture) = capture {
         if outcome.recovered() {
-            let snapshot = super::durable_context_snapshot(
+            let snapshot = super::retained_context_snapshot(
                 history,
                 *crumb_present,
                 injected_memory_preamble

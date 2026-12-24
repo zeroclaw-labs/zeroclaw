@@ -1462,6 +1462,7 @@ impl AgentBuilder {
                 crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                     &zeroclaw_config::schema::MemoryConfig::default(),
                     crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                    &[],
                 )
             }),
             config,
@@ -3896,6 +3897,7 @@ impl Agent {
                 crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                     &config.memory,
                     config.effective_memory_recall_limit(agent_alias),
+                    &[],
                 ),
             )
             .prompt_builder(SystemPromptBuilder::with_defaults())
@@ -5135,7 +5137,7 @@ impl Agent {
                             query: user_message.to_string(),
                             sessions: vec![self.memory_session_id.clone()],
                             suppress: !memory_auto_recall,
-                            cfg: self.memory_inject_cfg,
+                            cfg: self.memory_inject_cfg.clone(),
                         }),
                         ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
                         agent_alias: agent_alias_for_loop.as_deref(),
@@ -5942,7 +5944,7 @@ impl Agent {
                                 query: user_message.to_string(),
                                 sessions: vec![self.memory_session_id.clone()],
                                 suppress: !memory_auto_recall,
-                                cfg: self.memory_inject_cfg,
+                                cfg: self.memory_inject_cfg.clone(),
                             }),
                             ingress: ingress.clone(),
                             agent_alias: agent_alias_for_loop.as_deref(),
@@ -6244,17 +6246,14 @@ impl Agent {
                     let switched = if let Some((provider, model)) =
                         crate::agent::loop_::is_model_switch_requested(&error)
                     {
-                        match self
-                            .try_apply_model_switch(
-                                &effective_model,
-                                routed_provider
-                                    .as_ref()
-                                    .map(|_| selected_route.provider_name.as_str()),
-                                provider,
-                                model,
-                            )
-                            .await
-                        {
+                        match self.try_apply_model_switch(
+                            &effective_model,
+                            routed_provider
+                                .as_ref()
+                                .map(|_| selected_route.provider_name.as_str()),
+                            provider,
+                            model,
+                        ) {
                             Ok(switched) => switched,
                             Err(error) => {
                                 let notice = self.trim_history(Some(&turn_id));
