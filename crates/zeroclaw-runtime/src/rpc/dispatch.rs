@@ -8284,12 +8284,13 @@ impl RpcDispatcher {
                         rpc_err(SESSION_BUSY, "provider update in progress; retry shortly")
                     }
                 })?;
+            // A failure is refused below, after the guards are released.
             let turn_choice = self
                 .ctx
                 .sessions
                 .rebuild_turn_choice(sid, &mut agent_guard)
                 .await
-                .map_err(|reason| rpc_err(SESSION_BUSY, reason))?;
+                .map_err(|reason| rpc_err(SESSION_BUSY, reason));
             let checked = self
                 .ctx
                 .sessions
@@ -8301,7 +8302,7 @@ impl RpcDispatcher {
                         self.ensure_session_agent_channel_access(&agent_guard)?;
                     }
                     self.with_live_effect(Method::SessionPrompt, session, |_| ())?;
-                    Ok(session.admit_provider_turn(sid, &mut agent_guard, turn_choice))
+                    Ok(session.admit_provider_turn(sid, &mut agent_guard, turn_choice?))
                 })
                 .await;
             if checked.is_ok() {
@@ -49112,10 +49113,14 @@ mod tests {
                 .switch_during_turn_for_test(provider, model);
         }
 
-        /// Run the turn into an endpoint that refuses it.
-        async fn finish(self) {
+        /// Let the turn go on into an endpoint that refuses it.
+        fn resume(self) -> tokio::task::JoinHandle<RpcResult> {
             self.release.notify_one();
-            assert_endpoint_refused(self.task.await.unwrap());
+            self.task
+        }
+
+        async fn finish(self) {
+            assert_endpoint_refused(ended(self.resume()).await);
         }
 
         /// Drop the handler before it can settle the turn.
@@ -49139,8 +49144,14 @@ mod tests {
     /// An endpoint must have answered this turn. Any other failure can happen
     /// before the turn sends anything.
     fn assert_endpoint_refused(turn: RpcResult) {
-        let error = turn.unwrap_err().message;
-        assert!(error.contains("returned a server error"), "{error}");
+        let answered = crate::i18n::get_required_cli_string("cli-agent-error-provider-server");
+        assert_eq!(turn.unwrap_err().message, answered);
+    }
+
+    /// The result of a prompt that runs in its own task.
+    async fn ended<T>(prompt: tokio::task::JoinHandle<T>) -> T {
+        let result = tokio::time::timeout(STUCK, prompt).await;
+        result.expect("the prompt must end").unwrap()
     }
 
     async fn request_count(server: &wiremock::MockServer) -> usize {
@@ -49150,6 +49161,34 @@ mod tests {
     async fn next_prompt(dispatcher: &RpcDispatcher, sid: &str) -> RpcResult {
         let params = json!({"session_id": sid, "prompt": "next"});
         Box::pin(dispatcher.handle_session_prompt(&params)).await
+    }
+
+    /// Send a prompt that has no request ID, so no response either. Return the
+    /// notifications that its client gets before the prompt ends.
+    async fn prompt_without_an_id(
+        dispatcher: &RpcDispatcher,
+        sid: &str,
+        client_turn_generation: u64,
+    ) -> Vec<Value> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut client = RpcDispatcher::new(Arc::clone(&dispatcher.ctx), tx, "test-peer".into());
+        client.set_authenticated_for_test();
+        let prompt = json!({
+            "jsonrpc": "2.0",
+            "method": "session/prompt",
+            "params": {
+                "session_id": sid,
+                "prompt": "next",
+                "client_turn_generation": client_turn_generation,
+            },
+        });
+        client.process_line(&prompt.to_string()).await;
+        for prompt in client.prompt_tasks.drain(..) {
+            ended(prompt).await;
+        }
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|frame| serde_json::from_str(&frame).unwrap())
+            .collect()
     }
 
     /// Prompt once more and return the body and credential of each request
@@ -49327,7 +49366,9 @@ mod tests {
     #[cfg(unix)]
     impl Drop for SlowProfile {
         fn drop(&mut self) {
-            drop(self.open_for_writing());
+            let writer = self.open_for_writing();
+            self.let_next_pass();
+            drop(writer);
         }
     }
 
@@ -49346,7 +49387,7 @@ mod tests {
         queue_edit(&dispatcher, &sid, "blue.max_tokens", json!(128)).await;
         prompt.switch("custom.slow", "chosen-model").await;
         slow.hold_next();
-        let finish = zeroclaw_spawn::spawn!(prompt.finish());
+        let turn = prompt.resume();
         let writer = slow.held().await;
         let answered = tokio::time::timeout(STUCK, async {
             assert_outcome(&dispatcher, &sid, "blue.max_tokens", PENDING).await;
@@ -49354,9 +49395,10 @@ mod tests {
             assert!(sessions.get_overrides(&other).await.is_some());
         })
         .await;
+        slow.let_next_pass();
         drop(writer);
         answered.expect("a provider under construction must not block other sessions");
-        finish.await.unwrap();
+        assert_endpoint_refused(ended(turn).await);
         assert_eq!(
             model_name_for_session(&dispatcher, &sid).await,
             "chosen-model"
@@ -49397,7 +49439,9 @@ mod tests {
         };
         let written = unrelated(42618);
         let written = tokio::time::timeout(STUCK, dispatcher.handle_config_set(&written)).await;
-        assert!(written.is_ok(), "a config write waited for a rebuild");
+        written
+            .expect("a config write waited for a rebuild")
+            .unwrap();
         assert!(held.is_none(), "an edit must leave the rebuild to a prompt");
         assert_outcome(&dispatcher, &sid, "blue.max_tokens", PENDING).await;
         assert_outcome(&dispatcher, &sid, "blue.timeout_secs", PENDING).await;
@@ -49410,8 +49454,10 @@ mod tests {
         let written = tokio::time::timeout(STUCK, dispatcher.handle_config_set(&written)).await;
         slow.let_next_pass();
         drop(writer);
-        assert!(written.is_ok(), "a config write waited for a prompt");
-        assert_endpoint_refused(next.await.unwrap());
+        written
+            .expect("a config write waited for a prompt")
+            .unwrap();
+        assert_endpoint_refused(ended(next).await);
         assert_eq!(
             model_name_for_session(&dispatcher, &sid).await,
             "chosen-model"
@@ -49435,7 +49481,7 @@ mod tests {
             queue_edit(&dispatcher, &sid, "blue.max_tokens", json!(128)).await;
             prompt.switch("custom.slow", "chosen-model").await;
             slow.hold_next();
-            let finish = zeroclaw_spawn::spawn!(prompt.finish());
+            let turn = prompt.resume();
             let writer = slow.held().await;
             slow.let_next_pass();
             let expected = if change == "profile renamed" {
@@ -49454,7 +49500,7 @@ mod tests {
                 (&current, "chosen-model")
             };
             drop(writer);
-            finish.await.unwrap();
+            assert_endpoint_refused(ended(turn).await);
             assert_outcome(&dispatcher, &sid, "blue.max_tokens", APPLIED).await;
             let (server, model) = expected;
             let sent = next_turn_requests(&dispatcher, &sid, server).await;
@@ -49475,8 +49521,12 @@ mod tests {
         let prompt = HeldPrompt::start(&dispatcher, &sid).await;
         queue_edit(&dispatcher, &sid, "blue.max_tokens", json!(128)).await;
         prompt.switch("custom.slow", "chosen-model").await;
+        // The turn's choice now waits for the next prompt.
+        prompt.abort().await;
+
         slow.hold_next();
-        let finish = zeroclaw_spawn::spawn!(prompt.finish());
+        let (handle, session) = (dispatcher.spawn_handle(), sid.clone());
+        let next = zeroclaw_spawn::spawn!(async move { next_prompt(&handle, &session).await });
         for port in 42618..42621 {
             let writer = slow.held().await;
             slow.hold_next();
@@ -49485,10 +49535,11 @@ mod tests {
                 .unwrap();
             drop(writer);
         }
-        tokio::time::timeout(STUCK, finish)
-            .await
-            .expect("a turn must not rebuild its choice without end")
-            .unwrap();
+        // The profile works, so the message must not ask for a repair.
+        let refused = ended(next).await.unwrap_err();
+        assert_eq!(refused.code, SESSION_BUSY, "{}", refused.message);
+        let reason = "the config changed while";
+        assert!(refused.message.starts_with(reason), "{}", refused.message);
         assert_outcome(&dispatcher, &sid, "blue.max_tokens", PENDING).await;
 
         slow.let_next_pass();
@@ -49558,6 +49609,11 @@ mod tests {
                     refused.message
                 );
             }
+            // This client learns of the refusal only from the turn's end.
+            let frames = prompt_without_an_id(&dispatcher, &sid, 7).await;
+            assert_turn_refused(&frames, &sid, 7);
+            let is_end = |frame: &&Value| frame["params"]["type"] == "turn_complete";
+            assert_eq!(frames.iter().filter(is_end).count(), 1, "{frames:?}");
             assert_eq!(request_count(&retired).await, sent, "the old connection");
             assert_eq!(request_count(&current).await, 0, "the new connection");
             assert_outcome(&dispatcher, &sid, "blue.max_tokens", PENDING).await;
@@ -49619,12 +49675,12 @@ mod tests {
             match turn_end {
                 "waits for the edit" => {
                     let waiting = sessions.model_provider_update_waiting();
-                    let finish = zeroclaw_spawn::spawn!(prompt.finish());
+                    let turn = prompt.resume();
                     tokio::time::timeout(STUCK, waiting.notified())
                         .await
                         .unwrap();
                     publish.notify_one();
-                    finish.await.unwrap();
+                    assert_endpoint_refused(ended(turn).await);
                 }
                 "stops waiting" => {
                     prompt.finish().await;
@@ -49748,10 +49804,9 @@ mod tests {
             publish.notify_one();
             let blocked = std::time::Duration::from_millis(200);
             let early = tokio::time::timeout(blocked, &mut edit).await;
+            assert!(early.is_err(), "the {repair} edit must wait for the reader");
             drop(reader);
-            if early.is_err() {
-                edit.await.unwrap();
-            }
+            edit.await.unwrap();
             sessions
                 .await_pending_generation(&sid, soon)
                 .await

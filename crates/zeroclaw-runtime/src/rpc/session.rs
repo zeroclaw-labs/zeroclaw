@@ -1487,7 +1487,7 @@ impl SessionStore {
             return Ok(None);
         };
         let (agent_alias, model_provider, model) = agent.attribution_fields();
-        let mut reason = "the config changed during each attempt".to_owned();
+        let mut failure = None;
         for _ in 0..TURN_CHOICE_ATTEMPTS {
             // The revision comes first. A write between the two reads then looks
             // like one during the build, and only costs another attempt.
@@ -1517,11 +1517,22 @@ impl SessionStore {
             match rebuilt {
                 Ok(update) => return Ok(Some(update)),
                 Err(error) => {
-                    reason = zeroclaw_providers::sanitize_api_error(&error.to_string());
+                    failure = Some(zeroclaw_providers::sanitize_api_error(&error.to_string()));
                     break;
                 }
             }
         }
+        let refusal = match failure {
+            Some(error) => format!(
+                "cannot set up provider profile `{model_provider}` for this session; fix it or \
+                 choose another model, then retry: {error}"
+            ),
+            // Another write overtook each attempt. The profile can be fine.
+            None => format!(
+                "the config changed while provider profile `{model_provider}` was being set up \
+                 for this session; retry"
+            ),
+        };
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -1529,15 +1540,12 @@ impl SessionStore {
                 .with_attrs(::serde_json::json!({
                     "session_id": id,
                     "model_provider": model_provider,
-                    "error": reason,
+                    "error": refusal,
                 })),
             "Could not rebuild the model this turn selected with the saved provider settings; \
              the session refuses prompts until that works or another model is chosen"
         );
-        Err(format!(
-            "cannot set up provider profile `{model_provider}` for this session; fix it or \
-             choose another model, then retry: {reason}"
-        ))
+        Err(refusal)
     }
 
     /// Hold this guard for the turn to exclude profile, batch, route and

@@ -222,13 +222,16 @@ A single `config/set` on an existing profile uses the same handoff for
 reaches every session configured to use that setting, whether the profile is its
 own, a route or a fallback. When an edit waits for a turn that switches models
 itself, the session keeps that choice and its next turn combines it with the
-saved settings. A session that uses a profile only because a turn switched to it
-does not follow edits to that profile.
+saved settings. If the chosen profile is gone by then, the session returns to
+its configured one. A session that uses a profile only because a turn switched
+to it does not follow edits to that profile. It can miss even an edit saved
+while it sets up the chosen model.
 
 If that model can't be set up with the saved settings, the session answers each
-prompt with `SESSION_BUSY` and sends nothing. The message names the profile, and
-the edit stays `pending`. Fix the profile or choose another model for the
-session.
+prompt with `SESSION_BUSY`, and no model request goes out. The message names the
+profile, and the edit stays `pending`. Fix the profile or choose another model
+for the session. If the message says that the config changed meanwhile, send the
+prompt again.
 
 `applied_live` means the session's provider was rebuilt with the saved setting.
 The provider can still ignore it. OpenRouter, for example, always uses its own
@@ -240,9 +243,10 @@ If another edit during the same turn makes that fallback the session's own
 profile, the session then uses the saved temperature without a record.
 
 Other profile fields, route changes and batches can still return
-`SESSION_BUSY`. Another field or a batch does not reach a session that only
-falls back to the edited profile. Direct file edits and dashboard writes follow
-their existing reload rules.
+`SESSION_BUSY`. An edit to another field does not reach a session that only
+falls back to that profile. A batch reaches such a session only if another
+entry rebuilds it. Direct file edits and dashboard writes follow their existing
+reload rules.
 
 ## Reload access
 
