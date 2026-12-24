@@ -136,11 +136,8 @@ impl Tool for SkillShellTool {
         // The shell tool's guarded spawn path: the child runs in the
         // workspace, inside the sandbox, with the shell tool's environment.
         // A skill call carries no forwarded client environment.
-        let guarded = GuardedShell::new(
-            self.security.as_ref(),
-            self.runtime.as_ref(),
-            self.sandbox.as_ref(),
-        );
+        let guarded =
+            GuardedShell::new(self.security.as_ref(), self.runtime.as_ref(), &self.sandbox);
 
         // The runtime resolves the shell on the daemon's own `PATH`. The
         // policy reads the command in that program's grammar, and nothing is
@@ -190,7 +187,7 @@ impl Tool for SkillShellTool {
             });
         }
 
-        let cmd = match guarded.build(checked) {
+        let cmd = match guarded.build(checked).await {
             Ok(cmd) => cmd,
             Err(error) => {
                 let error = match error {

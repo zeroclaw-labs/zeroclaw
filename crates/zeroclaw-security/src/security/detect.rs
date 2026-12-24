@@ -1,6 +1,7 @@
 //! Auto-detection of available security features
 
 use crate::security::traits::Sandbox;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroclaw_config::schema::{RuntimeKind, SandboxBackend, SandboxConfig};
@@ -42,7 +43,9 @@ pub struct SandboxPosture {
 /// diagnostics for absent, unopenable, or unenforceable roots. That is
 /// deliberate. Deciding availability from a cheaper probe is what let posture
 /// report a backend as active while every subsequent spawn failed; validating
-/// through the real construction keeps the two answers in step.
+/// through the real construction keeps the two answers in step. The exception
+/// is a launcher that does not answer in time: its backend is reported, and
+/// commands are refused until it answers.
 ///
 /// The ruleset is dropped without `restrict_self`, so the calling process is
 /// never confined.
@@ -297,10 +300,11 @@ fn probe_requested_backend(
     any(target_os = "linux", target_os = "macos")
 ))]
 fn bubblewrap_availability() -> (bool, Option<String>) {
-    match super::bubblewrap::BubblewrapSandbox::probe() {
-        Ok(_) => (true, None),
-        Err(error) => (false, Some(error.to_string())),
-    }
+    let probe = super::bubblewrap::BubblewrapSandbox::probe();
+    (
+        can_be_selected(&probe),
+        probe.err().map(|error| error.to_string()),
+    )
 }
 
 #[cfg(not(all(
@@ -328,7 +332,7 @@ fn sandbox_backend_available(
         SelectedSandboxBackend::Firejail => {
             #[cfg(target_os = "linux")]
             {
-                super::firejail::FirejailSandbox::probe().is_ok()
+                can_be_selected(&super::firejail::FirejailSandbox::probe())
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -340,7 +344,7 @@ fn sandbox_backend_available(
             {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
-                    super::bubblewrap::BubblewrapSandbox::probe().is_ok()
+                    can_be_selected(&super::bubblewrap::BubblewrapSandbox::probe())
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
@@ -361,10 +365,21 @@ fn sandbox_backend_available(
             } else {
                 super::docker::DockerSandbox::probe()
             };
-            result.is_ok()
+            can_be_selected(&result)
         }
         SelectedSandboxBackend::SandboxExec => seatbelt_available(),
     }
+}
+
+/// Whether a backend whose launcher was asked for its version can be selected.
+/// One that did not answer in time can: it may well work, and the fallback for
+/// a backend that is not selected is no sandbox at all. What is then built for
+/// it refuses commands, see [`SilentLauncherSandbox`].
+fn can_be_selected<S>(probe: &std::io::Result<S>) -> bool {
+    probe
+        .as_ref()
+        .err()
+        .is_none_or(|error| error.kind() == std::io::ErrorKind::TimedOut)
 }
 
 #[cfg(target_os = "macos")]
@@ -576,13 +591,75 @@ impl Sandbox for RejectedFirejailArgsSandbox {
 
 #[cfg(target_os = "linux")]
 fn create_firejail_sandbox(firejail_args: &[String]) -> Option<Arc<dyn Sandbox>> {
-    match super::firejail::FirejailSandbox::with_args(firejail_args) {
+    if let Err(error) = super::firejail::FirejailSandbox::validate_extra_args(firejail_args) {
+        return Some(Arc::new(RejectedFirejailArgsSandbox {
+            description: firejail_args_rejected_description(&error),
+            error,
+        }));
+    }
+    let args = firejail_args.to_vec();
+    build_selected(SelectedSandboxBackend::Firejail, move || {
+        super::firejail::FirejailSandbox::with_args(&args)
+    })
+}
+
+/// A backend was selected, but its launcher did not answer in time when the
+/// sandbox was built. Running commands without the sandbox would drop it for a
+/// reason that may soon have passed. Instead, each command builds it again, and
+/// is refused for as long as the launcher is silent.
+struct SilentLauncherSandbox<B> {
+    backend: SelectedSandboxBackend,
+    build: B,
+}
+
+impl<S, B> Sandbox for SilentLauncherSandbox<B>
+where
+    S: Sandbox,
+    B: Fn() -> std::io::Result<S> + Send + Sync,
+{
+    fn wrap_command(&self, cmd: &mut std::process::Command) -> std::io::Result<()> {
+        (self.build)()?.wrap_command(cmd)
+    }
+
+    fn wrap_shell_command(
+        &self,
+        cmd: &mut std::process::Command,
+        shell_program: Option<&OsStr>,
+    ) -> std::io::Result<()> {
+        (self.build)()?.wrap_shell_command(cmd, shell_program)
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &str {
+        self.backend.name()
+    }
+
+    fn description(&self) -> &str {
+        "The sandbox launcher did not answer; commands are blocked until it does"
+    }
+
+    fn coding_cli_unsupported_reason(&self) -> Option<&'static str> {
+        match (self.build)() {
+            Ok(sandbox) => sandbox.coding_cli_unsupported_reason(),
+            Err(_) => Some("the sandbox launcher did not answer"),
+        }
+    }
+}
+
+/// The sandbox of a selected backend, or `None` when the backend is not there.
+/// One whose launcher does not answer in time is there.
+fn build_selected<S: Sandbox + 'static>(
+    backend: SelectedSandboxBackend,
+    build: impl Fn() -> std::io::Result<S> + Send + Sync + 'static,
+) -> Option<Arc<dyn Sandbox>> {
+    match build() {
         Ok(sandbox) => Some(Arc::new(sandbox)),
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-            Some(Arc::new(RejectedFirejailArgsSandbox {
-                description: firejail_args_rejected_description(&error),
-                error,
-            }))
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            log_silent_launcher(backend, &error);
+            Some(Arc::new(SilentLauncherSandbox { backend, build }))
         }
         Err(_) => None,
     }
@@ -636,9 +713,7 @@ fn create_selected_sandbox(
                 any(target_os = "linux", target_os = "macos")
             ))]
             {
-                super::bubblewrap::BubblewrapSandbox::new()
-                    .map(|sandbox| Arc::new(sandbox) as Arc<dyn Sandbox>)
-                    .ok()
+                build_selected(selected, super::bubblewrap::BubblewrapSandbox::new)
             }
             #[cfg(not(all(
                 feature = "sandbox-bubblewrap",
@@ -649,14 +724,11 @@ fn create_selected_sandbox(
             }
         }
         SelectedSandboxBackend::Docker => {
-            let result = if let Some(ws) = workspace_dir {
-                super::docker::DockerSandbox::with_workspace(image.to_string(), ws.to_path_buf())
-            } else {
-                super::docker::DockerSandbox::with_image(image.to_string())
-            };
-            result
-                .map(|sandbox| Arc::new(sandbox) as Arc<dyn Sandbox>)
-                .ok()
+            let (image, workspace) = (image.to_string(), workspace_dir.map(Path::to_path_buf));
+            build_selected(selected, move || match workspace.clone() {
+                Some(ws) => super::docker::DockerSandbox::with_workspace(image.clone(), ws),
+                None => super::docker::DockerSandbox::with_image(image.clone()),
+            })
         }
         SelectedSandboxBackend::SandboxExec => {
             #[cfg(target_os = "macos")]
@@ -709,6 +781,19 @@ fn log_requested_backend_unavailable(label: &'static str, reason: Option<String>
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
             .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
         &detail
+    );
+}
+
+fn log_silent_launcher(backend: SelectedSandboxBackend, error: &std::io::Error) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({
+                "backend": backend.name(),
+                "error": error.to_string(),
+            })),
+        "sandbox launcher did not answer; commands are refused until it does"
     );
 }
 
@@ -1020,6 +1105,113 @@ mod tests {
             None,
             "firejail_args only matter when Firejail is the active backend"
         );
+    }
+
+    /// A selected backend whose launcher does not answer refuses commands. It
+    /// is not taken for a missing one, which would leave the commands without
+    /// any sandbox, and it works as soon as the launcher answers.
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_launcher_has_commands_refused_until_it_answers() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        // Launchers are resolved on this process's PATH, so run only this test
+        // again, in a child that finds the test's own launchers there.
+        const LAUNCHERS: &str = "ZEROCLAW_TEST_SILENT_LAUNCHERS";
+        let test_name = std::thread::current()
+            .name()
+            .expect("named lib test")
+            .to_owned();
+        let Some(bin) = std::env::var_os(LAUNCHERS).map(PathBuf::from) else {
+            let bin = tempfile::TempDir::new().expect("tempdir");
+            for launcher in ["docker", "firejail", "bwrap"] {
+                let path = bin.path().join(launcher);
+                std::fs::write(
+                    &path,
+                    "#!/bin/sh\n[ -e \"${0%/*}/answers$1\" ] || exec /bin/sleep 60\n",
+                )
+                .unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("lib test executable"))
+                    .args(["--exact", &test_name, "--test-threads=1", "--nocapture"])
+                    .env(LAUNCHERS, bin.path())
+                    .env("PATH", bin.path())
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .expect("run the test with silent launchers");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        // The backend, and what its launcher is asked before a command runs.
+        let backends: &[(SandboxBackend, &str, &[&str])] = &[
+            (SandboxBackend::Docker, "docker", &["--version"]),
+            #[cfg(target_os = "linux")]
+            (
+                SandboxBackend::Firejail,
+                "firejail",
+                &["--version", "--help"],
+            ),
+            #[cfg(all(
+                feature = "sandbox-bubblewrap",
+                any(target_os = "linux", target_os = "macos")
+            ))]
+            (
+                SandboxBackend::Bubblewrap,
+                "bwrap",
+                &["--version", "--help"],
+            ),
+        ];
+        for (backend, launcher, questions) in backends {
+            let limit = &super::super::launcher::TEST_LIMIT;
+            limit.set(Some(Duration::from_millis(200)));
+            let config = SandboxConfig {
+                enabled: Some(true),
+                backend: backend.clone(),
+                ..SandboxConfig::default()
+            };
+            let sandbox = create_sandbox(
+                &config,
+                RuntimeKind::Native,
+                None,
+                &SandboxExtraRoots::default(),
+            );
+            assert_eq!(sandbox.name(), sandbox_backend_name(backend));
+            assert!(
+                sandbox.check_initialization().is_ok(),
+                "{launcher}: only commands are refused"
+            );
+            assert!(sandbox.coding_cli_unsupported_reason().is_some());
+            let mut command = std::process::Command::new("/bin/echo");
+            for question in *questions {
+                let refusal = sandbox.wrap_command(&mut command).unwrap_err();
+                assert_eq!(
+                    refusal.kind(),
+                    std::io::ErrorKind::TimedOut,
+                    "{launcher} {question}: {refusal}"
+                );
+                assert!(refusal.to_string().contains(launcher), "{refusal}");
+                assert_eq!(command.get_program(), "/bin/echo");
+                std::fs::write(bin.join(format!("answers{question}")), "").unwrap();
+            }
+            limit.set(None);
+            sandbox.wrap_command(&mut command).unwrap();
+            assert_eq!(
+                Path::new(command.get_program()).file_name(),
+                Some(OsStr::new(launcher)),
+                "the command goes through the launcher once it answers"
+            );
+            for question in *questions {
+                std::fs::remove_file(bin.join(format!("answers{question}"))).unwrap();
+            }
+        }
     }
 
     #[test]

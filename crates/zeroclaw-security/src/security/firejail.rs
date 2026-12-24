@@ -138,18 +138,8 @@ impl FirejailSandbox {
 
     fn version_launcher(&self) -> std::io::Result<PathBuf> {
         let launcher = Self::resolve_launcher()?;
-        let output = Command::new(&launcher)
-            .arg("--version")
-            .output()
-            .map_err(|error| {
-                std::io::Error::new(
-                    error.kind(),
-                    format!(
-                        "Firejail launcher at {} could not be probed: {error}",
-                        launcher.display()
-                    ),
-                )
-            })?;
+        let output = super::launcher::output(Command::new(&launcher).arg("--version"))
+            .map_err(|error| Self::unprobed(&launcher, &error))?;
         if !output.status.success() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -160,21 +150,33 @@ impl FirejailSandbox {
         Ok(launcher)
     }
 
-    fn detect_hardening_support(launcher: &std::path::Path) -> FirejailHardeningSupport {
-        let support = Command::new(launcher)
-            .arg("--help")
-            .env_clear()
-            .output()
-            .map(|output| {
-                Self::support_from_help(
-                    &String::from_utf8_lossy(&output.stdout),
-                    &String::from_utf8_lossy(&output.stderr),
-                )
-            })
-            .unwrap_or_default();
+    fn unprobed(launcher: &Path, error: &std::io::Error) -> std::io::Error {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "Firejail launcher at {} could not be probed: {error}",
+                launcher.display()
+            ),
+        )
+    }
+
+    fn detect_hardening_support(launcher: &Path) -> std::io::Result<FirejailHardeningSupport> {
+        let help = super::launcher::output(Command::new(launcher).arg("--help").env_clear());
+        let support = match help {
+            Ok(output) => Self::support_from_help(
+                &String::from_utf8_lossy(&output.stdout),
+                &String::from_utf8_lossy(&output.stderr),
+            ),
+            // Which options it has is unknown then, and a command wrapped
+            // without them would run with less protection than it should.
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(Self::unprobed(launcher, &error));
+            }
+            Err(_) => FirejailHardeningSupport::default(),
+        };
 
         Self::log_incomplete_hardening_support(support);
-        support
+        Ok(support)
     }
 
     #[cfg(test)]
@@ -307,13 +309,13 @@ impl Sandbox for FirejailSandbox {
     ) -> std::io::Result<()> {
         let invocation = super::shell_identity::invocation(cmd, shell_program)?;
         let launcher = Self::resolve_launcher()?;
-        let support = Self::detect_hardening_support(&launcher);
+        let support = Self::detect_hardening_support(&launcher)?;
         self.wrap_invocation(cmd, support, &launcher, &invocation)
     }
 
     fn wrap_command(&self, cmd: &mut Command) -> std::io::Result<()> {
         let launcher = Self::resolve_launcher()?;
-        let support = Self::detect_hardening_support(&launcher);
+        let support = Self::detect_hardening_support(&launcher)?;
         self.wrap_command_with_launcher(cmd, support, &launcher)
     }
 
@@ -444,7 +446,7 @@ mod tests {
                 .status
                 .success()
         );
-        let support = FirejailSandbox::detect_hardening_support(&launcher);
+        let support = FirejailSandbox::detect_hardening_support(&launcher).unwrap();
         let mut command = Command::new("echo");
         sandbox
             .wrap_command_with_launcher(&mut command, support, &launcher)

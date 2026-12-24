@@ -408,7 +408,7 @@ pub enum GuardedShellError {
 pub struct GuardedShell<'a> {
     security: &'a SecurityPolicy,
     runtime: &'a dyn RuntimeAdapter,
-    sandbox: &'a dyn Sandbox,
+    sandbox: &'a Arc<dyn Sandbox>,
     /// Environment a connected client forwarded for this session. It is laid
     /// over the safe list, and its `PATH` is the one the shell is resolved on.
     forwarded_env: Option<&'a HashMap<String, String>>,
@@ -427,7 +427,7 @@ impl<'a> GuardedShell<'a> {
     pub fn new(
         security: &'a SecurityPolicy,
         runtime: &'a dyn RuntimeAdapter,
-        sandbox: &'a dyn Sandbox,
+        sandbox: &'a Arc<dyn Sandbox>,
     ) -> Self {
         Self {
             security,
@@ -475,11 +475,12 @@ impl<'a> GuardedShell<'a> {
     /// Build the child for a checked command: in the workspace, held to the
     /// shell it was checked in, wrapped by the sandbox, and with the
     /// environment rebuilt.
-    pub fn build(
+    pub async fn build(
         &self,
         checked: WorkspaceCheckedCommand<'_>,
     ) -> Result<tokio::process::Command, GuardedShellError> {
-        self.confine(self.build_unconfined(checked)?)
+        let built = self.build_unconfined(checked)?;
+        self.confine(built).await
     }
 
     /// The first half of [`Self::build`]: the runtime builds the command in the
@@ -492,7 +493,7 @@ impl<'a> GuardedShell<'a> {
         // daemon. The agent's own sandbox refuses this when it wraps. One a
         // caller built another way is held to the rule here, before anything
         // is built.
-        if let Some(refusal) = super::task_ssh_sandbox::os_sandbox_refusal(self.sandbox) {
+        if let Some(refusal) = super::task_ssh_sandbox::os_sandbox_refusal(self.sandbox.as_ref()) {
             return Err(GuardedShellError::Sandbox(refusal));
         }
         let command = self
@@ -514,7 +515,7 @@ impl<'a> GuardedShell<'a> {
 
     /// The second half of [`Self::build`]: the sandbox wraps the command, and
     /// its environment is rebuilt.
-    fn confine(
+    async fn confine(
         &self,
         built: UnconfinedCommand,
     ) -> Result<tokio::process::Command, GuardedShellError> {
@@ -529,9 +530,21 @@ impl<'a> GuardedShell<'a> {
         // Apply sandbox wrapping before execution.
         // The Sandbox trait operates on std::process::Command, so use as_std_mut
         // to get a mutable reference to the underlying command.
-        self.sandbox
-            .wrap_shell_command(cmd.as_std_mut(), self.runtime.shell_program())
-            .map_err(GuardedShellError::Sandbox)?;
+        // Wrapping can start a program, such as `firejail --help`, and wait for
+        // it. The caller can share its task with other work, as the scheduler's
+        // jobs do, so this happens on a blocking thread. That thread does not
+        // see the caller's task: the host task SSH rule, which looks at it, was
+        // applied in `build_unconfined`.
+        let sandbox = Arc::clone(self.sandbox);
+        let shell_program = self.runtime.shell_program().map(OsStr::to_owned);
+        let span = ::zeroclaw_log::Span::current();
+        let mut cmd = tokio::task::spawn_blocking(move || {
+            span.in_scope(|| sandbox.wrap_shell_command(cmd.as_std_mut(), shell_program.as_deref()))
+                .map(|()| cmd)
+        })
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        .map_err(GuardedShellError::Sandbox)?;
 
         // Clear the environment to prevent leaking API keys and other secrets
         // (CWE-200), then re-add only safe, functional variables. This follows
@@ -559,7 +572,7 @@ impl<'a> GuardedShell<'a> {
 
         // Nor can they hand over a task SSH identity. The shell tool gives a
         // command its own turn's afterwards, when it may have one.
-        configure_task_ssh_environment(&mut cmd, self.sandbox, self.runtime.name(), None);
+        configure_task_ssh_environment(&mut cmd, self.sandbox.as_ref(), self.runtime.name(), None);
 
         // Android: platform tools (sh, getprop, am, dumpsys, content, pm, ...)
         // live in /system/bin and /system/xbin. The cleared+rebuilt PATH above
@@ -656,7 +669,7 @@ impl Tool for ShellTool {
         let guarded = GuardedShell {
             security: self.security.as_ref(),
             runtime: self.runtime.as_ref(),
-            sandbox: self.sandbox.as_ref(),
+            sandbox: &self.sandbox,
             forwarded_env: self.tui_env.as_deref(),
         };
         // The policy reads the command in the grammar of the program this
@@ -769,7 +782,7 @@ impl Tool for ShellTool {
             });
         }
 
-        let mut cmd = match guarded.confine(built) {
+        let mut cmd = match guarded.confine(built).await {
             Ok(cmd) => cmd,
             Err(error) => return guarded_shell_failure(error),
         };
@@ -2116,8 +2129,9 @@ mod tests {
         };
         let runtime = SettingRuntime(NativeRuntime::new());
         let launcher_dir = tempfile::tempdir().unwrap();
-        let sandbox =
-            guarded_spawn_test_support::RecordingLauncherSandbox::new(launcher_dir.path());
+        let sandbox: Arc<dyn Sandbox> = Arc::new(
+            guarded_spawn_test_support::RecordingLauncherSandbox::new(launcher_dir.path()),
+        );
         let client = HashMap::from([
             ("BASH_ENV".to_string(), STARTUP.to_string()),
             (BUILDER_SET.to_string(), "client".to_string()),
@@ -2135,6 +2149,7 @@ mod tests {
                 .expect("no path argument to refuse");
             let output = guarded
                 .build(checked)
+                .await
                 .unwrap_or_else(|_| panic!("the command should build"))
                 .output()
                 .await
@@ -2195,11 +2210,12 @@ mod tests {
         };
         let runtime = NativeRuntime::new();
         let client = HashMap::from([(RESERVED[0].to_string(), "client-task".to_string())]);
+        let sandbox: Arc<dyn Sandbox> = Arc::new(crate::security::NoopSandbox);
         for forwarded_env in [None, Some(&client)] {
             let guarded = GuardedShell {
                 security: &security,
                 runtime: &runtime,
-                sandbox: &crate::security::NoopSandbox,
+                sandbox: &sandbox,
                 forwarded_env,
             };
             let shell = guarded.command_shell();
@@ -2208,6 +2224,7 @@ mod tests {
                 .expect("no path argument to refuse");
             let command = guarded
                 .build(checked)
+                .await
                 .unwrap_or_else(|_| panic!("the command should build"));
             let set: Vec<String> = command
                 .as_std()
@@ -2226,6 +2243,51 @@ mod tests {
         }
     }
 
+    /// Wrapping a command can wait for a program. The scheduler runs all its
+    /// jobs on one task, so the wait for one job's sandbox must leave that task
+    /// free for the others.
+    #[tokio::test]
+    async fn guarded_shell_wraps_a_command_off_the_callers_task() {
+        struct WaitingSandbox(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+        impl Sandbox for WaitingSandbox {
+            fn wrap_command(&self, _: &mut std::process::Command) -> std::io::Result<()> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(std::io::Error::other)
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn name(&self) -> &str {
+                "waiting"
+            }
+            fn description(&self) -> &str {
+                "waits for the rest of the caller's task"
+            }
+        }
+        let (other_work, released) = std::sync::mpsc::channel();
+        let sandbox: Arc<dyn Sandbox> = Arc::new(WaitingSandbox(std::sync::Mutex::new(released)));
+        let workspace = tempfile::tempdir().unwrap();
+        let security = SecurityPolicy {
+            workspace_dir: workspace.path().to_path_buf(),
+            ..SecurityPolicy::default()
+        };
+        let runtime = NativeRuntime::new();
+        let guarded = GuardedShell::new(&security, &runtime, &sandbox);
+        let checked = guarded
+            .check_paths("echo probe", guarded.command_shell())
+            .expect("no path argument to refuse");
+        let (built, ()) = tokio::join!(guarded.build(checked), async {
+            other_work.send(()).unwrap();
+        });
+        assert!(
+            built.is_ok(),
+            "the rest of the task ran only after the sandbox gave up waiting for it"
+        );
+    }
+
     /// Host task SSH and OS-sandboxed commands are mutually exclusive in a
     /// daemon. The guarded shell holds every caller to that whatever sandbox
     /// it was handed: one that did not come from `agent_shell_sandbox` does
@@ -2234,25 +2296,27 @@ mod tests {
     #[tokio::test]
     async fn guarded_shell_refuses_an_os_sandbox_beside_host_task_ssh() {
         let launcher_dir = tempfile::tempdir().unwrap();
-        let sandbox =
-            guarded_spawn_test_support::RecordingLauncherSandbox::new(launcher_dir.path());
+        let sandbox: Arc<dyn Sandbox> = Arc::new(
+            guarded_spawn_test_support::RecordingLauncherSandbox::new(launcher_dir.path()),
+        );
+        let no_sandbox: Arc<dyn Sandbox> = Arc::new(crate::security::NoopSandbox);
         let workspace = tempfile::tempdir().unwrap();
         let security = SecurityPolicy {
             workspace_dir: workspace.path().to_path_buf(),
             ..SecurityPolicy::default()
         };
         let runtime = NativeRuntime::new();
-        let build = |sandbox: &dyn Sandbox| {
+        let build = async |sandbox: &Arc<dyn Sandbox>| {
             let guarded = GuardedShell::new(&security, &runtime, sandbox);
             let shell = guarded.command_shell();
             let checked = guarded
                 .check_paths("echo probe", shell)
                 .expect("no path argument to refuse");
-            guarded.build(checked)
+            guarded.build(checked).await
         };
 
         assert!(
-            build(&sandbox).is_ok(),
+            build(&sandbox).await.is_ok(),
             "with no host task SSH the sandboxed command builds"
         );
         zeroclaw_tools::task_ssh::scope_inherited(
@@ -2261,7 +2325,7 @@ mod tests {
                 state_dir: "synthetic-state".into(),
             }),
             async {
-                match build(&sandbox) {
+                match build(&sandbox).await {
                     Err(GuardedShellError::Sandbox(refusal)) => {
                         assert_eq!(refusal.kind(), std::io::ErrorKind::PermissionDenied);
                         assert_eq!(
@@ -2274,7 +2338,7 @@ mod tests {
                     _ => panic!("an OS sandbox beside host task SSH must be refused"),
                 }
                 assert!(
-                    build(&crate::security::NoopSandbox).is_ok(),
+                    build(&no_sandbox).await.is_ok(),
                     "with no OS sandbox the rule does not apply"
                 );
             },

@@ -63,10 +63,8 @@ impl DockerSandbox {
                 format!("Docker launcher could not be resolved: {error}"),
             )
         })?;
-        let output = Command::new(&launcher)
-            .arg("--version")
-            .output()
-            .map_err(|error| {
+        let output =
+            super::launcher::output(Command::new(&launcher).arg("--version")).map_err(|error| {
                 std::io::Error::new(
                     error.kind(),
                     format!(
@@ -183,11 +181,8 @@ impl Sandbox for DockerSandbox {
             Ok(launcher) => launcher,
             Err(_) => return false,
         };
-        Command::new(launcher)
-            .arg("--version")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
+        super::launcher::output(Command::new(launcher).arg("--version"))
+            .is_ok_and(|output| output.status.success())
     }
 
     fn name(&self) -> &str {

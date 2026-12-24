@@ -1238,7 +1238,7 @@ async fn execute_job_with_retry(
         .map(|held| held.adapter)
         .or(owned_runtime.as_deref());
     let shell_sandbox = if matches!(job.job_type, JobType::Shell) {
-        match shell_job_sandbox(config, security, agent_alias) {
+        match shell_job_sandbox(config, security, agent_alias).await {
             Ok(sandbox) => Some(sandbox),
             Err(error) => return (false, error),
         }
@@ -1264,7 +1264,7 @@ async fn execute_job_with_retry(
                         "shell setup error: runtime missing for shell cron job".to_string(),
                     );
                 };
-                let Some(sandbox) = shell_sandbox.as_deref() else {
+                let Some(sandbox) = shell_sandbox.as_ref() else {
                     return (
                         false,
                         "shell setup error: sandbox missing for shell cron job".to_string(),
@@ -2293,7 +2293,11 @@ pub use crate::announcement::{DeliveryFn, deliver_announcement, register_deliver
 /// The sandbox a scheduled shell job runs in: the one the owning agent's
 /// shell tool runs in, chosen by the same risk profile `security` was built
 /// from.
-fn shell_job_sandbox(
+///
+/// Choosing it can start a program, such as `docker --version`, and wait for
+/// it. The scheduler polls every running job on one task, so the choice is
+/// made on a blocking thread.
+async fn shell_job_sandbox(
     config: &Config,
     security: &SecurityPolicy,
     agent_alias: &str,
@@ -2308,16 +2312,21 @@ fn shell_job_sandbox(
             )
         )
     })?;
-    Ok(crate::tools::shell::agent_shell_sandbox(
-        security,
-        risk_profile,
-        config.runtime.kind,
-    ))
+    let (risk_profile, security) = (risk_profile.clone(), security.clone());
+    let runtime_kind = config.runtime.kind;
+    let span = zeroclaw_log::Span::current();
+    tokio::task::spawn_blocking(move || {
+        span.in_scope(|| {
+            crate::tools::shell::agent_shell_sandbox(&security, &risk_profile, runtime_kind)
+        })
+    })
+    .await
+    .map_err(|error| format!("shell setup error: {error}"))
 }
 
 async fn run_job_command_with_runtime(
     runtime: &dyn RuntimeAdapter,
-    sandbox: &dyn Sandbox,
+    sandbox: &Arc<dyn Sandbox>,
     security: &SecurityPolicy,
     job: &CronJob,
     approved: bool,
@@ -2335,7 +2344,7 @@ async fn run_job_command_with_runtime(
 
 async fn run_job_command_with_runtime_and_timeout(
     runtime: &dyn RuntimeAdapter,
-    sandbox: &dyn Sandbox,
+    sandbox: &Arc<dyn Sandbox>,
     security: &SecurityPolicy,
     job: &CronJob,
     approved: bool,
@@ -2404,7 +2413,7 @@ async fn run_job_command_with_runtime_and_timeout(
     // override an imperative job's stored format.
     let output_format = &job.shell_output_format;
 
-    let mut command = match guarded.build(checked) {
+    let mut command = match guarded.build(checked).await {
         Ok(command) => command,
         Err(GuardedShellError::Build(error)) => {
             return (false, format!("shell setup error: {error}"));
@@ -2469,11 +2478,11 @@ async fn run_job_command(
         Ok(runtime) => runtime,
         Err(error) => return (false, format!("shell setup error: {error}")),
     };
-    let sandbox = match shell_job_sandbox(config, security, &job.agent_alias) {
+    let sandbox = match shell_job_sandbox(config, security, &job.agent_alias).await {
         Ok(sandbox) => sandbox,
         Err(error) => return (false, error),
     };
-    run_job_command_with_runtime(runtime.as_ref(), sandbox.as_ref(), security, job, false).await
+    run_job_command_with_runtime(runtime.as_ref(), &sandbox, security, job, false).await
 }
 
 #[cfg(all(test, not(target_os = "windows")))]
@@ -2487,13 +2496,13 @@ async fn run_job_command_with_timeout(
         Ok(runtime) => runtime,
         Err(error) => return (false, format!("shell setup error: {error}")),
     };
-    let sandbox = match shell_job_sandbox(config, security, &job.agent_alias) {
+    let sandbox = match shell_job_sandbox(config, security, &job.agent_alias).await {
         Ok(sandbox) => sandbox,
         Err(error) => return (false, error),
     };
     run_job_command_with_runtime_and_timeout(
         runtime.as_ref(),
-        sandbox.as_ref(),
+        &sandbox,
         security,
         job,
         false,
@@ -2613,6 +2622,10 @@ mod tests {
         );
         tokio::fs::create_dir_all(&config.data_dir).await.unwrap();
         config
+    }
+
+    fn no_sandbox() -> Arc<dyn Sandbox> {
+        Arc::new(NoopSandbox)
     }
 
     fn test_security(config: &Config) -> SecurityPolicy {
@@ -2799,7 +2812,8 @@ mod tests {
 
         let safe_job = test_job("Write-Output \"quoted safe value\" | Select-Object -First 1");
         let (success, output) =
-            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &safe_job, false).await;
+            run_job_command_with_runtime(&runtime, &no_sandbox(), &security, &safe_job, false)
+                .await;
         assert!(success, "{output}");
         assert!(output.contains("same-runtime"), "{output}");
         assert_eq!(
@@ -2811,7 +2825,7 @@ mod tests {
 
         let dangerous_job = test_job("ac blocked.txt value");
         let (success, output) =
-            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &dangerous_job, true)
+            run_job_command_with_runtime(&runtime, &no_sandbox(), &security, &dangerous_job, true)
                 .await;
         assert!(!success);
         assert!(output.contains("high-risk"), "{output}");
@@ -2886,7 +2900,7 @@ mod tests {
         std::fs::write(session_dir.join(SHADOW), "").unwrap();
         let (success, output) = run_job_command_with_runtime(
             &runtime,
-            &NoopSandbox,
+            &no_sandbox(),
             &security,
             &test_job("whoami"),
             false,
@@ -2901,7 +2915,7 @@ mod tests {
         std::fs::write(workspace.join(SHADOW), "").unwrap();
         let (success, output) = run_job_command_with_runtime(
             &runtime,
-            &NoopSandbox,
+            &no_sandbox(),
             &security,
             &test_job("whoami"),
             false,
@@ -2936,14 +2950,14 @@ mod tests {
 
         let runtime = MispredictingRuntime::new(bash.clone(), bash.clone());
         let (success, output) =
-            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &job, false).await;
+            run_job_command_with_runtime(&runtime, &no_sandbox(), &security, &job, false).await;
         assert!(success, "{output}");
         assert!(output.contains("heredoc body"), "{output}");
         assert!(!output.contains(RAN_OUTSIDE_BASH), "{output}");
 
         let runtime = MispredictingRuntime::new(bash, other);
         let (success, output) =
-            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &job, false).await;
+            run_job_command_with_runtime(&runtime, &no_sandbox(), &security, &job, false).await;
         assert!(!success, "{output}");
         assert!(output.contains("checked as a bash command"), "{output}");
         assert!(!output.contains(RAN_OUTSIDE_BASH), "{output}");
@@ -3445,7 +3459,7 @@ mod tests {
         let runtime = crate::platform::NativeRuntime::with_shell("pwsh".into());
 
         let (success, output) =
-            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &job, false).await;
+            run_job_command_with_runtime(&runtime, &no_sandbox(), &security, &job, false).await;
 
         assert!(!success);
         assert!(output.contains("blocked by security policy"));
@@ -3471,7 +3485,7 @@ mod tests {
         let runtime = crate::platform::NativeRuntime::with_shell("pwsh".into());
 
         let (success, output) =
-            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &job, false).await;
+            run_job_command_with_runtime(&runtime, &no_sandbox(), &security, &job, false).await;
 
         assert!(!success);
         assert!(
@@ -3498,7 +3512,7 @@ mod tests {
         let runtime = crate::platform::NativeRuntime::with_shell("pwsh".into());
 
         let (success, output) =
-            run_job_command_with_runtime(&runtime, &NoopSandbox, &security, &job, false).await;
+            run_job_command_with_runtime(&runtime, &no_sandbox(), &security, &job, false).await;
 
         assert!(!success);
         assert!(
@@ -3867,7 +3881,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp).await;
         let security = test_security(&config);
-        let sandbox = RecordingLauncherSandbox::new(tmp.path());
+        let sandbox: Arc<dyn Sandbox> = Arc::new(RecordingLauncherSandbox::new(tmp.path()));
         let runtime = crate::platform::create_runtime(&config.runtime).unwrap();
         let mut job = test_job("echo inside-the-sandbox");
         job.shell_output_format = CronShellOutputFormat::Raw;
@@ -3923,6 +3937,131 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Nine jobs whose sandbox launcher stays silent when it is asked
+    /// `question`, and one job that needs no sandbox, all polled on one task as
+    /// the scheduler polls its jobs. The one runs while the nine wait, and the
+    /// nine run once the launcher answers.
+    #[cfg(unix)]
+    async fn a_silent_launcher_holds_up_no_other_job(
+        test_name: &str,
+        backend: &str,
+        question: &str,
+    ) {
+        use crate::tools::shell::guarded_spawn_test_support::run_in_child_with_env;
+        use std::os::unix::fs::PermissionsExt;
+        const UNSANDBOXED: &str = "unsandboxed-agent";
+        const LAUNCHERS: &str = "ZEROCLAW_TEST_CRON_LAUNCHERS";
+        const WAITING: usize = 9;
+        let bin = TempDir::new().unwrap();
+        let install = |name: &str, script: String| {
+            let program = bin.path().join(name);
+            std::fs::write(&program, script).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // Silent for eight seconds, which is less than a launcher is given.
+        install(
+            backend,
+            format!(
+                "#!/bin/sh\n\
+                 [ \"$1\" = \"{question}\" ] || exit 0\n\
+                 cd \"${{0%/*}}\" || exit 1\n\
+                 echo asked >> asked\n\
+                 i=0\n\
+                 while [ ! -e answer ]; do\n\
+                 i=$((i+1))\n\
+                 [ $i -gt 160 ] && {{ : > gave-up; exit 0; }}\n\
+                 /bin/sleep 0.05\n\
+                 done\n"
+            ),
+        );
+        // Firejail's wrapper also needs an `env` that knows `--argv0`.
+        install("genv", "#!/bin/sh\nexit 0\n".into());
+        let path = format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let launchers = bin.path().display().to_string();
+        if run_in_child_with_env(test_name, &[("PATH", &path), (LAUNCHERS, &launchers)]).await {
+            return;
+        }
+
+        let bin = std::path::PathBuf::from(std::env::var(LAUNCHERS).unwrap());
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        let profile = config.risk_profiles[TEST_AGENT].clone();
+        config.risk_profiles.insert(UNSANDBOXED.into(), profile);
+        let mut agent = config.agents[TEST_AGENT].clone();
+        agent.risk_profile = UNSANDBOXED.into();
+        config.agents.insert(UNSANDBOXED.into(), agent);
+        std::fs::create_dir_all(config.agent_workspace_dir(UNSANDBOXED)).unwrap();
+        let profile = config.risk_profiles.get_mut(TEST_AGENT).unwrap();
+        profile.sandbox_enabled = Some(true);
+        profile.sandbox_backend = Some(backend.into());
+        let security = test_security(&config);
+        let unsandboxed = SecurityPolicy::for_agent(&config, UNSANDBOXED).unwrap();
+        let job = test_job("echo ran");
+        let run = |alias, security| {
+            Box::pin(execute_job_with_retry(
+                &config, security, alias, &job, None, false, None, None, None,
+            ))
+        };
+        let asked = || {
+            std::fs::read_to_string(bin.join("asked"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let gave_up = || bin.join("gave-up").exists();
+
+        let (waited, (other_job, in_time)) = tokio::join!(
+            futures_util::future::join_all((0..WAITING).map(|_| run(TEST_AGENT, &security))),
+            async {
+                while asked() < WAITING && !gave_up() {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+                let other_job = run(UNSANDBOXED, &unsandboxed).await;
+                let in_time = !gave_up();
+                std::fs::write(bin.join("answer"), "").unwrap();
+                (other_job, in_time)
+            },
+        );
+        let (success, output) = other_job;
+        assert!(success && output.contains("ran"), "{output}");
+        assert!(
+            in_time,
+            "a job without a sandbox waited for `{backend} {question}` ({} asked)",
+            asked()
+        );
+        for (success, output) in waited {
+            assert!(success, "{output}");
+        }
+    }
+
+    /// Choosing a job's sandbox asks the launcher whether it is there.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn jobs_waiting_for_their_sandbox_hold_up_no_other_job() {
+        a_silent_launcher_holds_up_no_other_job(
+            "cron::scheduler::tests::jobs_waiting_for_their_sandbox_hold_up_no_other_job",
+            "docker",
+            "--version",
+        )
+        .await;
+    }
+
+    /// Wrapping a job's command asks the launcher which options it knows.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn jobs_waiting_for_their_command_to_be_wrapped_hold_up_no_other_job() {
+        a_silent_launcher_holds_up_no_other_job(
+            "cron::scheduler::tests::jobs_waiting_for_their_command_to_be_wrapped_hold_up_no_other_job",
+            "firejail",
+            "--help",
+        )
+        .await;
     }
 
     #[tokio::test]
