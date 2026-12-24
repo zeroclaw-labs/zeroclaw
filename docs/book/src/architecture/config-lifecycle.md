@@ -164,18 +164,10 @@ publishes it at save time; when it does not, the CLI saves the file and
 reports the edit pending reload, or fails without saving. See
 [When authorization edits take effect](../security/authentication.md#when-authorization-edits-take-effect).
 
-On Unix, direct edits to `pacing.step_timeout_secs`, `scheduler.max_tasks` and
-`scheduler.max_concurrent` are another exception. The supervised daemon watches
-the file it loaded and publishes a new value for these settings without a
-reload. The setting has to be in the file already and not come from an
-environment variable, and the rest of the file has to stay as it was when the
-daemon started watching it. If another writer has changed one of the three in
-the meantime, an older value in the file is refused together with the rest of
-that save. Save the file again with the other writer's value, or with a new one,
-to publish it. A refused edit stays on disk, the running values stay in place,
-and the daemon logs `Disk config change not applied` with the reason. Saving
-through the dashboard, the CLI or RPC can also change the rest of the file.
-Direct edits then need a reload, or the rest of the file put back as it was.
+On Unix, direct edits to a fixed set of limits and timings are another
+exception. The supervised daemon watches the file it loaded and publishes them
+without a reload. See
+[Direct edits to a supervised Unix installation](#direct-edits-to-a-supervised-unix-installation).
 
 Standalone `zeroclaw gateway start` has no daemon supervisor. Its reload
 endpoint returns a restart-required response because there is no outer daemon
@@ -217,15 +209,24 @@ interval positive and at or below the maximum. The two bounds may be equal.
 Removing a field, editing an environment-owned value, adding a profile or
 mixing in any other setting leaves the entire change pending operator
 review. The observer never rewrites the file or requests a daemon reload.
-Changing other TOML content, including through a different writer, suspends
-this path until you restore that content or deliberately reload.
+Changing other TOML content suspends this path until you restore that
+content or deliberately reload. Saving through the dashboard, the CLI or RPC
+can change it too.
 
-An edit that races a newer publication can be refused. Check RPC
-`config/get` and reconcile the conflicting settings. Re-saving an unchanged
-conflicting value will not replay it. Use the supervised writer to request
-that exact value or restore the current live value on disk before editing
-again. Publication alone does not establish that an individual consumer
-has applied a change.
+An edit is published only when every eligible field in the file agrees with
+the running configuration. A field the file leaves out counts as the value
+the daemon started with. If another writer has changed one of these fields in
+the meantime, an older value in the file is refused together with the rest of
+that save. RPC `config/get` shows the running values. Save the file again with
+the other writer's value, or with a new one, to publish the whole edit. Saving
+the refused value again does not publish it. Use the supervised writer to
+request that exact value.
+
+A refused edit stays on disk and the running values stay in place. The daemon
+logs `Disk config change not applied` with the reason, once, and leaves that
+file alone until it or the running configuration changes. A file that it could
+not open or read is the exception, and is tried again. Publication alone does
+not establish that an individual consumer has applied a change.
 
 To roll back an edit to a previously explicit eligible value, set that
 value again. For an added optional key, restore the earlier file and
