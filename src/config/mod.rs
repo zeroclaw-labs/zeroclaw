@@ -153,6 +153,9 @@ mod tests {
         };
 
         let lark = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "app-id".into(),
             app_secret: "app-secret".into(),
@@ -169,6 +172,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let nextcloud_talk = NextcloudTalkConfig {
             enabled: true,

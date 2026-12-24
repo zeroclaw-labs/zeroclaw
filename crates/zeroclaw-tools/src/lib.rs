@@ -6,6 +6,7 @@ pub mod attribution;
 mod config_file;
 pub mod helpers;
 pub(crate) mod i18n;
+pub mod identity_history;
 pub mod inventory;
 #[cfg(feature = "tool-microsoft365")]
 pub mod microsoft365;
@@ -270,3 +271,12 @@ mod session_tool_marker_guard {
 }
 
 pub mod task_ssh;
+
+#[cfg(all(target_os = "linux", feature = "task-ssh-broker"))]
+pub mod task_ssh_broker;
+
+/// Localized diagnostic for the broker entry point on unsupported platforms.
+#[cfg(not(target_os = "linux"))]
+pub fn unsupported_task_ssh_message() -> String {
+    i18n::get_required_tool_string("tool-ssh-task-unsupported")
+}

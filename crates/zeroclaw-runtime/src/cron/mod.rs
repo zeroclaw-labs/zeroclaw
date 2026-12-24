@@ -1,7 +1,8 @@
 use crate::security::SecurityPolicy;
 use anyhow::{Result, bail};
+use std::path::Path;
 use zeroclaw_api::runtime_traits::RuntimeAdapter;
-use zeroclaw_config::policy::{CommandShell, ShellTarget};
+use zeroclaw_config::policy::{CommandExecutionError, CommandShell, ShellTarget};
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
 mod port;
@@ -19,14 +20,19 @@ pub mod scheduler;
 pub use schedule::{
     next_run_for_schedule, normalize_expression, schedule_cron_expression, validate_schedule,
 };
+pub(crate) use store::{
+    JobSnapshot, add_agent_job_bound, job_conversation_binding, job_snapshot_for_agent,
+    list_job_snapshots_by_agent,
+};
 pub use store::{
     RunOutcomes, RunProvenance, add_agent_job, all_overdue_jobs, claim_job, claim_job_for_agent,
     claim_job_for_agent_with_token, clear_stale_locks, due_jobs, get_job, get_job_for_agent,
-    job_not_found, list_jobs, list_jobs_by_agent, list_runs, list_runs_for_agent, record_last_run,
-    record_last_run_with_status, record_run, release_job, release_job_for_token, remove_job,
-    remove_job_for_agent, remove_jobs_by_agent, rename_jobs_by_agent, reschedule_after_run,
-    reschedule_after_run_with_status, resolve_job_id_or_name, skip_missed_run,
-    sync_declarative_jobs, update_job, update_job_for_agent, update_job_reassigning_owner,
+    job_not_found, list_jobs, list_jobs_by_agent, list_recent_runs, list_runs, list_runs_for_agent,
+    record_last_run, record_last_run_with_status, record_run, release_job, release_job_for_token,
+    remove_job, remove_job_for_agent, remove_jobs_by_agent, rename_jobs_by_agent,
+    reschedule_after_run, reschedule_after_run_with_status, resolve_job_id_or_name,
+    skip_missed_run, sync_declarative_jobs, update_job, update_job_for_agent,
+    update_job_reassigning_owner,
 };
 pub(crate) use store::{finish_agent_claim, update_job_authorized};
 #[cfg(test)]
@@ -55,11 +61,19 @@ pub fn validate_shell_command(
 ) -> Result<()> {
     let security = SecurityPolicy::for_agent(config, agent_alias)?;
     let runtime = crate::platform::create_runtime(&config.runtime)?;
-    validate_shell_command_with_security(runtime.as_ref(), &security, command, approved)
+    validate_shell_command_with_security(
+        runtime.as_ref(),
+        &security,
+        command,
+        approved,
+        &config.data_dir,
+    )
 }
 
 /// Validate a shell command using an existing `SecurityPolicy` instance.
 /// Preferred when the caller already holds a `SecurityPolicy`.
+/// `cwd` is the directory the job's shell starts in (the data directory), so a
+/// working-directory check probes the folder the command really runs in.
 ///
 /// This is the check made when a job is written, not run, so a POSIX command
 /// is read in the grammar every POSIX shell shares. The scheduler rechecks a
@@ -69,9 +83,15 @@ pub fn validate_shell_command_with_security(
     security: &SecurityPolicy,
     command: &str,
     approved: bool,
+    cwd: &Path,
 ) -> Result<()> {
     security
-        .validate_command_execution_for_shell(command, approved, runtime.shell_dialect())
+        .validate_command_execution_for_shell_in_dir(
+            command,
+            approved,
+            runtime.shell_dialect(),
+            cwd,
+        )
         .map(|_| ())
         .map_err(rejected_shell_command)
 }
@@ -85,15 +105,16 @@ pub(crate) fn validate_shell_command_for_run(
     security: &SecurityPolicy,
     command: &str,
     approved: bool,
+    cwd: &Path,
 ) -> Result<CommandShell> {
     let shell = security.command_shell(ShellTarget::of(runtime, None));
     security
-        .validate_command_execution_in(command, approved, shell)
+        .validate_command_execution_in_dir(command, approved, shell, cwd)
         .map(|_| shell)
         .map_err(rejected_shell_command)
 }
 
-fn rejected_shell_command(reason: String) -> anyhow::Error {
+fn rejected_shell_command(reason: CommandExecutionError) -> anyhow::Error {
     ::zeroclaw_log::record!(
         WARN,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -101,7 +122,8 @@ fn rejected_shell_command(reason: String) -> anyhow::Error {
             .with_attrs(::serde_json::json!({"reason": reason.to_string()})),
         "cron shell command rejected by security policy"
     );
-    anyhow::Error::msg(format!("blocked by security policy: {reason}"))
+    let message = crate::tools::runtime_command_error::format_command_policy_error(reason);
+    anyhow::Error::msg(format!("blocked by security policy: {message}"))
 }
 
 pub(crate) fn add_shell_job_with_runtime(
@@ -115,7 +137,7 @@ pub(crate) fn add_shell_job_with_runtime(
     delivery: Option<DeliveryConfig>,
     approved: bool,
 ) -> Result<CronJob> {
-    validate_shell_command_with_security(runtime, security, command, approved)?;
+    validate_shell_command_with_security(runtime, security, command, approved, &config.data_dir)?;
     store::add_shell_job_with_format(
         config,
         agent_alias,
@@ -287,7 +309,13 @@ fn update_shell_job_with_approval_inner(
     if let Some(command) = patch.command.as_deref() {
         let security = SecurityPolicy::for_agent(config, agent_alias)?;
         let runtime = crate::platform::create_runtime(&config.runtime)?;
-        validate_shell_command_with_security(runtime.as_ref(), &security, command, approved)?;
+        validate_shell_command_with_security(
+            runtime.as_ref(),
+            &security,
+            command,
+            approved,
+            &config.data_dir,
+        )?;
     }
     // `owner: None` — this is the OPERATOR entry point, used by the gateway API
     // and the CLI. Its `agent_alias` names whose risk profile validates the
@@ -314,7 +342,13 @@ pub(crate) fn update_shell_job_with_runtime(
 ) -> Result<CronJob> {
     let patch = remap_agent_command_patch(config, job_id, patch)?;
     if let Some(command) = patch.command.as_deref() {
-        validate_shell_command_with_security(runtime, security, command, approved)?;
+        validate_shell_command_with_security(
+            runtime,
+            security,
+            command,
+            approved,
+            &config.data_dir,
+        )?;
     }
     match owner {
         // Scoped: the ownership test travels with the write rather than being a
@@ -601,6 +635,7 @@ mod security_validation_tests {
             &security,
             "curl https://example.com",
             false,
+            &config.data_dir,
         );
         assert!(result.is_err());
         assert!(
