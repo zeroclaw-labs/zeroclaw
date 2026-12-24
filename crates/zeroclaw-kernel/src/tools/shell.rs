@@ -455,6 +455,7 @@ impl Tool for ShellTool {
         // Apply sandbox wrapping before execution.
         // The Sandbox trait operates on std::process::Command, so use as_std_mut
         // to get a mutable reference to the underlying command.
+        let program_before_wrap = cmd.as_std().get_program().to_os_string();
         self.sandbox
             .wrap_shell_command(cmd.as_std_mut(), self.runtime.shell_program())
             .map_err(|e| {
@@ -467,6 +468,17 @@ impl Tool for ShellTool {
                 );
                 anyhow::Error::msg(format!("Sandbox error: {e}"))
             })?;
+        // Bubblewrap, Firejail, and other launchers replace the command and
+        // drop the earlier join hook. Reattach on the command that will spawn.
+        // Landlock keeps the same program, so its restrict hook stays after
+        // the original join.
+        if cmd.as_std().get_program() != program_before_wrap.as_os_str()
+            && let Some(ceiling) = memory_ceiling.as_ref()
+        {
+            ceiling.attach_pre_exec(&mut cmd).map_err(|error| {
+                anyhow::Error::msg(format!("Failed to prepare memory limit: {error}"))
+            })?;
+        }
 
         cmd.env_clear();
         apply_allowed_shell_env_vars(&mut cmd, &self.security);
@@ -1767,6 +1779,92 @@ mod tests {
             result.error
         );
         assert!(result.output.as_str().contains("landlock-memory"));
+    }
+
+    /// Bubblewrap and Firejail replace the command after the shell tool builds
+    /// it. The memory ceiling has to be joined on that final command, or the
+    /// child stays outside `memory.max`.
+    #[cfg(target_os = "linux")]
+    struct ReplacingSandbox {
+        launcher: std::path::PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Sandbox for ReplacingSandbox {
+        fn wrap_command(&self, cmd: &mut std::process::Command) -> std::io::Result<()> {
+            let mut wrapped = std::process::Command::new(&self.launcher);
+            wrapped.arg(cmd.get_program()).args(cmd.get_args());
+            if let Some(dir) = cmd.get_current_dir() {
+                wrapped.current_dir(dir);
+            }
+            *cmd = wrapped;
+            Ok(())
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn name(&self) -> &str {
+            "replacing-test"
+        }
+
+        fn description(&self) -> &str {
+            "replaces the command the way Bubblewrap and Firejail do"
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn replacing_sandbox_keeps_linux_memory_ceiling() {
+        use crate::platform::NativeRuntime;
+
+        let Ok(launcher) = zeroclaw_config::platform::resolve_executable(OsStr::new("env")) else {
+            return;
+        };
+        let ceiling_available = matches!(
+            super::super::memory_ceiling::MemoryCeiling::prepare(128),
+            Ok(Some(ceiling)) if ceiling.linux_installed()
+        );
+        if !ceiling_available {
+            return;
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let printer = workspace.path().join("print-cgroup");
+        std::fs::write(&printer, "#!/bin/sh\ncat /proc/self/cgroup\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&printer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let security = SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace.path().to_path_buf(),
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            shell_max_memory_mb: 128,
+            sandbox_enabled: Some(true),
+            ..SecurityPolicy::default()
+        };
+        let tool = ShellTool::new_with_sandbox(
+            Arc::new(security),
+            Arc::new(NativeRuntime::new()),
+            Arc::new(ReplacingSandbox { launcher }),
+        );
+        let result = tool
+            .execute(json!({"command": "./print-cgroup"}))
+            .await
+            .unwrap();
+        assert!(
+            result.success,
+            "replacing sandbox command failed under a memory limit: {:?}",
+            result.error
+        );
+        assert!(
+            result.output.as_str().contains("zeroclaw-shell-"),
+            "replacing sandbox dropped the memory cgroup join: {}",
+            result.output.as_str()
+        );
     }
 
     #[tokio::test]
