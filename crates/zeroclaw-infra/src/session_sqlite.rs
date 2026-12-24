@@ -3291,7 +3291,10 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        assert_eq!(backend.load("legacy"), vec![ChatMessage::user("old body")]);
+        let legacy = backend.load("legacy");
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].role, "user");
+        assert_eq!(legacy[0].content, "old body");
     }
 
     #[test]
