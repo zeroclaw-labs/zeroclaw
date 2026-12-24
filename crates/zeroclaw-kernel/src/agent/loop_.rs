@@ -13990,8 +13990,15 @@ This is an example, not an invocation."#;
         assert!(
             deltas
                 .iter()
-                .any(|delta| matches!(delta, StreamDelta::Status(t) if t.starts_with("\u{1f4ac} Got 1 tool call(s)"))),
-            "tool-call progress line should still be relayed"
+                .any(|delta| matches!(delta, StreamDelta::Status(t) if t.starts_with("\u{1f914} Thinking"))),
+            "tool-round progress line should be relayed as a thinking status"
+        );
+        assert!(
+            deltas.iter().all(|delta| match delta {
+                StreamDelta::Status(t) | StreamDelta::Text(t) => !t.contains("tool call(s)"),
+                _ => true,
+            }),
+            "tool-call counts must not be exposed to channels by default: {deltas:?}"
         );
         assert_eq!(
             result, "Final answer",
@@ -14034,6 +14041,134 @@ This is an example, not an invocation."#;
         );
         assert!(!assistant_tool_history.content.contains("<think>"));
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_loop_tool_round_status_respects_configured_mode() {
+        use zeroclaw_config::schema::{StreamReasoningMode, ToolStatusMode};
+
+        for mode in [
+            ToolStatusMode::Thinking,
+            ToolStatusMode::Detailed,
+            ToolStatusMode::Off,
+        ] {
+            let turn_id = uuid::Uuid::new_v4().to_string();
+            let model_provider = ScriptedModelProvider::from_native_tool_calls(
+                vec![("call_1", "count_tool", r#"{"value":"A"}"#)],
+                "Final answer",
+            );
+            let invocations = Arc::new(AtomicUsize::new(0));
+            let tools_registry =
+                crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                    CountingTool::new("count_tool", Arc::clone(&invocations)),
+                )]);
+            let mut history = vec![
+                ChatMessage::system("test-system"),
+                ChatMessage::user("run tool calls"),
+            ];
+            let observer = NoopObserver;
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let knobs = LoopKnobs {
+                draft_reasoning: StreamReasoningMode::Off,
+                tool_status_mode: mode,
+                ..LoopKnobs::default()
+            };
+
+            let result = run_tool_call_loop(ToolLoop {
+                parent_agent_alias: None,
+                served_route_sink: None,
+                sop_reassembly: None,
+                capability_binding: None,
+                exec: ResolvedAgentExecution {
+                    model_access: ResolvedModelAccess {
+                        model_provider: &model_provider,
+                        provider_name: "mock-provider",
+                        model: "mock-model",
+                        dispatch_model: "mock-model",
+                        temperature: Some(0.0),
+                    },
+                    tools_registry: &tools_registry,
+                    observer: &observer,
+                    silent: true,
+                    approval: None,
+                    multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                    config: None,
+                    max_tool_iterations: 4,
+                    hooks: None,
+                    excluded_tools: &[],
+                    dedup_exempt_tools: &[],
+                    activated_tools: None,
+                    model_switch_callback: None,
+                    pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                    strict_tool_parsing: false,
+                    parallel_tools: false,
+                    max_tool_result_chars: 0,
+                    keep_tool_context_turns: 2,
+                    context_limits: test_context_limits(0),
+                    context_limits_resolver: None,
+                    receipt_generator: None,
+                    knobs: &knobs,
+                    security: None,
+                },
+                history: &mut history,
+                history_has_trim_breadcrumb: &mut false,
+                injected_memory_preamble: &mut None,
+                channel_name: "telegram",
+                channel_reply_target: None,
+                cancellation_token: None,
+                on_delta: Some(tx),
+                shared_budget: None,
+                channel: None,
+                collected_receipts: None,
+                event_tx: None,
+                steering: None,
+                new_messages_out: None,
+                image_cache: None,
+                memory: None,
+                ingress: IngressContext::sub_turn(),
+                agent_alias: None,
+                turn_id: &turn_id,
+            })
+            .await
+            .expect("tool loop should complete");
+
+            let mut statuses = Vec::new();
+            while let Some(delta) = rx.recv().await {
+                if let StreamDelta::Status(text) = delta {
+                    statuses.push(text);
+                }
+            }
+            assert_eq!(result, "Final answer");
+
+            match mode {
+                ToolStatusMode::Thinking => {
+                    assert_eq!(
+                        statuses,
+                        vec!["\u{1f914} Thinking...\n".to_string()],
+                        "thinking mode emits only the liveness line for the tool round"
+                    );
+                }
+                ToolStatusMode::Detailed => {
+                    assert_eq!(
+                        statuses.len(),
+                        1,
+                        "detailed mode emits one tool-round status"
+                    );
+                    assert!(
+                        statuses[0].starts_with("\u{1f4ac} Got 1 tool call(s) ("),
+                        "detailed mode keeps the legacy tool-round summary: {:?}",
+                        statuses
+                    );
+                }
+                ToolStatusMode::Off => {
+                    assert!(
+                        statuses.is_empty(),
+                        "off mode must not emit the tool-round status: {:?}",
+                        statuses
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

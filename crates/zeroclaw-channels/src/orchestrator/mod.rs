@@ -11865,7 +11865,10 @@ async fn process_channel_message_body(
             collector: std::sync::Arc::clone(&tool_receipts_collector),
         }
     });
-    let mut loop_knobs = LoopKnobs::default();
+    let mut loop_knobs = LoopKnobs {
+        tool_status_mode: ctx.live_config.read().channels.tool_status_mode,
+        ..LoopKnobs::default()
+    };
     if matrix_single_message_streaming {
         loop_knobs.draft_reasoning = matrix_stream_reasoning(ctx.as_ref(), &msg);
     } else if stream_reasoning != zeroclaw_config::schema::StreamReasoningMode::Off {

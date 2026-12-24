@@ -167,6 +167,18 @@ Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through
 
 Inbound senders are gated through [peer groups](./peer-groups.md). Some channels also expose explicit channel-level grants, such as Telegram's `trusted_groups` and `trusted_dm_users`, which admit members of listed groups or topics, or listed direct-message senders, without replacing the sender allowlist or granting approval authority. When a group has only topic entries, those topics become the group's complete allowlist and all other messages in that group are ignored; the exact `"*"` group wildcard admits every group and topic.
 
+### Tool-round progress status
+
+`channels.tool_status_mode` controls the draft progress status emitted after the model requests tool calls. It applies globally to all orchestrated streaming channels (including Lark, Telegram, Slack, and Matrix) and is read from the live config at turn start.
+
+| Mode | Draft status |
+|---|---|
+| `thinking` (default) | Liveness-only `🤔 Thinking...` / `🤔 Thinking (round N)...` line |
+| `detailed` | Legacy tool-call summary with the tool-call count and elapsed seconds |
+| `off` | No tool-round status line |
+
+`off` suppresses only this tool-round status line; tool start/completion progress, other draft updates, and the final reply are unchanged. `channels.show_tool_calls` still controls separate observer tool-notification messages, not this draft status. Set the mode with `zeroclaw config set channels.tool_status_mode thinking`.
+
 ### Model fallback notices
 
 `channels.model_fallback_notice` controls notices for ordinary fallback to a different model within the same provider family. The default is `off`. Cross-family fallback notices and safeguard notices keep their existing behavior in every mode.

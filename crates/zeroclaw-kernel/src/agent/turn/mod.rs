@@ -3978,14 +3978,15 @@ async fn run_tool_call_loop_scoped<'a>(
         // Status boundaries, and flushing before the turn's narration Text is
         // queued would deliver the pre-tool message a boundary late for
         // multi_message channels.
-        if let Some(ref tx) = on_delta {
-            let llm_secs = llm_started_at.elapsed().as_secs();
-            let _ = tx
-                .send(StreamDelta::Status(format!(
-                    "\u{1f4ac} Got {} tool call(s) ({llm_secs}s)\n",
-                    tool_calls.len()
-                )))
-                .await;
+        if let Some(ref tx) = on_delta
+            && let Some(status) = progress::render_tool_round_status(
+                knobs.tool_status_mode,
+                iteration,
+                tool_calls.len(),
+                llm_started_at.elapsed().as_secs(),
+            )
+        {
+            let _ = tx.send(StreamDelta::Status(status)).await;
         }
 
         // A cancel that lands while a call waits for approval ends preparation
