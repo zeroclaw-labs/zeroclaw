@@ -57,7 +57,6 @@ pub(super) fn text_response(text: &str) -> ChatResponse {
         tool_calls: vec![],
         usage: None,
         reasoning_content: None,
-        output_blocks: Vec::new(),
     }
 }
 
@@ -76,15 +75,11 @@ pub(super) fn tool_response(calls: Vec<ToolCall>) -> ChatResponse {
         tool_calls: calls,
         usage: None,
         reasoning_content: None,
-        output_blocks: Vec::new(),
     }
 }
 
 fn token_usage(input: u64, output: u64) -> TokenUsage {
     TokenUsage {
-        reasoning_tokens: None,
-        provider_total_tokens: None,
-        provider_cost_usd: None,
         input_tokens: Some(input),
         cached_input_tokens: None,
         cache_creation_input_tokens: None,

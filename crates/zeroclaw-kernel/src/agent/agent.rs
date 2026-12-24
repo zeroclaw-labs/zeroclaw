@@ -8937,9 +8937,6 @@ mod tests {
                 "candidate-a".into(),
                 Box::new(RefusingCandidateProvider {
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(7),
                         output_tokens: Some(3),
                         cached_input_tokens: None,
@@ -9051,7 +9048,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
 
@@ -9083,9 +9079,6 @@ mod tests {
                 RuntimeStreamPlan::EmptyWithUsage => futures_util::stream::iter(vec![
                     Ok(zeroclaw_providers::traits::StreamEvent::Usage(
                         zeroclaw_providers::traits::TokenUsage {
-                            reasoning_tokens: None,
-                            provider_total_tokens: None,
-                            provider_cost_usd: None,
                             input_tokens: Some(13),
                             output_tokens: Some(7),
                             cached_input_tokens: None,
@@ -9466,7 +9459,6 @@ mod tests {
                     }],
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 })
             }
         }
@@ -9637,7 +9629,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -10689,9 +10680,6 @@ mod tests {
                 })
                 .collect(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
-                reasoning_tokens: None,
-                provider_total_tokens: None,
-                provider_cost_usd: None,
                 input_tokens: Some(input_tokens),
                 output_tokens: Some(5),
                 ..Default::default()
@@ -12428,7 +12416,6 @@ mod tests {
                 tool_calls: vec![],
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             }]),
         });
 
@@ -14050,9 +14037,6 @@ mod tests {
                 text: Some("classified".into()),
                 tool_calls: vec![],
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
-                    reasoning_tokens: None,
-                    provider_total_tokens: None,
-                    provider_cost_usd: None,
                     input_tokens: Some(100),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
@@ -14843,9 +14827,6 @@ mod tests {
             Arc::new(build_model_provider_pricing(&config)),
         );
         let usage = zeroclaw_providers::traits::TokenUsage {
-            reasoning_tokens: None,
-            provider_total_tokens: None,
-            provider_cost_usd: None,
             input_tokens: Some(1_000_000),
             output_tokens: Some(1_000_000),
             cached_input_tokens: Some(0),
@@ -17587,9 +17568,6 @@ mod tests {
                     text: Some("provider answer".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -20142,7 +20120,6 @@ mod tests {
                 responses: Mutex::new(
                     (0..2)
                         .map(|_| zeroclaw_providers::ChatResponse {
-                            output_blocks: Vec::new(),
                             text: Some("done".into()),
                             tool_calls: vec![],
                             usage: None,
@@ -20437,7 +20414,6 @@ mod tests {
                         tool_calls: vec![],
                         usage: None,
                         reasoning_content: None,
-                        output_blocks: Vec::new(),
                     });
                 }
                 let estimated = crate::agent::history::estimate_history_tokens(request.messages)
@@ -20453,9 +20429,6 @@ mod tests {
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(estimated as u64 * 1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -21895,9 +21868,6 @@ mod tests {
                     text: Some("cached answer".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -21988,9 +21958,6 @@ mod tests {
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -22098,9 +22065,6 @@ mod tests {
                     text: Some("turn cost".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -22205,9 +22169,6 @@ mod tests {
                     text: Some("streamed cost".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -22569,9 +22530,6 @@ mod tests {
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(100),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -22750,9 +22708,6 @@ vision_model_provider = "custom.vision"
                         extra_content: None,
                     }],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(100),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,

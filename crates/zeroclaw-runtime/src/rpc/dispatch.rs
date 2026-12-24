@@ -54285,7 +54285,6 @@ mod tests {
             requests: Arc::clone(&requests),
             responses: std::sync::Mutex::new(vec![
                 zeroclaw_providers::ChatResponse {
-                    output_blocks: Vec::new(),
                     text: Some(
                         r#"<tool_call>
 {"name":"session_prompt_set","arguments":{"id":"task","content":"persisted RPC marker"}}
@@ -54297,14 +54296,12 @@ mod tests {
                     reasoning_content: None,
                 },
                 zeroclaw_providers::ChatResponse {
-                    output_blocks: Vec::new(),
                     text: Some("first turn complete".into()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
                 },
                 zeroclaw_providers::ChatResponse {
-                    output_blocks: Vec::new(),
                     text: Some("second turn complete".into()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -57780,9 +57777,6 @@ mod tests {
                 text: Some(format!("reply-{call}")),
                 tool_calls: vec![],
                 usage: Some(zeroclaw_api::model_provider::TokenUsage {
-                    reasoning_tokens: None,
-                    provider_total_tokens: None,
-                    provider_cost_usd: None,
                     input_tokens: Some(11),
                     output_tokens: Some(4),
                     ..Default::default()

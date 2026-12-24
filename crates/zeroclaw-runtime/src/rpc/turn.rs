@@ -785,9 +785,6 @@ mod tests {
 
     fn token_usage(input: u64, output: u64) -> TokenUsage {
         TokenUsage {
-            reasoning_tokens: None,
-            provider_total_tokens: None,
-            provider_cost_usd: None,
             input_tokens: Some(input),
             cached_input_tokens: None,
             output_tokens: Some(output),
@@ -1330,9 +1327,6 @@ mod tests {
                     text: Some("done".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(1_000),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
@@ -1536,14 +1530,12 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
                 ChatResponse {
                     text: Some("done".into()),
                     tool_calls: Vec::new(),
                     usage: None,
                     reasoning_content: None,
-                    output_blocks: Vec::new(),
                 },
             ]),
         };
@@ -1776,9 +1768,6 @@ mod tests {
                     text: Some("hello world".into()),
                     tool_calls: vec![],
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(500),
                         cached_input_tokens: None,
                         output_tokens: Some(100),

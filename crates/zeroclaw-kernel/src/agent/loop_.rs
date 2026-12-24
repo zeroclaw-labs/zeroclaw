@@ -18602,9 +18602,6 @@ This is an example, not an invocation."#;
                 text: Some("done".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
-                    reasoning_tokens: None,
-                    provider_total_tokens: None,
-                    provider_cost_usd: None,
                     input_tokens: Some(1_000),
                     output_tokens: Some(200),
                     cached_input_tokens: None,
@@ -18721,9 +18718,6 @@ This is an example, not an invocation."#;
             text: Some("   ".to_string()),
             tool_calls: Vec::new(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
-                reasoning_tokens: None,
-                provider_total_tokens: None,
-                provider_cost_usd: None,
                 input_tokens: Some(80),
                 output_tokens: Some(5),
                 cached_input_tokens: None,
@@ -18731,15 +18725,11 @@ This is an example, not an invocation."#;
                 ..Default::default()
             }),
             reasoning_content: None,
-            output_blocks: Vec::new(),
         };
         let accepted = ChatResponse {
             text: Some("accepted response".to_string()),
             tool_calls: Vec::new(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
-                reasoning_tokens: None,
-                provider_total_tokens: None,
-                provider_cost_usd: None,
                 input_tokens: Some(80),
                 output_tokens: Some(7),
                 cached_input_tokens: None,
@@ -18949,9 +18939,6 @@ This is an example, not an invocation."#;
             ),
             tool_calls: Vec::new(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
-                reasoning_tokens: None,
-                provider_total_tokens: None,
-                provider_cost_usd: None,
                 input_tokens: Some(60),
                 output_tokens: Some(4),
                 cached_input_tokens: None,
@@ -18959,15 +18946,11 @@ This is an example, not an invocation."#;
                 ..Default::default()
             }),
             reasoning_content: None,
-            output_blocks: Vec::new(),
         };
         let accepted = ChatResponse {
             text: Some("accepted response".to_string()),
             tool_calls: Vec::new(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {
-                reasoning_tokens: None,
-                provider_total_tokens: None,
-                provider_cost_usd: None,
                 input_tokens: Some(80),
                 output_tokens: Some(7),
                 cached_input_tokens: None,
@@ -19472,9 +19455,6 @@ This is an example, not an invocation."#;
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(zeroclaw_providers::traits::TokenUsage {
-                    reasoning_tokens: None,
-                    provider_total_tokens: None,
-                    provider_cost_usd: None,
                     input_tokens: Some(500),
                     output_tokens: Some(100),
                     cached_input_tokens: None,
@@ -21756,9 +21736,6 @@ This is an example, not an invocation."#;
                     text: Some("done".to_string()),
                     tool_calls: Vec::new(),
                     usage: Some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(post_hook_estimate as u64 * 4),
                         output_tokens: Some(10),
                         cached_input_tokens: None,
@@ -22371,9 +22348,6 @@ This is an example, not an invocation."#;
                         Vec::new()
                     },
                     usage: first.then_some(zeroclaw_providers::traits::TokenUsage {
-                        reasoning_tokens: None,
-                        provider_total_tokens: None,
-                        provider_cost_usd: None,
                         input_tokens: Some(estimated as u64 * self.usage_multiplier),
                         output_tokens: Some(10),
                         cached_input_tokens: None,
@@ -23658,9 +23632,6 @@ This is an example, not an invocation."#;
             let ctx = ToolLoopCostTrackingContext::new(Arc::clone(&tracker), Arc::new(pricing));
 
             let usage = zeroclaw_providers::traits::TokenUsage {
-                reasoning_tokens: None,
-                provider_total_tokens: None,
-                provider_cost_usd: None,
                 input_tokens: Some(100),
                 output_tokens: Some(20),
                 cached_input_tokens: Some(0),

@@ -33,29 +33,15 @@ pub(crate) fn append_tool_round_to_history(
     native_tool_calls: &[ToolCall],
     individual_results: &[ToolRoundResult],
     _tool_results: &str,
-    use_native_tools: bool,
+    _use_native_tools: bool,
 ) {
     history.push(assistant_history.into_assistant_history());
     if native_tool_calls.is_empty() {
-        let all_results_have_ids = use_native_tools
-            && !individual_results.is_empty()
-            && individual_results
-                .iter()
-                .all(|result| result.tool_call_id.is_some());
-        if all_results_have_ids {
-            for result in individual_results {
-                history.push(native_result_message(
-                    result,
-                    result.tool_call_id.as_deref(),
-                ));
-            }
-        } else {
-            for result in individual_results {
-                history.push(native_result_message(
-                    result,
-                    result.tool_call_id.as_deref(),
-                ));
-            }
+        for result in individual_results {
+            history.push(native_result_message(
+                result,
+                result.tool_call_id.as_deref(),
+            ));
         }
     } else {
         // `zip` would drop trailing results on any length divergence,

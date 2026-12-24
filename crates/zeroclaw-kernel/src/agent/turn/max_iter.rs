@@ -636,9 +636,6 @@ mod graceful_summary_metering_tests {
                 text: Some("wrap-up summary".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
-                    reasoning_tokens: None,
-                    provider_total_tokens: None,
-                    provider_cost_usd: None,
                     input_tokens: Some(100),
                     output_tokens: Some(20),
                     cached_input_tokens: None,
@@ -860,7 +857,6 @@ mod graceful_summary_metering_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
@@ -1064,9 +1060,6 @@ mod graceful_summary_metering_tests {
                 text: Some("<think>internal reasoning</think>".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
-                    reasoning_tokens: None,
-                    provider_total_tokens: None,
-                    provider_cost_usd: None,
                     input_tokens: Some(100),
                     output_tokens: Some(20),
                     cached_input_tokens: None,
@@ -1176,7 +1169,6 @@ mod graceful_summary_metering_tests {
                 tool_calls: Vec::new(),
                 usage: None,
                 reasoning_content: None,
-                output_blocks: Vec::new(),
             })
         }
     }
