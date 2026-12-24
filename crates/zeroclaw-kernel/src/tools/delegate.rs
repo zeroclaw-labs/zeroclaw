@@ -19847,7 +19847,8 @@ mod tests {
 
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
-        let runtime: Arc<dyn crate::platform::RuntimeAdapter> = Arc::new(NativeRuntime::new());
+        let runtime: Arc<dyn crate::platform::RuntimeAdapter> =
+            Arc::new(crate::platform::NativeRuntime::new());
         let (parent_tools, origins) =
             stamped_caller_workspace_tools(&config, &caller_policy, &runtime);
 
@@ -20196,7 +20197,8 @@ mod tests {
             .insert("local".to_string(), model_provider_config);
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
-        let runtime: Arc<dyn crate::platform::RuntimeAdapter> = Arc::new(NativeRuntime::new());
+        let runtime: Arc<dyn crate::platform::RuntimeAdapter> =
+            Arc::new(crate::platform::NativeRuntime::new());
         let (parent_tools, origins) =
             stamped_caller_workspace_tools(&config, &caller_policy, &runtime);
         let tool = DelegateTool::new(config.agents.clone(), None, Arc::clone(&caller_policy))
@@ -20536,7 +20538,8 @@ mod tests {
         let config = fixture.tool.root_config.clone().expect("root config");
         let target_policy = fixture.tool.policy_for_target("target").unwrap();
         let chain = fixture.tool.memory_policies_for_target(&target_policy);
-        let runtime: Arc<dyn crate::platform::RuntimeAdapter> = Arc::new(NativeRuntime::new());
+        let runtime: Arc<dyn crate::platform::RuntimeAdapter> =
+            Arc::new(crate::platform::NativeRuntime::new());
         let target_profile = config
             .risk_profile_for_agent("target")
             .expect("target risk profile")
