@@ -278,6 +278,23 @@ fn remap_agent_command_patch(
     Ok(patch)
 }
 
+/// The directory the shell of a stored job starts in: the workspace of the
+/// agent that owns it. An operator can have an edit validated by another
+/// agent's policy, `security`, and that does not move the job. A job without
+/// an owner does not run, so its command is checked in the workspace of that
+/// policy.
+fn stored_job_cwd(
+    config: &Config,
+    job_id: &str,
+    security: &SecurityPolicy,
+) -> Result<std::path::PathBuf> {
+    let job = get_job(config, job_id)?;
+    Ok(store::resolve_owning_agent(config, &job).map_or_else(
+        || security.workspace_dir.clone(),
+        |owner| config.agent_workspace_dir(owner),
+    ))
+}
+
 /// Update a job with security validation for shell-command patches.
 /// Validates a new shell command against the named agent's risk profile
 /// before persisting. Agent jobs remap `command` onto `prompt` first.
@@ -305,6 +322,27 @@ pub fn update_shell_job_with_approval_reassigning(
     update_shell_job_with_approval_inner(config, agent_alias, job_id, patch, approved, true)
 }
 
+/// Check the command of an operator's edit against the policy of
+/// `agent_alias`, in the workspace the job will start in: that agent's when
+/// the edit makes it the owner, and otherwise the present owner's.
+fn validate_operator_edit(
+    config: &Config,
+    runtime: &dyn RuntimeAdapter,
+    agent_alias: &str,
+    job_id: &str,
+    command: &str,
+    approved: bool,
+    reassign: bool,
+) -> Result<()> {
+    let security = SecurityPolicy::for_agent(config, agent_alias)?;
+    let job_cwd = if reassign {
+        config.agent_workspace_dir(agent_alias)
+    } else {
+        stored_job_cwd(config, job_id, &security)?
+    };
+    validate_shell_command_with_security(runtime, &security, command, approved, &job_cwd)
+}
+
 fn update_shell_job_with_approval_inner(
     config: &Config,
     agent_alias: &str,
@@ -315,14 +353,15 @@ fn update_shell_job_with_approval_inner(
 ) -> Result<CronJob> {
     let patch = remap_agent_command_patch(config, job_id, patch)?;
     if let Some(command) = patch.command.as_deref() {
-        let security = SecurityPolicy::for_agent(config, agent_alias)?;
         let runtime = crate::platform::create_runtime(&config.runtime)?;
-        validate_shell_command_with_security(
+        validate_operator_edit(
+            config,
             runtime.as_ref(),
-            &security,
+            agent_alias,
+            job_id,
             command,
             approved,
-            &security.workspace_dir,
+            reassign,
         )?;
     }
     // `owner: None` — this is the OPERATOR entry point, used by the gateway API
@@ -350,10 +389,10 @@ pub(crate) fn update_shell_job_with_runtime(
 ) -> Result<CronJob> {
     let patch = remap_agent_command_patch(config, job_id, patch)?;
     if let Some(command) = patch.command.as_deref() {
-        let job_cwd = owner.map_or_else(
-            || security.workspace_dir.clone(),
-            |agent_alias| config.agent_workspace_dir(agent_alias),
-        );
+        let job_cwd = match owner {
+            Some(agent_alias) => config.agent_workspace_dir(agent_alias),
+            None => stored_job_cwd(config, job_id, security)?,
+        };
         validate_shell_command_with_security(runtime, security, command, approved, &job_cwd)?;
     }
     match owner {

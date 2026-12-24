@@ -2929,6 +2929,65 @@ mod tests {
         }
     }
 
+    /// An operator's edit names the agent whose policy validates the command.
+    /// The job can belong to another agent. It starts in its owner's workspace,
+    /// so that is where the check looks for a shadowing file, unless the edit
+    /// itself makes the named agent the owner.
+    #[tokio::test]
+    async fn an_operator_edit_is_checked_in_the_workspace_the_job_will_start_in() {
+        const VALIDATOR: &str = "validating-agent";
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        let profile = config.risk_profiles.get_mut(TEST_AGENT).unwrap();
+        profile.allowed_commands = vec!["whoami".into()];
+        let profile = profile.clone();
+        config.risk_profiles.insert(VALIDATOR.into(), profile);
+        let mut agent = config.agents[TEST_AGENT].clone();
+        agent.risk_profile = VALIDATOR.into();
+        config.agents.insert(VALIDATOR.into(), agent);
+        let runtime =
+            DialectProbeRuntime::new(zeroclaw_api::runtime_traits::ShellDialect::WindowsCmd);
+        let job = cron::add_shell_job_with_runtime(
+            &config,
+            &runtime,
+            &test_security(&config),
+            TEST_AGENT,
+            None,
+            cron::Schedule::Every { every_ms: 60_000 },
+            "whoami",
+            None,
+            false,
+        )
+        .unwrap();
+
+        for (shadowed, reassign, refused) in [
+            (VALIDATOR, false, false),
+            (TEST_AGENT, false, true),
+            (VALIDATOR, true, true),
+            (TEST_AGENT, true, false),
+        ] {
+            let workspace = config.agent_workspace_dir(shadowed);
+            std::fs::create_dir_all(&workspace).unwrap();
+            let shadow = workspace.join("whoami.cmd");
+            std::fs::write(&shadow, "").unwrap();
+            let checked = cron::validate_operator_edit(
+                &config, &runtime, VALIDATOR, &job.id, "whoami", false, reassign,
+            );
+            std::fs::remove_file(&shadow).unwrap();
+            let case = format!("shadowed in {shadowed}'s workspace, reassign = {reassign}");
+            match checked {
+                Ok(()) => assert!(!refused, "{case}: accepted"),
+                Err(refusal) => {
+                    let refusal = refusal.to_string().to_ascii_lowercase();
+                    assert!(
+                        refused && refusal.contains("whoami.cmd"),
+                        "{case}: {refusal}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The run-time recheck reads a job in the grammar of the shell the
     /// runtime will run it with, and refuses it when the runtime built
     /// another shell instead, before anything is spawned.
