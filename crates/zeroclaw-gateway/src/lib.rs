@@ -1501,7 +1501,7 @@ fn oidc_enrollment_routes(
 pub async fn run_gateway_with_plugin_webhooks(
     host: &str,
     port: u16,
-    config: Config,
+    mut config: Config,
     external_event_bus: Option<zeroclaw_runtime::observability::EventBus>,
     reload_controls: Option<zeroclaw_runtime::daemon::GatewayReloadControls>,
     tui_registry: Option<Arc<zeroclaw_runtime::rpc::tui_identity::TuiRegistry>>,
@@ -1569,6 +1569,8 @@ pub async fn run_gateway_with_plugin_webhooks(
     }
     // Supervised HTTP and RPC readers share the daemon's published config.
     let config_state = shared_config.unwrap_or_else(|| authority.live_handle());
+    // Only a daemon starts its gateway again, and only a fixed port can move.
+    let port_pinned = port_pinned || reload_controls.is_none() || port == 0;
 
     let addr: SocketAddr = match zeroclaw_infra::parse_gateway_bind_socket_addr(host, port) {
         Ok(a) => a,
@@ -1589,6 +1591,12 @@ pub async fn run_gateway_with_plugin_webhooks(
             zeroclaw_infra::fallback_gateway_bind_socket_addr(port)
         }
     };
+    let addr =
+        port_handoff::start_addr(&config, addr, port_pinned, &authority.live_handle().read());
+    if addr.port() != port {
+        // Keeps this listener eligible for a live move later.
+        config.gateway.port = addr.port();
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
     let actual_port = actual_addr.port();
@@ -2541,7 +2549,6 @@ pub async fn run_gateway_with_plugin_webhooks(
     );
 
     let (owned_shutdown_tx, _) = tokio::sync::watch::channel(false);
-    let supervised = reload_controls.is_some();
     let (shutdown_tx, reload_tx) = reload_controls
         .map(|controls| (controls.shutdown_tx.clone(), Some(controls)))
         .unwrap_or((owned_shutdown_tx, None));
@@ -3156,7 +3163,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         listener,
         actual_addr,
         &config,
-        port_pinned || !supervised || port == 0,
+        port_pinned,
         shutdown_rx.clone(),
     );
     authority.register_gateway_port(&listener)?;
@@ -18046,11 +18053,56 @@ mod accept_error_tests {
         )));
     }
 
+    /// One start attempt of a daemon's gateway: the task, its shutdown and
+    /// reload signals, and the addresses it reports.
+    fn start_supervised(
+        config: zeroclaw_config::schema::Config,
+        authority: zeroclaw_runtime::LiveConfigAuthority,
+    ) -> (
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Receiver<bool>,
+        tokio::sync::mpsc::UnboundedReceiver<std::net::SocketAddr>,
+    ) {
+        use zeroclaw_runtime::daemon::{GatewayReadinessReporter, GatewayReloadControls};
+
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let (reload, reloaded) = tokio::sync::watch::channel(false);
+        let controls = GatewayReloadControls::standalone(shutdown.clone(), reload);
+        let (ready_tx, ready_rx) = tokio::sync::mpsc::unbounded_channel();
+        let readiness = GatewayReadinessReporter::new(move |addr| {
+            let _ = ready_tx.send(addr);
+        });
+        let supervision = crate::GatewaySupervision::new(
+            Some(readiness),
+            std::sync::Arc::new(zeroclaw_api::webhook::PluginWebhookRegistry::new()),
+            authority,
+            None,
+        );
+        assert!(supervision.port_pinned);
+        let server = zeroclaw_spawn::spawn!(async move {
+            crate::run_gateway_with_plugin_webhooks(
+                "127.0.0.1",
+                config.gateway.port,
+                config,
+                None,
+                Some(controls),
+                None,
+                None,
+                None,
+                None,
+                None,
+                supervision.with_pinned_port(false),
+            )
+            .await
+        });
+        (server, shutdown, reloaded, ready_rx)
+    }
+
     #[tokio::test]
     async fn gateway_port_handoff_keeps_the_live_gateway_on_bind_failure() {
         use std::time::Duration;
         use tokio::net::TcpListener;
-        use zeroclaw_runtime::daemon::{GatewayReadinessReporter, GatewayReloadControls};
 
         let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
         let tmp = tempfile::TempDir::new().unwrap();
@@ -18075,37 +18127,8 @@ mod accept_error_tests {
         let live = authority.live_handle();
         let before = live.revision();
         let queue_only = authority.clone();
-        let (shutdown, _) = tokio::sync::watch::channel(false);
-        let (reload, reloaded) = tokio::sync::watch::channel(false);
-        let controls = GatewayReloadControls::standalone(shutdown.clone(), reload);
-        let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
-        let readiness = GatewayReadinessReporter::new(move |addr| {
-            let _ = ready_tx.send(addr);
-        });
         drop(original);
-        let server = zeroclaw_spawn::spawn!(async move {
-            let supervision = crate::GatewaySupervision::new(
-                Some(readiness),
-                std::sync::Arc::new(zeroclaw_api::webhook::PluginWebhookRegistry::new()),
-                authority,
-                None,
-            );
-            assert!(supervision.port_pinned);
-            crate::run_gateway_with_plugin_webhooks(
-                "127.0.0.1",
-                old.port(),
-                config,
-                None,
-                Some(controls),
-                None,
-                None,
-                None,
-                None,
-                None,
-                supervision.with_pinned_port(false),
-            )
-            .await
-        });
+        let (server, shutdown, reloaded, mut ready_rx) = start_supervised(config, authority);
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(15), ready_rx.recv())
                 .await
@@ -18319,6 +18342,74 @@ mod accept_error_tests {
             .unwrap();
         assert!(TcpListener::bind(destination).await.is_ok());
         assert!(TcpListener::bind(old).await.is_ok());
+    }
+
+    /// A gateway whose port was taken has no listener to move. A port saved
+    /// meanwhile reaches its next start attempt, but not over one that the
+    /// environment sets.
+    #[tokio::test]
+    async fn gateway_port_handoff_reaches_the_next_start_attempt() {
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+
+        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        for set_by_env in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let saved = free.local_addr().unwrap();
+            let mut config = zeroclaw_config::schema::Config {
+                data_dir: tmp.path().join("workspace"),
+                config_path: tmp.path().join("config.toml"),
+                ..zeroclaw_config::schema::Config::default()
+            };
+            std::fs::create_dir_all(&config.data_dir).unwrap();
+            config.gateway.host = "127.0.0.1".into();
+            config.gateway.port = taken.local_addr().unwrap().port();
+            if set_by_env {
+                config.env_overridden_paths.insert("gateway.port".into());
+            }
+            let authority =
+                zeroclaw_runtime::LiveConfigAuthority::new_owned(config.clone()).unwrap();
+            let commit = authority.begin_config_commit().await.unwrap();
+            let mut edited = commit.current_config();
+            edited.gateway.port = saved.port();
+            commit
+                .publish(commit.next_revision().unwrap(), edited)
+                .unwrap();
+            drop(commit);
+
+            drop(free);
+            let (server, shutdown, _reloaded, mut ready) =
+                start_supervised(config, authority.clone());
+            // `None` once the attempt ended without an address.
+            let served = tokio::time::timeout(Duration::from_secs(15), ready.recv())
+                .await
+                .unwrap();
+            assert_eq!(served, (!set_by_env).then_some(saved));
+            assert_eq!(
+                authority.bound_gateway_port(),
+                served.map(|addr| addr.port())
+            );
+            if served.is_some() {
+                // It can move again: this edit is refused, not left for the
+                // reload, because the first port is still taken.
+                let commit = authority.begin_config_commit().await.unwrap();
+                let mut back = commit.current_config();
+                back.gateway.port = taken.local_addr().unwrap().port();
+                assert!(commit.prepare_gateway_port(&back).is_err());
+            }
+            shutdown.send_replace(true);
+            let exit = tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                exit.err()
+                    .and_then(|e| e.downcast_ref::<std::io::Error>().map(std::io::Error::kind)),
+                set_by_env.then_some(std::io::ErrorKind::AddrInUse)
+            );
+        }
     }
 
     /// The gateway points the pricing refresher at the live config handle its

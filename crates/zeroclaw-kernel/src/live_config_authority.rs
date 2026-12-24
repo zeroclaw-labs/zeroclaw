@@ -26,6 +26,15 @@ pub trait GatewayPortOwner: Send + Sync {
 
 pub type GatewayPortActivation = Box<dyn FnOnce() -> bool + Send>;
 
+/// Whether the gateway port is all that differs. A mixed edit may require new
+/// middleware or authorization or may already retire this generation, so it
+/// waits for the reload as a whole.
+pub fn only_gateway_port_changed(current: &Config, candidate: &Config) -> bool {
+    current.gateway.port != candidate.gateway.port
+        && Config::semantic_changed_paths(current, candidate)
+            .is_ok_and(|paths| paths == [["gateway", "port"]])
+}
+
 /// The running gateway could not take over the requested port, so the edit was
 /// refused before saving. Every config writer returns this localized text to
 /// its client. The cause goes only to the log.
@@ -1556,32 +1565,23 @@ pub struct ConfigCommit {
 }
 
 impl ConfigCommit {
-    /// Only a port-only edit is eligible. Mixed edits may require new
-    /// middleware or authorization or may already retire this generation.
+    /// Bind the port of a port-only edit on the running gateway. `None` leaves
+    /// the edit to the next gateway start or the reload.
     pub fn prepare_gateway_port(
         &self,
         candidate: &Config,
     ) -> Result<Option<GatewayPortActivation>, GatewayPortUnavailable> {
-        let handle = self.live.handle();
-        let current = handle.read();
-        if current.gateway.port == candidate.gateway.port {
+        if !only_gateway_port_changed(&self.live.handle().read(), candidate) {
             return Ok(None);
         }
-        let Some(owner) = self.gateway.lock().clone() else {
-            return Ok(None);
-        };
-        let Ok(paths) = Config::semantic_changed_paths(&current, candidate) else {
-            return Ok(None);
-        };
-        if !matches!(paths.as_slice(),
-            [path] if matches!(path.as_slice(), [root, field] if root == "gateway" && field == "port"))
-        {
-            return Ok(None);
-        }
-        drop(current);
         // During supervisor backoff there may be no listener. Let the
-        // operator repair the saved port and retain the reload fallback.
-        let Some(owner) = owner.upgrade() else {
+        // operator repair the saved port for the next start attempt.
+        let Some(owner) = self
+            .gateway
+            .lock()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        else {
             return Ok(None);
         };
         owner.prepare(candidate).map_err(|error| {

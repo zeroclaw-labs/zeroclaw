@@ -11697,7 +11697,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     let plugin_webhooks = Arc::clone(&plugin_webhooks);
                     move |host,
                           port,
-                          mut config,
+                          config,
                           authority,
                           tx,
                           reload_controls,
@@ -11705,14 +11705,6 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                           daemon_authority,
                           gateway_sessions,
                           ready_tx| {
-                        // A restarted gateway must resume the latest saved
-                        // port, unless the operator pinned it on the CLI.
-                        let port = if port_override.is_some() {
-                            port
-                        } else {
-                            authority.live_handle().read().gateway.port
-                        };
-                        config.gateway.port = port;
                         let canvas_store = canvas_store_for_gateway.clone();
                         let sop_engine = sop_e.clone();
                         let sop_audit = sop_a.clone();
