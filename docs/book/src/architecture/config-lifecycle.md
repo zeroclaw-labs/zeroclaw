@@ -21,7 +21,7 @@ For the build order, tracked-output rules, and drift checks that turn the typed 
 | Bootstrap location | `ZEROCLAW_CONFIG_DIR`, `ZEROCLAW_DATA_DIR`, deprecated `ZEROCLAW_WORKSPACE` | Environment only | Before `Config` exists |
 | Schema-mirror overrides | `ZEROCLAW_<lowercase_path>` with `__` for dots | In-memory only | Each `Config::load_or_init()` |
 | Disk-only CLI config writes | Config and alias writes outside the daemon-routed paths below | `save_dirty()` to `config.toml` | Next load/reload unless the current command uses the new in-memory value. A running daemon may commit authorization edits at save time; see [Saved vs applied](#saved-vs-applied) |
-| Single CLI edits to [running settings](#changing-running-settings-from-the-cli) | With `agent-runtime`, `config set` for step timeout, history retention and daily or monthly cost limits | Daemon RPC while running, guarded disk writes when offline | Each consumer uses the published value at its next applicable boundary |
+| Single CLI edits to [running settings](#changing-running-settings-from-the-cli) | With `agent-runtime`, `config set` for step timeout, history retention, daily or monthly cost limits and channel delivery settings | Daemon RPC while running, guarded disk writes when offline | Each consumer uses the published value at its next applicable boundary |
 | Daemon-routed CLI agent mutations | With `agent-runtime`, agent-targeting `config set` / `config init` and agent-alias create, rename, and delete | Daemon RPC (`config/*` and `agents/delete*`) while running; guarded disk writes when offline | The daemon coordinates the mutation; agent-targeting `config patch` refuses while the daemon owns config |
 | RPC and TUI config writes | `config/*` RPC methods used by zerocode | Admitted config commit: `save_dirty()` then publish | Published config pair and accepted authorization policy update before success; daemon-owned subsystems that need rebuilding still need reload |
 | Quickstart apply | Shared web, CLI, and zerocode apply path | Staged apply completed as a config commit (supervised surfaces) | Web and RPC can signal daemon reload; standalone CLI applies on next load/reload |
@@ -45,6 +45,14 @@ Provider streams use their own timeout policy.
 | `pacing.step_timeout_secs` | The next structured turn reads this limit for non-streaming inference. It does not set a deadline for streams. |
 | `runtime_profiles.<alias>.max_history_messages` | When a structured agent using that profile next trims its history, including at turn completion. Lowering the limit can discard earlier turns. |
 | `cost.daily_limit_usd` and `cost.monthly_limit_usd` | At the next budget check by an existing cost tracker. The edit preserves recorded usage and does not enable tracking. |
+| `channels.model_fallback_notice` and `channels.provider_fallback_footer` | When a channel next delivers a reply. |
+| `channels.telegram.<alias>.multi_message_delay_ms` and `channels.telegram.<alias>.unauthorized_message` | At the next paced message or refusal notice. |
+| `channels.slack.<alias>.thread_context_max_messages` | When the channel next fetches the earlier messages of a thread. |
+
+The channel rows apply to aliases that already exist. Changing them from the
+dashboard, ZeroCode or another RPC client also keeps the running listeners.
+An edit that changes anything else as well replaces the listeners, as any
+other channel edit does.
 
 For supervised `config set` commands, including agent edits, the CLI checks
 the daemon's config path on the same connection before writing. If the
@@ -53,7 +61,7 @@ request, the CLI reports an error without retrying on disk. When the daemon
 is absent, the CLI acquires config ownership before writing to disk.
 
 These commands publish a revision. Other consumers may still report a
-queued reload. Batch edits and direct file changes keep their existing
+queued reload. Other batch edits and direct file changes keep their existing
 reload behavior.
 
 ## Setup guidance
@@ -206,7 +214,7 @@ Other boundaries worth naming:
 - A committed publication is not rolled back when a later side effect fails. Quickstart publishes the committed config even when installing personality files subsequently fails. The CLI reports the saved alias and directs workspace-file recovery instead of rerunning Quickstart. Web and RPC still return the same error outcome used for refusal, without a distinct committed outcome, even though they signal reload after this partial success.
 - The config migrate endpoint prepares a fully hydrated candidate (secrets decrypted, env overrides applied, strict validation) *before* replacing the file, so a candidate that cannot hydrate or validate is refused with the original file untouched.
 - The `model_routing_config` and `proxy_config` tools still save independently loaded disk snapshots without config-commit admission or publication. `model_routing_config upsert_agent` uses dirty-path persistence so unrelated values and comments survive, but its other actions and `proxy_config` still write full typed snapshots. These non-participating writers can lose same-path concurrent edits or leave published readers stale. Migrating them into the participating writer contract remains separate work.
-- Publication does not itself apply config to running subsystems. The application ledger records acknowledgements from existing RPC model-provider refreshes; other daemon-owned components still require `/admin/reload`. New security overlays and channel handover behavior remain gated by [ADR-012](./decisions/ADR-012-generation-scoped-live-config-apply.md).
+- Publication does not itself apply config to running subsystems. The application ledger records acknowledgements from existing RPC model-provider refreshes; other daemon-owned components still require `/admin/reload`, except for settings they read when they use them. New security overlays and channel handover behavior remain gated by [ADR-012](./decisions/ADR-012-generation-scoped-live-config-apply.md).
 
 ## Application status
 
