@@ -1675,6 +1675,7 @@ enum ScriptedFault {
     ReplaceDuringOwnBudgetCheckpoint,
     RealOwnBudgetToolTurn,
     RealOwnBudgetSummary,
+    RealOwnBudgetTreeSummary,
     RealOwnBudgetNestedTool,
     RealOwnBudgetBadHistory(ReplayFault),
     ParentCheckpointFails,
@@ -1980,6 +1981,11 @@ impl ScriptedLease {
         } else {
             3
         };
+        let shared_budget = matches!(
+            self.script.lock().unwrap().fault,
+            Some(ScriptedFault::RealOwnBudgetTreeSummary)
+        )
+        .then(|| zeroclaw_runtime::agent::execution_tree_budget::ExecutionTreeBudget::root(3));
         let mut breadcrumb = false;
         let mut preamble = None;
         let result =
@@ -2028,7 +2034,7 @@ impl ScriptedLease {
                         channel_reply_target: None,
                         cancellation_token: None,
                         on_delta: None,
-                        shared_budget: None,
+                        shared_budget,
                         channel: None,
                         collected_receipts: None,
                         event_tx: None,
@@ -2470,6 +2476,7 @@ impl GoalSessionExecutionLease for ScriptedLease {
             Some(
                 ScriptedFault::RealOwnBudgetToolTurn
                 | ScriptedFault::RealOwnBudgetSummary
+                | ScriptedFault::RealOwnBudgetTreeSummary
                 | ScriptedFault::RealOwnBudgetNestedTool
                 | ScriptedFault::RealOwnBudgetBadHistory(_),
             ) => return self.run_real_budget_tool_loop(real_history).await,
@@ -2755,6 +2762,7 @@ impl GoalSessionExecutionLease for ScriptedLease {
             Some(
                 ScriptedFault::RealOwnBudgetToolTurn
                     | ScriptedFault::RealOwnBudgetSummary
+                    | ScriptedFault::RealOwnBudgetTreeSummary
                     | ScriptedFault::RealOwnBudgetNestedTool
                     | ScriptedFault::RealOwnBudgetBadHistory(_)
             )
@@ -4617,6 +4625,14 @@ async fn engine_summary_refusal_checkpoints_before_goal_budget_pause() {
 }
 
 #[tokio::test]
+async fn engine_tree_summary_refusal_checkpoints_before_goal_budget_pause() {
+    assert_real_tool_turn_checkpoints_before_goal_budget_pause(
+        ScriptedFault::RealOwnBudgetTreeSummary,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn engine_summary_ordinary_limit_preserves_pause_cause_and_tool_history() {
     use zeroclaw_runtime::agent::cost::{
         TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext,
@@ -4683,11 +4699,11 @@ async fn engine_summary_ordinary_limit_preserves_pause_cause_and_tool_history() 
         )
         .unwrap(),
     );
-    let context = ToolLoopCostTrackingContext::new(tracker, pricing);
+    let context = ToolLoopCostTrackingContext::new(Arc::clone(&tracker), pricing);
     let outcome = TOOL_LOOP_COST_TRACKING_CONTEXT
         .scope(
-            Some(context),
-            fixture.runtime.execution_engine(factory).run(
+            Some(context.clone()),
+            fixture.runtime.execution_engine(factory.clone()).run(
                 &host_settings(&fixture.config),
                 fixture.request.take().unwrap(),
             ),
@@ -4729,6 +4745,61 @@ async fn engine_summary_ordinary_limit_preserves_pause_cause_and_tool_history() 
             .provider_requests
             .len(),
         2
+    );
+
+    for raise in [false, true] {
+        if raise {
+            let mut config = tracker.config();
+            config.daily_limit_usd = 10.0;
+            tracker.update_config(config);
+        }
+        let (_, request) = fixture
+            .runtime
+            .submit(
+                &host_settings(&fixture.config),
+                matrix_ingress(),
+                fixture.driver.clone(),
+                GoalCommand::Resume { response: None },
+            )
+            .await
+            .unwrap()
+            .into_parts();
+        let request = request.unwrap();
+        fixture.scope = request.scope().clone();
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(
+                Some(context.clone()),
+                fixture
+                    .runtime
+                    .execution_engine(factory.clone())
+                    .run(&host_settings(&fixture.config), request),
+            )
+            .await
+            .unwrap();
+        if !raise {
+            assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+            assert_eq!(
+                fixture
+                    .driver
+                    .script
+                    .lock()
+                    .unwrap()
+                    .provider_requests
+                    .len(),
+                2
+            );
+        }
+    }
+    assert_eq!(fixture.task().await.status, TaskStatus::Completed);
+    assert_eq!(
+        fixture
+            .driver
+            .script
+            .lock()
+            .unwrap()
+            .provider_requests
+            .len(),
+        3
     );
 }
 
