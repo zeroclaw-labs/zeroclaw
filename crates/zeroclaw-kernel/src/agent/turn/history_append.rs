@@ -16,15 +16,31 @@ use zeroclaw_providers::{ChatMessage, ToolCall};
 use super::results_collect::ToolRoundResult;
 use crate::agent::prompt::{SESSION_PROMPT_HISTORY_RESULT_KEY, SESSION_PROMPT_TEXT_RESULT_MARKER};
 
+pub(crate) trait AssistantHistoryInput {
+    fn into_assistant_history(self) -> ChatMessage;
+}
+
+impl AssistantHistoryInput for ChatMessage {
+    fn into_assistant_history(self) -> ChatMessage {
+        self
+    }
+}
+
+impl AssistantHistoryInput for String {
+    fn into_assistant_history(self) -> ChatMessage {
+        ChatMessage::assistant(self)
+    }
+}
+
 pub(crate) fn append_tool_round_to_history(
     history: &mut Vec<ChatMessage>,
-    assistant_history_content: String,
+    assistant_history: impl AssistantHistoryInput,
     native_tool_calls: &[ToolCall],
     individual_results: &[ToolRoundResult],
     tool_results: &str,
     use_native_tools: bool,
 ) {
-    history.push(ChatMessage::assistant(assistant_history_content));
+    history.push(assistant_history.into_assistant_history());
     if native_tool_calls.is_empty() {
         let all_results_have_ids = use_native_tools
             && !individual_results.is_empty()

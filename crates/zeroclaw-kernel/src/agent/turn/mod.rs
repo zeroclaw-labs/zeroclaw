@@ -1959,7 +1959,7 @@ impl<'a> TurnState<'a> {
     /// the cursor.  Wraps `append_tool_round_to_history` + canonical sync.
     fn append_tool_round(
         &mut self,
-        assistant_history_content: String,
+        assistant_history: impl history_append::AssistantHistoryInput,
         native_tool_calls: &[zeroclaw_providers::ToolCall],
         individual_results: &[results_collect::ToolRoundResult],
         tool_results: &str,
@@ -1968,7 +1968,7 @@ impl<'a> TurnState<'a> {
         let from = self.history.len();
         crate::agent::turn::history_append::append_tool_round_to_history(
             self.history,
-            assistant_history_content,
+            assistant_history,
             native_tool_calls,
             individual_results,
             tool_results,
@@ -3581,7 +3581,7 @@ async fn run_tool_call_loop_scoped<'a>(
             response_text,
             parsed_text,
             tool_calls,
-            assistant_history_content,
+            assistant_history,
             native_tool_calls,
             parse_issue_detected,
             protocol_suppressed,
@@ -3606,7 +3606,7 @@ async fn run_tool_call_loop_scoped<'a>(
                     interpreted.response_text,
                     interpreted.parsed_text,
                     interpreted.tool_calls,
-                    interpreted.assistant_history.content,
+                    interpreted.assistant_history,
                     interpreted.native_tool_calls,
                     interpreted.parse_issue_detected,
                     streamed_protocol_suppressed,
@@ -4469,7 +4469,7 @@ async fn run_tool_call_loop_scoped<'a>(
 
         if let Ok(collected) = &collected {
             turn_state.append_tool_round(
-                assistant_history_content,
+                assistant_history,
                 &native_tool_calls,
                 &collected.individual_results,
                 &collected.tool_results,
