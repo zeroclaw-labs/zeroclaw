@@ -417,8 +417,9 @@ mod tests {
     }
 
     /// A connection outlives the listener that accepted it and keeps that port
-    /// in use. Binding the port again works only while both listeners allow
-    /// address reuse, which `std` and Tokio set everywhere except on Windows.
+    /// in use. On Linux, binding the port again needs address reuse on both the
+    /// closed listener and the new one. `std` and Tokio set it everywhere
+    /// except on Windows.
     #[tokio::test]
     async fn gateway_port_handoff_returns_to_a_port_with_an_open_connection() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -436,7 +437,7 @@ mod tests {
         let leave = listener.clone().prepare(&moved).unwrap().unwrap();
         assert!(leave());
         assert_eq!(listener.bound_port(), Some(moved.gateway.port));
-        // Control: without address reuse, the open connection blocks a bind.
+        // Control: the open connection blocks a new socket without that option.
         #[cfg(unix)]
         assert_eq!(
             tokio::net::TcpSocket::new_v4()
