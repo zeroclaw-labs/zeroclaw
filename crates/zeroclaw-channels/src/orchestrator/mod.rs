@@ -43873,6 +43873,65 @@ api_key = "other-key"
         );
     }
 
+    /// Turning a listener off drops what it left behind: a message held in its
+    /// debounce window and one still in the queue. The listener that follows
+    /// serves the same conversation, and its first message runs on its own text.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_listener_leaves_no_message_for_the_next_one() {
+        let channel = Arc::new(TelegramRecordingChannel::default());
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let config = zeroclaw_config::schema::Config {
+            channels: zeroclaw_config::schema::ChannelsConfig {
+                debounce_ms: 600,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let router = AgentRouter::single(test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel.clone(),
+            provider.clone(),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        ));
+        let (queue, rx) = tokio::sync::mpsc::channel(3);
+        let (_routes, updates) = tokio::sync::watch::channel(router.clone());
+        let dispatch = zeroclaw_spawn::spawn!(run_listener_dispatch(
+            listener_updates::Input::Supervised(rx, updates),
+            router,
+            1,
+            CancellationToken::new(),
+        ));
+        let deliver = async |id: &str, content: &str, life: &CancellationToken| {
+            let message = ChannelMessage::new(id, "alice", "chat-1", content, "telegram", 1);
+            let life = life.clone();
+            let sent = queue.send(listener_tasks::Envelope { message, life }).await;
+            assert!(sent.is_ok(), "the dispatcher ended before {id}");
+        };
+
+        let (stopped, next) = (CancellationToken::new(), CancellationToken::new());
+        deliver("1", "held", &stopped).await;
+        // The clock moves once the dispatcher has nothing left to do, so the
+        // message is in its window by then.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stopped.cancel();
+        deliver("2", "/stop", &stopped).await;
+        deliver("3", "fresh", &next).await;
+        drop(queue);
+        dispatch.await.unwrap();
+
+        let calls = provider.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one turn expected: {calls:?}");
+        let asked = |text: &str| {
+            let mut turns = calls[0].iter();
+            turns.any(|(role, content)| role == "user" && content.contains(text))
+        };
+        assert!(asked("fresh") && !asked("held"), "{calls:?}");
+        let sent = channel.sent_messages.lock().await;
+        assert_eq!(sent.len(), 1, "the queued command was answered: {sent:?}");
+    }
+
     /// A history key can be open for two interruption scopes at once: a Slack
     /// thread reply keys history by the root's timestamp, which is also the key
     /// of any bucket a later top-level message of the same sender opens. A
