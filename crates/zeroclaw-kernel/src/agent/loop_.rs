@@ -1236,6 +1236,7 @@ pub async fn agent_turn(
         turn_id,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1278,6 +1279,7 @@ async fn agent_turn_with_sop_reassembly(
     turn_id: Option<&str>,
     sop_reassembly: Option<SopStepReassembly<'_>>,
     capability_binding: Option<&crate::composition::BoundCapabilities>,
+    cancellation_token: Option<CancellationToken>,
 ) -> Result<String> {
     let turn_id = turn_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
     // No caller of this wrapper retries model switches with the same turn
@@ -1382,7 +1384,7 @@ async fn agent_turn_with_sop_reassembly(
         history,
         channel_name,
         channel_reply_target,
-        cancellation_token: None,
+        cancellation_token,
         on_delta: None,
         shared_budget,
         channel,
@@ -3849,6 +3851,7 @@ pub(crate) fn process_message_shared<'a>(
         IngressContext::from_parts(origin, internal_principal),
         None,
         Vec::new(),
+        None,
     )
 }
 
@@ -3879,6 +3882,7 @@ pub fn process_message_with_capabilities<'a>(
         IngressContext::from_parts(origin, internal_principal),
         None,
         Vec::new(),
+        None,
     )
 }
 
@@ -3896,6 +3900,7 @@ pub(crate) fn process_message_shared_with_capabilities<'a>(
     origin: TurnOrigin,
     execution_admission: Option<AgentExecutionAdmission>,
     internal_principal: Option<zeroclaw_api::ingress::InternalPrincipal>,
+    cancellation_token: Option<CancellationToken>,
 ) -> impl std::future::Future<Output = Result<String>> + 'a {
     process_message_inner(
         config,
@@ -3908,6 +3913,7 @@ pub(crate) fn process_message_shared_with_capabilities<'a>(
         IngressContext::from_parts(origin, internal_principal),
         execution_admission,
         Vec::new(),
+        cancellation_token,
     )
 }
 
@@ -3999,6 +4005,7 @@ pub(crate) async fn process_message_shared_with_live_config_and_admission(
         origin,
         execution_admission,
         None,
+        None,
     )
     .await
 }
@@ -4012,6 +4019,7 @@ pub(crate) async fn process_message_shared_with_live_config_and_admission_and_pr
     origin: TurnOrigin,
     execution_admission: Option<AgentExecutionAdmission>,
     internal_principal: Option<zeroclaw_api::ingress::InternalPrincipal>,
+    cancellation_token: Option<CancellationToken>,
 ) -> Result<String> {
     process_message_inner(
         Arc::clone(&config),
@@ -4024,6 +4032,7 @@ pub(crate) async fn process_message_shared_with_live_config_and_admission_and_pr
         IngressContext::from_parts(origin, internal_principal),
         execution_admission,
         Vec::new(),
+        cancellation_token,
     )
     .await
 }
@@ -4070,6 +4079,7 @@ pub async fn process_message_with_live_config_and_admission(
         IngressContext::from_origin(origin),
         execution_admission,
         Vec::new(),
+        None,
     )
     .await
 }
@@ -4099,6 +4109,7 @@ pub async fn process_message_with_live_config_and_admission_and_history(
         ingress,
         execution_admission,
         prior_history,
+        None,
     )
     .await
 }
@@ -4116,6 +4127,7 @@ async fn process_message_inner(
     ingress: IngressContext,
     execution_admission: Option<AgentExecutionAdmission>,
     prior_history: Vec<ChatMessage>,
+    cancellation_token: Option<CancellationToken>,
 ) -> Result<String> {
     use ::zeroclaw_log::Instrument;
     if let Some(admission) = execution_admission.as_ref() {
@@ -4775,6 +4787,7 @@ async fn process_message_inner(
                     memory_owner: mem.principal_scope(),
                 }),
                 Some(&bound_capabilities),
+                cancellation_token,
             ),
         )
         .await
