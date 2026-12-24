@@ -3385,6 +3385,8 @@ mod tests {
     /// A wait that outlives the last config writer still runs its full length.
     #[tokio::test(start_paused = true)]
     async fn live_heartbeat_retime_keeps_the_first_offset() {
+        // The first tick logs a line that the jitter test listens for.
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         let mut config = Config::default();
         config.heartbeat.interval_minutes = 45;
         let authority = crate::LiveConfigAuthority::new(config.clone());
