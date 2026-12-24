@@ -5860,8 +5860,7 @@ impl Chat {
 
         match rpc.session_configure(&state.session_id, overrides).await {
             Ok(result) => {
-                state.session_provider_override = result.overrides.model_provider.is_some();
-                state.session_model_override = result.overrides.model.is_some();
+                state.set_session_overrides(&result.overrides);
                 let model = result.overrides.model.unwrap_or_default();
                 let model_provider = result.overrides.model_provider.unwrap_or_default();
                 let provider_ref = (!model_provider.is_empty()).then_some(model_provider.as_str());
@@ -21984,6 +21983,41 @@ mod tests {
             let shown = finish_default_change(active_state(&mut chat)).await;
             assert_eq!(shown, notice, "{case}");
             assert_eq!(daemon.lock().unwrap().writes.len(), 1, "{case}");
+        }
+    }
+
+    /// The daemon switches only a session that follows its agent, so a receipt
+    /// corrects an override it no longer has. A newer choice still wins.
+    #[tokio::test(start_paused = true)]
+    async fn provider_default_receipt_corrects_only_an_older_session_override() {
+        use crate::i18n::{t, t_args};
+        let pinned = crate::client::SessionOverrides {
+            model_provider: Some("custom.pinned".into()),
+            ..Default::default()
+        };
+        let applied = t_args("zc-chat-provider-applied", &[("profile", "custom.chosen")]);
+        for (chosen_since, notice, provider) in [
+            (false, applied, "custom.chosen"),
+            (true, t("zc-chat-provider-overridden"), "custom.pinned"),
+        ] {
+            let (client, daemon) = DefaultDaemon::start();
+            daemon.lock().unwrap().records = serde_json::json!([{
+                "revision": {"epoch": "test", "sequence": 2},
+                "path": ["agents", "myagent", "model_provider"],
+                "target": {"kind": "session", "id": "sess-1", "generation": 4},
+                "outcome": "applied_live"
+            }]);
+            let mut s = state();
+            s.set_model_identity(Some("custom.pinned"), Some("pinned"));
+            s.set_session_overrides(&pinned);
+            s.model_picker = provider_default_dialog();
+            s.save_provider_default(&client);
+            if chosen_since {
+                s.set_session_overrides(&pinned);
+            }
+            assert_eq!(finish_default_change(&mut s).await, notice);
+            assert_eq!(s.model_provider_ref.as_deref(), Some(provider));
+            assert_eq!(s.session_provider_override, chosen_since);
         }
     }
 

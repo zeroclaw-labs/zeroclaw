@@ -1,7 +1,7 @@
 //! Agent defaults go through the existing supervised config writer. A saved
 //! revision and a particular session's adoption are separate observations.
 use super::{Chat, ChatPhase, ChatState, ModelPickerOverlay};
-use crate::client::RpcClient;
+use crate::client::{RpcClient, SessionOverrides};
 use crate::i18n::{t, t_args};
 use crate::wire::{
     ConfigApplicationOutcome as Outcome, ConfigApplicationStatus,
@@ -13,6 +13,8 @@ use tokio::sync::mpsc;
 
 pub(super) struct Change {
     profile: String,
+    /// This session chose its own provider after the save began.
+    overridden: bool,
     updates: mpsc::Receiver<Feedback>,
 }
 
@@ -167,6 +169,16 @@ impl ChatState {
         self.mark_dirty_full();
     }
 
+    /// Record what the daemon accepted for this session. A provider chosen
+    /// while a default is being saved is newer than that save's receipt.
+    pub(super) fn set_session_overrides(&mut self, accepted: &SessionOverrides) {
+        self.session_provider_override = accepted.model_provider.is_some();
+        self.session_model_override = accepted.model.is_some();
+        if let Some(change) = &mut self.default_change {
+            change.overridden |= self.session_provider_override;
+        }
+    }
+
     pub(super) fn cancel_provider_confirmation(&mut self) {
         if matches!(self.model_picker, ModelPickerOverlay::ConfirmDefault { .. }) {
             self.close_provider_picker();
@@ -249,6 +261,7 @@ impl ChatState {
         self.set_info_notice(t("zc-chat-provider-saving"));
         self.default_change = Some(Change {
             profile: profile.clone(),
+            overridden: false,
             updates,
         });
         tokio::spawn(async move {
@@ -272,8 +285,16 @@ impl ChatState {
             Err(mpsc::error::TryRecvError::Disconnected) => Feedback::Failed,
         };
         let profile = change.profile.clone();
+        let overridden = change.overridden;
         if update != Feedback::Pending {
             self.default_change = None;
+        }
+        // The daemon switches only a session that follows its agent. An
+        // override remembered from before the save is therefore gone: a failed
+        // turn can rebuild the session without it.
+        if matches!(update, Feedback::Applied(_)) && self.session_provider_override && !overridden {
+            self.session_provider_override = false;
+            self.session_model_override = false;
         }
         let label = match update {
             Feedback::Stale => t("zc-chat-provider-stale"),
