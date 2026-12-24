@@ -114,6 +114,24 @@ beforeEach(() => {
 // WebSocket
 // ---------------------------------------------------------------------------
 
+test("chat sockets opt in to ask_user as the first frame", () => {
+  const client = newClient();
+  client.connect();
+  const socket = lastSocket();
+  socket.readyState = FakeWebSocket.OPEN;
+  socket.onopen?.();
+  assert.deepEqual(socket.sent.map((text) => JSON.parse(text)), [
+    { type: "connect", capabilities: ["ask_user"] },
+  ]);
+  client.sendAskResponse("ask-1", { answer: "Yes" });
+  client.sendAskResponse("ask-2", { dismissed: true });
+  assert.deepEqual(socket.sent.map((text) => JSON.parse(text)).slice(1), [
+    { type: "ask_response", request_id: "ask-1", answer: "Yes" },
+    { type: "ask_response", request_id: "ask-2", dismissed: true },
+  ]);
+  client.disconnect();
+});
+
 test("pairing mode authenticates by subprotocol without a token in the URL", () => {
   auth.setToken("tok");
   const client = newClient();

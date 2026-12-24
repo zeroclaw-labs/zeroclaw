@@ -193,6 +193,7 @@ class FakeSocket implements SessionSocket {
   disconnectCalls = 0;
   sent: string[] = [];
   approvalResponses: Array<{ requestId: string; decision: ApprovalDecision }> = [];
+  askResponses: Array<{ requestId: string; reply: { answer: string } | { dismissed: true } }> = [];
   private open = false;
 
   constructor(
@@ -210,6 +211,9 @@ class FakeSocket implements SessionSocket {
   }
   sendApprovalResponse(requestId: string, decision: ApprovalDecision): void {
     this.approvalResponses.push({ requestId, decision });
+  }
+  sendAskResponse(requestId: string, reply: { answer: string } | { dismissed: true }): void {
+    this.askResponses.push({ requestId, reply });
   }
   emitOpen(): void { this.open = true; this.onOpen?.(); }
   /** The close frame arrived, but its event hasn't been delivered yet. */
@@ -1195,6 +1199,129 @@ test('a late close from the previous session socket cannot clear the active appr
   // request when the socket that carried it goes away.
   await act(async () => { runtime.sockets[1]!.emitClose(1006); });
   assert.equal(mounted.context().pendingApproval, null);
+  await unmount(mounted.renderer);
+});
+
+test('an ask_request parks until the operator answers or dismisses it', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'ask_request',
+      request_id: 'ask-1',
+      question: 'Deploy now?',
+      choices: ['Yes', 'No'],
+      timeout_secs: 30,
+    });
+  });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-1');
+  assert.deepEqual(mounted.context().pendingAsk?.choices, ['Yes', 'No']);
+
+  await act(async () => { mounted.context().respondToAsk({ answer: 'No' }); });
+  assert.equal(mounted.context().pendingAsk, null);
+  assert.deepEqual(runtime.sockets[0]!.askResponses, [
+    { requestId: 'ask-1', reply: { answer: 'No' } },
+  ]);
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'ask_request',
+      request_id: 'ask-2',
+      question: 'What should I call this?',
+      choices: [],
+      timeout_secs: 60,
+    });
+  });
+  assert.equal(mounted.context().pendingAsk?.choices.length, 0);
+  await act(async () => { mounted.context().respondToAsk({ dismissed: true }); });
+  assert.equal(mounted.context().pendingAsk, null);
+  assert.deepEqual(runtime.sockets[0]!.askResponses[1], {
+    requestId: 'ask-2',
+    reply: { dismissed: true },
+  });
+  await unmount(mounted.renderer);
+});
+
+test('a channel_message escalation is shown in the transcript', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'channel_message',
+      content: 'Agent Escalation\nSummary: Disk almost full',
+    });
+  });
+  const messages = mounted.context().messages;
+  const last = messages[messages.length - 1];
+  assert.equal(last?.content, 'Agent Escalation\nSummary: Disk almost full');
+  assert.equal(last?.notice, true);
+  await unmount(mounted.renderer);
+});
+
+test('a late close from the previous session socket cannot clear the active question', async () => {
+  const runtime = new FakeSessionRuntime();
+  runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
+  runtime.queueMessages('B', () => Promise.resolve(messagesResponse('B', true)));
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'ask_request', request_id: 'ask-A', question: 'Continue A?', timeout_secs: 120,
+    });
+  });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-A');
+  assert.equal(await goToSession(mounted, 'B'), true);
+  await settle();
+  assert.equal(mounted.context().pendingAsk, null);
+
+  await openSocket(runtime, 1);
+  await act(async () => {
+    runtime.sockets[1]!.emitMessage({
+      type: 'ask_request', request_id: 'ask-B', question: 'Continue B?', timeout_secs: 120,
+    });
+  });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-B');
+
+  await act(async () => { runtime.sockets[0]!.emitClose(1000); });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-B');
+
+  await act(async () => { runtime.sockets[1]!.emitClose(1006); });
+  assert.equal(mounted.context().pendingAsk, null);
+  await unmount(mounted.renderer);
+});
+
+test('an invalid ask response leaves the question parked', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime);
+  await openSocket(runtime, 0);
+  await settle();
+
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'ask_request',
+      request_id: 'ask-keep',
+      question: 'Continue?',
+      choices: ['Yes', 'No'],
+      timeout_secs: 30,
+    });
+  });
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({
+      type: 'error',
+      code: 'INVALID_ASK_RESPONSE',
+      message: 'ask_response requires a valid answer',
+    });
+  });
+  assert.equal(mounted.context().pendingAsk?.requestId, 'ask-keep');
+  assert.equal(mounted.context().typing, false);
   await unmount(mounted.renderer);
 });
 
