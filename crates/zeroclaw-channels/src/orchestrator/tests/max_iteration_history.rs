@@ -9,14 +9,15 @@ use zeroclaw_infra::session_backend::SessionBackend;
 const LOOKUP: &str = "LOOKUP";
 
 fn tool_call_id(row: &ChatMessage) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(&row.content)
-        .ok()?
-        .get("tool_call_id")?
-        .as_str()
-        .map(str::to_string)
+    row.tool_result
+        .as_ref()
+        .map(|result| result.tool_call_id.clone())
 }
 
 fn carrier_ids(row: &ChatMessage) -> Vec<String> {
+    if !row.tool_calls.is_empty() {
+        return row.tool_calls.iter().map(|call| call.id.clone()).collect();
+    }
     serde_json::from_str::<serde_json::Value>(&row.content)
         .ok()
         .and_then(|value| value.get("tool_calls").cloned())
@@ -39,7 +40,8 @@ fn pairing_violation(messages: &[ChatMessage]) -> Option<String> {
     for (index, row) in messages.iter().enumerate() {
         match row.role.as_str() {
             "tool" => {
-                let Some(id) = tool_call_id(row) else {
+                let id = tool_call_id(row).or_else(|| (open.len() == 1).then(|| open[0].clone()));
+                let Some(id) = id else {
                     return Some(format!("messages[{index}]: tool row without tool_call_id"));
                 };
                 let Some(position) = open.iter().position(|open_id| *open_id == id) else {
@@ -117,6 +119,7 @@ impl ModelProvider for StrictNativeToolProvider {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         };
         if request.tools.is_none() {
             return Ok(text("Summary: the price lookup did not finish."));
@@ -139,6 +142,7 @@ impl ModelProvider for StrictNativeToolProvider {
                 }],
                 usage: None,
                 reasoning_content: None,
+                output_blocks: Vec::new(),
             });
         }
         Ok(text("Answer: ok"))

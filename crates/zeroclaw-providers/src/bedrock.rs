@@ -21,6 +21,9 @@ const ENDPOINT_PREFIX: &str = "bedrock-runtime";
 const SIGNING_SERVICE: &str = "bedrock";
 const DEFAULT_REGION: &str = "us-east-1";
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
+
 // ── Authentication ──────────────────────────────────────────────
 
 /// Authentication method for Bedrock: either SigV4 (AKSK) or Bearer token.
@@ -714,10 +717,13 @@ pub struct BedrockModelProvider {
     alias: String,
     auth: Option<BedrockAuth>,
     max_tokens: u32,
+    timeout_secs: u64,
     /// Cached SigV4 credentials from `credential_process` (with expiry).
     cred_cache: Mutex<Option<AwsCredentials>>,
     #[cfg(test)]
     test_endpoint: Option<String>,
+    #[cfg(test)]
+    test_base_url: Option<String>,
 }
 
 /// Typed builder for [`BedrockModelProvider`].
@@ -736,6 +742,7 @@ pub struct BedrockBuilder {
     alias: String,
     bearer_token: Option<String>,
     max_tokens: Option<u32>,
+    timeout_secs: Option<u64>,
 }
 
 impl BedrockBuilder {
@@ -751,6 +758,13 @@ impl BedrockBuilder {
     /// [`zeroclaw_api::model_provider::BASELINE_MAX_TOKENS`] when unset.
     pub fn max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        if secs > 0 {
+            self.timeout_secs = Some(secs);
+        }
         self
     }
 
@@ -774,9 +788,12 @@ impl BedrockBuilder {
             max_tokens: self
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
+            timeout_secs: self.timeout_secs.unwrap_or(120),
             cred_cache: Mutex::new(None),
             #[cfg(test)]
             test_endpoint: None,
+            #[cfg(test)]
+            test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 
@@ -795,9 +812,12 @@ impl BedrockBuilder {
             max_tokens: self
                 .max_tokens
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
+            timeout_secs: self.timeout_secs.unwrap_or(120),
             cred_cache: Mutex::new(None),
             #[cfg(test)]
             test_endpoint: None,
+            #[cfg(test)]
+            test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 }
@@ -841,13 +861,14 @@ impl BedrockModelProvider {
             alias: alias.to_string(),
             bearer_token: None,
             max_tokens: None,
+            timeout_secs: None,
         }
     }
 
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.bedrock",
-            120,
+            self.timeout_secs,
             10,
         )
     }
@@ -869,6 +890,18 @@ impl BedrockModelProvider {
     /// Build the actual request URL. Uses raw model ID (reqwest sends colons as-is).
     fn endpoint_url(region: &str, model_id: &str) -> String {
         format!("https://{ENDPOINT_PREFIX}.{region}.amazonaws.com/model/{model_id}/converse")
+    }
+
+    fn converse_url(&self, region: &str, model_id: &str) -> String {
+        #[cfg(test)]
+        if let Some(endpoint) = &self.test_endpoint {
+            return endpoint.clone();
+        }
+        #[cfg(test)]
+        if let Some(base_url) = &self.test_base_url {
+            return format!("{base_url}/model/{model_id}/converse");
+        }
+        Self::endpoint_url(region, model_id)
     }
 
     /// Build the canonical URI for SigV4 signing. Must URI-encode the path
@@ -1173,38 +1206,32 @@ impl BedrockModelProvider {
             )
         );
 
-        while let Some(start) = remaining.find("[IMAGE:") {
+        while let Some((text_before, after)) = remaining.split_once("[IMAGE:") {
             // Add any text before the marker
-            let text_before = &remaining[..start];
             if !text_before.trim().is_empty() {
                 blocks.push(ContentBlock::Text(TextBlock {
                     text: text_before.to_string(),
                 }));
             }
 
-            let after = &remaining[start + 7..]; // skip "[IMAGE:"
-            if let Some(end) = after.find(']') {
-                let src = &after[..end];
-                remaining = &after[end + 1..];
+            if let Some((src, after_marker)) = after.split_once(']') {
+                remaining = after_marker;
 
                 // Only handle data URIs (base64 encoded images)
                 if let Some(rest) = src.strip_prefix("data:")
-                    && let Some(semi) = rest.find(';')
+                    && let Some((mime, after_semi)) = rest.split_once(';')
+                    && let Some(b64) = after_semi.strip_prefix("base64,")
                 {
-                    let mime = &rest[..semi];
-                    let after_semi = &rest[semi + 1..];
-                    if let Some(b64) = after_semi.strip_prefix("base64,") {
-                        let format = Self::image_format_for_mime(mime);
-                        blocks.push(ContentBlock::Image(ImageWrapper {
-                            image: ImageBlock {
-                                format: format.to_string(),
-                                source: ImageSource {
-                                    bytes: b64.to_string(),
-                                },
+                    let format = Self::image_format_for_mime(mime);
+                    blocks.push(ContentBlock::Image(ImageWrapper {
+                        image: ImageBlock {
+                            format: format.to_string(),
+                            source: ImageSource {
+                                bytes: b64.to_string(),
                             },
-                        }));
-                        continue;
-                    }
+                        },
+                    }));
+                    continue;
                 }
                 // Non-data-uri image: just include as text reference
                 blocks.push(ContentBlock::Text(TextBlock {
@@ -1562,6 +1589,9 @@ impl BedrockModelProvider {
                 output_tokens: u.output_tokens,
                 cached_input_tokens: u.cache_read_input_tokens,
                 cache_creation_input_tokens: u.cache_write_input_tokens,
+                reasoning_tokens: None,
+                provider_total_tokens: None,
+                provider_cost_usd: None,
             }
         });
 
@@ -1657,9 +1687,7 @@ impl BedrockModelProvider {
         let response: reqwest::Response = match auth {
             BedrockAuth::BearerToken(token) => {
                 let region = Self::resolve_region();
-                let url = Self::endpoint_url(&region, model);
-                #[cfg(test)]
-                let url = self.test_endpoint.as_deref().unwrap_or(&url);
+                let url = self.converse_url(&region, model);
 
                 self.http_client()
                     .post(url)
@@ -1670,7 +1698,7 @@ impl BedrockModelProvider {
                     .await?
             }
             BedrockAuth::SigV4(credentials) => {
-                let url = Self::endpoint_url(&credentials.region, model);
+                let url = self.converse_url(&credentials.region, model);
                 let canonical_uri = Self::canonical_uri(model);
                 let now = chrono::Utc::now();
                 let host = credentials.host();
@@ -1942,7 +1970,7 @@ impl ::zeroclaw_api::attribution::Attributable for BedrockModelProvider {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_util::{EnvGuard, env_lock};
     use crate::traits::ChatMessage;
@@ -2118,8 +2146,10 @@ mod tests {
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         let result = model_provider
             .chat_with_system(None, "hello", "anthropic.claude-sonnet-4-6", Some(0.7))
@@ -2456,6 +2486,8 @@ mod tests {
                 content: literal.into(),
                 success: Some(false),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             }),
         ];
         let (_, native) = BedrockModelProvider::convert_messages(&messages);
@@ -2867,8 +2899,10 @@ mod tests {
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         let result = model_provider.warmup().await;
         assert!(result.is_ok());
@@ -2880,8 +2914,10 @@ mod tests {
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         let caps = model_provider.capabilities();
         assert!(caps.native_tool_calling);
@@ -3233,8 +3269,10 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
     }
@@ -3246,8 +3284,10 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(Some(make_creds(Some(future)))),
             test_endpoint: None,
+            test_base_url: None,
         };
         let cached = model_provider.cached_credentials();
         assert!(cached.is_some());
@@ -3261,8 +3301,10 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(Some(make_creds(Some(past)))),
             test_endpoint: None,
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
     }
@@ -3274,8 +3316,10 @@ credential_process=some-command
             alias: "test".to_string(),
             auth: None,
             max_tokens: zeroclaw_api::model_provider::BASELINE_MAX_TOKENS,
+            timeout_secs: 120,
             cred_cache: Mutex::new(None),
             test_endpoint: None,
+            test_base_url: None,
         };
         assert!(model_provider.cached_credentials().is_none());
         model_provider.cache_credentials(&make_creds(Some(future)));

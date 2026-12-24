@@ -1354,6 +1354,8 @@ mod tests {
                         } else {
                             Vec::new()
                         },
+
+                        session_prompt_tool_result: false,
                     }));
                 }
                 let original = serde_json::to_value(&history).unwrap();
@@ -1369,6 +1371,7 @@ mod tests {
                                 messages: &history,
                                 tools: Some(&tools),
                                 thinking: None,
+                                thinking_level: None,
                             },
                             "llama3",
                             None,
@@ -1834,6 +1837,8 @@ mod tests {
                 content: literal.into(),
                 success: Some(true),
                 attachments: Vec::new(),
+
+                session_prompt_tool_result: false,
             },
         )];
 

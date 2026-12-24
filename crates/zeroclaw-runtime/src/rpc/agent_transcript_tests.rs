@@ -168,6 +168,7 @@ fn round_response(text: &str, ids: &[&str], input_tokens: u64) -> zeroclaw_provi
             ..Default::default()
         }),
         reasoning_content: None,
+        output_blocks: Vec::new(),
     }
 }
 

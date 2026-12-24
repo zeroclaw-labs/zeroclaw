@@ -111,6 +111,7 @@ impl ModelProvider for ShellCallingProvider {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -184,6 +185,7 @@ impl ModelProvider for TextProvider {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -257,6 +259,7 @@ impl ModelProvider for CaptureProvider {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -2421,6 +2424,7 @@ impl ModelProvider for ChildSwitchProvider {
             }],
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }
@@ -2968,6 +2972,7 @@ impl ModelProvider for TrimmingProvider {
             tool_calls: Vec::new(),
             usage: None,
             reasoning_content: None,
+            output_blocks: Vec::new(),
         })
     }
 }

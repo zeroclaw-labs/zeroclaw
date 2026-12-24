@@ -1693,6 +1693,8 @@ if [ "${1-}" = --warm-up ]; then exit 0; fi
                         success: Some(false),
                         content: content.into(),
                         attachments,
+
+                        session_prompt_tool_result: false,
                     })
                 };
                 let history = vec![

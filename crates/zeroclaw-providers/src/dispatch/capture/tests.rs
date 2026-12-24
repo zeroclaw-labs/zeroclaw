@@ -1,13 +1,141 @@
 use super::*;
 use zeroclaw_api::attribution::{Attributable, Role};
-use zeroclaw_api::session_events::capture::scope_provider_capture;
+use zeroclaw_api::session_events::capture::{
+    ProviderAdmissionPort, ProviderDispatchIntent, ProviderObservationPort, scope_provider_capture,
+};
 use zeroclaw_api::session_events::payloads::{StoredPayload, content_leaf, nested_refs};
 use zeroclaw_infra::session_events::open_event_store;
-use zeroclaw_kernel::session::{
-    EffectIntent, PermissionResolver, SessionCoordinator, SessionError,
-};
 
-struct Allow;
+struct FixtureAdmission {
+    store: Arc<dyn SessionEventStore>,
+    stream: SessionStreamId,
+    branch: BranchId,
+    turn: TurnId,
+    context_event_id: EventId,
+}
+
+struct FixtureObservation {
+    admission: Arc<FixtureAdmission>,
+    invocation: InvocationId,
+    started_event_id: EventId,
+}
+
+#[async_trait::async_trait]
+impl ProviderAdmissionPort for FixtureAdmission {
+    async fn admit(
+        &self,
+        intent: ProviderDispatchIntent,
+    ) -> anyhow::Result<Arc<dyn ProviderObservationPort>> {
+        let messages = PayloadRecord::json("session.reasoning/v1", &intent.messages)?;
+        let tools = PayloadRecord::json("session.bytes/v1", &intent.tools)?;
+        let request = PayloadRecord::json(
+            "session.request/v1",
+            &serde_json::json!({
+                "messages_ref": StoredPayloadRef::from(&messages),
+                "tools_ref": StoredPayloadRef::from(&tools),
+                "temperature": intent.temperature,
+                "thinking": intent.thinking,
+                "tool_round_policy": intent.tool_round_policy,
+            }),
+        )?;
+        let route = PayloadRecord::json(
+            "session.route/v1",
+            &serde_json::json!({
+                "actual_dispatch": {
+                    "provider_ref": intent.provider_ref,
+                    "model": intent.model,
+                }
+            }),
+        )?;
+        let invocation = InvocationId::new();
+        let mut prepared = SessionEvent::typed(
+            self.stream,
+            EventData::ProviderRequestPrepared {
+                context_event_id: self.context_event_id.clone(),
+                request_ref: StoredPayloadRef::from(&request),
+                route_attribution_ref: StoredPayloadRef::from(&route),
+                purpose: ProviderPurpose::Main,
+            },
+            EventActor::System {
+                component: "provider_capture_fixture".into(),
+            },
+        )?;
+        prepared.branch_id = Some(self.branch.clone());
+        prepared.turn_id = Some(self.turn.clone());
+        prepared.invocation_id = Some(invocation.clone());
+        let mut started = SessionEvent::typed(
+            self.stream,
+            EventData::ProviderAttemptStarted {
+                prepared_event_id: prepared.event_id.clone(),
+                previous_attempt_event_id: intent.previous_attempt_event_id,
+                idempotency_ref: None,
+            },
+            prepared.actor.clone(),
+        )?;
+        started.branch_id = prepared.branch_id.clone();
+        started.turn_id = prepared.turn_id.clone();
+        started.invocation_id = Some(invocation.clone());
+        let head = self.store.head(&self.stream)?;
+        self.store.append_batch(AppendRequest {
+            stream_id: self.stream,
+            expected_head: head,
+            idempotency_key: format!("fixture-provider-start:{}", started.event_id),
+            events: vec![prepared, started.clone()],
+            payloads: vec![messages, tools, request, route],
+            erasure_reference_commitment: None,
+        })?;
+        Ok(Arc::new(FixtureObservation {
+            admission: Arc::new(self.clone()),
+            invocation,
+            started_event_id: started.event_id,
+        }))
+    }
+}
+
+impl Clone for FixtureAdmission {
+    fn clone(&self) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+            stream: self.stream,
+            branch: self.branch.clone(),
+            turn: self.turn.clone(),
+            context_event_id: self.context_event_id.clone(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderObservationPort for FixtureObservation {
+    fn started_event_id(&self) -> EventId {
+        self.started_event_id.clone()
+    }
+
+    async fn observe(
+        &self,
+        data: EventData,
+        payloads: Vec<PayloadRecord>,
+    ) -> anyhow::Result<AppendReceipt> {
+        let mut event = SessionEvent::typed(
+            self.admission.stream,
+            data,
+            EventActor::System {
+                component: "provider_capture_fixture".into(),
+            },
+        )?;
+        event.branch_id = Some(self.admission.branch.clone());
+        event.turn_id = Some(self.admission.turn.clone());
+        event.invocation_id = Some(self.invocation.clone());
+        let head = self.admission.store.head(&self.admission.stream)?;
+        Ok(self.admission.store.append_batch(AppendRequest {
+            stream_id: self.admission.stream,
+            expected_head: head,
+            idempotency_key: format!("fixture-provider-observe:{}", event.event_id),
+            events: vec![event],
+            payloads,
+            erasure_reference_commitment: None,
+        })?)
+    }
+}
 
 struct DelayedObservationPort {
     inner: Arc<dyn ProviderObservationPort>,
@@ -372,6 +500,8 @@ async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
                         content: "done".into(),
                         success: Some(true),
                         attachments: Vec::new(),
+
+                        session_prompt_tool_result: false,
                     },
                 ));
             }
@@ -382,6 +512,7 @@ async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
                         let error = dispatch
                             .chat(
                                 ChatRequest {
+                                    thinking_level: None,
                                     messages: &messages,
                                     tools: None,
                                     thinking: None,
@@ -420,6 +551,7 @@ async fn bedrock_wire_capture_retains_signed_content_and_cache_usage() {
                             dispatch
                                 .chat(
                                     ChatRequest {
+                                        thinking_level: None,
                                         messages: &messages,
                                         tools: None,
                                         thinking: None,
@@ -650,6 +782,7 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
                     let result = ProviderDispatch::from_ref(provider.as_ref())
                         .chat(
                             ChatRequest {
+                                thinking_level: None,
                                 messages: &messages,
                                 tools: None,
                                 thinking: None,
@@ -735,6 +868,7 @@ async fn ollama_wire_history_retains_thinking_and_original_tool_arguments() {
                             let error = provider
                                 .chat(
                                     ChatRequest {
+                                        thinking_level: None,
                                         messages: &messages,
                                         tools: None,
                                         thinking: None,
@@ -921,6 +1055,7 @@ async fn chat_completions_wire_output_retains_content_usage_and_service_failures
                 scope_provider_capture(h.admission.clone(), async {
                     let dispatch = ProviderDispatch::from_ref(provider.as_ref());
                     let request = || ChatRequest {
+                        thinking_level: None,
                         messages: &messages,
                         tools: None,
                         thinking: None,
@@ -1249,6 +1384,7 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                         let response = dispatch
                             .chat(
                                 ChatRequest {
+                                    thinking_level: None,
                                     messages: &messages,
                                     tools: None,
                                     thinking: None,
@@ -1284,6 +1420,7 @@ async fn compatible_wire_capture_retains_content_raw_arguments_and_interrupted_t
                         let events = dispatch
                             .stream_chat(
                                 ChatRequest {
+                                    thinking_level: None,
                                     messages: &messages,
                                     tools: None,
                                     thinking: None,
@@ -1631,7 +1768,13 @@ async fn gemini_wire_decoder_captures_full_content_before_text_projection() {
             .await
             .expect("decoded response");
             assert_eq!(response.text.as_deref(), Some("answer"));
-            assert_eq!(response.reasoning_content.as_deref(), Some("consider"));
+            let replay = crate::gemini::interactions::decode_replay_thoughts(
+                response
+                    .reasoning_content
+                    .as_deref()
+                    .expect("Gemini replay"),
+            );
+            assert_eq!(replay[0].text.as_deref(), Some("consider"));
             if text_projection {
                 // Match a public text-only return after the adapter observed
                 // the complete response. Completion must not lose or duplicate it.
@@ -2028,11 +2171,6 @@ async fn native_provider_tool_activity_preserves_real_ids_and_absence() {
         );
     }
 }
-impl PermissionResolver for Allow {
-    fn authorize(&self, _intent: &EffectIntent) -> Result<(), SessionError> {
-        Ok(())
-    }
-}
 struct Harness {
     _dir: tempfile::TempDir,
     store: Arc<dyn SessionEventStore>,
@@ -2126,9 +2264,13 @@ impl Harness {
                 erasure_reference_commitment: None,
             })
             .expect("fixture commit");
-        let coordinator = Arc::new(SessionCoordinator::new(Arc::clone(&store)));
-        let admission =
-            coordinator.provider_capture(stream, branch, turn, context_id, Arc::new(Allow));
+        let admission = Arc::new(FixtureAdmission {
+            store: Arc::clone(&store),
+            stream,
+            branch,
+            turn,
+            context_event_id: context_id,
+        });
         Self {
             _dir: dir,
             store,
@@ -2307,6 +2449,7 @@ async fn session_capture_forwards_and_freezes_tool_round_policy() {
                 }));
                 let messages = [ChatMessage::user("single tool fixture")];
                 let request = ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,
@@ -2413,6 +2556,7 @@ async fn session_capture_preserves_per_request_native_thinking_parameters() {
                     });
                     let messages = [ChatMessage::user("fixture")];
                     let request = ChatRequest {
+                        thinking_level: None,
                         messages: &messages,
                         tools: None,
                         thinking,
@@ -2498,6 +2642,7 @@ async fn session_capture_commits_start_and_preserves_callless_reasoning() {
             Arc::clone(&h.admission),
             ProviderDispatch::from_ref(&leaf).chat(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,
@@ -2550,6 +2695,7 @@ async fn session_capture_http_failure_is_definite_and_secrets_are_scrubbed() {
         Arc::clone(&h.admission),
         ProviderDispatch::from_ref(&leaf).chat(
             ChatRequest {
+                thinking_level: None,
                 messages: &messages,
                 tools: None,
                 thinking: None,
@@ -2595,6 +2741,7 @@ async fn session_capture_stream_checkpoints_precede_display() {
         scope_provider_capture(Arc::clone(&h.admission), async {
             let mut output = ProviderDispatch::from_ref(&leaf).stream_chat(
                 ChatRequest {
+                    thinking_level: None,
                     messages: &messages,
                     tools: None,
                     thinking: None,
@@ -3007,6 +3154,7 @@ async fn streaming_capture_limit_retains_diagnostic_and_partial_before_returning
                 let mut output = if structured {
                     dispatch.stream_chat(
                         ChatRequest {
+                            thinking_level: None,
                             messages: &messages,
                             tools: None,
                             thinking: None,
@@ -3341,6 +3489,7 @@ async fn native_stream_does_not_dispatch_before_durable_admission_or_when_unpoll
             let make = || {
                 ProviderDispatch::from_ref(&provider).stream_chat(
                     ChatRequest {
+                        thinking_level: None,
                         messages: &messages,
                         tools: None,
                         thinking: None,
@@ -3567,6 +3716,7 @@ async fn native_codex_buffered_api_checkpoints_wire_reasoning_and_never_retries_
                         ProviderDispatch::from_ref(&provider)
                             .chat(
                                 ChatRequest {
+                                    thinking_level: None,
                                     messages: &messages,
                                     tools: None,
                                     thinking: None,
@@ -3855,12 +4005,15 @@ async fn native_anthropic_preserves_complete_and_interrupted_wire_observations()
                     content: "done".into(),
                     success: Some(false),
                     attachments: Vec::new(),
+
+                    session_prompt_tool_result: false,
                 }),
             ];
             let events = scope_provider_capture(h.admission.clone(), async {
                 ProviderDispatch::from_ref(&provider)
                     .stream_chat(
                         ChatRequest {
+                            thinking_level: None,
                             messages: &messages,
                             tools: None,
                             thinking: Some(zeroclaw_api::model_provider::NativeThinkingParams {

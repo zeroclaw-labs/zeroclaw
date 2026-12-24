@@ -24,6 +24,7 @@ pub struct KiloCliModelProvider {
     alias: String,
     /// Path to the `kilo` binary.
     binary_path: PathBuf,
+    timeout: Duration,
 }
 
 /// Typed builder for [`KiloCliModelProvider`].
@@ -34,6 +35,7 @@ pub struct KiloCliModelProvider {
 pub struct KiloCliBuilder {
     alias: String,
     binary_path: Option<String>,
+    timeout_secs: Option<u64>,
 }
 
 impl KiloCliBuilder {
@@ -47,6 +49,11 @@ impl KiloCliBuilder {
         self
     }
 
+    pub fn timeout_secs(mut self, timeout_secs: Option<u64>) -> Self {
+        self.timeout_secs = timeout_secs;
+        self
+    }
+
     pub fn build(self) -> KiloCliModelProvider {
         let binary_path = self
             .binary_path
@@ -55,6 +62,11 @@ impl KiloCliBuilder {
         KiloCliModelProvider {
             alias: self.alias,
             binary_path,
+            timeout: self
+                .timeout_secs
+                .filter(|secs| *secs > 0)
+                .map(Duration::from_secs)
+                .unwrap_or(KILO_CLI_REQUEST_TIMEOUT),
         }
     }
 }
@@ -66,6 +78,7 @@ impl KiloCliModelProvider {
         KiloCliBuilder {
             alias: alias.to_string(),
             binary_path: None,
+            timeout_secs: None,
         }
     }
 
@@ -151,7 +164,7 @@ impl KiloCliModelProvider {
             ))
         })?;
 
-        crate::cli_output::run(child, message, "kilo_cli", KILO_CLI_REQUEST_TIMEOUT).await
+        crate::cli_output::run(child, message, "kilo_cli", self.timeout).await
     }
 }
 
@@ -283,6 +296,7 @@ mod tests {
         let model_provider = KiloCliModelProvider {
             alias: "test".to_string(),
             binary_path: PathBuf::from("/nonexistent/path/to/kilo"),
+            timeout: KILO_CLI_REQUEST_TIMEOUT,
         };
         let result = model_provider.invoke_cli("hello", "default").await;
         assert!(result.is_err());

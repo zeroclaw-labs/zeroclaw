@@ -118,13 +118,12 @@ impl ApiChatResponse {
             });
         }
         let mut remaining = self.message.content.as_str();
-        while let Some(start) = remaining.find("<think>") {
-            if start > 0 {
+        while let Some((before, after_start)) = remaining.split_once("<think>") {
+            if !before.is_empty() {
                 blocks.push(ProviderOutputBlock::Text {
-                    text: remaining[..start].into(),
+                    text: before.into(),
                 });
             }
-            let after_start = &remaining[start + "<think>".len()..];
             let tail = after_start
                 .split_once("</think>")
                 .map_or("", |(_, tail)| tail);
@@ -132,7 +131,7 @@ impl ApiChatResponse {
                 representation: "ollama.think_tag".into(),
                 // Include delimiters so a closed and an interrupted inline
                 // representation never collapse to the same stored bytes.
-                bytes: remaining.as_bytes()[start..remaining.len() - tail.len()].to_vec(),
+                bytes: remaining.as_bytes()[before.len()..remaining.len() - tail.len()].to_vec(),
                 replay_requirement: "provider_defined".into(),
             });
             remaining = tail;

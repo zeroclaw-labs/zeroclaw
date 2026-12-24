@@ -102,6 +102,41 @@ impl SessionCoordinator {
             }) {
                 return Ok(None);
             }
+            // A duplicate request may arrive after the original recovered
+            // request has started but before it commits its outcome. Treat
+            // that turn as active so the foreground lock can serialize the
+            // duplicate and let it reuse the committed receipt. A recovery
+            // marker that still says `Requeued` keeps the turn pending until
+            // its first restart is actually recorded.
+            let latest_started = history
+                .iter()
+                .rev()
+                .find(|event| {
+                    event.turn_id.as_ref() == Some(&turn)
+                        && event.body.kind() == EventKind::TurnStarted
+                })
+                .map(|event| event.sequence);
+            let latest_recovery = history.iter().rev().find(|event| {
+                event.turn_id.as_ref() == Some(&turn)
+                    && event.body.kind() == EventKind::RecoveryObserved
+            });
+            let active_turn = match latest_recovery {
+                Some(recovery) => match &recovery.body.data {
+                    EventData::RecoveryObserved {
+                        disposition: RecoveryDisposition::Rescheduled { .. },
+                        ..
+                    } => true,
+                    EventData::RecoveryObserved {
+                        disposition: RecoveryDisposition::Requeued,
+                        ..
+                    } => latest_started.is_some_and(|sequence| sequence > recovery.sequence),
+                    _ => latest_started.is_some_and(|sequence| sequence > recovery.sequence),
+                },
+                None => latest_started.is_some(),
+            };
+            if active_turn {
+                return Ok(None);
+            }
             let pending = pending_requeues(&history, &branch)?;
             // A duplicate of the running turn waits on the foreground lane
             // and reads its committed outcome. Once that turn has started it

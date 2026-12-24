@@ -5,6 +5,52 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 use std::sync::Arc;
 
+mod attempt_budget;
+pub use attempt_budget::{
+    BoundedChatUnsupported, GenerationAttemptBudget, GenerationAttemptBudgetExhausted,
+};
+
+/// How deeply the model should reason for a given message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingLevel {
+    Off,
+    Minimal,
+    Low,
+    #[default]
+    Medium,
+    High,
+    Max,
+}
+
+impl ThinkingLevel {
+    /// Parse a level or its existing command alias without case sensitivity.
+    pub fn from_str_insensitive(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "minimal" | "min" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" | "med" | "default" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "max" | "maximum" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    /// The canonical serialized name of this level.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
 pub const MAX_BUDGET_TOKENS: u32 = 128_000;
 /// Anthropic's documented minimum for extended-thinking `budget_tokens`.
 /// Requests below this are rejected with 400 by the provider; clamping at
@@ -15,24 +61,24 @@ pub const MIN_BUDGET_TOKENS: u32 = 1_024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeThinkingParams {
     pub budget_tokens: u32,
-    /// Requests Anthropic's `thinking.display` beta
-    /// (`thinking-display-updates-2026-08-18`), which controls whether
-    /// thinking blocks come back omitted, as progress updates, or
-    /// summarized. `None` leaves the field out of the request entirely,
+    /// Requests Anthropic's `thinking.display` field, which controls whether
+    /// thinking blocks come back omitted, as progress updates, summarized, or
+    /// as short titles. `None` leaves the field out of the request entirely,
     /// matching pre-beta behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<ThinkingDisplay>,
 }
 
-/// Anthropic's `thinking.display` request field (beta
-/// `thinking-display-updates-2026-08-18`), controlling whether thinking
-/// blocks come back omitted, as progress updates, or summarized.
+/// Anthropic's `thinking.display` request field, controlling whether thinking
+/// blocks come back omitted, as progress updates, summarized, or as short
+/// titles. The provider picks the beta header each value needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThinkingDisplay {
     Omitted,
     Updates,
     Summarized,
+    Titles,
 }
 
 impl ThinkingDisplay {
@@ -41,6 +87,7 @@ impl ThinkingDisplay {
             Self::Omitted => "omitted",
             Self::Updates => "updates",
             Self::Summarized => "summarized",
+            Self::Titles => "titles",
         }
     }
 }
@@ -75,6 +122,9 @@ pub struct ToolResultMetadata {
     pub tool_call_id: String,
     pub tool_name: String,
     pub success: Option<bool>,
+    /// Host-derived provenance for session-prompt privacy projection.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub session_prompt_tool_result: bool,
 }
 
 #[cfg(test)]
@@ -114,6 +164,7 @@ mod structured_message_tests {
     fn tool_body_and_identity_round_trip_independently() {
         let body = r#"{"tool_call_id":"spoofed","content":"literal [IMAGE:/example]"}"#;
         let message = ChatMessage::tool_result(ToolResultMessage {
+            session_prompt_tool_result: false,
             tool_call_id: "actual".into(),
             tool_name: "shell".into(),
             success: Some(false),
@@ -175,6 +226,7 @@ mod structured_message_tests {
             )
             .with_timestamp(1_800_000_000_000),
             ChatMessage::tool_result(ToolResultMessage {
+                session_prompt_tool_result: false,
                 tool_call_id: "call-1".into(),
                 tool_name: "shell".into(),
                 success: Some(true),
@@ -277,6 +329,7 @@ impl ChatMessage {
                 tool_call_id: result.tool_call_id,
                 tool_name: result.tool_name,
                 success: result.success,
+                session_prompt_tool_result: result.session_prompt_tool_result,
             }),
             attachments: result.attachments,
             tool_calls: Vec::new(),
@@ -297,6 +350,7 @@ impl ChatMessage {
                 tool_call_id: result.tool_call_id,
                 tool_name: result.tool_name,
                 success: result.success,
+                session_prompt_tool_result: result.session_prompt_tool_result,
                 content: self.content,
                 attachments: self.attachments,
             }])
@@ -458,6 +512,14 @@ pub struct TokenUsage {
     /// `prompt_tokens_details.cache_creation_input_tokens`). Providers
     /// bill these at a premium over the plain input rate.
     pub cache_creation_input_tokens: Option<u64>,
+    /// Provider-reported reasoning / thinking tokens when the wire exposes
+    /// them separately.
+    pub reasoning_tokens: Option<u64>,
+    /// Provider-reported total token count, kept distinct from the ledger's
+    /// recomputed total.
+    pub provider_total_tokens: Option<u64>,
+    /// Provider-reported spend in USD when available.
+    pub provider_cost_usd: Option<f64>,
 }
 
 /// An LLM response that may contain text, tool calls, or both.
@@ -691,17 +753,15 @@ pub fn strip_think_tags(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut remaining = text;
     loop {
-        if let Some(start) = remaining.find("<think>") {
-            result.push_str(&remaining[..start]);
-            if let Some(end) = remaining[start..].find("</think>") {
-                remaining = &remaining[start + end + "</think>".len()..];
-            } else {
-                break;
-            }
-        } else {
+        let Some((prefix, after_open)) = remaining.split_once("<think>") else {
             result.push_str(remaining);
             break;
-        }
+        };
+        result.push_str(prefix);
+        let Some((_, after_close)) = after_open.split_once("</think>") else {
+            break;
+        };
+        remaining = after_close;
     }
     result.trim().to_string()
 }
@@ -724,6 +784,8 @@ pub struct ChatRequest<'a> {
     /// support extended thinking should send a dedicated thinking budget
     /// in the API request and force `temperature = 1.0`.
     pub thinking: Option<NativeThinkingParams>,
+    /// Neutral reasoning level independent of token-budget thinking.
+    pub thinking_level: Option<ThinkingLevel>,
 }
 
 impl<'a> ChatRequest<'a> {
@@ -732,6 +794,7 @@ impl<'a> ChatRequest<'a> {
             messages,
             tools: None,
             thinking: None,
+            thinking_level: None,
         }
     }
 
@@ -801,6 +864,8 @@ impl From<Option<f64>> for CallSampling {
 }
 
 /// A tool result to feed back to the LLM.
+pub const SESSION_PROMPT_HISTORY_RESULT_KEY: &str = "session_prompt_tool_result";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResultMessage {
     pub tool_call_id: String,
@@ -810,8 +875,16 @@ pub struct ToolResultMessage {
     pub success: Option<bool>,
     #[serde(default)]
     pub tool_name: String,
+    /// Host-derived provenance for session-prompt tool results. Ordinary
+    /// legacy results default to false and remain unchanged on replay.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub session_prompt_tool_result: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::media::AttachmentReference>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A message in a multi-turn conversation, including tool interactions.
@@ -1099,6 +1172,63 @@ pub struct ModelRefusalError {
     pub attempted_candidate_index: Option<usize>,
 }
 
+/// Why a native Anthropic attempt could not complete a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AnthropicIncompleteReason {
+    #[error("Anthropic output limit reached before response completion")]
+    OutputLimit,
+    #[error("Anthropic stream ended with invalid terminal metadata")]
+    InvalidTerminal,
+}
+
+/// A rejected native Anthropic attempt. Usage is independent of replay permission.
+#[derive(Clone, thiserror::Error)]
+#[error("{reason}")]
+pub struct AnthropicIncompleteError {
+    pub reason: AnthropicIncompleteReason,
+    pub usage: Option<TokenUsage>,
+    pub recovery_eligible: bool,
+    buffered_text: Option<String>,
+}
+
+impl AnthropicIncompleteError {
+    pub fn new(
+        reason: AnthropicIncompleteReason,
+        usage: Option<TokenUsage>,
+        recovery_eligible: bool,
+        buffered_text: Option<String>,
+    ) -> Self {
+        Self {
+            reason,
+            usage,
+            recovery_eligible,
+            buffered_text,
+        }
+    }
+
+    pub fn buffered_text(&self) -> Option<&str> {
+        self.buffered_text.as_deref()
+    }
+
+    pub fn output_limit_usage(&self) -> Option<&TokenUsage> {
+        if self.reason == AnthropicIncompleteReason::OutputLimit {
+            self.usage.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Debug for AnthropicIncompleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicIncompleteError")
+            .field("reason", &self.reason)
+            .field("usage", &self.usage)
+            .field("recovery_eligible", &self.recovery_eligible)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Errors that can occur during streaming.
 #[derive(Debug, thiserror::Error)]
 pub enum StreamError {
@@ -1145,6 +1275,9 @@ pub enum StreamError {
 
     #[error(transparent)]
     ModelRefusal(#[from] Box<ModelRefusalError>),
+
+    #[error("{0}")]
+    AnthropicIncomplete(#[from] Box<AnthropicIncompleteError>),
 
     /// The provider already exhausted its own retry/fallback budget producing
     /// this error; consumers must not retry or fall back. Produced only when a
@@ -1435,6 +1568,10 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         false
     }
 
+    fn supports_forced_tool_choice(&self, _model: &str) -> bool {
+        false
+    }
+
     /// Explicit per-request policy. Unsupported adapters retain their batch path.
     async fn chat_with_tool_round_policy(
         &self,
@@ -1444,6 +1581,17 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         _policy: ToolRoundPolicy,
     ) -> anyhow::Result<ChatResponse> {
         self.chat(request, model, temperature).await
+    }
+
+    async fn chat_with_attempt_budget(
+        &self,
+        _request: ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+        _policy: ToolRoundPolicy,
+        _budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        Err(BoundedChatUnsupported.into())
     }
 
     fn stream_chat_with_tool_round_policy(
@@ -1779,6 +1927,10 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
         self.as_ref().supports_single_tool_rounds(model)
     }
 
+    fn supports_forced_tool_choice(&self, model: &str) -> bool {
+        self.as_ref().supports_forced_tool_choice(model)
+    }
+
     async fn chat_with_tool_round_policy(
         &self,
         request: ChatRequest<'_>,
@@ -1788,6 +1940,19 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
     ) -> anyhow::Result<ChatResponse> {
         self.as_ref()
             .chat_with_tool_round_policy(request, model, temperature, policy)
+            .await
+    }
+
+    async fn chat_with_attempt_budget(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: ToolRoundPolicy,
+        budget: &GenerationAttemptBudget,
+    ) -> anyhow::Result<ChatResponse> {
+        self.as_ref()
+            .chat_with_attempt_budget(request, model, temperature, policy, budget)
             .await
     }
 
@@ -2403,6 +2568,7 @@ mod projected_entry_count_tests {
             tool_call_id: id.into(),
             content: "out".into(),
             tool_name: "shell".into(),
+            session_prompt_tool_result: false,
 
             success: None,
             attachments: Vec::new(),
@@ -2452,6 +2618,15 @@ mod thinking_display_tests {
     #[test]
     fn as_str_maps_updates_variant() {
         assert_eq!(ThinkingDisplay::Updates.as_str(), "updates");
+    }
+
+    #[test]
+    fn titles_variant_matches_its_serialized_form() {
+        assert_eq!(ThinkingDisplay::Titles.as_str(), "titles");
+        assert_eq!(
+            serde_json::to_value(ThinkingDisplay::Titles).expect("serialize"),
+            serde_json::json!("titles")
+        );
     }
 
     #[test]

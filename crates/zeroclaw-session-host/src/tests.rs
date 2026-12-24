@@ -1751,6 +1751,7 @@ async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_rea
                 ConversationMessage::ToolResults(vec![ToolResultMessage {
                     success: None,
                     attachments: Vec::new(),
+                    session_prompt_tool_result: false,
                     tool_call_id: "call-1".into(),
                     tool_name: "file_read".into(),
                     content: "bytes".into(),

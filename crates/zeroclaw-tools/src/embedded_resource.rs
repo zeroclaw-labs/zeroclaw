@@ -150,6 +150,36 @@ pub fn materialize_resource_blob(
     materialize_bytes(workspace_dir, &bytes, &filename, &mime)
 }
 
+/// Materialize an MCP resource blob while validating the declared MP4 shape.
+/// Other resource types keep the generic resource behavior; only declared
+/// `video/mp4` resources require an MP4 container before they become a video
+/// attachment.
+fn materialize_mcp_resource_blob(
+    workspace_dir: &Path,
+    uri: Option<&str>,
+    mime_type: Option<&str>,
+    blob_b64: &str,
+) -> Result<MaterializedResource, EmbeddedResourceError> {
+    let is_mp4 = mime_type.is_some_and(|mime| {
+        mime.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("video/mp4")
+    });
+    if !is_mp4 {
+        return materialize_resource_blob(workspace_dir, uri, mime_type, blob_b64);
+    }
+
+    let bytes = decode_embedded_blob(blob_b64)?;
+    if !zeroclaw_api::media::is_mp4_container(&bytes) {
+        return Err(EmbeddedResourceError(
+            "video resource is not an MP4 container".into(),
+        ));
+    }
+    materialize_bytes(workspace_dir, &bytes, "upload.mp4", "video/mp4")
+}
+
 /// Materialize an MCP `type: "image"` payload, which carries a base64 `data`
 /// field and no source URI. The on-disk extension must match the bytes: the
 /// multimodal loader prefers a path's extension over the decoded bytes' magic,
@@ -385,7 +415,12 @@ fn write_blob_content_addressed(
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = format!(".tmp-{}-{seq}-{}", std::process::id(), &hex[..16]);
+    let tmp = format!(
+        ".tmp-{}-{seq}-{}",
+        std::process::id(),
+        hex.get(..16)
+            .expect("hex digest must contain 16 ASCII bytes")
+    );
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -673,7 +708,7 @@ pub(crate) fn format_mcp_tool_result_for_model(
                 let marker = if let Some(m) = over_budget_marker {
                     m.to_string()
                 } else {
-                    match materialize_resource_blob(
+                    match materialize_mcp_resource_blob(
                         workspace_dir,
                         uri.as_deref(),
                         mime.as_deref(),
@@ -684,12 +719,19 @@ pub(crate) fn format_mcp_tool_result_for_model(
                                 &materialized.abs_path.to_string_lossy(),
                             )
                             .into_owned();
-                            if materialized.mime_type.starts_with("image/") {
+                            let visual_kind = if materialized.mime_type == "video/mp4" {
+                                Some(AttachmentKind::Video)
+                            } else if materialized.mime_type.starts_with("image/") {
+                                Some(AttachmentKind::Image)
+                            } else {
+                                None
+                            };
+                            if let Some(kind) = visual_kind {
                                 attachments.push(AttachmentReference {
                                     target: abs_display.clone(),
-                                    kind: AttachmentKind::Image,
+                                    kind,
                                 });
-                                // The image rides the attachment list; the
+                                // Visual media rides the attachment list; the
                                 // text references the plain path.
                                 abs_display
                             } else {
@@ -2142,3 +2184,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "embedded_video_tests.rs"]
+mod embedded_video_tests;

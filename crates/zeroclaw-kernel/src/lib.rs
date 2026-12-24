@@ -16,7 +16,7 @@ pub use zeroclaw_memory::rag;
 pub use zeroclaw_observability::cost;
 pub use zeroclaw_observability::observability;
 pub use zeroclaw_observability::process_stats;
-pub mod approval;
+pub use zeroclaw_security::approval;
 pub use zeroclaw_security::security;
 pub use zeroclaw_service as service;
 pub use zeroclaw_tools::verifiable_intent;
