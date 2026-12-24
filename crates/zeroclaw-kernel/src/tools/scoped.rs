@@ -758,6 +758,10 @@ impl ScopedToolRegistry {
     ) -> ScopedAssembled {
         if construction == RegistryConstruction::SuppliedOnly {
             let mut built = spec.built;
+            #[cfg(feature = "tools-external")]
+            if let Some(handle) = built.capability_status_caller.as_ref() {
+                handle.bind(spec.caller_allowed);
+            }
             // The delegate's parent view gets the same memory/delivery context
             // filter as the registry, as it does in native compatibility mode.
             if let Some(parent) = built.delegate_handle.as_ref() {
@@ -849,7 +853,14 @@ impl ScopedToolRegistry {
             // The Agent captures the concrete delegate before assembly, for owner
             // binding and to bind descendant registries to live RPC authority.
             delegate_tool: bound_delegate_tool,
+            #[cfg(feature = "tools-external")]
+            capability_status_caller,
         } = built;
+
+        #[cfg(feature = "tools-external")]
+        if let Some(handle) = capability_status_caller.as_ref() {
+            handle.bind(caller_allowed);
+        }
 
         // 1. Peripherals. Loading CONNECTS hardware (serial opens are exclusive for
         //    real devices), so this is gated: execution surfaces pass
@@ -1804,6 +1815,8 @@ mod tests {
             unfiltered_tool_arcs: Vec::new(),
             capability_slots: Vec::new(),
             delegate_tool: None,
+            #[cfg(feature = "tools-external")]
+            capability_status_caller: None,
         }
     }
 
@@ -1839,6 +1852,8 @@ mod tests {
             unfiltered_tool_arcs,
             capability_slots: Vec::new(),
             delegate_tool: None,
+            #[cfg(feature = "tools-external")]
+            capability_status_caller: None,
         }
     }
 
