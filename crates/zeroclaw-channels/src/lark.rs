@@ -1704,13 +1704,35 @@ impl LarkChannel {
                                 None => continue,
                             }
                         }
-                        "post" => match self
-                            .resolve_post_content(&lark_msg.message_id, &lark_msg.content)
-                            .await
-                        {
-                            Some((text, mentioned_open_ids)) => (text, mentioned_open_ids),
-                            None => continue,
-                        },
+                        "post" => {
+                            let Some(ParsedPostContent {
+                                text,
+                                mentioned_open_ids,
+                                attachments,
+                            }) = parse_post_content_details(&lark_msg.content)
+                            else {
+                                continue;
+                            };
+                            let bot_open_id = self.resolved_bot_open_id();
+                            if lark_msg.chat_type == "group"
+                                && !should_respond_in_group(
+                                    self.mention_only,
+                                    bot_open_id.as_deref(),
+                                    &lark_msg.mentions,
+                                    &mentioned_open_ids,
+                                )
+                            {
+                                continue;
+                            }
+                            let text = self
+                                .resolve_post_content(
+                                    &lark_msg.message_id,
+                                    text,
+                                    attachments,
+                                )
+                                .await;
+                            (text, mentioned_open_ids)
+                        }
                         "image" => {
                             let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
                                 Ok(v) => v,
@@ -1919,20 +1941,14 @@ impl LarkChannel {
         *cached = None;
     }
 
-    /// Parse a rich-text (`post`) message, download any embedded image/file
-    /// elements, and append the same markers used by standalone image/file
-    /// messages to the caption text.
+    /// Download any embedded image/file elements and append the same markers
+    /// used by standalone image/file messages to the caption text.
     async fn resolve_post_content(
         &self,
         message_id: &str,
-        content: &str,
-    ) -> Option<(String, Vec<String>)> {
-        let ParsedPostContent {
-            mut text,
-            mentioned_open_ids,
-            attachments,
-        } = parse_post_content_details(content)?;
-
+        mut text: String,
+        attachments: Vec<PostAttachment>,
+    ) -> String {
         for attachment in attachments {
             let marker = match attachment {
                 PostAttachment::Image { image_key } => {
@@ -1982,7 +1998,7 @@ impl LarkChannel {
             text.push_str(&marker);
         }
 
-        Some((text, mentioned_open_ids))
+        text
     }
 
     /// Download an image from the Lark API and return an `[IMAGE:data:...]` marker string.
@@ -2837,10 +2853,31 @@ impl LarkChannel {
                     None => return messages,
                 }
             }
-            "post" => match self.resolve_post_content(evt_message_id, content_str).await {
-                Some((text, mentioned_open_ids)) => (text, mentioned_open_ids),
-                None => return messages,
-            },
+            "post" => {
+                let Some(ParsedPostContent {
+                    text,
+                    mentioned_open_ids,
+                    attachments,
+                }) = parse_post_content_details(content_str)
+                else {
+                    return messages;
+                };
+                let bot_open_id = self.resolved_bot_open_id();
+                if chat_type == "group"
+                    && !should_respond_in_group(
+                        self.mention_only,
+                        bot_open_id.as_deref(),
+                        &mentions,
+                        &mentioned_open_ids,
+                    )
+                {
+                    return messages;
+                }
+                let text = self
+                    .resolve_post_content(evt_message_id, text, attachments)
+                    .await;
+                (text, mentioned_open_ids)
+            }
             "image" => {
                 let image_key = serde_json::from_str::<serde_json::Value>(content_str)
                     .ok()
@@ -6130,6 +6167,62 @@ mod tests {
             msgs[0].content,
             "summarize this\n[FILE:notes.txt]\n```txt\nhello from file\n```"
         );
+    }
+
+    #[tokio::test]
+    async fn lark_ignored_group_post_does_not_download_attachments_before_mention_gate() {
+        use wiremock::MockServer;
+
+        let mock_server = MockServer::start().await;
+        let mut ch = make_channel_with_peers(vec!["ou_testuser123".into()]);
+        ch.api_base_override = Some(mock_server.uri());
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_id": "om_group_post_image",
+                    "message_type": "post",
+                    "chat_type": "group",
+                    "chat_id": "oc_group_chat",
+                    "mentions": [],
+                    "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"text\",\"text\":\"no bot mention\",\"style\":[]}],[{\"tag\":\"img\",\"image_key\":\"img_v3_group_post\",\"width\":156,\"height\":84}]]}"
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert!(msgs.is_empty());
+        let requests = mock_server
+            .received_requests()
+            .await
+            .expect("mock server should record requests");
+        assert!(
+            requests.is_empty(),
+            "ignored group post must not download attachments or fetch a token: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_post_without_text_or_attachment_is_skipped() {
+        let ch = make_channel();
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_id": "om_empty_post",
+                    "message_type": "post",
+                    "chat_type": "p2p",
+                    "chat_id": "oc_chat",
+                    "mentions": [],
+                    "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"hr\"}]]}"
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert!(msgs.is_empty());
     }
 
     #[tokio::test]
