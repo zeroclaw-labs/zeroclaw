@@ -1211,7 +1211,7 @@ impl GoalTaskRegistry for SqliteTaskStore {
         let dispatch_gate = self.goal_dispatch_gates.gate(session_id).lock_owned().await;
         let mut conn = self.conn.lock();
         let tx = conn.transaction().context("start guarded goal finish")?;
-        let updated = tx.execute(
+        let mut updated = tx.execute(
             "UPDATE tasks
                 SET status = ?4, error = ?5, finished_at = COALESCE(finished_at, ?6),
                     execution_epoch = CASE WHEN execution_epoch < 9223372036854775807
@@ -1227,6 +1227,38 @@ impl GoalTaskRegistry for SqliteTaskStore {
                 chrono::Utc::now().to_rfc3339(),
             ],
         )?;
+        if updated == 0
+            && status == TaskStatus::Failed
+            && error.as_deref() == Some("accounting_missing_or_invalid")
+        {
+            // A pause may fence an already-admitted operation before its
+            // accounting settles. Fail only that immediately succeeding
+            // paused epoch, and only while its accounting is still unsafe.
+            // A cancellation, replacement, or complete settlement must win.
+            updated = tx.execute(
+                "UPDATE tasks
+                    SET status = 'failed', error = ?4,
+                        finished_at = COALESCE(finished_at, ?5),
+                        execution_epoch = CASE WHEN execution_epoch < 9223372036854775807
+                            THEN execution_epoch + 1 ELSE execution_epoch END
+                  WHERE id = ?1 AND kind = 'goal' AND session_id = ?2
+                    AND status = 'paused' AND ?3 < 9223372036854775807
+                    AND execution_epoch = ?3 + 1
+                    AND EXISTS (
+                        SELECT 1 FROM goal_tasks WHERE task_id = tasks.id
+                          AND (accounting_state != 'complete'
+                               OR pending_call_id IS NOT NULL
+                               OR pending_call_epoch IS NOT NULL)
+                    )",
+                params![
+                    task_id,
+                    session_id,
+                    expected_epoch,
+                    error,
+                    chrono::Utc::now().to_rfc3339()
+                ],
+            )?;
+        }
         if updated == 0 {
             return transition_failure(&tx, task_id);
         }
@@ -1630,6 +1662,97 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(got.id, "older-valid-goal");
+    }
+
+    #[tokio::test]
+    async fn stale_accounting_failure_only_fails_the_immediate_unsafe_pause() {
+        for (status, epoch, accounting, pending, reason, expected) in [
+            (
+                TaskStatus::Paused,
+                7,
+                GoalAccountingState::OutcomeUnknown,
+                false,
+                "accounting_missing_or_invalid",
+                true,
+            ),
+            (
+                TaskStatus::Paused,
+                7,
+                GoalAccountingState::Complete,
+                true,
+                "accounting_missing_or_invalid",
+                true,
+            ),
+            (
+                TaskStatus::Paused,
+                7,
+                GoalAccountingState::Complete,
+                false,
+                "accounting_missing_or_invalid",
+                false,
+            ),
+            (
+                TaskStatus::Paused,
+                8,
+                GoalAccountingState::Invalid,
+                false,
+                "accounting_missing_or_invalid",
+                false,
+            ),
+            (
+                TaskStatus::Cancelled,
+                7,
+                GoalAccountingState::Missing,
+                false,
+                "accounting_missing_or_invalid",
+                false,
+            ),
+            (
+                TaskStatus::Paused,
+                7,
+                GoalAccountingState::Invalid,
+                false,
+                "provider_error",
+                false,
+            ),
+        ] {
+            let store = SqliteTaskStore::new_in_memory().unwrap();
+            let mut task = rec("race-goal", "main", 1, "boot-1");
+            task.kind = TaskKind::Goal;
+            task.status = status;
+            task.session_id = Some("session-1".into());
+            task.execution_epoch = epoch;
+            {
+                let conn = store.conn.lock();
+                insert_task_record(&conn, task).unwrap();
+                insert_goal_task_record(
+                    &conn,
+                    GoalTaskRecord {
+                        task_id: "race-goal".into(),
+                        accounting_state: accounting,
+                        pending_call_id: pending.then(|| "call-1".into()),
+                        pending_call_epoch: pending.then_some(6),
+                        ..GoalTaskRecord::default()
+                    },
+                )
+                .unwrap();
+            }
+            let result = store
+                .finish_session_goal(
+                    "race-goal",
+                    "session-1",
+                    6,
+                    TaskStatus::Failed,
+                    Some(reason.into()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result == GoalTransitionResult::Applied, expected);
+            assert_eq!(
+                store.get("race-goal").await.unwrap().unwrap().status,
+                if expected { TaskStatus::Failed } else { status },
+            );
+        }
     }
 
     #[tokio::test]

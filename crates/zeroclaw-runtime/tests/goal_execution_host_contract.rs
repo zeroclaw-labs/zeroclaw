@@ -1695,6 +1695,7 @@ enum ScriptedFault {
     ParentFallbackOutcomeUnknown,
     ParentAnthropic(AnthropicCase),
     PauseAfterParentOutcomeUnknown,
+    PauseBeforeParentOutcomeUnknown,
     VerifierOutcomeUnknown,
     CorruptLedgerAfterParent,
     CorruptGoalAfterParent,
@@ -2609,6 +2610,33 @@ impl GoalSessionExecutionLease for ScriptedLease {
                 if matches!(fault, Some(ScriptedFault::PauseAfterParentOutcomeUnknown)) {
                     self.pause(scope).await;
                 }
+                anyhow::bail!("fixture parent interrupted");
+            }
+            Some(ScriptedFault::PauseBeforeParentOutcomeUnknown) => {
+                assert_eq!(
+                    self.store
+                        .admit_pending_operation(
+                            scope.task_id(),
+                            scope.session_id(),
+                            scope.execution_epoch(),
+                            "unknown-operation",
+                        )
+                        .await?,
+                    GoalTransitionResult::Applied
+                );
+                self.pause(scope).await;
+                assert_eq!(
+                    self.store
+                        .settle_pending_operation(
+                            scope.task_id(),
+                            scope.session_id(),
+                            scope.execution_epoch(),
+                            "unknown-operation",
+                            GoalAccountingState::OutcomeUnknown,
+                        )
+                        .await?,
+                    GoalTransitionResult::Applied
+                );
                 anyhow::bail!("fixture parent interrupted");
             }
             Some(ScriptedFault::SettleIncomplete) => {
@@ -4292,7 +4320,7 @@ async fn engine_verifier_unknown_outcome_preserves_error_and_accounting_reason()
 }
 
 #[tokio::test]
-async fn engine_unknown_outcome_does_not_overwrite_winning_pause() {
+async fn engine_unknown_outcome_fails_a_pause_that_cannot_resume() {
     let mut fixture = EngineFixture::new(
         &[],
         &[],
@@ -4303,7 +4331,7 @@ async fn engine_unknown_outcome_does_not_overwrite_winning_pause() {
     let rendered = format!("{error:#}");
     assert!(rendered.contains("fixture parent interrupted"));
     assert!(rendered.contains("outcome of an earlier Goal model call is unknown"));
-    assert!(rendered.contains("Goal failure lost its execution fence"));
+    assert!(!rendered.contains("Goal failure lost its execution fence"));
     assert!(error.to_string().contains("fixture parent interrupted"));
     assert!(
         error
@@ -4317,7 +4345,28 @@ async fn engine_unknown_outcome_does_not_overwrite_winning_pause() {
             .count(),
         1
     );
-    assert_eq!(fixture.task().await.status, TaskStatus::Paused);
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+    assert_eq!(
+        fixture.reason().await.as_deref(),
+        Some("accounting_missing_or_invalid")
+    );
+}
+
+#[tokio::test]
+async fn engine_unknown_outcome_after_pause_is_terminal() {
+    let mut fixture = EngineFixture::new(
+        &[],
+        &[],
+        Some(ScriptedFault::PauseBeforeParentOutcomeUnknown),
+    )
+    .await;
+    let error = fixture.run().await.unwrap_err();
+    assert!(format!("{error:#}").contains("outcome of an earlier Goal model call is unknown"));
+    assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+    assert_eq!(
+        fixture.reason().await.as_deref(),
+        Some("accounting_missing_or_invalid")
+    );
 }
 
 #[tokio::test]
