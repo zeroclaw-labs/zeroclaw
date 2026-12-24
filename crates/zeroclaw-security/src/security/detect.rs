@@ -1280,18 +1280,27 @@ mod tests {
                 std::fs::remove_file(killed).unwrap();
             }
         };
-        let no_interpreter = |short: bool| {
+        let launchers_run = |script: &str| {
             for (_, launcher, _) in launchers.backends() {
-                let script = if short { "#!/missing/sh\n" } else { SCRIPT };
                 TestLaunchers::install(&launchers.0.join(launcher), script);
             }
         };
-        let shortages: [(&str, &dyn Fn(bool)); 5] = [
+        let no_interpreter =
+            |short: bool| launchers_run(if short { "#!/missing/sh\n" } else { SCRIPT });
+        let env_finds_none = |short: bool| {
+            launchers_run(if short {
+                "#!/usr/bin/env missing-sh\n"
+            } else {
+                SCRIPT
+            });
+        };
+        let shortages: [(&str, &dyn Fn(bool)); 6] = [
             ("files", &no_files),
             ("threads", &no_threads),
             ("end of the answer", &no_end),
             ("launcher left alive", &no_life),
             ("interpreter for the launcher", &no_interpreter),
+            ("interpreter that env can find", &env_finds_none),
         ];
         let echo = || std::process::Command::new("/bin/echo");
         for (backend, launcher, questions) in launchers.backends() {

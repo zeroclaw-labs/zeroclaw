@@ -70,8 +70,10 @@ pub(super) fn output(command: &mut Command) -> io::Result<Output> {
         kill(&mut child);
     }
     let answer = answer.map_err(not_heard)?;
-    // Ended by a signal, it may have had more to say.
-    if answer.status.code().is_none() {
+    // Ended by a signal, it may have had more to say. The two codes are not its
+    // own: `env`, a shell or the loader ends with them when it cannot start
+    // what a script names or load a library.
+    if matches!(answer.status.code(), None | Some(126 | 127)) {
         return Err(not_heard(io::Error::other(answer.status.to_string())));
     }
     Ok(answer)
