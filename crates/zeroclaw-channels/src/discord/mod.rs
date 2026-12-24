@@ -9159,6 +9159,7 @@ mod tests {
             arguments_summary: hostile.into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         let plaintext = super::build_plaintext_approval_text("tok123", &request);
@@ -9179,6 +9180,7 @@ mod tests {
             arguments_summary: hostile,
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         let text = super::build_plaintext_approval_text("tok123", &request);
