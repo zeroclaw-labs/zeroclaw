@@ -6643,7 +6643,8 @@ permissions = ["http_client"]
         let tmp = TempDir::new().unwrap();
         let mut cfg = test_config(&tmp);
         cfg.knowledge.enabled = true;
-        cfg.knowledge.db_path = tmp.path().join("original.db").display().to_string();
+        // Only the connection that wrote them can see these rows.
+        cfg.knowledge.db_path = ":memory:".into();
         cfg.knowledge.max_nodes = 2;
         let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
         let mem_cfg = MemoryConfig {
@@ -6699,15 +6700,18 @@ permissions = ["http_client"]
         let new_path = tmp.path().join("next.db");
         cfg.knowledge.db_path = new_path.display().to_string();
         cfg.knowledge.max_nodes = 10;
-        live.publish(live.next_revision().unwrap(), cfg).unwrap();
-        assert!(
-            !tool
-                .execute(capture("wrong database"))
-                .await
-                .unwrap()
-                .success
-        );
+        live.publish(live.next_revision().unwrap(), cfg.clone())
+            .unwrap();
+        let blocked = tool.execute(capture("wrong database")).await.unwrap();
+        assert!(!blocked.success);
+        assert!(blocked.error.unwrap().contains("database path changed"));
         assert!(!new_path.exists());
+        cfg.knowledge.db_path = ":memory:".into();
+        cfg.knowledge.max_nodes = 3;
+        live.publish(live.next_revision().unwrap(), cfg).unwrap();
+        let blocked = tool.execute(capture("fourth")).await.unwrap();
+        assert!(!blocked.success);
+        assert!(blocked.error.unwrap().contains("node limit reached (3/3)"));
     }
 
     #[test]
