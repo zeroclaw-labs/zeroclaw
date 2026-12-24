@@ -64301,8 +64301,28 @@ mod tests {
             assert_eq!(idp.token_calls(), 0);
         }
 
-        #[tokio::test]
-        async fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+        #[test]
+        fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+            // The debug test body plus nested RPC dispatch needs more than the
+            // default 2 MiB test-thread stack.
+            std::thread::Builder::new()
+                .name("oidc-refresh-in-flight-races".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("test runtime should build")
+                        .block_on(
+                            oidc_refresh_in_flight_races_never_release_losing_access_token_body(),
+                        );
+                })
+                .expect("stack regression thread should spawn")
+                .join()
+                .expect("oidc refresh race test should not exhaust the test-thread stack");
+        }
+
+        async fn oidc_refresh_in_flight_races_never_release_losing_access_token_body() {
             // Race 1: Sign-out during in-flight IdP token exchange.
             {
                 let idp = MockRefreshIdp::start(true).await;
