@@ -6310,13 +6310,26 @@ impl Agent {
                     // the same message in its canonical buffer; this only
                     // repairs the API-facing aggregate when the projection
                     // does not expose it.
-                    if committed_response.is_empty()
-                        && let Some(interrupted) = error
-                            .downcast_ref::<crate::agent::turn::outcome::StreamInterruptedAfterOutput>()
-                        && !interrupted.partial_text.is_empty()
+                    if let Some(interrupted) = error.chain().find_map(|source| {
+                        source.downcast_ref::<
+                            crate::agent::turn::outcome::StreamInterruptedAfterOutput,
+                        >()
+                    }) && !interrupted.partial_text.is_empty()
                     {
                         let marker = crate::i18n::get_required_cli_string("turn-stream-interrupted");
-                        committed_response = format!("{}\n\n{marker}", interrupted.partial_text);
+                        let interruption = format!("{}\n\n{marker}", interrupted.partial_text);
+                        if committed_response.ends_with(&interruption) {
+                            // The canonical replay already exposed the exact
+                            // message; there is nothing to add.
+                        } else if committed_response.ends_with(&interrupted.partial_text) {
+                            committed_response.push_str("\n\n");
+                            committed_response.push_str(&marker);
+                        } else if committed_response.is_empty() {
+                            committed_response.push_str(&interruption);
+                        } else {
+                            committed_response.push_str("\n\n");
+                            committed_response.push_str(&interruption);
+                        }
                     }
                     // Rebuild the committed text from the failed round's plain
                     // assistant output (e.g. a persisted stream partial) when

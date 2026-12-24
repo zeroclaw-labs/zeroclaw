@@ -3730,11 +3730,17 @@ async fn run_tool_call_loop_scoped<'a>(
                         .min(2)
                 })
                 .unwrap_or(0);
-            if !prose.is_empty()
-                && !streamed_visible_text.ends_with(['\n', '\r'])
-                && raw_separator_len > 0
-            {
-                let separator = "\n".repeat(raw_separator_len);
+            if !prose.is_empty() && !streamed_visible_text.ends_with(['\n', '\r']) {
+                // The text guard may have already consumed the raw newline
+                // tail while deciding that the following bytes are a
+                // protocol candidate. A malformed retry still needs a stable
+                // visual boundary, so use the preserved count when present
+                // and the standard blank-line boundary otherwise.
+                let separator = "\n".repeat(if raw_separator_len > 0 {
+                    raw_separator_len
+                } else {
+                    2
+                });
                 events::emit_posthoc_turn_chunk(event_tx.as_ref(), &separator).await;
                 if let Some(tx) = &on_delta {
                     let _ = tx.send(StreamDelta::Text(separator)).await;
