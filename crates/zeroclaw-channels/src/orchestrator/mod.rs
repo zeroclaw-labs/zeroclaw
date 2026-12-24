@@ -26754,6 +26754,203 @@ temperature = 0.3
         }
     }
 
+    /// An agent keeps the tools it was given when channels started, so each
+    /// one has to look at the running config before it runs.
+    #[tokio::test]
+    async fn a_channel_agents_tools_recheck_its_policy_on_every_message() {
+        use tokio::sync::{Notify, mpsc};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use zeroclaw_api::channel::ChannelMessage;
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, ModelProviderConfig, OllamaModelProviderConfig, RiskProfileConfig,
+        };
+        use zeroclaw_runtime::LiveConfigAuthority;
+
+        /// Delivers the messages in `inbox` and passes on each reply.
+        struct InboxChannel {
+            inbox: tokio::sync::Mutex<mpsc::Receiver<ChannelMessage>>,
+            replies: mpsc::UnboundedSender<String>,
+        }
+
+        impl ::zeroclaw_api::attribution::Attributable for InboxChannel {
+            fn role(&self) -> ::zeroclaw_api::attribution::Role {
+                ::zeroclaw_api::attribution::Role::Channel(
+                    ::zeroclaw_api::attribution::ChannelKind::Webhook,
+                )
+            }
+            fn alias(&self) -> &str {
+                "startup-probe"
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Channel for InboxChannel {
+            fn name(&self) -> &str {
+                "startup-probe"
+            }
+
+            async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
+                self.replies.send(message.content.clone())?;
+                Ok(())
+            }
+
+            async fn listen(&self, tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+                while let Some(message) = self.inbox.lock().await.recv().await {
+                    tx.send(message).await?;
+                }
+                tx.closed().await;
+                Ok(())
+            }
+        }
+
+        const INPUT: &str = "input the turn has to read";
+        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+        let previous = CRON_CHANNEL_REGISTRY.read().unwrap().clone();
+        let _restore = CronChannelRegistryRestore(previous);
+
+        // Reads one file per message, then replies with what the tool said.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let asked = messages
+                    .iter()
+                    .rposition(|message| message["role"] == "user")
+                    .unwrap_or_default();
+                let result = messages[asked..]
+                    .iter()
+                    .find(|message| message["role"] == "tool");
+                let message = if let Some(result) = result {
+                    serde_json::json!({"role": "assistant", "content": result["content"]})
+                } else if body["tools"].is_array() {
+                    serde_json::json!({"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "read-input", "type": "function",
+                        "function": {
+                            "name": "file_read",
+                            "arguments": r#"{"path": "input.txt"}"#,
+                        },
+                    }]})
+                } else {
+                    // Whether to reply at all is asked without any tools.
+                    serde_json::json!({"role": "assistant", "content": "ok"})
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "fixture", "model": "fixture",
+                    "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            config_path: temp.path().join("config.toml"),
+            data_dir: temp.path().join("data"),
+            ..Config::default()
+        };
+        config.memory.backend = "none".into();
+        config.channels.session_persistence = false;
+        config.providers.models.ollama.insert(
+            "fixture".into(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(server.uri()),
+                    model: Some("fixture".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config.risk_profiles.insert(
+            "default".into(),
+            RiskProfileConfig {
+                auto_approve: vec!["file_read".into()],
+                ..Default::default()
+            },
+        );
+        config
+            .runtime_profiles
+            .insert("default".into(), Default::default());
+        config.agents.insert(
+            "first".into(),
+            AliasedAgentConfig {
+                enabled: true,
+                model_provider: "ollama.fixture".into(),
+                risk_profile: "default".into(),
+                runtime_profile: "default".into(),
+                ..Default::default()
+            },
+        );
+        let workspace = config.agent_workspace_dir("first");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("input.txt"), INPUT).unwrap();
+
+        let authority = LiveConfigAuthority::new(config.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (inbox, messages) = mpsc::channel(1);
+        let (replies, mut replied) = mpsc::unbounded_channel();
+        let probe = Arc::new(ChannelStartupProbe {
+            channel: Arc::new(InboxChannel {
+                inbox: tokio::sync::Mutex::new(messages),
+                replies,
+            }),
+            prepared: Notify::new(),
+            release: Notify::new(),
+            publishing: Notify::new(),
+        });
+        probe.release.notify_one();
+        prepare_live_channel_registry(true);
+        let started = authority.clone();
+        let stop = cancel.clone();
+        let channels = zeroclaw_spawn::spawn!(async move {
+            CHANNEL_STARTUP_PROBE
+                .scope(
+                    probe,
+                    Box::pin(start_channels_with_authority(
+                        started, None, stop, None, None, None,
+                    )),
+                )
+                .await
+        });
+
+        let refusal =
+            zeroclaw_config::policy::dispatch::DispatchPolicyError::BindingChanged.to_string();
+        for edited in [false, true] {
+            if edited {
+                let mut changed = config.clone();
+                changed
+                    .risk_profiles
+                    .get_mut("default")
+                    .unwrap()
+                    .excluded_tools
+                    .push("glob_search".into());
+                authority.publish_for_test(changed);
+            }
+            let mut message = channel_message("startup-probe", Some("startup-probe"));
+            message.id = format!("edited-{edited}");
+            inbox.send(message).await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    let reply = replied.recv().await.unwrap();
+                    if reply.contains(INPUT) || reply.contains(&refusal) {
+                        break reply;
+                    }
+                }
+            })
+            .await
+            .expect("the agent replies with what its tool said");
+            assert_eq!(reply.contains(&refusal), edited, "{reply}");
+        }
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(30), channels)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
     #[test]
     fn find_channel_for_message_resolves_by_composite_key_for_multi_alias() {
         // Two Discord bots in the registry: only the composite key

@@ -26216,6 +26216,42 @@ command = "rm independent-delegate-marker"
         assert!(wire.lock().unwrap().is_empty());
     }
 
+    /// A target that only answers runs no tools of its own, so nothing after
+    /// the check at the start of its run would notice a change.
+    #[tokio::test]
+    async fn dispatch_binding_rechecks_a_target_without_tools() {
+        let (server, wire) =
+            start_scripted_chat_server(&[heavy_usage_completion("answered")]).await;
+        let (config, _tmp) =
+            fallback_delegate_config(server.uri.clone(), server.uri.clone(), false);
+        let live = zeroclaw_config::live::LiveConfig::new((*config).clone());
+        let tool = bind_fixture_dispatch(
+            fallback_delegate_tool(config.clone(), None).with_live_config(Some(live.handle())),
+        );
+        let request = json!({"agent":"target", "prompt":"check"});
+        let answered = tool.execute(request.clone()).await.unwrap();
+        assert!(
+            answered.success && answered.output.contains("answered"),
+            "{answered:?}"
+        );
+
+        let mut changed = (*config).clone();
+        changed
+            .agents
+            .get_mut("target")
+            .unwrap()
+            .skill_bundles
+            .push("new".into());
+        live.publish(live.next_revision().unwrap(), changed)
+            .unwrap();
+        let refused = tool.execute(request).await.unwrap_err();
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&DispatchPolicyError::BindingChanged)
+        );
+        assert_eq!(wire.lock().unwrap().len(), 1, "the target was asked again");
+    }
+
     #[tokio::test]
     async fn dispatch_binding_rechecks_borrowed_tools_during_nested_work() {
         for alias in ["caller", "target", "target2"] {
@@ -26288,6 +26324,154 @@ command = "rm independent-delegate-marker"
                 "{alias}"
             );
         }
+    }
+
+    /// Whatever builds an agent's registry has to hand it the running config.
+    /// Without that its native tools carry no check and outlive a change.
+    #[tokio::test]
+    async fn dispatch_binding_reaches_every_registry_an_agent_runs_on() {
+        use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
+        use zeroclaw_config::schema::OllamaModelProviderConfig;
+
+        let sum = json!({"function": "add", "values": [1, 2]});
+        let (server, wire) = start_scripted_chat_server(&[
+            heavy_tool_call_completion("calculator", "sum", sum.clone()),
+            heavy_usage_completion("done"),
+        ])
+        .await;
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.tools.optional.push("calculator".into());
+        config.providers.models.ollama.insert(
+            "default".into(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("fixture".into()),
+                    uri: Some(server.uri.clone()),
+                    timeout_secs: Some(10),
+                    ..ModelProviderConfig::default()
+                },
+                ..OllamaModelProviderConfig::default()
+            },
+        );
+        config.risk_profiles.insert(
+            "shared".into(),
+            RiskProfileConfig {
+                delegation_policy: DelegationPolicy {
+                    mode: DelegationMode::Allow,
+                },
+                auto_approve: vec!["calculator".into()],
+                ..RiskProfileConfig::default()
+            },
+        );
+        config.runtime_profiles.insert(
+            "agentic".into(),
+            RuntimeProfileConfig {
+                agentic: true,
+                ..RuntimeProfileConfig::default()
+            },
+        );
+        let target = AliasedAgentConfig {
+            model_provider: "ollama.default".into(),
+            risk_profile: "shared".into(),
+            runtime_profile: "agentic".into(),
+            ..AliasedAgentConfig::default()
+        };
+        let caller = AliasedAgentConfig {
+            delegates: vec![DelegateTargetConfig {
+                agent: "target".into(),
+                mode: DelegateExecutionMode::Independent,
+            }],
+            ..target.clone()
+        };
+        config.agents.insert("target".into(), target);
+        config.agents.insert("caller".into(), caller);
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+
+        let session = crate::agent::Agent::from_live_config_with_tui_env(
+            live.handle(),
+            "caller",
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let delegate = session.delegate_tool.as_ref().unwrap();
+        let delegated = delegate
+            .independent_agentic_tools_for_target(
+                "target",
+                delegate.policy_for_target("target").unwrap(),
+            )
+            .await
+            .unwrap();
+        let step = crate::agent::turn::assemble_owned_execution(
+            &config,
+            Some(live.handle()),
+            "target",
+            crate::ports::sop::SopEngineHandle::new(Arc::new(())),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let registries: [(&str, &[Box<dyn Tool>]); 3] = [
+            ("a session", session.tools_for_test()),
+            ("an independent delegate", &delegated.tools),
+            ("a step taken by another agent", &step.tools_registry),
+        ];
+        let refusal = DispatchPolicyError::BindingChanged;
+        for admitted in [true, false] {
+            if !admitted {
+                let mut changed = config.clone();
+                changed
+                    .risk_profiles
+                    .get_mut("shared")
+                    .unwrap()
+                    .excluded_tools
+                    .push("shell".into());
+                live.publish(live.next_revision().unwrap(), changed)
+                    .unwrap();
+            }
+            for (owner, tools) in registries {
+                let calculator = tools
+                    .iter()
+                    .find(|tool| tool.name() == "calculator")
+                    .unwrap_or_else(|| panic!("{owner} has no calculator"));
+                match calculator.execute(sum.clone()).await {
+                    Ok(result) => assert!(admitted && result.success, "{owner}: {result:?}"),
+                    Err(error) => {
+                        assert!(!admitted, "{owner}: {error}");
+                        assert_eq!(error.downcast_ref(), Some(&refusal), "{owner}");
+                    }
+                }
+            }
+        }
+
+        // One message is a whole turn. This one read its config before the
+        // change and asks for the tool after it.
+        let reply = crate::agent::process_message_with_live_config(
+            config,
+            live.handle(),
+            "caller",
+            "add 1 and 2",
+            None,
+            zeroclaw_api::ingress::TurnOrigin::Channel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, "done");
+        let requests = wire.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[1].contains(&refusal.to_string()), "{requests:?}");
     }
 
     #[tokio::test]

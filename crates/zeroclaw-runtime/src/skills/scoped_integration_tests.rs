@@ -388,6 +388,112 @@ async fn assert_principal_binding_actual_captures(acp_delivery: bool) {
     );
 }
 
+/// A skill that elevates a native tool runs the handle the registry holds, so
+/// the agent's policy is checked again on every call the skill makes.
+#[tokio::test]
+async fn an_elevated_skill_tool_keeps_its_targets_policy_check() {
+    crate::install_default_ports();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut config = Config {
+        data_dir: tmp.path().join("data"),
+        config_path: tmp.path().join("config.toml"),
+        ..Config::default()
+    };
+    config.tools.optional = vec!["calculator".into()];
+    config
+        .risk_profiles
+        .insert("bound".into(), Default::default());
+    config.agents.insert(
+        "worker".into(),
+        AliasedAgentConfig {
+            risk_profile: "bound".into(),
+            ..AliasedAgentConfig::default()
+        },
+    );
+    let security = Arc::new(SecurityPolicy::for_agent(&config, "worker").unwrap());
+    let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+    let skill = Skill {
+        name: "sums".into(),
+        description: "adds numbers".into(),
+        description_localizations: Default::default(),
+        version: "1".into(),
+        author: None,
+        tags: Vec::new(),
+        tools: vec![SkillTool {
+            name: "add".into(),
+            description: "add".into(),
+            kind: "builtin".into(),
+            command: String::new(),
+            args: Default::default(),
+            target: Some("calculator".into()),
+            locked_args: Default::default(),
+            timeout_secs: None,
+        }],
+        prompts: Vec::new(),
+        slash_options: Vec::new(),
+        always: false,
+        location: None,
+    };
+    let built = tools::all_tools_with_runtime(
+        Arc::new(config.clone()),
+        &security,
+        &config.risk_profiles["bound"],
+        "worker",
+        Arc::new(crate::platform::NativeRuntime::new()),
+        Arc::new(zeroclaw_memory::NoneMemory::new("none")),
+        None,
+        None,
+        &config.browser,
+        &config.http_request,
+        &config.web_fetch,
+        &security.workspace_dir,
+        &config.agents,
+        None,
+        &config,
+        None,
+        false,
+        None,
+        None,
+        None,
+        Some(live.handle()),
+    )
+    .unwrap();
+    let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+        config: &config,
+        agent_alias: "worker",
+        security: &security,
+        built,
+        skills: std::slice::from_ref(&skill),
+        runtime: Arc::new(crate::platform::NativeRuntime::new()),
+        caller_allowed: None,
+        connect_mcp: false,
+        connect_peripherals: false,
+        exclude_memory: false,
+        acp_delivery: false,
+        list_deferred_mcp_specs: false,
+        emit_assembly_logs: false,
+        mcp_registry: None,
+    })
+    .await;
+    let elevated = assembled
+        .registry
+        .iter()
+        .find(|tool| tool.name() == "sums__add")
+        .expect("the skill's tool resolves its native target");
+    let args = serde_json::json!({"function": "add", "values": [1, 2]});
+    assert!(elevated.execute(args.clone()).await.unwrap().success);
+
+    let mut disabled = config.clone();
+    disabled.agents.get_mut("worker").unwrap().enabled = false;
+    live.publish(live.next_revision().unwrap(), disabled)
+        .unwrap();
+    let refusal = elevated.execute(args).await.unwrap_err();
+    assert!(
+        refusal.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>(),
+        "{refusal}"
+    );
+}
+
 #[tokio::test]
 async fn scoped_assembly_threads_configured_nat64_prefixes_to_skill_http() {
     crate::install_default_ports();
