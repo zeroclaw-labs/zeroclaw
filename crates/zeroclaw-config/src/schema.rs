@@ -18466,34 +18466,35 @@ pub struct ChannelsConfig {
 }
 
 impl ChannelsConfig {
-    /// Delivery settings read at use time by the existing reply renderer or
-    /// adapter. Use the pre-edit config: creating an alias changes listener
-    /// topology even if its first property is a delivery setting. This does
-    /// not assert that an adapter exists or has acknowledged a revision.
+    /// Whether a dotted property is a delivery setting that every running
+    /// consumer reads when it uses it, so a change reaches the next delivery
+    /// without a new channel generation.
+    ///
+    /// Ask the config from before the edit: creating an alias changes which
+    /// listeners exist, even if its first property is a delivery setting. A
+    /// `true` answer does not say that a listener is running or has seen a
+    /// revision.
     pub fn is_live_delivery_prop(&self, prop: &str) -> bool {
-        let Some(field) = prop.strip_prefix("channels.") else {
-            return false;
-        };
-        if matches!(field, "model_fallback_notice" | "provider_fallback_footer") {
-            return true;
-        }
-        let mut parts = field.split('.');
-        matches!((parts.next(), parts.next(), parts.next(), parts.next()),
-            (Some(family), Some(alias), Some(key), None)
-            if self.is_live_delivery_field(family, alias, key))
+        self.is_live_delivery_path(&prop.split('.').collect::<Vec<_>>())
     }
 
-    /// HTTP map keys have already been separated. Keep each alias intact,
-    /// including dots in keys read from an existing installation.
-    pub fn is_live_delivery_field(&self, family: &str, alias: &str, field: &str) -> bool {
-        if alias.is_empty() {
-            return false;
-        }
-        match (family, field) {
-            ("telegram", "rich_messages" | "multi_message_delay_ms" | "unauthorized_message") => {
-                self.telegram.contains_key(alias)
+    /// [`Self::is_live_delivery_prop`] for a path already split into its
+    /// components, where an alias that contains dots is still one component.
+    pub fn is_live_delivery_path(&self, path: &[&str]) -> bool {
+        match *path {
+            ["channels", field] => {
+                matches!(field, "model_fallback_notice" | "provider_fallback_footer")
             }
-            ("slack", "thread_context_max_messages") => self.slack.contains_key(alias),
+            // Not `rich_messages`: SOP approval notices and open dashboard
+            // chats send through adapters built from a copy of the config, so
+            // they would keep the old format until the next reload.
+            ["channels", "telegram", alias, field] => {
+                matches!(field, "multi_message_delay_ms" | "unauthorized_message")
+                    && self.telegram.contains_key(alias)
+            }
+            ["channels", "slack", alias, field] => {
+                field == "thread_context_max_messages" && self.slack.contains_key(alias)
+            }
             _ => false,
         }
     }

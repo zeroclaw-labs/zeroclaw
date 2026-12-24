@@ -21647,13 +21647,17 @@ mod tests {
     #[cfg(feature = "agent-runtime")]
     fn config_set_routes_delivery_edits_only_for_existing_channels() {
         let mut cfg = Config::default();
-        let path = "channels.telegram.news.rich_messages";
+        let path = "channels.telegram.news.multi_message_delay_ms";
         assert!(!supervised_config_set(&cfg, path));
         cfg.channels.telegram.insert(
             "news".into(),
             zeroclaw_config::schema::TelegramConfig::default(),
         );
         assert!(supervised_config_set(&cfg, path));
+        assert!(!supervised_config_set(
+            &cfg,
+            "channels.telegram.news.rich_messages"
+        ));
         assert!(supervised_config_set(
             &cfg,
             "channels.provider_fallback_footer"

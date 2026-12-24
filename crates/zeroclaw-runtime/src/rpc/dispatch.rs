@@ -804,10 +804,21 @@ fn session_should_initialize_mcp(chat_mode: &crate::rpc::types::ChatMode) -> boo
     !matches!(chat_mode, crate::rpc::types::ChatMode::Acp)
 }
 
-fn is_channel_generation_prop(config: &zeroclaw_config::schema::Config, prop: &str) -> bool {
-    (prop.starts_with("channels.") && !config.channels.is_live_delivery_prop(prop))
+fn is_channel_generation_prop(prop: &str) -> bool {
+    prop.starts_with("channels.")
         || prop.starts_with("peer_groups.")
         || agent_alias_from_channel_auth_prop(prop).is_some()
+}
+
+/// Whether an edit of `props` retires the channel generation. Delivery settings
+/// that are read when used do not, but only as the whole edit: anything else in
+/// it may change what the listeners were built from.
+fn retires_channel_generation<'a>(
+    config: &zeroclaw_config::schema::Config,
+    mut props: impl Iterator<Item = &'a str> + Clone,
+) -> bool {
+    props.clone().any(is_channel_generation_prop)
+        && !props.all(|prop| config.channels.is_live_delivery_prop(prop))
 }
 
 fn is_channel_generation_map_path(path: &str) -> bool {
@@ -12326,7 +12337,7 @@ impl RpcDispatcher {
         self.recheck_config_write_authority(Method::ConfigSet, Some(&req.prop), &config_commit)?;
         let old_config = self.ctx.config.read().clone();
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
-            is_channel_generation_prop(&old_config, &req.prop),
+            retires_channel_generation(&old_config, std::iter::once(req.prop.as_str())),
             &old_config,
         )?;
         // Clone the published config and perform every mutation — alias
@@ -12489,9 +12500,10 @@ impl RpcDispatcher {
         // Boxed for the same stack-frame reason as in `handle_config_set`.
         let old_config = Box::new(self.ctx.config.read().clone());
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
-            req.sets
-                .iter()
-                .any(|entry| is_channel_generation_prop(&old_config, &entry.prop)),
+            retires_channel_generation(
+                &old_config,
+                req.sets.iter().map(|entry| entry.prop.as_str()),
+            ),
             &old_config,
         )?;
         let mut config = old_config.clone();
@@ -13074,7 +13086,7 @@ impl RpcDispatcher {
         self.recheck_config_write_authority(Method::ConfigDelete, Some(&req.prop), &config_commit)?;
         let old_config = self.ctx.config.read().clone();
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
-            is_channel_generation_prop(&old_config, &req.prop),
+            retires_channel_generation(&old_config, std::iter::once(req.prop.as_str())),
             &old_config,
         )?;
         let mut working = old_config.clone();
@@ -46632,9 +46644,10 @@ mod tests {
             .slack
             .insert("team".into(), Default::default());
         for path in [
-            "channels.telegram.new.rich_messages",
+            "channels.telegram.new.multi_message_delay_ms",
             "channels.slack.new.thread_context_max_messages",
-            "channels.telegram.chat.rich_messages.extra",
+            "channels.telegram.chat.multi_message_delay_ms.extra",
+            "channels.telegram.chat.rich_messages",
             "channels.telegram.chat.bot_token",
             "channels.telegram.chat.enabled",
             "channels.telegram.chat.trusted_groups",
@@ -46649,7 +46662,10 @@ mod tests {
             "agents.owner.channels",
             "peer_groups.team.members",
         ] {
-            assert!(is_channel_generation_prop(&config, path), "{path}");
+            assert!(
+                retires_channel_generation(&config, std::iter::once(path)),
+                "{path}"
+            );
         }
     }
 
@@ -46670,16 +46686,20 @@ mod tests {
             .insert("team".into(), Default::default());
         config.save().await.unwrap();
         let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
+        // Running listeners hold this handle from before the edits.
         let live = dispatcher.ctx.config.clone();
         let revision = dispatcher.ctx.config_authority.published_revision();
 
         dispatcher
             .handle_config_set(&json!({
-                "prop": "channels.telegram.chat.rich_messages", "value": true
+                "prop": "channels.telegram.chat.multi_message_delay_ms", "value": 25
             }))
             .await
-            .expect("live Telegram formatting");
-        assert!(live.read().channels.telegram["chat"].rich_messages);
+            .expect("live Telegram pacing");
+        assert_eq!(
+            live.read().channels.telegram["chat"].multi_message_delay_ms,
+            25
+        );
         assert_ne!(
             dispatcher.ctx.config_authority.published_revision(),
             revision
@@ -46692,7 +46712,7 @@ mod tests {
 
         dispatcher
             .handle_config_set_many(&json!({"sets": [
-                {"prop": "channels.telegram.chat.multi_message_delay_ms", "value": 25},
+                {"prop": "channels.telegram.chat.multi_message_delay_ms", "value": 40},
                 {"prop": "channels.telegram.chat.unauthorized_message", "value": "Contact support"},
                 {"prop": "channels.slack.team.thread_context_max_messages", "value": 3},
                 {"prop": "channels.model_fallback_notice", "value": "redacted"},
@@ -46703,7 +46723,7 @@ mod tests {
         {
             let published = live.read();
             let channels = &published.channels;
-            assert_eq!(channels.telegram["chat"].multi_message_delay_ms, 25);
+            assert_eq!(channels.telegram["chat"].multi_message_delay_ms, 40);
             assert_eq!(
                 channels.telegram["chat"].unauthorized_message.as_deref(),
                 Some("Contact support")
@@ -46723,24 +46743,60 @@ mod tests {
             0,
             "delivery batch retired listeners"
         );
+        let saved_telegram = || {
+            let raw = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+            let mut disk: zeroclaw_config::schema::Config = toml::from_str(&raw).unwrap();
+            disk.channels.telegram.remove("chat").unwrap()
+        };
+        assert_eq!(
+            saved_telegram().unauthorized_message.as_deref(),
+            Some("Contact support")
+        );
         dispatcher
             .handle_config_delete(&json!({"prop": "channels.telegram.chat.unauthorized_message"}))
             .await
             .expect("remove custom notice without retiring the channel");
         assert_eq!(
+            live.read().channels.telegram["chat"].unauthorized_message,
+            None
+        );
+        assert_eq!(saved_telegram().unauthorized_message, None);
+        assert_eq!(saved_telegram().multi_message_delay_ms, 40);
+        assert_eq!(
             clears.load(Ordering::SeqCst),
             0,
             "notice reset retired listeners"
         );
+    }
 
-        dispatcher
-            .handle_config_set_many(&json!({"sets": [
-                {"prop": "channels.telegram.chat.rich_messages", "value": false},
-                {"prop": "channels.cli", "value": false},
-            ]}))
-            .await
-            .expect("structural batch");
-        assert_eq!(clears.load(Ordering::SeqCst), 1, "mixed batch must retire");
+    /// The exemption covers a whole edit, never part of one. The second case
+    /// carries a setting outside `channels` that is copied when the listeners
+    /// are built, so only new listeners use the edited value.
+    #[tokio::test]
+    async fn live_delivery_batch_with_any_other_edit_retires_the_channel_generation() {
+        for other in [
+            json!({"prop": "channels.cli", "value": false}),
+            json!({"prop": "memory.min_relevance_score", "value": 0.6}),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config = make_secret_test_config(&tmp);
+            config.save().await.unwrap();
+            let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
+
+            dispatcher
+                .handle_config_set_many(&json!({"sets": [
+                    {"prop": "channels.model_fallback_notice", "value": "redacted"},
+                    other,
+                ]}))
+                .await
+                .unwrap_or_else(|error| panic!("{other} must save: {error:?}"));
+
+            assert_eq!(
+                clears.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{other}"
+            );
+        }
     }
 
     #[tokio::test]
