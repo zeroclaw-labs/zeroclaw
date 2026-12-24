@@ -538,13 +538,22 @@ impl<'a> GuardedShell<'a> {
         let sandbox = Arc::clone(self.sandbox);
         let shell_program = self.runtime.shell_program().map(OsStr::to_owned);
         let span = ::zeroclaw_log::Span::current();
-        let mut cmd = tokio::task::spawn_blocking(move || {
+        let wrap = move || {
             span.in_scope(|| sandbox.wrap_shell_command(cmd.as_std_mut(), shell_program.as_deref()))
                 .map(|()| cmd)
-        })
-        .await
-        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
-        .map_err(GuardedShellError::Sandbox)?;
+        };
+        // The shell tool can hold the runtime's cleanup for this command by
+        // now, and a caller cancelled while it waits here would drop it. Only a
+        // sandbox that leaves the runtime's launcher alone allows such a
+        // cleanup, and its wrap has nothing to wait for.
+        let wrapped = if self.sandbox.allows_unwrapped_runtime_cleanup() {
+            wrap()
+        } else {
+            tokio::task::spawn_blocking(wrap)
+                .await
+                .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        };
+        let mut cmd = wrapped.map_err(GuardedShellError::Sandbox)?;
 
         // Clear the environment to prevent leaking API keys and other secrets
         // (CWE-200), then re-add only safe, functional variables. This follows
