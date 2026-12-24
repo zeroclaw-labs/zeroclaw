@@ -4446,6 +4446,15 @@ fn command_allowlist_entries_equivalent(left: &str, right: &str) -> bool {
     }
 }
 
+/// Whether `allowed` already grants what `entry` does. A blank entry grants
+/// nothing, so any list covers it.
+fn allowlist_covers(allowed: &[String], entry: &str) -> bool {
+    parse_allowlist_entry(entry).is_none()
+        || allowed
+            .iter()
+            .any(|other| command_allowlist_entries_equivalent(other, entry))
+}
+
 fn is_allowlist_entry_match(
     entry: AllowlistEntry<'_>,
     executable: &str,
@@ -6838,11 +6847,7 @@ impl SecurityPolicy {
             }
         }
         for cmd in &self.allowed_commands {
-            if !parent
-                .allowed_commands
-                .iter()
-                .any(|p| command_allowlist_entries_equivalent(p, cmd))
-            {
+            if !allowlist_covers(&parent.allowed_commands, cmd) {
                 return Err(EscalationViolation::CommandNotInParent {
                     command: cmd.clone(),
                 });
