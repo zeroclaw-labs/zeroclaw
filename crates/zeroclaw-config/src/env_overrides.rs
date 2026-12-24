@@ -296,12 +296,23 @@ pub(crate) fn raw_value_for_path(source: &Config, path: &str) -> Option<String> 
 fn raw_table_value(source: &impl serde::Serialize, path: &str) -> Option<String> {
     let table = toml::Value::try_from(source).ok()?;
     let mut current: &toml::Value = &table;
-    for segment in path.split('.') {
+    let mut rest = Some(path);
+    while let Some(path) = rest {
         let tbl = current.as_table()?;
+        // The setter keeps everything after a map such as `extra_headers` as
+        // one key, dots included, so a value stored under the whole remainder
+        // comes first. A table there is another entry whose name contains it.
+        let (segment, tail) = match path.split_once('.') {
+            Some((segment, tail)) if tbl.get(path).is_none_or(toml::Value::is_table) => {
+                (segment, Some(tail))
+            }
+            _ => (path, None),
+        };
         current = match tbl.get(segment) {
             Some(v) => v,
             None => tbl.get(&segment.replace('-', "_"))?,
         };
+        rest = tail;
     }
     Some(match current {
         toml::Value::String(s) => s.clone(),
@@ -386,6 +397,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_raw_value_is_read_from_the_entry_the_setter_writes() {
+        let config: Config = toml::from_str(
+            r#"
+[providers.models.custom.a]
+api_key = "key-a"
+provider_extra = { nested = "kept" }
+
+[providers.models.custom.a.extra_headers]
+"X-Foo" = "plain"
+"X-Foo.bar" = "dotted"
+
+[providers.models.custom."a.api_key"]
+api_key = "key-b"
+"#,
+        )
+        .unwrap();
+        let read =
+            |path: &str| raw_value_for_path(&config, &format!("providers.models.custom.{path}"));
+
+        assert_eq!(read("a.extra_headers.X-Foo").as_deref(), Some("plain"));
+        assert_eq!(read("a.extra_headers.X-Foo.bar").as_deref(), Some("dotted"));
+        assert_eq!(read("a.extra_headers.X-Foo.other"), None);
+        assert_eq!(
+            read("a.provider_extra").as_deref(),
+            Some(r#"{"nested":"kept"}"#)
+        );
+        // Another profile whose name contains the path is a different entry.
+        assert_eq!(read("a.api_key").as_deref(), Some("key-a"));
+    }
+
     #[tokio::test]
     async fn walker_resolves_typed_family_alias_default() {
         let _guard = super::env_test_lock().await;
@@ -414,6 +456,29 @@ mod tests {
                 .and_then(|c| c.base.api_key.as_deref()),
             Some("sk-ant-fixture"),
         );
+    }
+
+    #[tokio::test]
+    async fn walker_resolves_web_search_perplexity_api_key() {
+        let _guard = super::env_test_lock().await;
+        const NAME: &str = "ZEROCLAW_web_search__perplexity_api_key";
+        let env = EnvSnapshot::clear(&[NAME]);
+        env.set(NAME, "env-key");
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        assert!(applied.paths.contains("web_search.perplexity_api_key"));
+        assert_eq!(
+            config.web_search.perplexity_api_key.as_deref(),
+            Some("env-key")
+        );
+
+        // A blank value stays a recorded override with no key.
+        env.set(NAME, "");
+        let mut config = Config::default();
+        config.web_search.perplexity_api_key = Some("stored-key".to_string());
+        let applied = apply_env_overrides(&mut config).expect("apply succeeds");
+        assert!(applied.paths.contains("web_search.perplexity_api_key"));
+        assert_eq!(config.web_search.perplexity_api_key, None);
     }
 
     #[tokio::test]
