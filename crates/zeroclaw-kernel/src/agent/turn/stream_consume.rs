@@ -536,7 +536,7 @@ async fn consume_provider_streaming_response_inner(
             // Pre-executed tool events are for observability only: they are
             // relayed as TurnEvents but do not affect the agent's tool
             // dispatch loop.
-            StreamEvent::PreExecutedToolCall { name, args } => {
+            StreamEvent::PreExecutedToolCall { name, args, .. } => {
                 replay_blocking_activity = true;
                 outcome.saw_pre_executed_tool_activity = true;
                 let id = Uuid::new_v4().to_string();
@@ -555,7 +555,7 @@ async fn consume_provider_streaming_response_inner(
                         .await;
                 }
             }
-            StreamEvent::PreExecutedToolResult { name, output } => {
+            StreamEvent::PreExecutedToolResult { name, output, .. } => {
                 replay_blocking_activity = true;
                 outcome.saw_pre_executed_tool_activity = true;
                 let id = pre_executed_ids

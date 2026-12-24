@@ -38,7 +38,6 @@ impl StreamTextGuard {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn for_strict_text() -> Self {
         Self {
             inner: zeroclaw_tool_call_parser::StreamTextGuard::for_strict_text(),

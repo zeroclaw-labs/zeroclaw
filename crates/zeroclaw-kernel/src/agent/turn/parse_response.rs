@@ -1482,6 +1482,7 @@ mod cost_usd_regression_tests {
             "openai.codex",
             "gpt-5.6",
             ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(text.to_string()),
                 tool_calls: vec![],
                 usage: None,
@@ -1658,6 +1659,7 @@ mod cost_usd_regression_tests {
             "openai.codex",
             "gpt-5.6",
             ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(leaked.to_string()),
                 tool_calls: vec![],
                 usage: None,
@@ -1697,6 +1699,7 @@ mod cost_usd_regression_tests {
             "openai.codex",
             "gpt-5.6",
             ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(leaked.to_string()),
                 tool_calls: vec![],
                 usage: None,
