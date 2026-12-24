@@ -89,8 +89,9 @@ impl ProviderSource for ConfigProviders {
             })?;
 
         // A configured target entry is the canonical source of credentials and
-        // endpoint. The agent's own entry is the fallback only when the
-        // reference names no configured entry, as a bare-family override does.
+        // endpoint. The agent's own entry is the fallback only for a
+        // bare-family override: the provider factory refuses a dotted name
+        // without a profile.
         let credential_entry = target_entry.or(agent_entry.map(|(_, _, entry)| entry));
         let api_key = credential_entry.and_then(|entry| entry.api_key.as_deref());
         let uri = credential_entry.and_then(|entry| entry.uri.as_deref());

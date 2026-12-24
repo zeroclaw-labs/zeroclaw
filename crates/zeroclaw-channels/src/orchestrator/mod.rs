@@ -42251,6 +42251,47 @@ api_key = "other-key"
         );
     }
 
+    /// A sender's stored choice outlives its profile. The sender is told, and
+    /// the conversation does not go to the family's default address.
+    #[tokio::test]
+    async fn channel_choice_whose_profile_was_removed_is_refused() {
+        let channel_impl = Arc::new(SendMessageRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            Arc::new(ToolCallingModelProvider),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+        );
+        let msg = zeroclaw_api::channel::ChannelMessage {
+            sender: "alice".to_string(),
+            reply_target: "chat-42".to_string(),
+            content: "hello".to_string(),
+            channel: "test-channel".into(),
+            ..Default::default()
+        };
+        ctx.route_overrides.lock().unwrap().insert(
+            runtime_conversation_history_key(ctx.as_ref(), &msg),
+            ChannelRouteSelection {
+                model_provider: "vllm.removed".into(),
+                model: "chosen-model".to_string(),
+                automatic: false,
+                api_key: Some("route-key".into()),
+            },
+        );
+
+        process_channel_message(ctx, msg, CancellationToken::new()).await;
+
+        let sent = channel_impl.sent_messages.lock().await;
+        assert!(
+            sent.iter()
+                .any(|message| message.content.contains("`vllm.removed` does not exist")),
+            "{sent:?}"
+        );
+    }
+
     #[tokio::test]
     async fn process_channel_message_uses_route_override_provider_and_model() {
         let channel_impl = Arc::new(TelegramRecordingChannel::default());

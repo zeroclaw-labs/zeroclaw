@@ -2448,7 +2448,10 @@ fn all_tools_with_runtime_on_thread(
     if !is_subagent_caller {
         register_tool!(
             "model_switch",
-            Arc::new(ModelSwitchTool::new(security.clone(), config.clone()))
+            Arc::new(
+                ModelSwitchTool::new(security.clone(), config.clone())
+                    .with_live_config(live_config.clone())
+            )
         );
     }
     register_tool!(
@@ -7938,6 +7941,86 @@ permissions = ["http_client"]
             "the registered tool must advertise the reloaded limits: {}",
             advertised()
         );
+    }
+
+    /// A session keeps its registry while profiles come and go, so
+    /// `model_switch` has to look them up in the published config.
+    #[tokio::test]
+    async fn model_switch_follows_the_profiles_that_exist_now() {
+        let tmp = TempDir::new().unwrap();
+        let mem: Arc<dyn Memory> = Arc::from(
+            zeroclaw_memory::create_memory(
+                &MemoryConfig {
+                    backend: "none".into(),
+                    ..MemoryConfig::default()
+                },
+                tmp.path(),
+                None,
+            )
+            .unwrap(),
+        );
+        let mut config = test_config(&tmp);
+        config.providers.models.ensure("custom", "before").unwrap();
+        let live_config = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let tools = all_tools_with_runtime(
+            Arc::new(config.clone()),
+            &Arc::new(SecurityPolicy::default()),
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            Arc::new(NativeRuntime::new()),
+            mem,
+            None,
+            None,
+            &BrowserConfig::default(),
+            &zeroclaw_config::schema::HttpRequestConfig::default(),
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(live_config.handle()),
+        )
+        .expect("tool registry should build")
+        .tools;
+        let model_switch = tools
+            .iter()
+            .find(|tool| tool.name() == ModelSwitchTool::NAME)
+            .expect("model_switch is registered");
+
+        let mut renamed = live_config.snapshot();
+        let profile = renamed.providers.models.custom.remove("before").unwrap();
+        let profiles = &mut renamed.providers.models.custom;
+        profiles.insert("after".into(), profile);
+        live_config
+            .publish(live_config.next_revision().unwrap(), renamed)
+            .unwrap();
+
+        let pending = crate::agent::turn::ModelSwitchCallback::default();
+        let request = |action: &str, profile: &str| {
+            model_switch.execute(serde_json::json!({
+                "action": action, "model_provider": profile, "model": "some-model"
+            }))
+        };
+        crate::agent::turn::scope_model_switch_state(Arc::clone(&pending), async {
+            for action in ["set", "list_models"] {
+                let refused = request(action, "custom.before").await.unwrap();
+                let error = refused.error.expect("the old name is refused");
+                assert!(error.ends_with("use one of: custom.after"), "{error}");
+            }
+            let listed = request("list_model_providers", "").await.unwrap();
+            assert!(listed.output.contains("custom.after"));
+            assert!(!listed.output.contains("custom.before"));
+            assert_eq!(*pending.lock().unwrap(), None);
+
+            let accepted = request("set", "custom.after").await.unwrap();
+            assert!(accepted.success, "{:?}", accepted.error);
+        })
+        .await;
     }
 
     #[test]

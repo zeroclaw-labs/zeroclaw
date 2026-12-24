@@ -31,6 +31,11 @@ tokio::task_local! {
     /// loop. This is separate from the general provider-attempt scope so
     /// unrelated tools keep their own network and provider policies.
     static MODEL_SWITCH_PROVIDER_ALLOWLIST: Option<Arc<HashSet<String>>>;
+
+    /// Provider profiles in the config this tool loop would rebuild a switched
+    /// provider from. A session can stay on the config it started with, where a
+    /// profile added since does not exist.
+    static MODEL_SWITCH_TURN_PROFILES: Option<Vec<String>>;
 }
 
 #[doc(hidden)]
@@ -74,6 +79,27 @@ where
     F: std::future::Future,
 {
     MODEL_SWITCH_PROVIDER_ALLOWLIST.scope(allowed, future).await
+}
+
+/// Whether the config the current tool loop runs on has this profile.
+pub(crate) fn model_switch_profile_in_turn_config(provider_ref: &str) -> bool {
+    MODEL_SWITCH_TURN_PROFILES
+        .try_with(|profiles| {
+            profiles
+                .as_ref()
+                .is_none_or(|profiles| profiles.iter().any(|profile| profile == provider_ref))
+        })
+        .unwrap_or(true)
+}
+
+pub(crate) async fn scope_model_switch_turn_profiles<F>(
+    profiles: Option<Vec<String>>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    MODEL_SWITCH_TURN_PROFILES.scope(profiles, future).await
 }
 
 #[derive(Debug)]

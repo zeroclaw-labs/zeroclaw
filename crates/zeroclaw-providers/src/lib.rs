@@ -1964,6 +1964,26 @@ fn append_fallback_chain(
     Ok(())
 }
 
+/// Refuse a `<family>.<alias>` name that no configured profile backs.
+///
+/// The key and address passed along with such a name belong to another profile,
+/// so building the family's default client from them would send one provider's
+/// key, and the conversation, to a different provider. A `custom:<url>` name
+/// with a dotted host is refused too: it would be cut at the first dot and
+/// reach some other host. A bare family name has no profile to look up.
+fn ensure_profile_configured(
+    config: &zeroclaw_config::schema::Config,
+    name: &str,
+) -> anyhow::Result<()> {
+    if let Some((family, alias)) = name.split_once('.') {
+        anyhow::ensure!(
+            config.providers.models.find(family, alias).is_some(),
+            "configured provider profile `{name}` does not exist; expected `<type>.<alias>` from providers.models"
+        );
+    }
+    Ok(())
+}
+
 pub fn create_resilient_model_provider_from_ref(
     config: &zeroclaw_config::schema::Config,
     name: &str,
@@ -1972,6 +1992,7 @@ pub fn create_resilient_model_provider_from_ref(
     reliability: &zeroclaw_config::schema::ReliabilityConfig,
     options: &ModelProviderRuntimeOptions,
 ) -> anyhow::Result<Box<dyn ModelProvider>> {
+    ensure_profile_configured(config, name)?;
     create_resilient_model_provider_from_ref_with_model_override(
         config,
         name,
@@ -2206,6 +2227,8 @@ pub fn create_routed_model_provider_with_options_and_resolver(
     default_model: &str,
     options: &ModelProviderRuntimeOptions,
 ) -> anyhow::Result<(Box<dyn ModelProvider>, Arc<router::ModelRouteResolver>)> {
+    ensure_profile_configured(config, primary_name)?;
+
     // Config map editing creates a default route entry and then fills its
     // required fields through separate writes. Such a staged entry is not yet
     // a routing fact: omit it from the materialized provider/resolver until all
@@ -6153,6 +6176,54 @@ model = "{MODEL}"
         };
         config.agents.insert("test_agent".to_string(), agent);
         config
+    }
+
+    /// The caller's key and address belong to some other profile, so a name
+    /// that no profile backs must not build a client from them.
+    #[test]
+    fn unconfigured_profile_name_builds_no_client_from_the_callers_key() {
+        let config = config_with_openai_alias();
+        let options = ModelProviderRuntimeOptions::default();
+        let resilient = |name: &str| {
+            create_resilient_model_provider_from_ref(
+                &config,
+                name,
+                Some("caller-key"),
+                None,
+                &config.reliability,
+                &options,
+            )
+            .map(drop)
+        };
+        let routed = |name: &str| {
+            create_routed_model_provider_with_options(
+                &config,
+                name,
+                Some("caller-key"),
+                None,
+                &config.reliability,
+                &[],
+                "some-model",
+                &options,
+            )
+            .map(drop)
+        };
+        for build in [&resilient as &dyn Fn(&str) -> anyhow::Result<()>, &routed] {
+            for name in [
+                "openai.gone",
+                "vllm.gone",
+                "custom:https://llm.example.com/v1",
+            ] {
+                let error = build(name).unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!("`{name}` does not exist")),
+                    "{error}"
+                );
+            }
+            for name in ["openai.alias", "vllm", "custom:http://localhost:8080/v1"] {
+                build(name).unwrap_or_else(|error| panic!("{name}: {error}"));
+            }
+        }
     }
 
     #[test]

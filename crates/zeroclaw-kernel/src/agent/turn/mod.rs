@@ -63,8 +63,9 @@ pub use outcome::{
 };
 pub(crate) use outcome::{SteeringPending, StreamCancelledAfterOutput};
 pub(crate) use outcome::{
-    current_provider_allowlist, model_switch_provider_allowed,
+    current_provider_allowlist, model_switch_profile_in_turn_config, model_switch_provider_allowed,
     scope_model_switch_provider_allowlist, scope_model_switch_state,
+    scope_model_switch_turn_profiles,
 };
 #[cfg(test)]
 pub(crate) use parse_response::build_native_assistant_history;
@@ -4318,6 +4319,10 @@ async fn run_tool_call_loop_scoped<'a>(
         });
         let execution = scope_model_switch_provider_allowlist(
             knobs.provider_attempt_allowlist.clone(),
+            execution,
+        );
+        let execution = scope_model_switch_turn_profiles(
+            config.map(crate::tools::model_switch::configured_model_provider_profiles),
             execution,
         );
         let execution_result = if cancelled_in_preparation {

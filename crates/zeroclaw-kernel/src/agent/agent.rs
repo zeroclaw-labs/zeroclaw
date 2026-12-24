@@ -6511,7 +6511,8 @@ impl Agent {
 ///
 /// A dotted target profile is the canonical source of endpoint and
 /// credentials; the current agent's profile is the fallback only for a
-/// legacy bare-family switch. A `model_routes` entry naming the switched
+/// legacy bare-family switch, since the provider factory refuses a dotted
+/// name without a profile. A `model_routes` entry naming the switched
 /// provider and model (or hint) supplies the credential first. The
 /// config-backed provider source's switch recipe is this function, so an
 /// agent built from supplied config-backed capabilities switches exactly as
@@ -23909,6 +23910,57 @@ model_provider = "custom.only"
         );
     }
 
+    /// A session that keeps the model settings it started with cannot build a
+    /// profile added later, so `model_switch` must refuse it instead of ending
+    /// the turn.
+    #[tokio::test]
+    async fn pinned_session_refuses_a_profile_added_after_it_started() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config =
+            direct_live_generation_config(temp.path(), "old", "old-model", 200_000, 12);
+        let risk_profile = config.risk_profiles.get_mut("default").unwrap();
+        risk_profile.auto_approve = vec!["model_switch".into()];
+        let live = zeroclaw_config::live::LiveConfig::new(config);
+        let mut agent = Agent::from_pinned_live_config_with_session_cwd_and_mcp_backchannel(
+            live.handle(),
+            "direct",
+            Some(temp.path()),
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("direct Agent construction");
+        agent.model_provider = Box::new(MockModelProvider {
+            responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                text: None,
+                tool_calls: vec![zeroclaw_providers::ToolCall {
+                    id: "switch-call".into(),
+                    name: "model_switch".into(),
+                    arguments: serde_json::json!({
+                        "action": "set", "model_provider": "custom.added", "model": "some-model"
+                    })
+                    .to_string(),
+                    extra_content: None,
+                }],
+                usage: None,
+                reasoning_content: None,
+            }]),
+        });
+        let mut later = live.snapshot();
+        later.providers.models.ensure("custom", "added").unwrap();
+        live.publish(live.next_revision().unwrap(), later).unwrap();
+
+        let reply = agent.turn("switch please").await.expect("the turn goes on");
+        assert_eq!(reply, "done");
+        assert_eq!(agent.model_provider_name, "custom.old");
+        let history = format!("{:?}", agent.history());
+        assert!(history.contains("use one of: custom.old"), "{history}");
+    }
+
     fn external_rerank_startup_config() -> zeroclaw_config::schema::Config {
         let mut startup = generation_config(200_000, "large-v1");
         startup.memory.rerank_enabled = true;
@@ -24550,10 +24602,10 @@ model_provider = "custom.only"
 
     #[test]
     fn model_switch_re_resolves_context_limits_for_new_route() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.providers.models.ensure("ollama", "small").unwrap();
         let switch_cfg = ProviderSwitchConfig {
-            config: Some(std::sync::Arc::new(
-                zeroclaw_config::schema::Config::default(),
-            )),
+            config: Some(std::sync::Arc::new(config)),
             live_config: None,
             live: None,
         };
@@ -26863,6 +26915,19 @@ mod capability_construction_tests {
             vec![principal.clone(), principal],
             "the parent and the delegated target are both served for the same principal"
         );
+    }
+
+    /// The agent's own profile stands in for a bare family name only.
+    #[test]
+    fn switch_to_an_unconfigured_profile_never_borrows_the_agents_key() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = two_provider_config(&tmp);
+        let switch = |name| config_switch_provider(&config, "test-agent", name, "some-model");
+        let error = switch("vllm.gone").err().expect("no such profile");
+        assert!(error.to_string().contains("vllm.gone"), "{error}");
+        for name in ["openai.smart", "vllm"] {
+            switch(name).unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
     }
 
     /// A capability-built RPC agent with a live model generation switches

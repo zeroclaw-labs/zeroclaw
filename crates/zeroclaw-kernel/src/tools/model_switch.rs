@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Arc;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_config::live::LiveConfigHandle;
 use zeroclaw_config::schema::Config;
 
 #[cfg(test)]
@@ -33,7 +34,7 @@ where
     }
 }
 
-fn configured_model_provider_profiles(config: &Config) -> Vec<String> {
+pub(crate) fn configured_model_provider_profiles(config: &Config) -> Vec<String> {
     let mut profiles = config
         .providers
         .models
@@ -41,6 +42,13 @@ fn configured_model_provider_profiles(config: &Config) -> Vec<String> {
         .map(|(family, alias, _profile)| format!("{family}.{alias}"))
         .collect::<Vec<_>>();
     profiles.sort();
+    profiles
+}
+
+/// The profiles in `config` that the current turn can switch to.
+fn switchable_model_provider_profiles(config: &Config) -> Vec<String> {
+    let mut profiles = configured_model_provider_profiles(config);
+    profiles.retain(|profile| crate::agent::turn::model_switch_profile_in_turn_config(profile));
     profiles
 }
 
@@ -59,8 +67,9 @@ fn resolve_model_provider_profile_ref(config: &Config, raw: &str) -> Result<Stri
         ));
     }
 
-    if config.providers.models.find(family, alias).is_none() {
-        let available = configured_model_provider_profiles(config);
+    let profile = format!("{family}.{alias}");
+    let available = switchable_model_provider_profiles(config);
+    if !available.contains(&profile) {
         let available = if available.is_empty() {
             "no configured provider profiles".to_string()
         } else {
@@ -71,12 +80,13 @@ fn resolve_model_provider_profile_ref(config: &Config, raw: &str) -> Result<Stri
         ));
     }
 
-    Ok(format!("{family}.{alias}"))
+    Ok(profile)
 }
 
 pub struct ModelSwitchTool {
     security: Arc<SecurityPolicy>,
     config: Arc<Config>,
+    live_config: Option<LiveConfigHandle>,
     #[cfg(test)]
     catalog_resolver: Option<ModelCatalogResolver>,
 }
@@ -90,9 +100,26 @@ impl ModelSwitchTool {
         Self {
             security,
             config,
+            live_config: None,
             #[cfg(test)]
             catalog_resolver: None,
         }
+    }
+
+    /// Look profiles up in the published config, so a call sees the ones that
+    /// were deleted, renamed or added after this tool was built.
+    pub fn with_live_config(mut self, live_config: Option<LiveConfigHandle>) -> Self {
+        self.live_config = live_config;
+        self
+    }
+
+    /// The published config, or for a session without one the config it was
+    /// built with, which is also what it rebuilds a switched provider from.
+    fn current_config(&self) -> Arc<Config> {
+        self.live_config.as_ref().map_or_else(
+            || Arc::clone(&self.config),
+            |live_config| Arc::new(live_config.snapshot()),
+        )
     }
 }
 
@@ -204,12 +231,12 @@ impl ModelSwitchTool {
             }
         };
 
-        let model_provider = match resolve_model_provider_profile_ref(&self.config, model_provider)
-        {
+        let config = self.current_config();
+        let model_provider = match resolve_model_provider_profile_ref(&config, model_provider) {
             Ok(model_provider) => model_provider,
             Err(error) => {
                 let known_model_providers = zeroclaw_providers::list_model_providers();
-                let configured_profiles = configured_model_provider_profiles(&self.config);
+                let configured_profiles = switchable_model_provider_profiles(&config);
                 return Ok(ToolResult {
                     success: false,
                     output: serde_json::to_string_pretty(&json!({
@@ -279,7 +306,7 @@ impl ModelSwitchTool {
 
     fn handle_list_providers(&self) -> anyhow::Result<ToolResult> {
         let providers_list = zeroclaw_providers::list_model_providers();
-        let configured_profiles = configured_model_provider_profiles(&self.config);
+        let configured_profiles = switchable_model_provider_profiles(&self.current_config());
         let configured_count = configured_profiles.len();
 
         let model_providers: Vec<serde_json::Value> = providers_list
@@ -307,7 +334,11 @@ impl ModelSwitchTool {
         })
     }
 
-    async fn resolve_catalog(&self, provider_ref: &str) -> anyhow::Result<Vec<String>> {
+    async fn resolve_catalog(
+        &self,
+        config: Arc<Config>,
+        provider_ref: &str,
+    ) -> anyhow::Result<Vec<String>> {
         #[cfg(test)]
         if let Some(resolver) = &self.catalog_resolver {
             return resolver(provider_ref.to_string()).await;
@@ -316,13 +347,9 @@ impl ModelSwitchTool {
         let family = provider_ref
             .split_once('.')
             .map_or(provider_ref, |(family, _)| family);
-        let config_for_build = Arc::clone(&self.config);
         let provider_ref_for_build = provider_ref.to_string();
         let provider = tokio::task::spawn_blocking(move || {
-            zeroclaw_providers::create_model_provider_from_ref(
-                &config_for_build,
-                &provider_ref_for_build,
-            )
+            zeroclaw_providers::create_model_provider_from_ref(&config, &provider_ref_for_build)
         })
         .await
         .map_err(|join_error| {
@@ -355,16 +382,17 @@ impl ModelSwitchTool {
             }
         };
 
-        let model_provider = match resolve_model_provider_profile_ref(&self.config, model_provider)
-        {
+        let config = self.current_config();
+        let model_provider = match resolve_model_provider_profile_ref(&config, model_provider) {
             Ok(model_provider) => model_provider,
             Err(error) => {
                 return Ok(ToolResult {
                     success: false,
                     output: serde_json::to_string_pretty(&json!({
                         "provider_ref_shape": "<type>.<alias>",
-                        "configured_provider_profiles": configured_model_provider_profiles(&self.config)
-                    }))?.into(),
+                        "configured_provider_profiles": switchable_model_provider_profiles(&config)
+                    }))?
+                    .into(),
                     error: Some(error),
                 });
             }
@@ -375,7 +403,10 @@ impl ModelSwitchTool {
             .unwrap_or(model_provider.as_str());
         let provider_family = provider_family.to_lowercase();
 
-        let models: Vec<String> = match self.resolve_catalog(&model_provider).await {
+        let models: Vec<String> = match self
+            .resolve_catalog(Arc::clone(&config), &model_provider)
+            .await
+        {
             Ok(live) => live,
             Err(error) => {
                 let error = zeroclaw_providers::sanitize_api_error(&error.to_string());
@@ -394,15 +425,12 @@ impl ModelSwitchTool {
                     success: false,
                     output: serde_json::to_string_pretty(&json!({
                         "model_provider": model_provider,
-                        "configured_provider_profiles": configured_model_provider_profiles(&self.config),
+                        "configured_provider_profiles": switchable_model_provider_profiles(&config),
                     }))?
                     .into(),
                     error: Some(crate::i18n::get_required_cli_string_with_args(
                         "model-switch-catalog-failed",
-                        &[
-                            ("provider", &model_provider),
-                            ("error", &error),
-                        ],
+                        &[("provider", &model_provider), ("error", &error)],
                     )),
                 });
             }
