@@ -109,6 +109,11 @@ impl StreamProviderFailure {
         matches!(
             self.source,
             zeroclaw_api::model_provider::StreamError::Terminal(_)
+        ) || matches!(
+            self.source,
+            zeroclaw_api::model_provider::StreamError::AnthropicIncomplete(ref error)
+                if error.reason
+                    == zeroclaw_api::model_provider::AnthropicIncompleteReason::OutputLimit
         )
     }
 }
