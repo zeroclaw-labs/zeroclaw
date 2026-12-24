@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { MessageCircleQuestion, Send, X } from 'lucide-react';
 import type { PendingAsk, AskReply } from '@/lib/askResponse.logic';
 import { isAcceptableAskAnswer } from '@/lib/askResponse.logic';
@@ -13,6 +13,9 @@ interface AskBannerProps {
 export default function AskBanner({ pending, onRespond }: AskBannerProps) {
   const [now, setNow] = useState(() => Date.now());
   const [draft, setDraft] = useState('');
+  // Enter confirms an IME candidate. The same guard as the main chat input
+  // keeps that keystroke from sending a half-composed reply.
+  const isComposingRef = useRef(false);
 
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 1000);
@@ -74,8 +77,15 @@ export default function AskBanner({ pending, onRespond }: AskBannerProps) {
               rows={2}
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
+              onCompositionStart={() => { isComposingRef.current = true; }}
+              onCompositionEnd={() => { isComposingRef.current = false; }}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey) {
+                if (
+                  event.key === 'Enter'
+                  && !event.shiftKey
+                  && !event.nativeEvent.isComposing
+                  && !isComposingRef.current
+                ) {
                   event.preventDefault();
                   submitDraft();
                 }

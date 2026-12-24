@@ -44,6 +44,50 @@ export function isAcceptableAskAnswer(choices: readonly string[], answer: string
   return choices.length === 0 || choices.includes(answer);
 }
 
+/** Append a question unless that `request_id` is already waiting. */
+export function enqueuePendingAsk(
+  queue: readonly PendingAsk[],
+  next: PendingAsk,
+): PendingAsk[] {
+  if (queue.some((item) => item.requestId === next.requestId)) {
+    return queue as PendingAsk[];
+  }
+  return [...queue, next];
+}
+
+/** Drop one waiting question. Later questions keep their arrival order. */
+export function removePendingAsk(
+  queue: readonly PendingAsk[],
+  requestId: string,
+): PendingAsk[] {
+  return queue.filter((item) => item.requestId !== requestId);
+}
+
+/**
+ * Drop questions whose gateway timeout has elapsed. The extra 500ms matches
+ * the dashboard's previous single-question grace period.
+ */
+export function dropExpiredPendingAsks(
+  queue: readonly PendingAsk[],
+  now: number,
+): PendingAsk[] {
+  return queue.filter((item) => {
+    const remainingMs = item.timeoutSecs * 1000 - (now - item.receivedAt) + 500;
+    return remainingMs > 0;
+  });
+}
+
+/** Milliseconds until the earliest waiting question should be dropped. */
+export function msUntilNextPendingAskExpiry(
+  queue: readonly PendingAsk[],
+  now: number,
+): number | null {
+  if (queue.length === 0) return null;
+  return Math.min(
+    ...queue.map((item) => item.timeoutSecs * 1000 - (now - item.receivedAt) + 500),
+  );
+}
+
 /** Client → server `ask_response` body. Exactly one of answer or dismissed. */
 export function askResponseFrame(requestId: string, reply: AskReply): {
   type: 'ask_response';
