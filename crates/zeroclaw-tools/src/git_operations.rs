@@ -2196,8 +2196,6 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::io::Write;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
     use zeroclaw_config::policy::SecurityPolicy;
 
@@ -2775,14 +2773,18 @@ mod tests {
         bootstrap_repo(repository.path(), &[]).await;
         let marker = repository.path().join("boundary-marker");
         let hook = repository.path().join(".git/hooks/post-checkout");
-        std::fs::write(
-            &hook,
-            "#!/bin/sh\nprintf '%s|%s|%s|%s' \"$GIT_TERMINAL_PROMPT\" \"$GIT_PAGER\" \"${GIT_CONFIG_GLOBAL-unset}\" \"$PWD\" > \"$ZEROCLAW_GIT_BOUNDARY_MARKER\"\n",
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&hook).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&hook, permissions).unwrap();
+        // Git metadata authorization rejects hook symlinks, so copy the
+        // checked-in fixture from a child process.
+        let copied = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"cp "$1" "$2" && chmod 755 "$2""#, "sh"])
+            .arg(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/git-boundary-hook.sh"),
+            )
+            .arg(&hook)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "copy git boundary hook fixture");
         let branch = "boundary-worktree";
         let status = std::process::Command::new("git")
             .args(["branch", branch])
@@ -4558,11 +4560,16 @@ mod tests {
         let marker = workspace.path().join("gpg-program-ran");
         let gpg_program = workspace.path().join("fake-gpg");
         std::fs::write(
-            &gpg_program,
-            format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display()),
+            workspace.path().join("fake-gpg.marker"),
+            marker.to_str().unwrap(),
         )
         .unwrap();
-        std::fs::set_permissions(&gpg_program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/touch-marker-exit-1.sh"),
+            &gpg_program,
+        )
+        .unwrap();
 
         let tree = std::process::Command::new("git")
             .args(["rev-parse", "HEAD^{tree}"])
@@ -4802,8 +4809,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn git_read_diff_does_not_lazy_fetch_missing_promisor_objects() {
-        use std::os::unix::fs::PermissionsExt;
-
         let workspace = TempDir::new().unwrap();
         let read_only_root = TempDir::new().unwrap();
         bootstrap_repo(read_only_root.path(), &["tracked.txt"]).await;
@@ -4826,11 +4831,16 @@ mod tests {
         let marker = workspace.path().join("promisor-transport-ran");
         let ssh_command = workspace.path().join("marker-ssh-command");
         std::fs::write(
-            &ssh_command,
-            format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display()),
+            workspace.path().join("marker-ssh-command.marker"),
+            marker.to_str().unwrap(),
         )
         .unwrap();
-        std::fs::set_permissions(&ssh_command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/touch-marker-exit-1.sh"),
+            &ssh_command,
+        )
+        .unwrap();
         for args in [
             [
                 "remote",

@@ -161,14 +161,12 @@ fn validate_shell_windows(shell: &str) -> anyhow::Result<()> {
 /// command and that it receives the `-c <command>` boundary.
 #[cfg(all(test, unix))]
 fn write_recording_shim(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let shim = dir.join("recording-shell");
-    std::fs::write(
+    std::os::unix::fs::symlink(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recording-shell.sh"),
         &shim,
-        "#!/bin/sh\necho SHIM_RAN\nfor a in \"$@\"; do echo \"arg:$a\"; done\n",
     )
     .unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
     shim
 }
 
@@ -202,14 +200,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn factory_resolves_native_and_docker_launchers_from_injected_path() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let native_shell = dir.path().join("native-shell");
         let docker = dir.path().join("docker");
         for launcher in [&native_shell, &docker] {
-            std::fs::write(launcher, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("/bin/sh", launcher).unwrap();
         }
 
         let native = create_runtime_with_path(
@@ -374,8 +369,7 @@ mod tests {
         let locked = outer.path().join("locked");
         std::fs::create_dir(&locked).unwrap();
         let shell = locked.join("sh");
-        std::fs::write(&shell, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         // Restore on exit (also on panic) so the tempdir can be removed.
         struct Restore(std::path::PathBuf);

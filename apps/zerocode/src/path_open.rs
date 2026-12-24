@@ -862,10 +862,8 @@ mod tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let bin = dir.path().join("tool");
-            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("/bin/true", &bin).unwrap();
             assert!(may_launch(&bin));
         }
 

@@ -3423,8 +3423,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn browser_timeout_errors_use_selected_locale() {
-        use std::os::unix::fs::PermissionsExt;
-
         let fixture = tempfile::tempdir().unwrap();
         let locale_dir = fixture.path().join("data/ftl/fr");
         std::fs::create_dir_all(&locale_dir).unwrap();
@@ -3436,12 +3434,12 @@ mod tests {
         )
         .unwrap();
         let binary = fixture.path().join("agent-browser");
-        std::fs::write(
+        std::os::unix::fs::symlink(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/browser-timeout.sh"),
             &binary,
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s' \"$$\" > \"$ZEROCLAW_BROWSER_TEST_PID\"\nexec /bin/sleep 60\n",
         )
         .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Fresh process: the locale OnceLocks and PATH remain isolated from
         // parallel tests, and the real backend selection and execute path run.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -3537,18 +3535,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tool_error_separates_stalled_probe_from_unusable_cli() {
-        use std::os::unix::fs::PermissionsExt;
-
-        for (script, expected) in [
-            (Some("#!/bin/sh\nexec /bin/sleep 60\n"), "timed-out"),
-            (Some("#!/bin/sh\nexit 1\n"), "unusable"),
+        for (fixture_name, expected) in [
+            (Some("browser-sleep.sh"), "timed-out"),
+            (Some("browser-unusable.sh"), "unusable"),
             (None, "unusable"),
         ] {
             let fixture = tempfile::tempdir().unwrap();
-            if let Some(script) = script {
+            if let Some(fixture_name) = fixture_name {
                 let binary = fixture.path().join("agent-browser");
-                std::fs::write(&binary, script).unwrap();
-                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+                std::os::unix::fs::symlink(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/fixtures")
+                        .join(fixture_name),
+                    &binary,
+                )
+                .unwrap();
             }
             // Fresh process: PATH selects the fake CLI without touching
             // parallel tests, and the real probe and execute path run.
@@ -3565,7 +3566,7 @@ mod tests {
                 .unwrap();
             assert!(
                 output.status.success(),
-                "{script:?}\n{}\n{}",
+                "{fixture_name:?}\n{}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
@@ -4274,8 +4275,6 @@ mod tests {
     /// keeps a misrouted no-path invocation from scribbling on the cwd.
     #[cfg(unix)]
     fn write_fake_agent_browser(dir: &std::path::Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let png = minimal_png_sh_literal();
         let script = format!(
             "#!/bin/sh\n\
@@ -4286,9 +4285,16 @@ mod tests {
              printf '{{\"success\":true,\"data\":{{\"path\":\"%s\"}}}}\\n' \"$2\"\n"
         );
         let bin = dir.join("fake-agent-browser");
-        std::fs::write(&bin, script).expect("fake agent-browser script must be writable");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
-            .expect("fake agent-browser script must be executable");
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(script)
+            .arg(&bin)
+            .status()
+            .expect("fake agent-browser script must be writable");
+        assert!(
+            written.success(),
+            "fake agent-browser script must be executable"
+        );
         bin
     }
 
@@ -4463,8 +4469,6 @@ mod tests {
     /// caller-chosen title string, for the text-only negative control.
     #[cfg(unix)]
     fn write_fake_agent_browser_title(dir: &std::path::Path, title: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let script = format!(
             "#!/bin/sh\n\
              set -e\n\
@@ -4472,9 +4476,16 @@ mod tests {
              printf '{{\"success\":true,\"data\":{{\"title\":\"%s\"}}}}\\n' '{title}'\n"
         );
         let bin = dir.join("fake-agent-browser-title");
-        std::fs::write(&bin, script).expect("fake agent-browser script must be writable");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
-            .expect("fake agent-browser script must be executable");
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh"])
+            .arg(script)
+            .arg(&bin)
+            .status()
+            .expect("fake agent-browser script must be writable");
+        assert!(
+            written.success(),
+            "fake agent-browser script must be executable"
+        );
         bin
     }
 

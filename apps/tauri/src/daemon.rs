@@ -646,6 +646,17 @@ mod tests {
     #[cfg(unix)]
     use std::fs;
 
+    #[cfg(unix)]
+    fn write_executable_fixture(path: &Path, contents: &str) {
+        let written = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 700 "$2""#, "sh"])
+            .arg(contents)
+            .arg(path)
+            .status()
+            .expect("write executable fixture");
+        assert!(written.success(), "writing executable fixture failed");
+    }
+
     #[test]
     fn paircode_command_mints_through_the_cli_as_json() {
         let command = paircode_command(Path::new("/tmp/zeroclaw"), 42617);
@@ -693,8 +704,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unsupported_kernel_reports_selected_path_and_matching_version_action() {
-        use std::os::unix::fs::PermissionsExt;
-
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock should be after the Unix epoch")
@@ -715,9 +724,7 @@ mod tests {
              printf '%s' \"$!\" > '{descendant_pid_file_literal}'\n\
              exit 64\n"
         );
-        fs::write(&binary, fixture).expect("write old kernel fixture");
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))
-            .expect("make old kernel fixture executable");
+        write_executable_fixture(&binary, &fixture);
 
         let error = spawn_daemon(&binary, 0).expect_err("old kernel must be rejected");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -737,8 +744,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn capability_probe_times_out_and_reaps_stale_kernel() {
-        use std::os::unix::fs::PermissionsExt;
-
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock should be after the Unix epoch")
@@ -754,9 +759,7 @@ mod tests {
              sleep 30 &\n\
              child=$!\n\
              wait \"$child\"\n";
-        fs::write(&binary, fixture).expect("write stale kernel fixture");
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))
-            .expect("make stale kernel fixture executable");
+        write_executable_fixture(&binary, fixture);
 
         let error =
             ensure_desktop_supervisor_capability_with_timeout(&binary, Duration::from_millis(100))
@@ -844,8 +847,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn spawn_daemon_cleans_supervisor_tree_after_log_open_failure() {
-        use std::os::unix::fs::PermissionsExt;
-
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock should be after the Unix epoch")
@@ -879,9 +880,7 @@ mod tests {
              trap 'kill \"$child\" 2>/dev/null || true; wait \"$child\" 2>/dev/null || true; exit 0' TERM INT\n\
              while kill -0 \"$child\" 2>/dev/null; do sleep 1; done\n"
         );
-        fs::write(&binary, fixture).expect("write supervisor fixture");
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))
-            .expect("make supervisor fixture executable");
+        write_executable_fixture(&binary, &fixture);
 
         let error = spawn_daemon(&binary, 0).expect_err("log-open failure must reject startup");
         let error = error.to_string();
@@ -925,8 +924,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn spawn_daemon_kills_group_when_supervisor_exits_before_cleanup() {
-        use std::os::unix::fs::PermissionsExt;
-
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock should be after the Unix epoch")
@@ -949,9 +946,7 @@ mod tests {
              printf '%s\\n' 'INVALID'\n\
              exit 0\n"
         );
-        fs::write(&binary, fixture).expect("write exiting supervisor fixture");
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))
-            .expect("make exiting supervisor fixture executable");
+        write_executable_fixture(&binary, &fixture);
 
         let error = spawn_daemon(&binary, 0).expect_err("invalid readiness must reject startup");
         assert!(error.to_string().contains("invalid readiness response"));

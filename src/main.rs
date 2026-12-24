@@ -19576,13 +19576,8 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_honours_precedence_masking_and_executability() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/bin/true", path).unwrap();
         }
         fn write_entry(dir: &Path, id: &str, exec: &Path) {
             let apps = dir.join("applications");
@@ -19627,17 +19622,12 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_skips_lookalike_ordered_before_real_app() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let apps = dir.path().join("applications");
         std::fs::create_dir_all(&apps).unwrap();
 
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/bin/true", path).unwrap();
         }
 
         // A lexically earlier entry (`000...`) with a ZeroClaw Name but a
@@ -19672,13 +19662,8 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_higher_precedence_hidden_masks_lower_valid() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/bin/true", path).unwrap();
         }
         fn write_entry(dir: &Path, body: &str) {
             let apps = dir.join("applications");
@@ -19748,7 +19733,6 @@ mod tests {
     fn discover_desktop_app_skips_special_symlink_and_oversized_entries() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let apps = dir.path().join("applications");
@@ -19771,10 +19755,7 @@ mod tests {
         assert_eq!(read_desktop_entry(&oversized), None);
 
         let real = dir.path().join("zeroclaw-desktop");
-        std::fs::write(&real, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut permissions = std::fs::metadata(&real).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&real, permissions).unwrap();
+        std::os::unix::fs::symlink("/bin/true", &real).unwrap();
         std::fs::write(
             apps.join("zzz-real.desktop"),
             format!(
@@ -19854,13 +19835,8 @@ mod tests {
     #[cfg(all(feature = "agent-runtime", target_os = "linux"))]
     #[test]
     fn discover_desktop_app_masks_nested_desktop_file_ids() {
-        use std::os::unix::fs::PermissionsExt;
-
         fn write_exec(path: &Path) {
-            std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
+            std::os::unix::fs::symlink("/bin/true", path).unwrap();
         }
         fn write_nested_entry(dir: &Path, rel_id: &str, exec: &Path) {
             let full = dir.join("applications").join(rel_id);
