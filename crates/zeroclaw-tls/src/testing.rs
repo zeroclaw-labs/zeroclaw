@@ -9,7 +9,8 @@
 /// Generate a self-signed CA with the production CA profile
 /// (`CA:TRUE, pathlen:0`, `keyCertSign + cRLSign`). Returns `(cert_pem, key_pem)`.
 pub fn gen_ca() -> (String, String) {
-    let key = rcgen::KeyPair::generate().expect("generate CA key");
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate CA key");
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA params");
     let mut dn = rcgen::DistinguishedName::new();
     dn.push(rcgen::DnType::CommonName, "ZeroClaw Test CA");
@@ -27,17 +28,13 @@ pub fn gen_ca() -> (String, String) {
 /// Returns `(cert_pem, key_pem)`.
 pub fn gen_server_cert(ca_cert_pem: &str, ca_key_pem: &str, sans: &[String]) -> (String, String) {
     let ca_key = rcgen::KeyPair::from_pem(ca_key_pem).expect("load CA key");
-    let ca = rcgen::CertificateParams::from_ca_cert_pem(ca_cert_pem)
-        .expect("load CA cert")
-        .self_signed(&ca_key)
-        .expect("reconstruct CA");
-    let key = rcgen::KeyPair::generate().expect("generate server key");
+    let ca = rcgen::Issuer::from_ca_cert_pem(ca_cert_pem, ca_key).expect("load CA cert");
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate server key");
     let mut params = rcgen::CertificateParams::new(sans.to_vec()).expect("server params");
     params.is_ca = rcgen::IsCa::NoCa;
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-    let cert = params
-        .signed_by(&key, &ca, &ca_key)
-        .expect("sign server cert");
+    let cert = params.signed_by(&key, &ca).expect("sign server cert");
     (cert.pem(), key.serialize_pem())
 }
 

@@ -7,8 +7,10 @@ pub mod antigravity_cli;
 pub mod auth;
 pub mod azure_openai;
 pub mod bedrock;
+mod bounded;
 pub mod catalog;
 pub mod compatible;
+mod conversation_affinity;
 pub mod copilot;
 pub mod decision;
 pub mod dispatch;
@@ -26,10 +28,13 @@ pub mod ollama;
 mod ollama_wire;
 pub mod openai;
 pub mod openai_codex;
+mod openai_reasoning;
 pub mod opencode_session;
 pub mod openrouter;
 pub mod openrouter_catalog;
 pub mod pricing;
+mod qwen_video;
+pub use qwen_video::with_video_read_policy;
 pub mod reliable;
 pub mod router;
 pub mod safeguard_notice;
@@ -72,17 +77,33 @@ pub fn model_refusal_from_error(error: &anyhow::Error) -> Option<&AnthropicRefus
     })
 }
 
+/// Find the native Anthropic terminal cause through dispatch and runtime wrappers.
+pub fn anthropic_incomplete_from_error(
+    error: &anyhow::Error,
+) -> Option<&zeroclaw_api::model_provider::AnthropicIncompleteError> {
+    use zeroclaw_api::model_provider::{AnthropicIncompleteError, StreamError};
+    error.chain().find_map(|cause| {
+        if let Some(StreamError::AnthropicIncomplete(incomplete)) =
+            cause.downcast_ref::<StreamError>()
+        {
+            Some(incomplete.as_ref())
+        } else {
+            cause.downcast_ref::<AnthropicIncompleteError>()
+        }
+    })
+}
+
 /// Return billed usage carried by a rejected provider result.
 ///
-/// Reliable's aggregate is authoritative when present; a leaf refusal's own
+/// Reliable's aggregate is authoritative when present; the typed leaf's
 /// usage is the fallback for direct-provider and interrupted-stream paths.
 pub fn rejected_attempt_usage_from_error(error: &anyhow::Error) -> Option<&traits::TokenUsage> {
-    error
-        .chain()
-        .find_map(|cause| {
-            cause
-                .downcast_ref::<ReliableRejectedCompletionUsage>()
-                .map(|rejected| &rejected.usage)
+    reliable::rejected_usage_aggregate(error)
+        .map(|rejected| &rejected.usage)
+        .or_else(|| {
+            anthropic_incomplete_from_error(error).and_then(
+                zeroclaw_api::model_provider::AnthropicIncompleteError::output_limit_usage,
+            )
         })
         .or_else(|| {
             error.chain().find_map(|cause| {
@@ -733,7 +754,8 @@ pub struct ModelProviderRuntimeOptions {
     /// `ModelProviderConfig::reasoning_effort_passthrough`.
     pub reasoning_effort_passthrough: bool,
     /// HTTP request timeout in seconds for LLM model_provider API calls.
-    /// `None` uses the model_provider's built-in default (120s for compatible model_providers).
+    /// `None` uses the model_provider's built-in default (120s for compatible
+    /// model_providers, 600s for a non-streamed call to Anthropic's own API).
     pub provider_timeout_secs: Option<u64>,
     /// Extra HTTP headers to include in model_provider API requests.
     pub extra_headers: std::collections::HashMap<String, String>,
@@ -743,6 +765,15 @@ pub struct ModelProviderRuntimeOptions {
     /// Maximum output tokens for LLM model_provider API requests.
     /// `None` uses the model_provider's built-in default.
     pub provider_max_tokens: Option<u32>,
+    /// Nucleus sampling probability threshold (`0.0..=1.0`).
+    /// Propagated from `ModelProviderConfig::top_p`.
+    pub top_p: Option<f64>,
+    /// Top-K sampling token limit (`>= 0`).
+    /// Propagated from `ModelProviderConfig::top_k`.
+    pub top_k: Option<u32>,
+    /// Minimum probability threshold relative to the most likely token (`0.0..=1.0`).
+    /// Propagated from `ModelProviderConfig::min_p`.
+    pub min_p: Option<f64>,
     /// When true, system messages are merged into the first user message before
     /// sending. Propagated from `ModelProviderConfig::merge_system_into_user`.
     pub merge_system_into_user: bool,
@@ -788,6 +819,10 @@ pub struct ModelProviderRuntimeOptions {
     /// by `apply_compat_options`). Consumed by chat-template-aware backends
     /// such as vLLM, SGLang, and llama.cpp.
     pub chat_template_kwargs: Option<serde_json::Value>,
+    /// Wire field name for reasoning content on OpenAI-compatible requests.
+    /// `None` sends the canonical `reasoning_content`. Normalized in
+    /// `OpenAiCompatibleModelProvider::reasoning_key`.
+    pub reasoning_key: Option<String>,
     /// Path to a custom CA certificate file for TLS connections.
     pub tls_ca_cert_path: Option<String>,
     /// The configured `[multimodal]` policy.
@@ -808,6 +843,29 @@ pub struct ModelProviderRuntimeOptions {
     pub tool_result_image_policy: zeroclaw_config::schema::ToolResultImagePolicy,
 }
 
+fn is_ollama_provider_family(family: &str, options: &ModelProviderRuntimeOptions) -> bool {
+    family == "ollama"
+        || options
+            .provider_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+            .map(canonicalize_v2_model_provider_name)
+            == Some("ollama")
+}
+
+fn apply_ollama_timeout_default(
+    family: &str,
+    entry: Option<&zeroclaw_config::schema::ModelProviderConfig>,
+    options: &mut ModelProviderRuntimeOptions,
+) {
+    if entry.and_then(|entry| entry.timeout_secs).is_none()
+        && is_ollama_provider_family(family, options)
+    {
+        options.provider_timeout_secs = None;
+    }
+}
+
 impl Default for ModelProviderRuntimeOptions {
     fn default() -> Self {
         Self {
@@ -823,6 +881,9 @@ impl Default for ModelProviderRuntimeOptions {
             extra_headers: std::collections::HashMap::new(),
             api_path: None,
             provider_max_tokens: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
             merge_system_into_user: false,
             provider_extra: None,
             replay_assistant_reasoning: None,
@@ -834,6 +895,7 @@ impl Default for ModelProviderRuntimeOptions {
             think: None,
             vision: None,
             chat_template_kwargs: None,
+            reasoning_key: None,
             tls_ca_cert_path: None,
             tool_result_image_policy: Default::default(),
             multimodal: Default::default(),
@@ -889,10 +951,13 @@ pub fn model_provider_runtime_options_from_model_provider_entry(
         reasoning_enabled: config.runtime.reasoning_enabled,
         reasoning_effort: config.runtime.reasoning_effort.clone(),
         reasoning_effort_passthrough: entry.is_some_and(|e| e.reasoning_effort_passthrough),
-        provider_timeout_secs: Some(entry.and_then(|e| e.timeout_secs).unwrap_or(120)),
+        provider_timeout_secs: entry.and_then(|e| e.timeout_secs),
         extra_headers: entry.map(|e| e.extra_headers.clone()).unwrap_or_default(),
         api_path: None,
         provider_max_tokens: entry.and_then(|e| e.max_tokens),
+        top_p: entry.and_then(|e| e.top_p),
+        top_k: entry.and_then(|e| e.top_k),
+        min_p: entry.and_then(|e| e.min_p),
         merge_system_into_user,
         provider_extra: entry.and_then(|e| e.provider_extra.clone()),
         replay_assistant_reasoning: entry.and_then(|e| e.replay_assistant_reasoning),
@@ -904,6 +969,7 @@ pub fn model_provider_runtime_options_from_model_provider_entry(
         think: entry.and_then(|e| e.think),
         vision: entry.and_then(|e| e.vision),
         chat_template_kwargs: entry.and_then(|e| e.chat_template_kwargs.clone()),
+        reasoning_key: entry.and_then(|e| e.reasoning_key.clone()),
         tls_ca_cert_path,
         multimodal: config.multimodal.clone(),
         nat64_prefixes: config.security.nat64_prefixes.clone(),
@@ -923,6 +989,13 @@ pub fn provider_runtime_options_for_agent(
     let entry = config.model_provider_for_agent(agent_alias);
     let mut options = model_provider_runtime_options_from_model_provider_entry(config, entry);
 
+    if let Some(agent) = config.agents.get(agent_alias) {
+        let family = agent
+            .model_provider
+            .split_once('.')
+            .map_or(agent.model_provider.as_str(), |(family, _)| family);
+        apply_ollama_timeout_default(family, entry, &mut options);
+    }
     if let Some(agent) = config.agents.get(agent_alias)
         && let Some((family, alias)) = agent.model_provider.split_once('.')
     {
@@ -946,6 +1019,7 @@ pub fn provider_runtime_options_for_alias(
 ) -> ModelProviderRuntimeOptions {
     let entry = config.providers.models.find(family, alias);
     let mut options = model_provider_runtime_options_from_model_provider_entry(config, entry);
+    apply_ollama_timeout_default(family, entry, &mut options);
     if options.provider_api_url.is_none()
         && let Some(uri) = config.providers.models.resolved_endpoint_uri(family, alias)
     {
@@ -980,6 +1054,8 @@ pub fn options_for_provider_ref(
             // verified backend; a bare family has no entry and gets the
             // default filter. The provider-agnostic `reasoning_effort` stays.
             options.reasoning_effort_passthrough = false;
+            // The reasoning wire key is another per-entry opt-in.
+            options.reasoning_key = None;
             // Tool-result image handling is provider-specific: a bare
             // fallback family must use its own default rather than inherit
             // the previous provider alias's policy.
@@ -990,6 +1066,15 @@ pub fn options_for_provider_ref(
             // alias's cache opt-ins (there is no entry to turn them off on).
             options.cache_ttl = None;
             options.cache_passthrough = false;
+            if canonicalize_v2_model_provider_name(name) == "ollama" {
+                options.provider_timeout_secs = None;
+            }
+            // Sampling overrides are per-alias opt-ins; non-standard keys like
+            // `top_k` / `min_p` are rejected by strict endpoints, so a bare
+            // family ref must not inherit another alias's sampling parameters.
+            options.top_p = None;
+            options.top_k = None;
+            options.min_p = None;
             // `multimodal` is deliberately NOT reset: it is the root
             // `[multimodal]` section, identical for every alias, so a bare
             // family ref inherits the same operator policy rather than
@@ -1149,6 +1234,73 @@ pub(crate) fn rejects_tools_with_reasoning_effort(status: reqwest::StatusCode, b
 
         mentions_reasoning_effort && mentions_tools && reports_incompatibility
     })
+}
+
+/// Lowercased model id without any `vendor/` routing prefix.
+fn bare_model_id(model: &str) -> String {
+    model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase()
+}
+
+/// OpenAI reasoning models (o1/o3/o4, GPT-5.x) accept `reasoning_effort`;
+/// the `gpt-5*-chat-latest` router models do not.
+pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
+    let id = bare_model_id(model);
+    let is_gpt5_chat_latest = id.starts_with("gpt-5") && id.ends_with("-chat-latest");
+    id == "o1"
+        || id.starts_with("o1-")
+        || id == "o3"
+        || id.starts_with("o3-")
+        || id == "o4"
+        || id.starts_with("o4-")
+        || (id.starts_with("gpt-5") && !is_gpt5_chat_latest)
+}
+
+/// Fit the per-turn reasoning effort (`minimal` through `xhigh`) to `model`.
+/// `gpt-5-pro` accepts only `high` and GPT-5.2+ Pro models start at
+/// `medium`; only GPT-5 base models keep `minimal` and only GPT-5.2+ or
+/// `*-codex-max` keep `xhigh`; `gpt-5.1-codex-mini` accepts only `medium`
+/// and `high`. Every other model gets the `low`/`medium`/`high` all
+/// reasoning models accept.
+pub(crate) fn turn_reasoning_effort_for_model(model: &str, effort: &'static str) -> &'static str {
+    let id = bare_model_id(model);
+    let is_pro = id
+        .strip_prefix("gpt-5")
+        .map(|rest| rest.trim_start_matches(|c: char| c == '-' || c == '.' || c.is_ascii_digit()))
+        .is_some_and(|rest| rest == "pro" || rest.starts_with("pro-"));
+    if is_pro {
+        if id.starts_with("gpt-5-pro") {
+            return "high";
+        }
+        if matches!(effort, "minimal" | "low") {
+            return "medium";
+        }
+    }
+    if id == "gpt-5.1-codex-mini" {
+        return match effort {
+            "high" | "xhigh" => "high",
+            _ => "medium",
+        };
+    }
+    match effort {
+        "minimal" if !((id == "gpt-5" || id.starts_with("gpt-5-")) && !id.contains("codex")) => {
+            "low"
+        }
+        "xhigh" if !(id.contains("codex-max") || gpt5_minor_version(&id) >= Some(2)) => "high",
+        _ => effort,
+    }
+}
+
+/// `N` of a `gpt-5.N…` id.
+fn gpt5_minor_version(id: &str) -> Option<u32> {
+    let rest = id.strip_prefix("gpt-5.")?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest.get(..digits)?.parse().ok()
 }
 
 /// Format an error including its full source chain and sanitize the result.
@@ -1517,9 +1669,10 @@ fn create_model_provider_inner(
     // construction here.
     if matches!(provider_kind, "openai-codex" | "openai_codex" | "codex") {
         return Ok(apply_factory_leaf_metadata(
-            Box::new(openai_codex::OpenAiCodexModelProvider::new(
-                alias, options, api_key,
-            )?),
+            Box::new(
+                openai_codex::OpenAiCodexModelProvider::new(alias, options, api_key)?
+                    .with_reasoning_surface(openai_reasoning::ReasoningSurface::Subscription),
+            ),
             options.vision,
         ));
     }
@@ -2302,11 +2455,19 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("vercel", "Vercel AI Gateway", false),
             ("cloudflare", "Cloudflare AI", false),
             ("atlascloud", "Atlas Cloud", false),
+            ("opper", "Opper", false),
+            ("standardcompute", "Standard Compute", false),
             ("cheaperinference", "Cheaper Inference", false),
+            ("trustedrouter", "TrustedRouter", false),
             ("bf16", "bf16.ai", false),
             ("lowrefusal", "LowRefusal", false),
+            ("hopscotch", "Hopscotch", false),
             ("obscurify", "Obscurify.ai", false),
             ("inference_net", "Inference.net", false),
+            ("martllm", "MartLLM", false),
+            ("atmorouter", "AtmoRouter", false),
+            ("aigrow", "AIGROW", false),
+            ("synap402", "Synap", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -2333,6 +2494,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("kilocli", "KiloCLI", true),
             ("kilo", "Kilo", false),
             ("zerorouter", "ZeroRouter", false),
+            ("llmtr", "LLMTR", false),
             ("lmstudio", "LM Studio", true),
             ("llamacpp", "llama.cpp server", true),
             ("sglang", "SGLang", true),
@@ -2482,6 +2644,114 @@ mod tests {
     use super::*;
 
     #[test]
+    fn openai_reasoning_models_are_recognised() {
+        for model in ["o1", "o3-mini", "openai/o4-mini", "gpt-5", "gpt-5.1-codex"] {
+            assert!(is_openai_reasoning_model(model), "{model}");
+        }
+        for model in [
+            "gpt-4o",
+            "gpt-5-chat-latest",
+            "gpt-5.1-chat-latest",
+            "llama-3",
+        ] {
+            assert!(!is_openai_reasoning_model(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn turn_reasoning_effort_is_fitted_to_the_model() {
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5", "minimal"),
+            "minimal"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5-mini", "minimal"),
+            "minimal"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5-codex", "minimal"),
+            "low"
+        );
+        assert_eq!(turn_reasoning_effort_for_model("gpt-5.1", "minimal"), "low");
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex", "minimal"),
+            "low"
+        );
+        assert_eq!(turn_reasoning_effort_for_model("o3", "minimal"), "low");
+
+        assert_eq!(turn_reasoning_effort_for_model("gpt-5.2", "xhigh"), "xhigh");
+        assert_eq!(
+            turn_reasoning_effort_for_model("openai/gpt-5.10", "xhigh"),
+            "xhigh"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex-max", "xhigh"),
+            "xhigh"
+        );
+        assert_eq!(turn_reasoning_effort_for_model("gpt-5.1", "xhigh"), "high");
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex", "xhigh"),
+            "high"
+        );
+        assert_eq!(turn_reasoning_effort_for_model("gpt-5", "xhigh"), "high");
+        assert_eq!(turn_reasoning_effort_for_model("o4-mini", "xhigh"), "high");
+
+        assert_eq!(
+            turn_reasoning_effort_for_model("o4-mini", "medium"),
+            "medium"
+        );
+
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex-mini", "minimal"),
+            "medium"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex-mini", "low"),
+            "medium"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex-mini", "medium"),
+            "medium"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex-mini", "high"),
+            "high"
+        );
+        assert_eq!(
+            turn_reasoning_effort_for_model("gpt-5.1-codex-mini", "xhigh"),
+            "high"
+        );
+
+        for effort in ["minimal", "low", "medium", "high", "xhigh"] {
+            assert_eq!(turn_reasoning_effort_for_model("gpt-5-pro", effort), "high");
+            assert_eq!(
+                turn_reasoning_effort_for_model("openai/gpt-5-pro-2025-10-06", effort),
+                "high"
+            );
+        }
+
+        for model in [
+            "gpt-5.2-pro",
+            "openai/gpt-5.4-pro-2026-03-05",
+            "gpt-5.5-pro",
+        ] {
+            for (effort, fitted) in [
+                ("minimal", "medium"),
+                ("low", "medium"),
+                ("medium", "medium"),
+                ("high", "high"),
+                ("xhigh", "xhigh"),
+            ] {
+                assert_eq!(
+                    turn_reasoning_effort_for_model(model, effort),
+                    fitted,
+                    "{model} {effort}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn runtime_recommendations_distinguish_local_backends_from_cli_shims() {
         let providers = list_model_providers();
         let recommendation = |name| {
@@ -2585,6 +2855,58 @@ mod tests {
     }
 
     #[test]
+    fn resolve_opper_credential_stays_on_typed_alias_boundary() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("OPPER_API_KEY", Some("  opper-env-key  "));
+        assert!(resolve_model_provider_credential("opper", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("opper", Some("  explicit-key  ")).as_deref(),
+            Some("explicit-key")
+        );
+        assert!(resolve_model_provider_credential("openrouter", None).is_none());
+    }
+
+    #[test]
+    fn opper_uses_canonical_provider_id_only() {
+        assert_eq!(canonicalize_v2_model_provider_name("opper"), "opper");
+        for alias in ["opper-ai", "opper_ai", "opperai"] {
+            assert_eq!(canonicalize_v2_model_provider_name(alias), alias);
+        }
+    }
+
+    #[test]
+    fn opper_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let opper = providers
+            .iter()
+            .find(|provider| provider.name == "opper")
+            .expect("Opper provider should be listed");
+        assert_eq!(opper.display_name, "Opper");
+        assert!(
+            create_model_provider("opper", Some("provider-test-credential")).is_ok(),
+            "Opper should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn standardcompute_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let standardcompute = providers
+            .iter()
+            .find(|provider| provider.name == "standardcompute")
+            .expect("Standard Compute provider should be listed");
+        assert_eq!(standardcompute.display_name, "Standard Compute");
+        assert_eq!(
+            canonicalize_v2_model_provider_name("standardcompute"),
+            "standardcompute"
+        );
+        assert!(
+            create_model_provider("standardcompute", Some("provider-test-credential")).is_ok(),
+            "Standard Compute should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
     fn resolve_bf16_credential_stays_on_typed_alias_boundary() {
         let _env_lock = env_lock();
         let _guard = EnvGuard::set("BF16_API_KEY", Some("  bf16-env-key  "));
@@ -2614,6 +2936,75 @@ mod tests {
         assert!(
             create_model_provider("bf16", Some("sk-bf16-v1-test")).is_ok(),
             "bf16.ai should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[tokio::test]
+    async fn hopscotch_provider_lists_models_and_chats_with_alias_credentials() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MODEL: &str = "z-ai/glm-5.3";
+        assert!(list_model_providers().iter().any(|provider| {
+            provider.name == "hopscotch" && provider.display_name == "Hopscotch"
+        }));
+        assert_eq!(
+            default_model_provider_url("hopscotch"),
+            Some("https://api.hopscotchlabs.ai/v1")
+        );
+
+        let server = MockServer::start().await;
+        let base_url = format!("{}/v1", server.uri());
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.hopscotch.default]
+uri = "{base_url}"
+api_key = "provider-test-credential"
+model = "{MODEL}"
+"#
+        ))
+        .unwrap();
+        assert_eq!(
+            config.providers.models.hopscotch["default"]
+                .base
+                .model
+                .as_deref(),
+            Some(MODEL)
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": MODEL}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Summary ready."},
+                    "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let configured = create_model_provider_from_ref_with_model(&config, "hopscotch.default")
+            .expect("Hopscotch should construct from its typed alias");
+        assert_eq!(configured.model.as_deref(), Some(MODEL));
+        assert_eq!(
+            configured.provider.list_models().await.unwrap(),
+            vec![MODEL.to_owned()]
+        );
+        assert_eq!(
+            configured
+                .provider
+                .simple_chat("Summarize a test report.", MODEL, None)
+                .await
+                .unwrap(),
+            "Summary ready."
         );
     }
 
@@ -2721,6 +3112,69 @@ model = "{MODEL}"
     }
 
     #[test]
+    fn synap402_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let synap = providers
+            .iter()
+            .find(|provider| provider.name == "synap402")
+            .expect("Synap provider should be listed");
+        assert_eq!(synap.display_name, "Synap");
+        assert_eq!(canonicalize_v2_model_provider_name("synap402"), "synap402");
+        assert!(
+            create_model_provider("synap402", Some("provider-test-credential")).is_ok(),
+            "Synap should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn atmorouter_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let atmorouter = providers
+            .iter()
+            .find(|provider| provider.name == "atmorouter")
+            .expect("AtmoRouter provider should be listed");
+        assert_eq!(atmorouter.display_name, "AtmoRouter");
+        assert_eq!(
+            canonicalize_v2_model_provider_name("atmorouter"),
+            "atmorouter"
+        );
+        assert!(
+            create_model_provider("atmorouter", Some("provider-test-credential")).is_ok(),
+            "AtmoRouter should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn aigrow_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let aigrow = providers
+            .iter()
+            .find(|provider| provider.name == "aigrow")
+            .expect("AIGROW provider should be listed");
+        assert_eq!(aigrow.display_name, "AIGROW");
+        assert_eq!(canonicalize_v2_model_provider_name("aigrow"), "aigrow");
+        assert!(
+            create_model_provider("aigrow", Some("provider-test-credential")).is_ok(),
+            "AIGROW should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn martllm_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let martllm = providers
+            .iter()
+            .find(|provider| provider.name == "martllm")
+            .expect("MartLLM provider should be listed");
+        assert_eq!(martllm.display_name, "MartLLM");
+        assert_eq!(canonicalize_v2_model_provider_name("martllm"), "martllm");
+        assert!(
+            create_model_provider("martllm", Some("provider-test-credential")).is_ok(),
+            "MartLLM should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
     fn resolve_cheaperinference_credential_stays_on_typed_alias_boundary() {
         let _env_lock = env_lock();
         let _guard = EnvGuard::set("CHEAPER_INFERENCE_API_KEY", Some("  cheaper-env-key  "));
@@ -2755,6 +3209,83 @@ model = "{MODEL}"
             create_model_provider("cheaperinference", Some("provider-test-credential")).is_ok(),
             "Cheaper Inference should construct through the OpenAI-compatible family factory"
         );
+    }
+
+    #[test]
+    fn resolve_trustedrouter_credential_stays_on_typed_alias_boundary() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("TRUSTEDROUTER_API_KEY", Some("  trustedrouter-env-key  "));
+        assert!(resolve_model_provider_credential("trustedrouter", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("trustedrouter", Some("  explicit-key  ")).as_deref(),
+            Some("explicit-key")
+        );
+    }
+
+    #[test]
+    fn trustedrouter_uses_canonical_provider_id_only() {
+        assert_eq!(
+            canonicalize_v2_model_provider_name("trustedrouter"),
+            "trustedrouter"
+        );
+        for alias in ["trusted-router", "trusted_router"] {
+            assert_eq!(canonicalize_v2_model_provider_name(alias), alias);
+        }
+    }
+
+    #[test]
+    fn trustedrouter_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let trustedrouter = providers
+            .iter()
+            .find(|provider| provider.name == "trustedrouter")
+            .expect("TrustedRouter provider should be listed");
+        assert_eq!(trustedrouter.display_name, "TrustedRouter");
+        assert!(
+            create_model_provider("trustedrouter", Some("provider-test-credential")).is_ok(),
+            "TrustedRouter should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn resolve_llmtr_credential_ignores_llmtr_api_key_env() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("LLMTR_API_KEY", Some("llmtr-env-key"));
+        assert!(resolve_model_provider_credential("llmtr", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("llmtr", Some("  explicit-key  ")).as_deref(),
+            Some("explicit-key")
+        );
+    }
+
+    #[test]
+    fn llmtr_uses_canonical_provider_id_only() {
+        assert_eq!(canonicalize_v2_model_provider_name("llmtr"), "llmtr");
+        for alias in ["llmtr-cloud", "llmtr_com", "LLMTR"] {
+            assert_eq!(canonicalize_v2_model_provider_name(alias), alias);
+            assert!(
+                create_model_provider(alias, Some("provider-test-credential")).is_err(),
+                "{alias} must not select the llmtr family"
+            );
+        }
+    }
+
+    #[test]
+    fn llmtr_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let llmtr = providers
+            .iter()
+            .find(|provider| provider.name == "llmtr")
+            .expect("LLMTR provider should be listed");
+        assert_eq!(llmtr.display_name, "LLMTR");
+        assert!(!llmtr.local);
+        let provider = create_model_provider("llmtr", Some("provider-test-credential"))
+            .expect("LLMTR should construct through the OpenAI-compatible family factory");
+        assert_eq!(
+            provider.default_base_url(),
+            Some(zeroclaw_config::schema::LLMTR_DEFAULT_URL)
+        );
+        assert_eq!(provider.default_wire_api(), "chat_completions");
     }
 
     #[test]
@@ -3301,6 +3832,67 @@ model = "{MODEL}"
     }
 
     #[test]
+    fn sampling_params_config_fields_map_into_runtime_options() {
+        use zeroclaw_config::schema::{Config, ModelProviderConfig};
+        let entry = ModelProviderConfig {
+            top_p: Some(0.9),
+            top_k: Some(40),
+            min_p: Some(0.05),
+            ..Default::default()
+        };
+        let opts = model_provider_runtime_options_from_model_provider_entry(
+            &Config::default(),
+            Some(&entry),
+        );
+        assert_eq!(opts.top_p, Some(0.9));
+        assert_eq!(opts.top_k, Some(40));
+        assert_eq!(opts.min_p, Some(0.05));
+
+        let defaults =
+            model_provider_runtime_options_from_model_provider_entry(&Config::default(), None);
+        assert_eq!(defaults.top_p, None);
+        assert_eq!(defaults.top_k, None);
+        assert_eq!(defaults.min_p, None);
+    }
+
+    #[test]
+    fn bare_family_provider_ref_does_not_inherit_sampling_params() {
+        use zeroclaw_config::schema::{Config, CustomModelProviderConfig, ModelProviderConfig};
+        let mut config = Config::default();
+        let fallback = model_provider_runtime_options_from_model_provider_entry(
+            &config,
+            Some(&ModelProviderConfig {
+                top_p: Some(0.9),
+                top_k: Some(40),
+                min_p: Some(0.05),
+                ..Default::default()
+            }),
+        );
+
+        let bare = options_for_provider_ref(&config, "openai", &fallback);
+        assert_eq!(bare.top_p, None);
+        assert_eq!(bare.top_k, None);
+        assert_eq!(bare.min_p, None);
+
+        config.providers.models.custom.insert(
+            "local".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some("http://127.0.0.1:8080/v1".into()),
+                    top_p: Some(0.85),
+                    top_k: Some(0),
+                    min_p: Some(0.1),
+                    ..Default::default()
+                },
+            },
+        );
+        let dotted = options_for_provider_ref(&config, "custom.local", &fallback);
+        assert_eq!(dotted.top_p, Some(0.85));
+        assert_eq!(dotted.top_k, Some(0));
+        assert_eq!(dotted.min_p, Some(0.1));
+    }
+
+    #[test]
     fn openai_responses_alias_honors_configured_vision_capability() {
         use zeroclaw_config::schema::{
             Config, ModelProviderConfig, OpenAIModelProviderConfig, WireApi,
@@ -3571,6 +4163,32 @@ model = "{MODEL}"
         );
     }
 
+    /// An unset `timeout_secs` stays `None`, so each family's builder applies
+    /// its own default instead of a 120-second value filled in here.
+    #[test]
+    fn provider_runtime_options_from_config_leaves_unset_timeout_to_the_family() {
+        use zeroclaw_config::schema::{AnthropicModelProviderConfig, ModelProviderConfig};
+        let mut config = zeroclaw_config::schema::Config::default();
+        for (alias, timeout_secs) in [("unset", None), ("set", Some(45))] {
+            config.providers.models.anthropic.insert(
+                alias.to_string(),
+                AnthropicModelProviderConfig {
+                    base: ModelProviderConfig {
+                        timeout_secs,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+
+        for (alias, expected) in [("unset", None), ("set", Some(45))] {
+            let entry = config.providers.models.find("anthropic", alias);
+            let options = model_provider_runtime_options_from_model_provider_entry(&config, entry);
+            assert_eq!(options.provider_timeout_secs, expected, "alias {alias}");
+        }
+    }
+
     #[test]
     fn provider_runtime_options_from_config_propagates_tls_ca_cert_path() {
         // Regression guard: tls_ca_cert_path on a ModelProviderConfig entry must
@@ -3595,6 +4213,48 @@ model = "{MODEL}"
             Some("/tmp/example-ca.pem"),
             "tls_ca_cert_path must propagate from ModelProviderConfig to ModelProviderRuntimeOptions"
         );
+    }
+
+    #[test]
+    fn ollama_alias_unset_timeout_uses_family_default() {
+        use zeroclaw_config::schema::{
+            Config, ModelProviderConfig, OllamaModelProviderConfig, OpenAIModelProviderConfig,
+        };
+
+        let mut config = Config::default();
+        config
+            .providers
+            .models
+            .ollama
+            .insert("local".to_string(), OllamaModelProviderConfig::default());
+        let options = provider_runtime_options_for_alias(&config, "ollama", "local");
+        assert_eq!(options.provider_timeout_secs, None);
+
+        config.providers.models.ollama.insert(
+            "slow".to_string(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    timeout_secs: Some(30),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let options = provider_runtime_options_for_alias(&config, "ollama", "slow");
+        assert_eq!(options.provider_timeout_secs, Some(30));
+
+        config.providers.models.openai.insert(
+            "proxy".to_string(),
+            OpenAIModelProviderConfig {
+                base: ModelProviderConfig {
+                    kind: Some("ollama".to_string()),
+                    ..Default::default()
+                },
+            },
+        );
+        let options = provider_runtime_options_for_alias(&config, "openai", "proxy");
+        assert_eq!(options.provider_kind.as_deref(), Some("ollama"));
+        assert_eq!(options.provider_timeout_secs, None);
     }
 
     #[test]
@@ -3686,6 +4346,7 @@ model = "{MODEL}"
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -3701,6 +4362,116 @@ model = "{MODEL}"
             .take()
             .expect("server should capture request");
         assert_eq!(model, "new-model");
+        server.abort();
+    }
+
+    /// `reasoning_key` lives on `ModelProviderConfig` and must reach every
+    /// OpenAI-compatible family — not just `custom`.
+    #[test]
+    fn provider_runtime_options_from_config_propagates_reasoning_key() {
+        use zeroclaw_config::schema::{CustomModelProviderConfig, ModelProviderConfig};
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.providers.models.custom.insert(
+            "vllm".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    reasoning_key: Some("reasoning".to_string()),
+                    ..Default::default()
+                },
+            },
+        );
+        let entry = config.providers.models.find("custom", "vllm");
+        let options = model_provider_runtime_options_from_model_provider_entry(&config, entry);
+        assert_eq!(options.reasoning_key.as_deref(), Some("reasoning"));
+    }
+
+    #[test]
+    fn options_for_bare_provider_ref_does_not_inherit_fallback_reasoning_key() {
+        use zeroclaw_config::schema::{Config, ModelProviderConfig};
+        let config = Config::default();
+        let fallback = model_provider_runtime_options_from_model_provider_entry(
+            &config,
+            Some(&ModelProviderConfig {
+                reasoning_key: Some("reasoning".to_string()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(fallback.reasoning_key.as_deref(), Some("reasoning"));
+        let resolved = options_for_provider_ref(&config, "llamacpp", &fallback);
+        assert_eq!(resolved.reasoning_key, None);
+    }
+
+    #[tokio::test]
+    async fn factory_renames_reasoning_content_to_configured_key() {
+        use axum::extract::State;
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        async fn capture(
+            State(captured): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+            Json(body): Json<serde_json::Value>,
+        ) -> Json<serde_json::Value> {
+            captured.lock().unwrap().push(body);
+            Json(serde_json::json!({"choices": [{"message": {"content": "ok"}}]}))
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/chat/completions", post(capture))
+            .with_state(Arc::clone(&captured));
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // The assistant's replayed reasoning travels as `reasoning_content`
+        // in the request; `reasoning_key` must rename it on the wire.
+        let history = serde_json::json!({
+            "role": "assistant",
+            "content": "answer",
+            "reasoning_content": "thinking"
+        });
+        let messages = vec![
+            ChatMessage::assistant(history.to_string()),
+            ChatMessage::user("continue"),
+        ];
+
+        let options = ModelProviderRuntimeOptions {
+            reasoning_key: Some("reasoning".to_string()),
+            ..Default::default()
+        };
+        let provider = create_model_provider_with_options(
+            &format!("custom:http://{addr}"),
+            Some("test-key"),
+            &options,
+        )
+        .unwrap();
+        provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking_level: None,
+                    thinking: None,
+                },
+                "test-model",
+                None,
+            )
+            .await
+            .unwrap();
+
+        let body = captured.lock().unwrap().pop().unwrap();
+        let first = &body["messages"][0];
+        assert!(
+            first.get("reasoning").is_some(),
+            "reasoning_key must rename reasoning_content on the wire: {body}"
+        );
+        assert!(
+            first.get("reasoning_content").is_none(),
+            "canonical reasoning_content must be renamed away: {body}"
+        );
+
         server.abort();
     }
 
@@ -3775,6 +4546,7 @@ model = "{MODEL}"
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -3812,6 +4584,7 @@ model = "{MODEL}"
         let bare_request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -4149,8 +4922,16 @@ model = "{MODEL}"
             Some("https://api.inference.crusoecloud.com/v1")
         );
         assert_eq!(
+            default_model_provider_url("opper"),
+            Some("https://api.opper.ai/v3/compat")
+        );
+        assert_eq!(
             default_model_provider_url("cheaperinference"),
             Some("https://api.cheaperinference.com/v1")
+        );
+        assert_eq!(
+            default_model_provider_url("trustedrouter"),
+            Some("https://api.trustedrouter.com/v1")
         );
         assert_eq!(
             default_model_provider_url("bf16"),
@@ -4305,6 +5086,7 @@ model = "{MODEL}"
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test-model",
@@ -5918,6 +6700,49 @@ model = "{MODEL}"
             !message.contains("profile-resolved credential"),
             "a retired provider must not ask for credentials: {message}"
         );
+    }
+
+    #[test]
+    fn resilient_alias_accepts_azure_identity_fallback_without_an_api_key() -> anyhow::Result<()> {
+        use zeroclaw_config::schema::{AzureOpenAiAuthMethod, Config, ReliabilityConfig};
+
+        let mut config: Config = toml::from_str(
+            r#"
+[providers.models.openai.primary]
+model = "gpt-4o"
+api_key = "synthetic-key"
+fallback = ["azure.backup"]
+
+[providers.models.azure.backup]
+model = "gpt-4o"
+resource = "example-resource"
+deployment = "example-deployment"
+auth_method = "managed_identity"
+"#,
+        )?;
+        let build = |config: &Config| {
+            create_resilient_model_provider_for_alias(
+                config,
+                "openai",
+                "primary",
+                Some("synthetic-key"),
+                None,
+                &ReliabilityConfig::default(),
+                &ModelProviderRuntimeOptions::default(),
+            )
+        };
+        assert!(build(&config).is_ok());
+
+        config
+            .providers
+            .models
+            .azure
+            .get_mut("backup")
+            .unwrap()
+            .auth_method = AzureOpenAiAuthMethod::ApiKey;
+        let error = build(&config).err().unwrap().to_string();
+        assert!(error.contains("azure.backup") && error.contains("api_key"));
+        Ok(())
     }
 
     #[test]

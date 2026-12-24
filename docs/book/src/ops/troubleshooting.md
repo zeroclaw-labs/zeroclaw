@@ -148,14 +148,14 @@ Or, to edit a single stale field instead of wiping everything, use `zeroclaw con
 
 ### Homebrew install: config path mismatch
 
-Homebrew installs prefer `$HOMEBREW_PREFIX/var/zeroclaw/` (so `brew services` works) while the default config dir is `~/.zeroclaw/`. Set `ZEROCLAW_WORKSPACE` to the Homebrew path before running quickstart so the two paths line up:
+Homebrew installs prefer `$HOMEBREW_PREFIX/var/zeroclaw/` (so `brew services` works) while the default config dir is `~/.zeroclaw/`. Set `ZEROCLAW_DATA_DIR` to the Homebrew path before running quickstart so the two paths line up:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-export ZEROCLAW_WORKSPACE="$HOMEBREW_PREFIX/var/zeroclaw"
+export ZEROCLAW_DATA_DIR="$(brew --prefix)/var/zeroclaw"
 zeroclaw quickstart
 ```
 
@@ -348,8 +348,8 @@ embedding_query_prefix = "query: "
 ```
 
 Include any spaces or line breaks the model expects between the prefix and the
-query. SQLite and Qdrant apply the prefix to vector recall. Lucid uses it for
-its local SQLite search. SQLite's keyword search uses the original query.
+query. SQLite and Qdrant apply the prefix to vector recall. SQLite's keyword
+search uses the original query.
 
 Restart ZeroClaw after changing the prefix. Stored memories are embedded from
 their original text, so you can reuse existing vectors when only the prefix

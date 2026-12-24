@@ -11,9 +11,12 @@ pub mod layer;
 mod log_bridge;
 pub mod migrate;
 pub mod observer_bridge;
+mod orphan_sweep;
 pub mod reader;
 mod subscriber;
 mod temp_guard;
+#[cfg(test)]
+mod test_support;
 pub mod tool_io;
 pub mod writer;
 
@@ -81,8 +84,8 @@ pub use subscriber::{
 };
 pub use tool_io::{ToolIoCapture, capture_llm_request, capture_tool_input, capture_tool_output};
 pub use writer::{
-    active_log_path, active_log_query_scope, flush, flush_for_test, init_from_config,
-    llm_request_payload_policy, record_event, runtime_trace_path,
+    Unconfirmed, active_log_path, active_log_query_scope, drain_within, flush, flush_for_test,
+    flush_within, init_from_config, llm_request_payload_policy, record_event, runtime_trace_path,
 };
 
 mod r#macro;

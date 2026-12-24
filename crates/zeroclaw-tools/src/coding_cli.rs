@@ -6,20 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
-/// Environment variables coding CLI subprocesses may inherit after the
-/// executor clears the ambient environment.
-///
-/// Keep these lists shared so every adapter reconstructs the same base
-/// environment without propagating variables that are irrelevant to the host
-/// platform.
+/// Unix environment variables shared by coding CLI and MCP stdio subprocesses.
 #[cfg(not(target_os = "windows"))]
-#[cfg(any(
-    test,
-    feature = "tool-claude-code",
-    feature = "tool-codex-cli",
-    feature = "tool-opencode-cli"
-))]
-const SAFE_ENV_VARS: &[&str] = &[
+pub(crate) const SAFE_ENV_VARS: &[&str] = &[
     "PATH", "HOME", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "USER", "SHELL", "TMPDIR",
 ];
 
@@ -590,6 +579,88 @@ mod tests {
                     .expect("recorded command lock should not be poisoned")
                     .push(command);
                 Err(CodingCliExecutionError::Timeout)
+            }
+        }
+
+        #[cfg(any(unix, windows))]
+        struct UnicodeOutputExecutor;
+
+        #[cfg(any(unix, windows))]
+        #[async_trait]
+        impl CodingCliExecutor for UnicodeOutputExecutor {
+            async fn output(
+                &self,
+                _command: CodingCliCommand,
+            ) -> Result<Output, CodingCliExecutionError> {
+                #[cfg(unix)]
+                use std::os::unix::process::ExitStatusExt;
+                #[cfg(windows)]
+                use std::os::windows::process::ExitStatusExt;
+
+                Ok(Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: "a🦀éZ".as_bytes().to_vec(),
+                    stderr: b"diagnostic".to_vec(),
+                })
+            }
+        }
+
+        #[cfg(any(unix, windows))]
+        #[tokio::test]
+        async fn every_adapter_caps_unicode_stdout_at_a_complete_codepoint() {
+            let workspace = tempfile::tempdir().unwrap();
+            let security = Arc::new(SecurityPolicy {
+                autonomy: AutonomyLevel::Full,
+                workspace_dir: workspace.path().to_path_buf(),
+                ..SecurityPolicy::default()
+            });
+            let executor = Arc::new(UnicodeOutputExecutor);
+            for (cap, expected) in [
+                (0, "\n... [output truncated]"),
+                (4, "a\n... [output truncated]"),
+                (5, "a🦀\n... [output truncated]"),
+                (8, "a🦀éZ"),
+            ] {
+                let tools: Vec<Box<dyn Tool>> = vec![
+                    Box::new(ClaudeCodeTool::new_with_executor(
+                        security.clone(),
+                        ClaudeCodeConfig {
+                            max_output_bytes: cap,
+                            ..ClaudeCodeConfig::default()
+                        },
+                        executor.clone(),
+                    )),
+                    Box::new(CodexCliTool::new_with_executor(
+                        security.clone(),
+                        CodexCliConfig {
+                            max_output_bytes: cap,
+                            ..CodexCliConfig::default()
+                        },
+                        executor.clone(),
+                    )),
+                    Box::new(OpenCodeCliTool::new_with_executor(
+                        security.clone(),
+                        OpenCodeCliConfig {
+                            max_output_bytes: cap,
+                            ..OpenCodeCliConfig::default()
+                        },
+                        executor.clone(),
+                    )),
+                ];
+                for tool in tools {
+                    let result = tool
+                        .execute(serde_json::json!({"prompt": "output probe"}))
+                        .await
+                        .unwrap();
+                    assert!(result.success, "{} at cap {cap}", tool.name());
+                    assert_eq!(
+                        result.output.as_str(),
+                        expected,
+                        "{} at cap {cap}",
+                        tool.name()
+                    );
+                    assert_eq!(result.error.as_deref(), Some("diagnostic"));
+                }
             }
         }
 

@@ -107,10 +107,12 @@ mod tests {
             api_base_url: zeroclaw_config::schema::TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            stream_reasoning: zeroclaw_config::schema::StreamReasoningMode::Off,
             multi_message_delay_ms: 800,
             interrupt_on_new_message: false,
             mention_only: false,
             trusted_groups: vec![],
+            trusted_dm_users: vec![],
             unauthorized_message: None,
             per_user_session: true,
             passive_group_context: false,
@@ -123,6 +125,7 @@ mod tests {
             debounce_ms: None,
 
             rich_messages: false,
+            send_transcript: false,
         };
 
         let discord = DiscordConfig {
@@ -150,6 +153,9 @@ mod tests {
         };
 
         let lark = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "app-id".into(),
             app_secret: "app-secret".into(),
@@ -166,6 +172,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let nextcloud_talk = NextcloudTalkConfig {
             enabled: true,
