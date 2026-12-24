@@ -280,9 +280,12 @@ path. Their inclusion, accounting, or refusal needs a decision and verified
 implementation before enabling them for Goal work.
 
 The execution contracts described here do not by themselves enable a Goal
-host. Before enabling one, the host must durably fence a tool phase until its
-validated history is saved. Otherwise a crash after a tool runs but before its
-history is saved could leave a resumable Goal without that history. Private
+host. Before enabling one, the host must ensure that a committed Start or
+Resume cannot leave a running epoch without an executor if the command is
+cancelled or its status projection fails. It must also durably fence a tool
+phase until its validated history is saved. Otherwise a crash after a tool
+runs but before its history is saved could leave a resumable Goal without that
+history. Private
 session-prompt exchanges must be omitted as complete inseparable blocks from
 replayed Goal context; separable results and stored history must be preserved.
 
