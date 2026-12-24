@@ -444,11 +444,17 @@ impl Tool for ShellTool {
         let memory_ceiling =
             super::memory_ceiling::MemoryCeiling::prepare(self.security.shell_max_memory_mb)
                 .map_err(|error| {
-                    anyhow::Error::msg(format!("Failed to prepare memory limit: {error}"))
+                    anyhow::Error::msg(crate::i18n::get_required_cli_string_with_args(
+                        "tool-shell-memory-prepare-failed",
+                        &[("error", &error.to_string())],
+                    ))
                 })?;
         if let Some(ceiling) = memory_ceiling.as_ref() {
             ceiling.attach_pre_exec(&mut cmd).map_err(|error| {
-                anyhow::Error::msg(format!("Failed to prepare memory limit: {error}"))
+                anyhow::Error::msg(crate::i18n::get_required_cli_string_with_args(
+                    "tool-shell-memory-prepare-failed",
+                    &[("error", &error.to_string())],
+                ))
             })?;
         }
 
@@ -476,7 +482,10 @@ impl Tool for ShellTool {
             && let Some(ceiling) = memory_ceiling.as_ref()
         {
             ceiling.attach_pre_exec(&mut cmd).map_err(|error| {
-                anyhow::Error::msg(format!("Failed to prepare memory limit: {error}"))
+                anyhow::Error::msg(crate::i18n::get_required_cli_string_with_args(
+                    "tool-shell-memory-prepare-failed",
+                    &[("error", &error.to_string())],
+                ))
             })?;
         }
 
