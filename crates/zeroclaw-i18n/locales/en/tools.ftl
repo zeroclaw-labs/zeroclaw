@@ -23,6 +23,18 @@ tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI fo
 
 tool-browser-open = Open an approved HTTPS URL in the system browser. Security constraints: allowlist-only domains, no local/private hosts, no scraping.
 
+tool-capability-status = Report whether a named capability can satisfy an intent now. V1 accepts only capability=browser. Read-only point-in-time guidance: it does not enable backends, change policy, or grant browser access. Destination and action policy still apply to each request. computer_use stays unknown until the desktop-control contract is implemented.
+tool-capability-status-guidance-disabled = Browser automation is disabled. Set browser.automation_enabled to true for an agent that needs it. This query does not enable the backend.
+tool-capability-status-guidance-unsupported-build = The selected rust-native browser backend is not present in this build. Rebuild with the browser-native feature, or choose a compiled backend.
+tool-capability-status-guidance-missing-configuration = Required non-secret browser configuration is absent or invalid. Check browser.backend and browser.timeout_secs. This query does not change configuration.
+tool-capability-status-guidance-dependency-unavailable = The selected browser backend could not be reached by a bounded probe. Install or start the local agent-browser CLI or WebDriver. This query does not install software or start a sidecar.
+tool-capability-status-guidance-policy-blocked = This agent's effective tool or security policy excludes browser automation. Ask the operator to adjust policy. This query cannot grant access.
+tool-capability-status-guidance-available = A browser-specific backend is currently usable. Destination and action policy still apply to each request, and execution revalidates readiness.
+tool-capability-status-guidance-unknown-computer-use = computer_use is not ordinary browser readiness. Desktop observation and input stay unresolved until the desktop-control contract is implemented. A reachable sidecar does not make browser automation available.
+tool-capability-status-guidance-unknown-probe = Browser readiness could not be established safely because a bounded probe did not complete. Retry later. This query does not start a backend.
+tool-capability-status-guidance-unsupported-capability = V1 capability_status accepts only capability=browser.
+tool-capability-status-error-unsupported-capability = capability_status V1 supports only capability=browser.
+
 tool-calculator-error-non-finite = Result is not a finite number ({ $value }); the inputs overflow or are outside the function's domain
 
 tool-channel-room = Create rooms and invite users through an active channel. Provide a channel key such as 'matrix.default', action 'create_room' or 'invite_user', and the action-specific room fields.

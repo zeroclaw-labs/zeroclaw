@@ -49,6 +49,8 @@ The `[browser]` section gates two separate tools:
 | `browser.enabled` | `true` | `browser_open`: hand a URL to the system browser. No scraping, no page interaction |
 | `browser.automation_enabled` | `false` | `browser`: the full Chrome/Chromium automation tool documented on this page (navigate, click, type, read page content) |
 
+The agent-facing `capability_status` tool stays registered when automation is off, so the agent can ask whether browser automation is disabled, blocked by policy, missing from this build, missing configuration, waiting on a local dependency, or currently usable. The query is point-in-time guidance: it does not enable a backend, change policy, or grant access, and `browser` execution revalidates the same conditions. `computer_use` stays `unknown` because desktop observation and input are a separate unresolved contract.
+
 Automation drives a browser that may already be logged into your accounts, so it is **opt-in**: turn it on explicitly, and only for agents that need it. It is also not on the default `auto_approve` list, so each `browser` call goes through the normal approval gate unless a risk profile's `auto_approve` contains `"browser"`.
 
 When upgrading, an existing risk profile may retain `"browser"` in `auto_approve` from the previous forced merge into that list. Automation remains disabled until you set `automation_enabled = true`, but once enabled, that retained entry can suppress approval prompts. Remove `"browser"` from the profile's `auto_approve` list when prompting is required.

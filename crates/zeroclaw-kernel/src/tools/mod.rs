@@ -49,6 +49,8 @@ pub use zeroclaw_tools::browser_open::BrowserOpenTool;
 pub use zeroclaw_tools::calculator::CalculatorTool;
 pub use zeroclaw_tools::canvas::{ALLOWED_CONTENT_TYPES, MAX_CONTENT_SIZE};
 pub use zeroclaw_tools::canvas::{CanvasStore, CanvasTool};
+#[cfg(feature = "tools-external")]
+pub use zeroclaw_tools::capability_status::CapabilityStatusTool;
 pub use zeroclaw_tools::channel_room::ChannelRoomTool;
 #[cfg(feature = "tool-claude-code")]
 pub use zeroclaw_tools::claude_code::ClaudeCodeTool;
@@ -2566,6 +2568,24 @@ fn all_tools_with_runtime_on_thread(
                 );
             }
         }
+    }
+
+    // Read-only browser readiness stays available even when automation is
+    // disabled or the `browser` execution tool is excluded, so the agent can
+    // distinguish those states. Registration does not grant browser access.
+    #[cfg(feature = "tools-external")]
+    if select_tool!("capability_status") {
+        register_tool!(
+            "capability_status",
+            Arc::new(RateLimitedTool::new(
+                CapabilityStatusTool::new(
+                    security.clone(),
+                    browser_config,
+                    root_config.tools.is_enabled("browser"),
+                ),
+                security.clone(),
+            ))
+        );
     }
 
     // Full browser automation (pluggable backend) is a separate opt-in from
@@ -6846,6 +6866,10 @@ permissions = ["http_client"]
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert!(names.contains(&"browser_open"));
+        assert!(
+            names.contains(&"capability_status"),
+            "capability_status must remain available when browser automation is disabled"
+        );
         assert!(
             !names.contains(&"browser"),
             "[browser] enabled must gate browser_open only; full automation \

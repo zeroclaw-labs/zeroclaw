@@ -491,6 +491,11 @@ pub const BUILTIN_TOOLS: &[BuiltinToolSpec] = &[
         compilation: BuiltinToolCompilation::External,
     },
     BuiltinToolSpec {
+        name: "capability_status",
+        tier: ToolTier::Optional,
+        compilation: BuiltinToolCompilation::External,
+    },
+    BuiltinToolSpec {
         name: "browser_delegate",
         tier: ToolTier::Optional,
         compilation: BuiltinToolCompilation::External,

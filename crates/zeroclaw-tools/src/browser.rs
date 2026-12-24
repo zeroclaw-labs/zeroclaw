@@ -86,8 +86,9 @@ pub struct BrowserTool {
     native_state: tokio::sync::Mutex<native_backend::NativeBrowserState>,
 }
 
+/// Browser backend identity owned by the browser implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BrowserBackendKind {
+pub enum BrowserBackendKind {
     AgentBrowser,
     RustNative,
     ComputerUse,
@@ -96,7 +97,7 @@ enum BrowserBackendKind {
 
 /// Outcome of the bounded `agent-browser --version` probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AgentBrowserProbe {
+pub enum AgentBrowserProbe {
     Available,
     /// The executable is missing, cannot start, or exits with a failure.
     Unusable,
@@ -112,7 +113,8 @@ enum ResolvedBackend {
 }
 
 impl BrowserBackendKind {
-    fn parse(raw: &str) -> anyhow::Result<Self> {
+    /// Parse a configured `browser.backend` value.
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let key = raw.trim().to_ascii_lowercase().replace('-', "_");
         match key.as_str() {
             "agent_browser" | "agentbrowser" => Ok(Self::AgentBrowser),
@@ -125,12 +127,82 @@ impl BrowserBackendKind {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    /// Stable backend name used by configuration and readiness results.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::AgentBrowser => "agent_browser",
             Self::RustNative => "rust_native",
             Self::ComputerUse => "computer_use",
             Self::Auto => "auto",
+        }
+    }
+}
+
+/// Whether this build includes the rust-native browser backend.
+pub fn rust_native_backend_compiled() -> bool {
+    cfg!(feature = "browser-native")
+}
+
+/// Bounded WebDriver reachability probe owned by the rust-native backend.
+pub fn rust_native_backend_available(
+    native_headless: bool,
+    webdriver_url: &str,
+    chrome_path: Option<&str>,
+) -> bool {
+    #[cfg(feature = "browser-native")]
+    {
+        native_backend::NativeBrowserState::is_available(
+            native_headless,
+            webdriver_url,
+            chrome_path,
+        )
+    }
+    #[cfg(not(feature = "browser-native"))]
+    {
+        let _ = (native_headless, webdriver_url, chrome_path);
+        false
+    }
+}
+
+/// Probe the installed `agent-browser` CLI, or a test override path.
+pub async fn probe_agent_browser_cli(bin: Option<&std::path::Path>) -> AgentBrowserProbe {
+    let command = match bin {
+        Some(path) => Command::new(path),
+        None => {
+            let cmd = if cfg!(target_os = "windows") {
+                "agent-browser.cmd"
+            } else {
+                "agent-browser"
+            };
+            Command::new(cmd)
+        }
+    };
+    probe_agent_browser_command(command, AGENT_BROWSER_PROBE_TIMEOUT).await
+}
+
+/// Bounded `--version` probe: a wedged CLI must make the backend read as
+/// unavailable instead of hanging the agent turn indefinitely. The timeout
+/// stays distinct from a missing CLI so backend selection can report it.
+async fn probe_agent_browser_command(
+    mut command: Command,
+    deadline: Duration,
+) -> AgentBrowserProbe {
+    command
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(deadline, command.status()).await {
+        Ok(Ok(status)) if status.success() => AgentBrowserProbe::Available,
+        Ok(_) => AgentBrowserProbe::Unusable,
+        Err(_) => {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                "agent-browser availability probe timed out; treating backend as unavailable"
+            );
+            AgentBrowserProbe::TimedOut
         }
     }
 }
@@ -290,40 +362,16 @@ impl BrowserTool {
 
     /// Check if agent-browser CLI is available
     pub async fn is_agent_browser_available() -> bool {
-        Self::probe_installed_agent_browser().await == AgentBrowserProbe::Available
+        probe_agent_browser_cli(None).await == AgentBrowserProbe::Available
     }
 
-    async fn probe_installed_agent_browser() -> AgentBrowserProbe {
-        let cmd = if cfg!(target_os = "windows") {
-            "agent-browser.cmd"
-        } else {
-            "agent-browser"
-        };
-        Self::probe_agent_browser(Command::new(cmd), AGENT_BROWSER_PROBE_TIMEOUT).await
+    async fn probe_installed_agent_browser(&self) -> AgentBrowserProbe {
+        probe_agent_browser_cli(self.agent_browser_bin.as_deref()).await
     }
 
-    /// Bounded `--version` probe: a wedged CLI must make the backend read as
-    /// unavailable instead of hanging the agent turn indefinitely. The timeout
-    /// stays distinct from a missing CLI so backend selection can report it.
-    async fn probe_agent_browser(mut command: Command, deadline: Duration) -> AgentBrowserProbe {
-        command
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        match tokio::time::timeout(deadline, command.status()).await {
-            Ok(Ok(status)) if status.success() => AgentBrowserProbe::Available,
-            Ok(_) => AgentBrowserProbe::Unusable,
-            Err(_) => {
-                ::zeroclaw_log::record!(
-                    DEBUG,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "agent-browser availability probe timed out; treating backend as unavailable"
-                );
-                AgentBrowserProbe::TimedOut
-            }
-        }
+    #[cfg(test)]
+    async fn probe_agent_browser(command: Command, deadline: Duration) -> AgentBrowserProbe {
+        probe_agent_browser_command(command, deadline).await
     }
 
     /// Backward-compatible alias.
@@ -336,13 +384,13 @@ impl BrowserTool {
     }
 
     fn rust_native_compiled() -> bool {
-        cfg!(feature = "browser-native")
+        rust_native_backend_compiled()
     }
 
     fn rust_native_available(&self) -> bool {
         #[cfg(feature = "browser-native")]
         {
-            native_backend::NativeBrowserState::is_available(
+            rust_native_backend_available(
                 self.native_headless,
                 &self.native_webdriver_url,
                 self.native_chrome_path.as_deref(),
@@ -443,7 +491,7 @@ impl BrowserTool {
         let configured = self.configured_backend()?;
 
         match configured {
-            BrowserBackendKind::AgentBrowser => match Self::probe_installed_agent_browser().await {
+            BrowserBackendKind::AgentBrowser => match self.probe_installed_agent_browser().await {
                 AgentBrowserProbe::Available => Ok(ResolvedBackend::AgentBrowser),
                 AgentBrowserProbe::TimedOut => {
                     anyhow::bail!(Self::probe_timeout_message(configured, None))
@@ -485,7 +533,7 @@ impl BrowserTool {
                 if Self::rust_native_compiled() && self.rust_native_available() {
                     return Ok(ResolvedBackend::RustNative);
                 }
-                let agent_browser = Self::probe_installed_agent_browser().await;
+                let agent_browser = self.probe_installed_agent_browser().await;
                 if agent_browser == AgentBrowserProbe::Available {
                     return Ok(ResolvedBackend::AgentBrowser);
                 }
