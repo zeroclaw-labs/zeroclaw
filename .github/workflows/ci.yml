@@ -258,6 +258,9 @@ jobs:
       - name: Test docs stable metadata promotion
         run: python3 scripts/docs/promote_stable_test.py
 
+      - name: Test Semgrep advisory comment script
+        run: python3 scripts/ci/semgrep_advisory_comment_test.py
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.nvmrc'

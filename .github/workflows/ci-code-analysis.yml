@@ -4,10 +4,12 @@
 #   config-layer surfaces CodeQL does not cover — GitHub Actions YAML, Dockerfiles,
 #   shell, HTML). On PRs it runs diff-aware (--baseline-commit) so only findings the
 #   branch introduces are reported; on master push it does a full scan. Results upload
-#   as SARIF to the GitHub Security tab. Report-only (no --error) — surfaced, never
-#   gating. .semgrepignore suppresses known false-positive surfaces (tests, examples,
-#   docs theme). Before upload, the SARIF drops findings silenced inline with
-#   `nosemgrep`.
+#   as SARIF to the GitHub Security tab. On same-repository pull requests the job
+#   also posts one advisory comment that updates in place. Report-only (no --error)
+#   — surfaced, never gating. Fork pull requests skip the comment because the
+#   token is read-only. .semgrepignore suppresses known false-positive surfaces
+#   (tests, examples, docs theme). Before upload, the SARIF drops findings
+#   silenced inline with `nosemgrep`.
 #
 # Deep CodeQL taint analysis (Rust and JS/TS) lives in the sibling codeql.yml
 # (master push + daily schedule + manual dispatch). It is deliberately not
@@ -39,11 +41,13 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      pull-requests: write     # advisory comment on same-repository pull requests
       security-events: write   # upload SARIF to the Security tab
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0   # full history so diff-aware --baseline-commit can reach the PR base
+          persist-credentials: false
       - name: Configure Google Docker Hub mirror
         run: |
           set -euo pipefail
@@ -102,3 +106,16 @@ jobs:
         with:
           sarif_file: semgrep.sarif
           category: semgrep
+      - name: Test advisory comment script
+        if: always()
+        run: python3 scripts/ci/semgrep_advisory_comment_test.py
+      - name: Post advisory Semgrep findings comment
+        if: >-
+          always()
+          && github.event_name == 'pull_request'
+          && hashFiles('semgrep.sarif') != ''
+          && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 scripts/ci/semgrep_advisory_comment.py --sarif semgrep.sarif --pr "${PR_NUMBER}"

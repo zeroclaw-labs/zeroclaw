@@ -71,6 +71,8 @@ Recovery calls the pinned `Swatinem/rust-cache` action directly with `shared-key
 
 Runs Semgrep on pull requests to `master` and pushes to `master`, then uploads SARIF. The job configures Docker to check Google's public `mirror.gcr.io` cache first, preserving existing daemon settings and other mirrors. The Semgrep image keeps its canonical Docker Hub name and pinned digest; Docker falls back to Docker Hub on a cache miss. No registry credentials or Google account are required, including for fork PRs. A cache miss can still encounter Docker Hub's pull limits.
 
+On same-repository pull requests, `scripts/ci/semgrep_advisory_comment.py` posts one advisory comment from the filtered diff-aware SARIF. The comment updates in place on later runs and is removed when the branch introduces no findings. The scan stays report-only and never gates merge. Fork pull requests skip the comment because the `pull_request` token is read-only; the workflow does not use `pull_request_target` and does not run fork code with a write token.
+
 ### Mutation Report (`ci-mutants.yml`)
 
 Add the `ci:mutants` label to a pull request targeting `master` to opt in. Adding the label starts the workflow for the current revision, and pushes run it again while the label remains, the same way `ci:windows` works. The label is a compute-cost switch, not a security approval.
