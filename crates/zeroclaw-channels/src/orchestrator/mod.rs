@@ -19718,6 +19718,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
         .map(|registry| registry.start_generation());
     let config_arc = authority.live_handle();
     let config: Config = config_arc.read().clone();
+    listener_updates::read_switches(&config);
     let any_agent_provider_resolves = config
         .agents
         .iter()
@@ -20571,8 +20572,9 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
 /// says `enabled = false`. The listener collector skips such an instance, but
 /// cron announcements and one-off sends build a transport from config without
 /// a live instance, so the switch is honoured here, once for every channel
-/// type. An instance with no config block passes, and is left to the
-/// caller's own "not configured" error.
+/// type. A listener turned off after `config` was read is refused too. An
+/// instance with no config block passes, and is left to the caller's own
+/// "not configured" error.
 fn refuse_disabled_channel_instance(
     config: &Config,
     channel_type: &str,
@@ -20586,9 +20588,10 @@ fn refuse_disabled_channel_instance(
         other => other,
     }
     .replace('-', "_");
-    let disabled = config.channels_by_alias().iter().any(|info| {
-        info.channel_type.replace('-', "_") == table && info.alias == alias && !info.enabled
-    });
+    let disabled =
+        config.channels_by_alias().iter().any(|info| {
+            info.channel_type.replace('-', "_") == table && info.alias == alias && !info.enabled
+        }) || listener_updates::is_turned_off(&composite_channel_key(&table, Some(alias)));
     if !disabled {
         return Ok(());
     }
@@ -20639,20 +20642,12 @@ pub async fn deliver_announcement(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if let Some(registry) = registry_snapshot {
-        if let Some(ch) = registry
+    if let Some(registry) = registry_snapshot
+        && let Some(ch) = registry
             .get(channel)
             .or_else(|| registry.get(&channel.to_ascii_lowercase()))
-        {
-            return ch.send(&make_msg(&safe_output)).await;
-        }
-        // A captured job config predates the registry update. A managed
-        // transport must never be rebuilt from an obsolete token on a miss.
-        if channel.split_once('.').is_some_and(|(family, _)| {
-            family.eq_ignore_ascii_case("telegram") || family.eq_ignore_ascii_case("slack")
-        }) {
-            return Err(anyhow::Error::msg("channel listener is unavailable"));
-        }
+    {
+        return ch.send(&make_msg(&safe_output)).await;
     }
 
     let (raw_type, alias) = channel.split_once('.').ok_or_else(|| {
@@ -70843,6 +70838,79 @@ Done."#;
             };
             assert!(!msg.contains("is disabled"), "{channel}: {msg}");
         }
+    }
+
+    /// The daemon's registry exists before its listeners do, and never holds
+    /// an instance that no agent owns. Neither stops a delivery.
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    async fn an_instance_without_a_listener_is_still_delivered_to() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+        let previous = CRON_CHANNEL_REGISTRY.read().unwrap().clone();
+        let _restore = CronChannelRegistryRestore(previous);
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "result": {"message_id": 1}
+            })))
+            .mount(&server)
+            .await;
+        let mut config = config_with_disabled_work_instances(true);
+        config
+            .channels
+            .telegram
+            .get_mut("work")
+            .unwrap()
+            .api_base_url = server.uri();
+        let sibling = ConfiguredChannel {
+            display_name: "Telegram",
+            alias: Some("sibling".to_string()),
+            channel: mock_channel("telegram"),
+        };
+
+        prepare_live_channel_registry(true);
+        for (state, listeners) in [("starting", vec![]), ("running", vec![sibling])] {
+            let _lease = (!listeners.is_empty()).then(|| publish_cron_channel_registry(&listeners));
+            deliver_announcement(
+                &config,
+                "telegram.work",
+                "100",
+                None,
+                zeroclaw_api::channel::LinkUnfurl::default(),
+                "hi",
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{state}: {error:#}"));
+        }
+        let requests = server.received_requests().await.unwrap();
+        let paths: Vec<_> = requests.iter().map(|sent| sent.url.path()).collect();
+        assert_eq!(paths, ["/bot123:test/sendMessage"; 2]);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_instance_is_named_while_the_daemon_runs() {
+        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+        let previous = CRON_CHANNEL_REGISTRY.read().unwrap().clone();
+        let _restore = CronChannelRegistryRestore(previous);
+        prepare_live_channel_registry(true);
+        let error = deliver_announcement(
+            &config_with_disabled_work_instances(false),
+            "telegram.work",
+            "100",
+            None,
+            zeroclaw_api::channel::LinkUnfurl::default(),
+            "hi",
+        )
+        .await
+        .expect_err("a disabled instance must not be delivered to");
+        assert!(
+            error
+                .to_string()
+                .contains("[channels.telegram.work] is disabled"),
+            "{error:#}"
+        );
     }
 
     #[test]

@@ -3,12 +3,32 @@
 use super::{
     ActiveChannelAliases, Config, ConfiguredChannel, ListenerTasks, composite_channel_key,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::channel::ListenerHealth;
 use zeroclaw_runtime::live_config_authority::{ListenerOwner, ListenerReceipt, PreparedListener};
+
+/// Telegram and Slack channels that are off in the daemon's current config. A
+/// scheduled job, a heartbeat or a running turn keeps the config it started
+/// from, where one of them may still be on.
+static TURNED_OFF: parking_lot::RwLock<BTreeSet<String>> =
+    parking_lot::RwLock::new(BTreeSet::new());
+
+pub(super) fn is_turned_off(key: &str) -> bool {
+    TURNED_OFF.read().contains(key)
+}
+
+/// Take the switches from the config a supervisor starts with.
+pub(super) fn read_switches(config: &Config) {
+    *TURNED_OFF.write() = config
+        .channels_by_alias()
+        .iter()
+        .filter(|info| matches!(info.channel_type.as_str(), "telegram" | "slack") && !info.enabled)
+        .map(|info| composite_channel_key(&info.channel_type, Some(&info.alias)))
+        .collect();
+}
 
 pub(super) struct Command {
     pub(super) family: String,
@@ -177,6 +197,11 @@ impl ListenerOwner for Owner {
         let family = family.clone();
         let alias = alias.clone();
         Ok(Some(Box::new(move |receipt| {
+            if enable {
+                TURNED_OFF.write().remove(&key);
+            } else {
+                TURNED_OFF.write().insert(key);
+            }
             if let Some(cancel) = retired {
                 cancel.cancel();
             }
