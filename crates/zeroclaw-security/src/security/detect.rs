@@ -1234,13 +1234,15 @@ mod tests {
     }
 
     /// This process can be short of file descriptors or threads when it asks a
-    /// launcher something. That says nothing about the backend, so it is not
-    /// taken for a missing one, and no command is wrapped with less protection
-    /// than the backend has.
+    /// launcher something, or get only a part of the answer. That says nothing
+    /// about the backend, so it is not taken for a missing one, and no command
+    /// is wrapped with less protection than the backend has.
     #[cfg(unix)]
     #[test]
     fn a_launcher_that_could_not_be_heard_is_not_taken_for_a_missing_one() {
-        let Some(launchers) = TestLaunchers::on_path("#!/bin/sh\nexit 0\n") else {
+        let Some(launchers) =
+            TestLaunchers::on_path("#!/bin/sh\n[ ! -e \"${0%/*}/killed\" ] || kill -9 $$\n")
+        else {
             return;
         };
         let mut open_files = libc::rlimit {
@@ -1260,8 +1262,21 @@ mod tests {
             assert_eq!(set, 0);
         };
         let no_threads = |short: bool| super::super::launcher::TEST_NO_READERS.set(short);
-        let shortages: [(&str, &dyn Fn(bool)); 2] =
-            [("files", &no_files), ("threads", &no_threads)];
+        let no_end = |short: bool| super::super::launcher::TEST_CUT_SHORT.set(short);
+        let no_life = |short: bool| {
+            let killed = launchers.0.join("killed");
+            if short {
+                std::fs::write(killed, "").unwrap();
+            } else {
+                std::fs::remove_file(killed).unwrap();
+            }
+        };
+        let shortages: [(&str, &dyn Fn(bool)); 4] = [
+            ("files", &no_files),
+            ("threads", &no_threads),
+            ("end of the answer", &no_end),
+            ("launcher left alive", &no_life),
+        ];
         let echo = || std::process::Command::new("/bin/echo");
         for (backend, launcher, questions) in launchers.backends() {
             let built_before = create(backend);

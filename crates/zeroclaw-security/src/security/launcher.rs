@@ -17,6 +17,9 @@ thread_local! {
     /// Whether this process has no thread left to read an answer with.
     pub(super) static TEST_NO_READERS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Whether reading an answer fails before its end.
+    pub(super) static TEST_CUT_SHORT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 fn answer_limit() -> Duration {
@@ -31,10 +34,10 @@ fn answer_limit() -> Duration {
 const UNHEARD: io::ErrorKind = io::ErrorKind::TimedOut;
 
 /// Whether an error from [`output`] says nothing about the launcher: it did
-/// not answer in time, or this process could not start it or read its answer,
-/// for want of a file descriptor or a thread for example. A caller must not
-/// take such a launcher for a missing one, because the fallback for a missing
-/// backend is no sandbox at all.
+/// not answer in time or was killed before it could, or this process could not
+/// start it or read all of its answer, for want of a file descriptor or a
+/// thread for example. A caller must not take such a launcher for a missing
+/// one, because the fallback for a missing backend is no sandbox at all.
 pub(super) fn unheard(error: &io::Error) -> bool {
     error.kind() == UNHEARD
 }
@@ -61,7 +64,12 @@ pub(super) fn output(command: &mut Command) -> io::Result<Output> {
     if answer.is_err() {
         kill(&mut child);
     }
-    answer.map_err(not_heard)
+    let answer = answer.map_err(not_heard)?;
+    // Ended by a signal, it may have had more to say.
+    if answer.status.code().is_none() {
+        return Err(not_heard(io::Error::other(answer.status.to_string())));
+    }
+    Ok(answer)
 }
 
 fn answer_within(child: &mut Child, limit: Duration) -> io::Result<Output> {
@@ -75,8 +83,8 @@ fn answer_within(child: &mut Child, limit: Duration) -> io::Result<Output> {
     };
     let stdout = read_to_end(child.stdout.take())?;
     let stderr = read_to_end(child.stderr.take())?;
-    let stdout = stdout.recv_timeout(left()).map_err(|_| out_of_time())?;
-    let stderr = stderr.recv_timeout(left()).map_err(|_| out_of_time())?;
+    let stdout = stdout.recv_timeout(left()).map_err(|_| out_of_time())??;
+    let stderr = stderr.recv_timeout(left()).map_err(|_| out_of_time())??;
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Output {
@@ -94,20 +102,28 @@ fn answer_within(child: &mut Child, limit: Duration) -> io::Result<Output> {
 
 /// Read a pipe on a thread of its own, so that neither pipe can fill up while
 /// the other is read, and so that the wait for them can end.
-fn read_to_end(pipe: Option<impl Read + Send + 'static>) -> io::Result<Receiver<Vec<u8>>> {
+fn read_to_end(
+    pipe: Option<impl Read + Send + 'static>,
+) -> io::Result<Receiver<io::Result<Vec<u8>>>> {
     #[cfg(test)]
     if TEST_NO_READERS.get() {
         return Err(io::ErrorKind::WouldBlock.into());
     }
+    #[cfg(test)]
+    let cut_short = TEST_CUT_SHORT.get();
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("sandbox-launcher-output".into())
         .spawn(move || {
             let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            let _ = sender.send(bytes);
+            let read = pipe.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut bytes));
+            #[cfg(test)]
+            let read = if cut_short {
+                read.and(Err(io::ErrorKind::BrokenPipe.into()))
+            } else {
+                read
+            };
+            let _ = sender.send(read.map(|_| bytes));
         })?;
     Ok(receiver)
 }
