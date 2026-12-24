@@ -120,11 +120,13 @@ pub(crate) const SESSION_PROMPT_TEXT_RESULT_MARKER: &str = "\n[Session-prompt to
 /// They are provider input, not diagnostic, hook, or telemetry content.
 pub(crate) fn redact_session_prompt_attachments_for_export(prompt: &str) -> Cow<'_, str> {
     let section = zeroclaw_infra::session_prompts::SESSION_PROMPTS_SECTION_PREFIX;
-    let Some(offset) = prompt.find(section) else {
+    let Some((host, _)) = prompt.split_once(section) else {
         return Cow::Borrowed(prompt);
     };
-    let host = prompt[..offset].trim_end();
-    Cow::Owned(format!("{host}{SESSION_PROMPTS_EXPORT_MARKER}"))
+    Cow::Owned(format!(
+        "{}{SESSION_PROMPTS_EXPORT_MARKER}",
+        host.trim_end()
+    ))
 }
 
 /// Replace sensitive session-prompt tool exchanges at non-provider export
