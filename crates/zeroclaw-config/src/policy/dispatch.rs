@@ -616,13 +616,15 @@ mod tests {
         let publish = |setting: &str, value: &str| {
             let mut next = original.as_ref().clone();
             next.set_prop(setting, value).unwrap();
+            let [before, after] = [original.as_ref(), &next].map(|c| c.get_prop(setting).unwrap());
+            assert_ne!(before, after, "{setting}");
             live.publish(live.next_revision().unwrap(), next).unwrap();
         };
 
         for (setting, value) in [
             (
                 "risk_profiles.peer.allowed_commands",
-                r#"["pwd", "", "echo"]"#,
+                r#"["pwd", " ", "echo"]"#,
             ),
             ("risk_profiles.peer.approval_preview_chars", "100"),
             ("runtime_profiles.peer.compact_context", "true"),
