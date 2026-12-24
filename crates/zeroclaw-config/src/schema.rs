@@ -17248,8 +17248,9 @@ pub struct RuntimeProfileConfig {
     /// Opt-in native shell/skill subprocess memory threshold in MiB. `0` disables
     /// monitoring. Linux applies a cgroup v2 `memory.max` ceiling when the host
     /// can delegate one; Windows applies a Job Object job-memory limit. The
-    /// resident-memory watchdog still samples the command and its visible
-    /// descendants, including on macOS, and can overshoot between samples.
+    /// sampled watchdog still measures the command and its visible descendants.
+    /// macOS has no unprivileged tree-wide hard limit, so it samples physical
+    /// footprint, including compressed memory, and can overshoot between samples.
     /// Shared resident pages may be counted more than once. Container runtimes
     /// must use their own memory limits. A monitoring failure stops the
     /// command; on macOS that includes a command that starts a descendant
