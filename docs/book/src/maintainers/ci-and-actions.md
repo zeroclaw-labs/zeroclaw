@@ -374,6 +374,8 @@ unsupported distribution or skipped required job fails qualification.
 The normal completion check also requires successful release tools,
 dashboard, plugin packages and the whole target matrix.
 
+Select `distribution: dist-lean` with the normal profile to build an opt-in size preview. It uses the same target matrix, with native Matrix omitted only where the build includes the compiler-backed WASM plugin host. The two ARM32 targets and Android retain native Matrix. WhatsApp Web and all other feature choices follow `dist` for each target. Download the raw binary from the selection-named Actions artifact; Stable GNU qualification, official release archives, installers, and updates do not use this preview. The Matrix plugin supports unencrypted text only. Keep a native Matrix build for encrypted rooms, media, or durable sessions.
+
 For a runner failure, retry just that target's **Build** job and its
 dependents. For a transient smoke failure, retry that **Plugin Smoke** job
 while its inputs remain available. The normal `dist` smoke downloads a single

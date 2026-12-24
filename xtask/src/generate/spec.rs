@@ -878,14 +878,21 @@ pub fn resolve_feature_list_for_target(
         .no_deps()
         .exec()?;
     let root = workspace_root_package(&meta)?;
-    let features = resolve_feature_list_from_package(&meta, root, selection)?;
+    let lean_preview = matches!(selection, Selection::DistLean);
+    let base_selection = if lean_preview {
+        anyhow::ensure!(target.is_some(), "dist-lean requires an explicit --target");
+        &Selection::Dist
+    } else {
+        selection
+    };
+    let features = resolve_feature_list_from_package(&meta, root, base_selection)?;
     let Some(target) = target else {
         return Ok(features);
     };
     anyhow::ensure!(!target.is_empty(), "target must not be empty");
     anyhow::ensure!(
         matches!(
-            selection,
+            base_selection,
             Selection::Dist | Selection::DistBroad | Selection::DistCompat | Selection::CliOnly
         ),
         "target-specific exclusions are only defined for distribution selections"
@@ -901,13 +908,22 @@ pub fn resolve_feature_list_for_target(
         }
     }
 
-    exclude_features(
+    let mut features = exclude_features(
         features,
         exclusions
             .get(target)
             .map(Vec::as_slice)
             .unwrap_or_default(),
-    )
+    )?;
+    // Targets without the compiler-backed host keep the standard native path.
+    if lean_preview
+        && features
+            .iter()
+            .any(|feature| feature == "plugins-wasm-cranelift")
+    {
+        features.retain(|feature| feature != "channel-matrix");
+    }
+    Ok(features)
 }
 
 /// Read canonical data via `cargo_metadata` - Cargo's own resolver, so the
@@ -1000,6 +1016,9 @@ pub enum Selection {
     /// `channels-full` aggregate. Not offered by installer menus until a
     /// stable broad artifact lifecycle exists.
     DistBroad,
+    /// Manual preview of the target-qualified standard build without native
+    /// Matrix on targets that can install registry plugins.
+    DistLean,
     /// Compatibility alias for the standard distribution.
     DistCompat,
     /// The standard distribution without the dashboard and web gateway:
@@ -1021,6 +1040,7 @@ impl Selection {
             Selection::Minimal => "minimal",
             Selection::Dist => "dist",
             Selection::DistBroad => "dist-broad",
+            Selection::DistLean => "dist-lean",
             Selection::DistCompat => "dist-compat",
             Selection::CliOnly => "cli-only",
             Selection::All => "all",
@@ -1036,6 +1056,7 @@ impl Selection {
             Selection::Minimal => "core only, no default features",
             Selection::Dist => "standard distribution, minimal/full tools (recommended)",
             Selection::DistBroad => "broad-channel distribution measurement build",
+            Selection::DistLean => "lean distribution preview (explicit target required)",
             Selection::DistCompat => "standard distribution compatibility alias",
             Selection::CliOnly => "standard distribution without the dashboard (CLI-only)",
             Selection::All => "every feature including hardware and browser",
@@ -1049,6 +1070,7 @@ impl Selection {
             Selection::Minimal,
             Selection::Dist,
             Selection::DistBroad,
+            Selection::DistLean,
             Selection::DistCompat,
             Selection::CliOnly,
             Selection::Full,
@@ -1063,7 +1085,10 @@ impl Selection {
             .filter(|selection| {
                 !matches!(
                     selection,
-                    Selection::DistBroad | Selection::DistCompat | Selection::CliOnly
+                    Selection::DistBroad
+                        | Selection::DistLean
+                        | Selection::DistCompat
+                        | Selection::CliOnly
                 )
             })
             .collect()
@@ -1091,6 +1116,7 @@ impl Selection {
         let mut set = match self {
             Selection::Minimal => Vec::new(),
             Selection::Full => ctx.expand("default"),
+            Selection::DistLean => anyhow::bail!("dist-lean requires an explicit --target"),
             Selection::Dist | Selection::DistBroad | Selection::DistCompat => {
                 let mut s = ctx.expand("default");
                 for feature in ctx.dist_extra {
@@ -1625,6 +1651,51 @@ mod tests {
     }
 
     #[test]
+    fn dist_lean_changes_only_matrix_on_targets_with_a_plugin_host() {
+        let lean = Selection::from_id("dist-lean").unwrap();
+        assert!(
+            Selection::menu()
+                .iter()
+                .all(|selection| selection.id() != lean.id())
+        );
+        assert!(resolve_feature_list_for_target(&root(), &lean, None).is_err());
+        for (target, omit_matrix) in [
+            ("x86_64-unknown-linux-gnu", true),
+            ("x86_64-unknown-linux-musl", true),
+            ("aarch64-unknown-linux-gnu", true),
+            ("aarch64-unknown-linux-musl", true),
+            ("aarch64-apple-darwin", true),
+            ("x86_64-apple-darwin", true),
+            ("x86_64-pc-windows-msvc", true),
+            ("armv7-unknown-linux-gnueabihf", false),
+            ("arm-unknown-linux-gnueabihf", false),
+            ("aarch64-linux-android", false),
+        ] {
+            let mut expected =
+                resolve_feature_list_for_target(&root(), &Selection::Dist, Some(target)).unwrap();
+            assert!(expected.iter().any(|feature| feature == "channel-matrix"));
+            assert_eq!(
+                expected
+                    .iter()
+                    .any(|feature| feature == "plugins-wasm-cranelift"),
+                omit_matrix
+            );
+            if omit_matrix {
+                expected.retain(|feature| feature != "channel-matrix");
+            }
+            assert_eq!(
+                resolve_feature_list_for_target(&root(), &lean, Some(target)).unwrap(),
+                expected,
+                "{target}"
+            );
+            let broad =
+                resolve_feature_list_for_target(&root(), &Selection::DistBroad, Some(target))
+                    .unwrap();
+            assert!(broad.iter().any(|feature| feature == "channel-matrix"));
+        }
+    }
+
+    #[test]
     fn cli_only_is_dist_without_the_cli_excluded_features() {
         let dist = resolve_feature_list(&root(), &Selection::Dist).unwrap();
         let cli_only = resolve_feature_list(&root(), &Selection::CliOnly).unwrap();
@@ -1843,9 +1914,13 @@ mod tests {
         assert!(manual.contains("distribution:"));
         assert!(
             manual.contains(
-                "default: dist\n        options:\n          - dist\n          - dist-broad"
+                "default: dist\n        options:\n          - dist\n          - dist-broad\n          - dist-lean"
             )
         );
+        let admission = job_block(&manual, "  release-tool-smoke:\n");
+        assert!(admission.contains(
+            "dist-lean)\n              if [ \"$QUALIFICATION_PROFILE\" != normal ]; then"
+        ));
         for (document, job, emit) in [
             (&release, "  build:\n", "false"),
             (&manual, "  stable-gnu-build:\n", "true"),
@@ -1871,6 +1946,9 @@ mod tests {
             std::fs::read_to_string(root().join(".github/workflows/cross-platform-target.yml"))
                 .unwrap();
         let normal = job_block(&target_workflow, "  build:\n");
+        assert!(normal.contains(
+            "((inputs.distribution == 'dist' || inputs.distribution == 'dist-broad') ||\n       inputs.distribution == 'dist-lean')"
+        ));
         assert!(normal.contains(
             "\n    timeout-minutes: ${{ (inputs.target == 'aarch64-apple-darwin' || inputs.target == 'x86_64-apple-darwin') && 180 || 90 }}\n"
         ));
