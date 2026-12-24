@@ -812,6 +812,30 @@ model = "z-ai/glm-5.3"
 api_key = "..."
 ```
 
+**TrustedRouter**: slot `trustedrouter`. An OpenAI-compatible LLM gateway
+exposing multi-vendor models and routing pools through one endpoint,
+`https://api.trustedrouter.com/v1`, with bearer-token auth. Model IDs include
+vendor-prefixed IDs (for example `anthropic/claude-sonnet-4.6` or
+`openai/gpt-5.4-mini`) and TrustedRouter routing pools (`trustedrouter/auto`,
+`trustedrouter/zdr`, `trustedrouter/e2e`, `trustedrouter/fast`,
+`trustedrouter/cheap`, `trustedrouter/free`). The `/v1/models` endpoint is
+public (`PUBLIC_MODEL_LISTING`), so model discovery and per-token pricing load
+live without a credential. Inference requires an API key from
+[trustedrouter.com](https://trustedrouter.com); current models and pricing are
+listed at [trustedrouter.com/models](https://trustedrouter.com/models). Use the
+canonical `trustedrouter` slot only; `trusted-router` and `trusted_router` are
+not runtime aliases.
+
+```toml
+[providers.models.trustedrouter.default]
+model = "trustedrouter/auto"
+api_key = "..."
+```
+
+To bridge an existing `TRUSTEDROUTER_API_KEY` shell variable into ZeroClaw's
+schema-mirror env surface, set
+`ZEROCLAW_providers__models__trustedrouter__default__api_key="$TRUSTEDROUTER_API_KEY"`.
+
 **Inference.net**: slot `inference_net`. OpenAI-compatible endpoint
 `https://api.inference.net/v1` with bearer-token auth.
 `GET https://api.inference.net/v1/models` lists available model IDs without a
@@ -843,6 +867,29 @@ key. Model IDs carry a route prefix, for example `zai/glm-5.4`.
 ```toml
 [providers.models.atmorouter.default]
 model = "zai/glm-5.4"
+api_key = "..."
+```
+
+**AIGROW**: slot `aigrow`. Independent reseller of prepaid API access to
+Claude, GPT, Gemini, Grok, Qwen and Kimi models, with no free tier.
+OpenAI-compatible endpoint `https://aigrow.gg/v1` with bearer-token auth.
+`GET https://aigrow.gg/v1/models` lists available model IDs without a key.
+Model IDs have no vendor prefix, for example `claude-sonnet-5.5`.
+
+```toml
+[providers.models.aigrow.default]
+model = "claude-sonnet-5.5"
+api_key = "..."
+```
+
+**Synap**: slot `synap402`. OpenAI-compatible endpoint
+`https://synap402.com/v1` with bearer-token auth.
+`GET https://synap402.com/v1/models` lists available model IDs without a
+key. Model IDs carry a vendor prefix, for example `deepseek/deepseek-v4-flash`.
+
+```toml
+[providers.models.synap402.default]
+model = "deepseek/deepseek-v4-flash"
 api_key = "..."
 ```
 
