@@ -10026,7 +10026,7 @@ mod sop_step_reassembly_tests {
         let mut history = vec![ChatMessage::system("ordinary system")];
         history_append::append_tool_round_to_history(
             &mut history,
-            "listing complete".into(),
+            String::from("listing complete"),
             &[],
             &[results_collect::ToolRoundResult {
                 tool_call_id: None,

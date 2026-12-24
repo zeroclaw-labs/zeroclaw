@@ -184,7 +184,7 @@ mod tests {
         let mut history = Vec::new();
         append_tool_round_to_history(
             &mut history,
-            r#"{"tool_calls":[{"name":"ordinary_tool","arguments":{}}]}"#.into(),
+            String::from(r#"{"tool_calls":[{"name":"ordinary_tool","arguments":{}}]}"#),
             &calls,
             &results,
             "",
@@ -206,7 +206,7 @@ mod tests {
         let mut text_history = Vec::new();
         append_tool_round_to_history(
             &mut text_history,
-            "ordinary assistant call".into(),
+            String::from("ordinary assistant call"),
             &[],
             &results[1..],
             "ordinary-output",
@@ -235,7 +235,7 @@ mod tests {
         ];
         append_tool_round_to_history(
             &mut history,
-            r#"{"tool_calls":[{"name":"ordinary_tool","arguments":{}}]}"#.into(),
+            String::from(r#"{"tool_calls":[{"name":"ordinary_tool","arguments":{}}]}"#),
             &[],
             &[ToolRoundResult {
                 tool_call_id: None,
@@ -342,7 +342,7 @@ mod tests {
             let mut history = Vec::new();
             append_tool_round_to_history(
                 &mut history,
-                "ordinary call rewritten into a session prompt".into(),
+                String::from("ordinary call rewritten into a session prompt"),
                 &[],
                 &[sensitive],
                 private,
@@ -440,7 +440,7 @@ mod tests {
             let mut history = Vec::new();
             append_tool_round_to_history(
                 &mut history,
-                "ordinary call".into(),
+                String::from("ordinary call"),
                 &[],
                 &[result(None, body, attachments.clone())],
                 body,
@@ -470,7 +470,7 @@ mod tests {
         let mut history = Vec::new();
         append_tool_round_to_history(
             &mut history,
-            "rewritten call".into(),
+            String::from("rewritten call"),
             &[],
             &[prompt],
             private,
