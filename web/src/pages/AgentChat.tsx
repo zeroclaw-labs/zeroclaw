@@ -2,7 +2,7 @@ import { displayMessageText } from '@/lib/chatMessageText';
 import BrowserVoiceControls from '@/components/BrowserVoiceControls';
 import { memo, useState, useEffect, useRef, useCallback, useMemo, useId } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
-import { Send, Square, Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
+import { Send, Square, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useAgent, type ChatMessage } from '@/contexts/AgentContext';
@@ -31,6 +31,7 @@ import SessionPicker from '@/components/SessionPicker';
 import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
 import { isNearBottom } from './agentChatScroll';
 import CodexUsage from '@/components/CodexUsage';
+import { AvatarIcon, useAgentAvatar } from '@/components/AgentAvatar';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
 
@@ -250,6 +251,7 @@ export function AgentChatInner({
   // agent's model (that rewrites its config for everyone), upload, or open the
   // agent's workspace.
   const operator = useNavAccess().operatorPages;
+  const avatar = useAgentAvatar(agentAlias);
   const commands = useMemo(() => commandsFor(operator), [operator]);
   // The command popover shows while the box holds only a command token (a
   // single leading '/' with no space yet) that matches at least one command.
@@ -903,7 +905,7 @@ export function AgentChatInner({
           pane's header. */}
       <div className="@container/chat-header relative z-10 has-[[aria-expanded=true]]:z-20 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 border-b border-pc-border bg-pc-surface">
         <div className="flex items-center gap-2 min-w-0">
-          <Bot className="h-4 w-4 shrink-0 text-pc-accent" />
+          <AvatarIcon src={avatar} className="h-4 w-4 shrink-0 text-pc-accent" imageClassName="h-6 w-6 shrink-0" />
           <span className="text-sm font-medium text-pc-text truncate">{agentAlias}</span>
           {operator && (
             <Link
@@ -1063,7 +1065,7 @@ export function AgentChatInner({
         {messages.length === 0 && (
           <div className="flex flex-col items-center justify-center h-full text-center animate-fade-in text-pc-text-muted">
             <div className="h-14 w-14 rounded-[var(--radius-lg)] flex items-center justify-center mb-4 bg-pc-accent/10">
-              <Bot className="h-7 w-7 text-pc-accent" />
+              <AvatarIcon src={avatar} className="h-7 w-7 text-pc-accent" imageClassName="h-full w-full" />
             </div>
             {/* Until the transcript lands, an empty list means "still loading",
                 not "empty conversation" — saying the latter misreports a
@@ -1091,6 +1093,7 @@ export function AgentChatInner({
             <MessageItem
               key={msg.id}
               msg={msg}
+              avatar={avatar}
               idx={idx}
               compact={compact}
               isCopied={copiedId === msg.id}
@@ -1102,7 +1105,7 @@ export function AgentChatInner({
         {typing && (
           <div className="flex items-start gap-3 animate-fade-in">
             <div className="flex-shrink-0 w-8 h-8 rounded-[var(--radius-md)] flex items-center justify-center border border-pc-border bg-pc-elevated">
-              <Bot className="h-4 w-4 text-pc-accent" />
+              <AvatarIcon src={avatar} className="h-4 w-4 text-pc-accent" imageClassName="h-full w-full" />
             </div>
             {liveContent || streamingThinking ? (
               <div className="rounded-[var(--radius-lg)] px-4 py-3 border border-pc-border bg-pc-elevated text-pc-text max-w-[75%]">
@@ -1276,6 +1279,7 @@ export function AgentChatInner({
 // row re-renders when the copy indicator flips.
 interface MessageItemProps {
   msg: ChatMessage;
+  avatar: string | null;
   idx: number;
   compact: boolean;
   isCopied: boolean;
@@ -1285,6 +1289,7 @@ interface MessageItemProps {
 
 const MessageItem = memo(function MessageItem({
   msg,
+  avatar,
   idx,
   compact,
   isCopied,
@@ -1319,7 +1324,7 @@ const MessageItem = memo(function MessageItem({
           ) : msg.role === 'user' ? (
             <User className="h-4 w-4 text-pc-accent" />
           ) : (
-            <Bot className="h-4 w-4 text-pc-accent" />
+            <AvatarIcon src={avatar} className="h-4 w-4 text-pc-accent" imageClassName="h-full w-full" />
           )}
         </div>
       )}

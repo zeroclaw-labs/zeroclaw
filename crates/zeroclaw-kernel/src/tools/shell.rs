@@ -355,10 +355,41 @@ impl ShellSandboxChoice {
     }
 }
 
+/// What an agent's policy tells its sandbox besides the workspace: the extra
+/// roots it opens, and the paths it forbids with a leading `~` expanded.
+fn sandbox_roots(security: &SecurityPolicy) -> crate::security::SandboxExtraRoots {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    let forbidden = security
+        .forbidden_paths
+        .iter()
+        .map(|raw| {
+            if let Some(rest) = raw.strip_prefix("~/") {
+                match &home {
+                    Some(home) => home.join(rest),
+                    None => std::path::PathBuf::from(raw),
+                }
+            } else if raw == "~" {
+                home.clone()
+                    .unwrap_or_else(|| std::path::PathBuf::from(raw))
+            } else {
+                std::path::PathBuf::from(raw)
+            }
+        })
+        .collect();
+    crate::security::SandboxExtraRoots {
+        read_write: security.allowed_roots.clone(),
+        read_only: security.allowed_roots_read_only.clone(),
+        write_only: security.allowed_roots_write_only.clone(),
+        forbidden,
+    }
+}
+
 /// The sandbox an agent's shell commands run under: the backend its risk
-/// profile selects, rooted at its policy's workspace and extra roots. These
-/// are the inputs the production tool registry builds the shell tool's
-/// sandbox from, so a caller outside the registry gets the same sandbox. It
+/// profile selects, given its policy's workspace, extra roots and forbidden
+/// paths. These are the inputs the production tool registry builds the shell
+/// tool's sandbox from, so a caller outside the registry gets the same one. It
 /// refuses to wrap a command while a host task SSH broker is in reach of an
 /// OS sandbox, for the registry's tools and for a scheduled shell job alike.
 pub fn agent_shell_sandbox(
@@ -366,16 +397,11 @@ pub fn agent_shell_sandbox(
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
     runtime_kind: zeroclaw_config::schema::RuntimeKind,
 ) -> Arc<dyn Sandbox> {
-    let extra_roots = crate::security::SandboxExtraRoots {
-        read_write: security.allowed_roots.clone(),
-        read_only: security.allowed_roots_read_only.clone(),
-        write_only: security.allowed_roots_write_only.clone(),
-    };
     let sandbox = crate::security::create_sandbox(
         &risk_profile.sandbox_config(),
         runtime_kind,
         Some(&security.workspace_dir),
-        &extra_roots,
+        &sandbox_roots(security),
     );
     Arc::new(super::task_ssh_sandbox::TaskSshSandbox::new(sandbox))
 }

@@ -69,6 +69,8 @@ graph LR
 
    </div>
 
+   A definition that does not load, for example because `SOP.toml` does not parse, is named together with the reason by `sop list` and `sop validate`, and both commands exit with an error.
+
 4. Trigger runs via configured event sources, or manually from an agent turn with `sop_execute`.
 
 ## Renaming a SOP

@@ -269,6 +269,8 @@ fn outbound(content: &str, recipient: &str) -> SendMessage {
         force_voice: false,
         error_notice: false,
         unfurl: Default::default(),
+        allowed_mentions: None,
+        routed_peer: None,
     }
 }
 
