@@ -1117,7 +1117,6 @@ mod tests {
         /// in the calling test, once the child has run the same test and
         /// passed.
         fn on_path(script: &str) -> Option<Self> {
-            use std::os::unix::fs::PermissionsExt;
             if let Some(bin) = std::env::var_os(Self::VAR) {
                 return Some(Self(bin.into()));
             }
@@ -1127,9 +1126,7 @@ mod tests {
                 .to_owned();
             let bin = tempfile::TempDir::new().expect("tempdir");
             for launcher in ["docker", "firejail", "bwrap"] {
-                let path = bin.path().join(launcher);
-                std::fs::write(&path, script).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                Self::install(&bin.path().join(launcher), script);
             }
             let output =
                 std::process::Command::new(std::env::current_exe().expect("lib test executable"))
@@ -1146,6 +1143,12 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             None
+        }
+
+        fn install(launcher: &Path, script: &str) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(launcher, script).unwrap();
+            std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
         /// The backends that have a launcher here, its name, and what it is
@@ -1234,15 +1237,15 @@ mod tests {
     }
 
     /// This process can be short of file descriptors or threads when it asks a
-    /// launcher something, or get only a part of the answer. That says nothing
-    /// about the backend, so it is not taken for a missing one, and no command
-    /// is wrapped with less protection than the backend has.
+    /// launcher something, or get only a part of the answer, and a launcher can
+    /// be there but not start. That says nothing about the backend, so it is
+    /// not taken for a missing one, and no command is wrapped with less
+    /// protection than the backend has.
     #[cfg(unix)]
     #[test]
     fn a_launcher_that_could_not_be_heard_is_not_taken_for_a_missing_one() {
-        let Some(launchers) =
-            TestLaunchers::on_path("#!/bin/sh\n[ ! -e \"${0%/*}/killed\" ] || kill -9 $$\n")
-        else {
+        const SCRIPT: &str = "#!/bin/sh\n[ ! -e \"${0%/*}/killed\" ] || kill -9 $$\n";
+        let Some(launchers) = TestLaunchers::on_path(SCRIPT) else {
             return;
         };
         let mut open_files = libc::rlimit {
@@ -1271,11 +1274,18 @@ mod tests {
                 std::fs::remove_file(killed).unwrap();
             }
         };
-        let shortages: [(&str, &dyn Fn(bool)); 4] = [
+        let no_interpreter = |short: bool| {
+            for (_, launcher, _) in launchers.backends() {
+                let script = if short { "#!/missing/sh\n" } else { SCRIPT };
+                TestLaunchers::install(&launchers.0.join(launcher), script);
+            }
+        };
+        let shortages: [(&str, &dyn Fn(bool)); 5] = [
             ("files", &no_files),
             ("threads", &no_threads),
             ("end of the answer", &no_end),
             ("launcher left alive", &no_life),
+            ("interpreter for the launcher", &no_interpreter),
         ];
         let echo = || std::process::Command::new("/bin/echo");
         for (backend, launcher, questions) in launchers.backends() {

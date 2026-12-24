@@ -161,19 +161,14 @@ impl FirejailSandbox {
     }
 
     fn detect_hardening_support(launcher: &Path) -> std::io::Result<FirejailHardeningSupport> {
-        let help = super::launcher::output(Command::new(launcher).arg("--help").env_clear());
-        let support = match help {
-            Ok(output) => Self::support_from_help(
-                &String::from_utf8_lossy(&output.stdout),
-                &String::from_utf8_lossy(&output.stderr),
-            ),
-            // Which options it has is unknown then, and a command wrapped
-            // without them would run with less protection than it should.
-            Err(error) if super::launcher::unheard(&error) => {
-                return Err(Self::unprobed(launcher, &error));
-            }
-            Err(_) => FirejailHardeningSupport::default(),
-        };
+        // Without an answer its options are unknown, and a command wrapped
+        // without them would run with less protection than it should.
+        let help = super::launcher::output(Command::new(launcher).arg("--help").env_clear())
+            .map_err(|error| Self::unprobed(launcher, &error))?;
+        let support = Self::support_from_help(
+            &String::from_utf8_lossy(&help.stdout),
+            &String::from_utf8_lossy(&help.stderr),
+        );
 
         Self::log_incomplete_hardening_support(support);
         Ok(support)
