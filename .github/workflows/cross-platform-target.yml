@@ -51,8 +51,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       startsWith(github.workflow_ref, format('{0}/.github/workflows/cross-platform-build-manual.yml@', github.repository)) &&
-      ((inputs.distribution == 'dist' || inputs.distribution == 'dist-broad') ||
-       inputs.distribution == 'dist-lean')
+      (inputs.distribution == 'dist' || inputs.distribution == 'dist-broad')
     runs-on: ${{ inputs.os }}
     timeout-minutes: ${{ (inputs.target == 'aarch64-apple-darwin' || inputs.target == 'x86_64-apple-darwin') && 180 || 90 }}
     outputs:

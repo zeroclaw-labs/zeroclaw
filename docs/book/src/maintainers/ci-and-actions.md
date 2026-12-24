@@ -374,7 +374,7 @@ unsupported distribution or skipped required job fails qualification.
 The normal completion check also requires successful release tools,
 dashboard, plugin packages and the whole target matrix.
 
-Select `distribution: dist-lean` with the normal profile to build an opt-in size preview. It uses the same target matrix, with native Matrix omitted only where the build includes the compiler-backed WASM plugin host. The two ARM32 targets and Android retain native Matrix. WhatsApp Web and all other feature choices follow `dist` for each target. Download the raw binary from the selection-named Actions artifact; Stable GNU qualification, official release archives, installers, and updates do not use this preview. The Matrix plugin supports unencrypted text only. Keep a native Matrix build for encrypted rooms, media, or durable sessions.
+For release and manual builds, `dist` omits native Matrix when the target includes the compiler-backed WASM plugin host. The two ARM32 targets and Android retain native Matrix. The manual `dist-broad` build and the desktop kernel's `dist-compat` selection retain native Matrix on all targets. The feature list generated without a target still includes Matrix for source packaging.
 
 For a runner failure, retry just that target's **Build** job and its
 dependents. For a transient smoke failure, retry that **Plugin Smoke** job
@@ -443,7 +443,7 @@ these runtime results.
 
 For [#11839](https://github.com/zeroclaw-labs/zeroclaw/issues/11839), run **macOS sidecar timing trial** manually on a reviewed revision with an agreed runner budget. Each dispatch uses one Linux dashboard build, three concurrent macOS builds, a macOS join job and a Linux report. The trial uses standard hosted runners with no restored Cargo caches. It has no publishing permissions or Apple credentials.
 
-All three builds consume one dashboard and use the same locked `dist` release recipe with `embedded-web`. The control calls the production universal helper. Two separate jobs call it once per target, using the same macOS runner class as the control. The join checks both producer receipts and thin architectures before `lipo`. Both universal binaries must serve the dashboard from an empty directory. Temporary workflow artifacts expire after one day.
+All three builds consume one dashboard and use the desktop helper's default `dist-compat` selection with `embedded-web` and the locked dependencies. The control calls the production universal helper. Two separate jobs call it once per target, using the same macOS runner class as the control. The join checks both producer receipts and thin architectures before `lipo`. Both universal binaries must serve the dashboard from an empty directory. Temporary workflow artifacts expire after one day.
 
 The report separates feature resolution (`cargo run`, including the host build
 of `xtask`) from each kernel compilation (`cargo build --timings`). The serial

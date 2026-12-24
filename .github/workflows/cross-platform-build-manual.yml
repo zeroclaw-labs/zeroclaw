@@ -11,7 +11,6 @@ on:
         options:
           - dist
           - dist-broad
-          - dist-lean
       qualification_profile:
         description: Normal matrix or nonpublishing Stable GNU Ubuntu22 qualification
         required: true
@@ -64,11 +63,6 @@ jobs:
           esac
           case "$DISTRIBUTION" in
             dist|dist-broad) ;;
-            dist-lean)
-              if [ "$QUALIFICATION_PROFILE" != normal ]; then
-                echo "dist-lean requires normal profile" >&2
-                exit 2
-              fi ;;
             *) echo "invalid distribution" >&2; exit 2 ;;
           esac
           case "$RELEASE_TOOLS_ONLY" in

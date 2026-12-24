@@ -103,7 +103,7 @@ without `[tools]`; ordinary saves also retain selector intent.
 | Channel | Compiled capability | Runtime selection |
 | --- | --- | --- |
 | Release archive | Standard `dist` includes the native `tools-compat` adapters | Full by default; minimal and named extras work without another download |
-| Desktop sidecar | The same target-resolved `dist` CLI, plus requested desktop features | The same minimal/full settings and prerequisites |
+| Desktop sidecar | Target-resolved `dist-compat`, plus requested desktop features | The same minimal/full settings and prerequisites |
 | Homebrew source build | Depends on the formula's feature selection; a Cargo-default build omits native adapters | Full includes only the adapters the formula carries; use the standard source build below when it omits them |
 | Docker `dist` image | Standard `dist`, including native adapters | Baked configs omit `[tools]` and load full, the default; set `optional = []` for minimal |
 
@@ -114,7 +114,7 @@ image. The historical `all-features` Docker image remains broader than `dist`,
 including additional channels and hardware features.
 
 `dist` includes `tools-compat` (`tools-saas`, `tools-coding-cli`, `tools-external`).
-`dist-compat` is a compatibility alias for the same build. Plain Cargo defaults
+`dist-compat` includes the same tools and retains native Matrix on every target. Plain Cargo defaults
 remain smaller: custom source builds can omit adapters. A compiled-out external
 adapter named in `optional` gets a clear diagnostic; full selects only the
 adapters this binary carries and reports nothing for the rest. Enabled

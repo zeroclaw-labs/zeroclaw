@@ -2,6 +2,8 @@
 
 Run ZeroClaw in Matrix rooms, including end-to-end encrypted (E2EE) rooms.
 
+This guide covers native Matrix. Before setup, run `zeroclaw channel list` and check that Matrix appears among the compiled channels. Standard CLI archives with the compiler-backed plugin host omit it. The ARM32 and Android archives retain it. To build native Matrix from source, use `cargo build --release --features channel-matrix` or `./install.sh --source --preset full`. The optional [Matrix 0.3.0 plugin](https://github.com/zeroclaw-labs/zeroclaw-plugins/blob/1983d3acbb0fd0472e878c3a673060a5a8067e27/plugins/matrix/README.md) supports unencrypted text only. It does not read native Matrix configuration or replace encrypted rooms, media, or durable sessions.
+
 ## Who can talk to the agent
 
 {{#peer-group matrix}}
