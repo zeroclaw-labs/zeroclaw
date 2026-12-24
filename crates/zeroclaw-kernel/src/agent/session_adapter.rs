@@ -3,42 +3,6 @@
 use super::*;
 use zeroclaw_api::session_events::capture::{ContextSnapshot, ContextSummaryExecutor};
 
-pub fn build_session_model_provider_with_capabilities(
-    capabilities: &crate::composition::RuntimeCapabilities,
-    config: &zeroclaw_config::schema::Config,
-    agent_alias: &str,
-    provider_ref: &str,
-    model_override: Option<&str>,
-    principal: Option<&zeroclaw_api::principal::PrincipalId>,
-) -> Result<SessionModelProvider> {
-    let model = super::resolve_session_model(config, provider_ref, model_override)?.model_name;
-    let provider = capabilities.model_provider(&crate::composition::ProviderRequest {
-        config,
-        agent_alias,
-        provider_ref: Some(provider_ref),
-        model: Some(&model),
-        principal,
-    })?;
-    let route_resolver =
-        zeroclaw_providers::model_route_resolver(provider_ref, &config.model_routes, &model);
-    Ok((provider, provider_ref.into(), model, route_resolver))
-}
-
-/// Retain the actual base route only while a turn temporarily replaces it.
-/// Restoring on drop also covers a cancelled or dropped turn future.
-pub(super) struct RestoreTurnModel<'a> {
-    pub(super) agent: &'a mut Agent,
-    pub(super) base: Option<SessionModelProvider>,
-}
-
-impl Drop for RestoreTurnModel<'_> {
-    fn drop(&mut self) {
-        if let Some(binding) = self.base.take() {
-            self.agent.install_model_binding(binding);
-        }
-    }
-}
-
 impl Agent {
     fn install_working_context(&mut self, context: ContextSnapshot, system: String) {
         let mut history = Vec::with_capacity(context.messages.len() + 1);
@@ -64,61 +28,6 @@ impl Agent {
             std::mem::replace(&mut self.model_name, model),
             std::mem::replace(&mut self.model_route_resolver, route_resolver),
         )
-    }
-
-    pub(super) async fn apply_observed_model_switch(
-        &mut self,
-        current_model: &str,
-        routed_provider: Option<&str>,
-        provider: String,
-        model: String,
-        turn_base: Option<&mut Option<SessionModelProvider>>,
-    ) -> Result<Option<String>> {
-        use crate::session::model_selection::ResolvedModelSelection;
-        use zeroclaw_api::session_events::capture::{ModelChangeDisposition, ModelRouteMode};
-        let selection = ResolvedModelSelection {
-            provider_ref: provider.clone(),
-            model: model.clone(),
-            route_mode: if self.automatic_model_routing {
-                ModelRouteMode::Automatic
-            } else {
-                ModelRouteMode::Manual
-            },
-        };
-        let prepared = self.prepare_model_switch(
-            routed_provider.is_none().then_some(current_model),
-            &selection,
-        );
-        selection
-            .observe(match &prepared {
-                Ok(_) if turn_base.is_some() => ModelChangeDisposition::AppliedForTurn,
-                Ok(_) => ModelChangeDisposition::Applied,
-                Err(error) => ModelChangeDisposition::Rejected {
-                    reason_key: "model_switch_construction_failed".into(),
-                    diagnostic: Some(error.to_string()),
-                },
-            })
-            .await?;
-        match prepared {
-            Ok(Some(binding)) => {
-                let previous = self.install_model_binding(binding);
-                if let Some(base) = turn_base {
-                    base.get_or_insert(previous);
-                }
-                Ok(Some(model))
-            }
-            Ok(None) => Ok(None),
-            Err(error) => {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"error":error.to_string()})),
-                    "model_switch_construction_failed"
-                );
-                Ok(None)
-            }
-        }
     }
 
     /// Restore a committed selection using the provider's canonical route
