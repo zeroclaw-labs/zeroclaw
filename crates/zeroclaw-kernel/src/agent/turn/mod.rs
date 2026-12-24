@@ -866,6 +866,51 @@ fn single_tool_round_error() -> anyhow::Error {
     anyhow::Error::new(stream_consume::SingleToolRoundViolation::default())
 }
 
+/// Render the canonical typed transcript only at a text-protocol provider
+/// boundary. The channel path owns a flat `ChatMessage` buffer, so it cannot
+/// call the Agent dispatcher directly; converting here keeps tool calls,
+/// results, and reasoning structured in storage while still sending the
+/// provider's expected carrier format. `source_rows` keeps trim accounting
+/// tied to the original canonical rows when adjacent tool results are grouped
+/// into one prompt carrier.
+fn project_typed_history_for_provider(
+    messages: &[ChatMessage],
+    source_rows: &[usize],
+    use_native_tools: bool,
+) -> (Vec<ChatMessage>, Vec<usize>) {
+    if use_native_tools {
+        return (messages.to_vec(), source_rows.to_vec());
+    }
+
+    use crate::agent::dispatcher::{ToolDispatcher, XmlToolDispatcher};
+    use zeroclaw_api::model_provider::ConversationMessage;
+
+    let mut conversation = Vec::<(ConversationMessage, usize)>::new();
+    for (message, source_row) in messages.iter().zip(source_rows.iter().copied()) {
+        let converted = message.clone().into_conversation();
+        if let ConversationMessage::ToolResults(results) = converted {
+            if let Some((ConversationMessage::ToolResults(previous), _)) = conversation.last_mut() {
+                previous.extend(results);
+                continue;
+            }
+            conversation.push((ConversationMessage::ToolResults(results), source_row));
+        } else {
+            conversation.push((converted, source_row));
+        }
+    }
+
+    let (messages, rows): (Vec<_>, Vec<_>) = conversation
+        .iter()
+        .flat_map(|(message, source_row)| {
+            XmlToolDispatcher
+                .to_provider_messages(std::slice::from_ref(message))
+                .into_iter()
+                .map(move |message| (message, *source_row))
+        })
+        .unzip();
+    (messages, rows)
+}
+
 fn check_required_request_prompt_budget(messages: &[ChatMessage], max_chars: usize) -> Result<()> {
     if !attachment_protocol_scope_active() {
         return Ok(());
@@ -2771,9 +2816,14 @@ async fn run_tool_call_loop_scoped<'a>(
         if iteration == 0 && collapsed.dropped_messages > 0 {
             record_tool_context_collapse(&collapsed, keep_tool_context_turns, turn_id);
         }
+        let (provider_history, provider_history_source_rows) = project_typed_history_for_provider(
+            &collapsed.messages,
+            &collapsed.source_rows,
+            use_native_tools,
+        );
         let (prepared_messages, prepared_source_rows) =
             vision_route::prepare_messages_with_source_rows(
-                &collapsed.messages,
+                &provider_history,
                 ImagePreparationPolicy::for_turn(multimodal_config, config),
                 degrade_strip_images,
                 image_cache.as_mut().map(|state| &mut *state.cache),
@@ -2782,7 +2832,7 @@ async fn run_tool_call_loop_scoped<'a>(
         // Source rows must index the working history, not the collapsed copy.
         let mut prepared_source_rows: Vec<usize> = prepared_source_rows
             .iter()
-            .map(|&row| collapsed.source_rows[row])
+            .map(|&row| provider_history_source_rows[row])
             .collect();
         let mut provider_request_messages = prepared_messages.messages;
         let newest_user_image_ids = prepared_messages.newest_user_image_ids;

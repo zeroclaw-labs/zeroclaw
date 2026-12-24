@@ -31,7 +31,28 @@ type DeletionRow = (String, Option<String>, String);
 struct StoredRow {
     role: String,
     content: String,
+    payload: Option<String>,
     created_at: String,
+}
+
+fn decode_stored_message(
+    role: String,
+    content: String,
+    payload: Option<String>,
+) -> rusqlite::Result<ChatMessage> {
+    match payload {
+        Some(payload) => serde_json::from_str(&payload).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        }),
+        None => Ok(ChatMessage {
+            role,
+            ..ChatMessage::user(content)
+        }),
+    }
 }
 
 struct SqliteExistingAppend {
@@ -379,6 +400,7 @@ impl SqliteSessionBackend {
                 session_key TEXT NOT NULL,
                 role        TEXT NOT NULL,
                 content     TEXT NOT NULL,
+                payload     TEXT,
                 created_at  TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_sessions_key ON sessions(session_key);
@@ -431,6 +453,17 @@ impl SqliteSessionBackend {
         )
         .context("Failed to initialize session schema")?;
 
+        let payload_present: bool = tx
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('sessions') WHERE name = 'payload'",
+                [],
+                |row| row.get(0),
+            )
+            .context("Failed to inspect session payload column")?;
+        if !payload_present {
+            tx.execute("ALTER TABLE sessions ADD COLUMN payload TEXT", [])
+                .context("Failed to add session payload column")?;
+        }
         for (column, ddl) in [
             ("name", "ALTER TABLE session_metadata ADD COLUMN name TEXT"),
             (
@@ -747,10 +780,12 @@ impl SqliteSessionBackend {
         message: &ChatMessage,
         now: &str,
     ) -> rusqlite::Result<()> {
+        let payload = serde_json::to_string(message)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         conn.execute(
-            "INSERT INTO sessions (session_key, role, content, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![session_key, message.role, message.content, now],
+            "INSERT INTO sessions (session_key, role, content, payload, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_key, message.role, message.content, payload, now],
         )?;
         conn.execute(
             "INSERT INTO session_metadata (session_key, created_at, last_activity, message_count)
@@ -771,13 +806,14 @@ impl SqliteSessionBackend {
         let mut old = Vec::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT role, content, created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
+                "SELECT role, content, payload, created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
             )?;
             let rows = stmt.query_map(params![session_key], |row| {
                 Ok(StoredRow {
                     role: row.get(0)?,
                     content: row.get(1)?,
-                    created_at: row.get(2)?,
+                    payload: row.get(2)?,
+                    created_at: row.get(3)?,
                 })
             })?;
             for row in rows {
@@ -803,9 +839,17 @@ impl SqliteSessionBackend {
                 })
                 .unwrap_or(now.as_str());
             conn.execute(
-                "INSERT INTO sessions (session_key, role, content, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![session_key, message.role, message.content, created_at],
+                "INSERT INTO sessions (session_key, role, content, payload, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    session_key,
+                    message.role,
+                    message.content,
+                    serde_json::to_string(message).map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?,
+                    created_at
+                ],
             )?;
         }
         conn.execute(
@@ -1242,8 +1286,8 @@ impl SqliteSessionBackend {
                 {
                     let mut insert = tx
                         .prepare(
-                            "INSERT INTO sessions (session_key, role, content, created_at) \
-                             VALUES (?1, ?2, ?3, ?4)",
+                            "INSERT INTO sessions (session_key, role, content, payload, created_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
                         )
                         .with_context(|| format!("Failed to prepare JSONL import for {name}"))?;
                     for line in io::BufReader::new(file).split(b'\n') {
@@ -1264,8 +1308,10 @@ impl SqliteSessionBackend {
                         let Ok(message) = serde_json::from_str::<ChatMessage>(line) else {
                             continue;
                         };
+                        let payload = serde_json::to_string(&message)
+                            .with_context(|| format!("Failed to encode JSONL session {name}"))?;
                         insert
-                            .execute(params![key, message.role, message.content, now])
+                            .execute(params![key, message.role, message.content, payload, now])
                             .with_context(|| format!("Failed to import JSONL session {name}"))?;
                         inserted += 1;
                     }
@@ -1556,18 +1602,15 @@ impl SessionBackend for SqliteSessionBackend {
 
     fn load(&self, session_key: &str) -> Vec<ChatMessage> {
         let conn = self.conn.lock();
-        let mut stmt = match conn
-            .prepare("SELECT role, content FROM sessions WHERE session_key = ?1 ORDER BY id ASC")
-        {
+        let mut stmt = match conn.prepare(
+            "SELECT role, content, payload FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
+        ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
 
         let rows = match stmt.query_map(params![session_key], |row| {
-            Ok(ChatMessage {
-                role: row.get(0)?,
-                ..ChatMessage::user(row.get::<_, String>(1)?)
-            })
+            decode_stored_message(row.get(0)?, row.get(1)?, row.get(2)?)
         }) {
             Ok(r) => r,
             Err(_) => return Vec::new(),
@@ -1581,14 +1624,13 @@ impl SessionBackend for SqliteSessionBackend {
     fn try_load(&self, session_key: &str) -> std::io::Result<Vec<ChatMessage>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT role, content FROM sessions WHERE session_key = ?1 ORDER BY id ASC")
+            .prepare(
+                "SELECT role, content, payload FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
+            )
             .map_err(std::io::Error::other)?;
         let rows = stmt
             .query_map(params![session_key], |row| {
-                Ok(ChatMessage {
-                    role: row.get(0)?,
-                    ..ChatMessage::user(row.get::<_, String>(1)?)
-                })
+                decode_stored_message(row.get(0)?, row.get(1)?, row.get(2)?)
             })
             .map_err(std::io::Error::other)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -1602,7 +1644,7 @@ impl SessionBackend for SqliteSessionBackend {
         use zeroclaw_api::session_backend::TimestampedMessage;
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
-            "SELECT role, content, created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
+            "SELECT role, content, payload, created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -1611,16 +1653,13 @@ impl SessionBackend for SqliteSessionBackend {
         let rows = match stmt.query_map(params![session_key], |row| {
             let role: String = row.get(0)?;
             let content: String = row.get(1)?;
-            let created_at_raw: Option<String> = row.get(2).ok();
+            let created_at_raw: Option<String> = row.get(3).ok();
             let created_at = created_at_raw
                 .as_deref()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
             Ok(TimestampedMessage {
-                message: ChatMessage {
-                    role,
-                    ..ChatMessage::user(content)
-                },
+                message: decode_stored_message(role, content, row.get(2)?)?,
                 created_at,
             })
         }) {
@@ -3188,6 +3227,52 @@ impl SessionBackend for SqliteSessionBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sqlite_round_trips_typed_tool_history_and_reads_legacy_rows() {
+        use super::*;
+        use zeroclaw_api::model_provider::{ToolCall, ToolResultMessage};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let call = ChatMessage::assistant_tool_calls(
+            "thinking",
+            vec![ToolCall {
+                id: "call-1".into(),
+                name: "shell".into(),
+                arguments: "{}".into(),
+                extra_content: None,
+            }],
+            Some("private reasoning".into()),
+        );
+        let result = ChatMessage::tool_result(ToolResultMessage {
+            tool_call_id: "call-1".into(),
+            tool_name: "shell".into(),
+            content: "done".into(),
+            success: Some(true),
+            session_prompt_tool_result: false,
+            attachments: Vec::new(),
+        });
+        backend.append("typed", &call).unwrap();
+        backend.append("typed", &result).unwrap();
+
+        let restored = backend.try_load("typed").unwrap();
+        assert_eq!(restored, vec![call, result]);
+
+        let conn = backend.conn.lock();
+        conn.execute(
+            "INSERT INTO sessions (session_key, role, content, created_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                "legacy",
+                "user",
+                "old body",
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(backend.load("legacy"), vec![ChatMessage::user("old body")]);
+    }
+
     #[test]
     fn guarded_state_and_delete_recheck_owner_and_authority_after_connection_wait() {
         use std::sync::{
