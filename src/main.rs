@@ -11416,9 +11416,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     );
                 }
             }
-            let port_override = port;
-            let port = port_override.unwrap_or(config.gateway.port);
-            let host = host.unwrap_or_else(|| config.gateway.host.clone());
+            let (port_override, host_override) = (port, host);
+            let (port, host) = resolve_gateway_addr(&config, port_override, host_override.clone());
             if port == 0 {
                 ::zeroclaw_log::record!(
                     INFO,
@@ -11552,7 +11551,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 }));
 
                 let mut iteration_config = current_config.clone();
-                let port = port_override.unwrap_or(iteration_config.gateway.port);
+                let (port, host) =
+                    resolve_gateway_addr(&iteration_config, port_override, host_override.clone());
                 iteration_config.gateway.host = host.clone();
                 if port != 0 {
                     iteration_config.gateway.port = port;
