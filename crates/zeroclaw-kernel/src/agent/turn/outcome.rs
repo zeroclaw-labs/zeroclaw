@@ -396,6 +396,21 @@ fn reliable_provider_terminal_failure_message_with_renderer(
         ReliableProviderTerminalFailureKind::Timeout => {
             render("cli-agent-error-provider-timeout", &[])
         }
+        ReliableProviderTerminalFailureKind::StreamIdleTimeout => {
+            match failure.stream_idle_timeout_secs() {
+                Some(seconds) => {
+                    let seconds = seconds.to_string();
+                    render(
+                        "cli-agent-error-provider-stream-idle-timeout",
+                        &[("seconds", &seconds)],
+                    )
+                }
+                None => render(
+                    "cli-agent-error-provider-stream-idle-timeout-unspecified",
+                    &[],
+                ),
+            }
+        }
         ReliableProviderTerminalFailureKind::Other => {
             render("cli-agent-error-provider-generic", &[])
         }
@@ -466,7 +481,7 @@ fn terminal_completion_error_message_with_renderer(
         use zeroclaw_providers::ReliableProviderTerminalFailureKind as Kind;
         if matches!(
             interrupted.cause.kind(),
-            Kind::Connection | Kind::Timeout | Kind::ProviderServer
+            Kind::Connection | Kind::Timeout | Kind::StreamIdleTimeout | Kind::ProviderServer
         ) {
             let key =
                 if interrupted.check_tool_effects || interrupted.partial_text.trim().is_empty() {
@@ -661,6 +676,12 @@ mod tests {
         for (kind, tools, text, key) in [
             (
                 Kind::Timeout,
+                false,
+                "private",
+                "turn-interrupted-continue-text",
+            ),
+            (
+                Kind::StreamIdleTimeout,
                 false,
                 "private",
                 "turn-interrupted-continue-text",
@@ -1061,6 +1082,10 @@ mod tests {
                 "cli-agent-error-provider-timeout",
             ),
             (
+                ReliableProviderTerminalFailureKind::StreamIdleTimeout,
+                "cli-agent-error-provider-stream-idle-timeout-unspecified",
+            ),
+            (
                 ReliableProviderTerminalFailureKind::Other,
                 "cli-agent-error-provider-generic",
             ),
@@ -1079,6 +1104,40 @@ mod tests {
                 "{kind:?} must use its dedicated Fluent message"
             );
         }
+    }
+
+    #[test]
+    fn stream_idle_timeout_uses_idle_specific_fluent_message() {
+        use zeroclaw_providers::ReliableProviderTerminalFailure;
+
+        let idle = anyhow::Error::new(ReliableProviderTerminalFailure::from_error(
+            &anyhow::Error::msg(
+                "no data from provider for 300s (stream idle timeout; raise timeout_secs above 300s to wait longer): operation timed out",
+            ),
+        ));
+        let idle_message = terminal_completion_error_message_in_english(&idle, None)
+            .expect("stream idle timeout must project a user-facing message");
+        assert_eq!(
+            idle_message,
+            crate::i18n::get_english_cli_string_with_args(
+                "cli-agent-error-provider-stream-idle-timeout",
+                &[("seconds", "300")],
+            )
+        );
+        assert!(idle_message.contains("no data for 300 s"));
+        assert!(idle_message.contains("stream idle timeout"));
+        assert!(!idle_message.contains("The selected model provider timed out."));
+
+        let request = anyhow::Error::new(ReliableProviderTerminalFailure::from_error(
+            &anyhow::Error::msg("request timed out while waiting for provider"),
+        ));
+        assert_eq!(
+            terminal_completion_error_message_in_english(&request, None),
+            Some(crate::i18n::get_english_cli_string_with_args(
+                "cli-agent-error-provider-timeout",
+                &[],
+            ))
+        );
     }
 
     #[test]
