@@ -60151,6 +60151,15 @@ This is an example JSON object for profile settings."#;
                                 && block.contains(".run().await")
                         })
                 }
+                // Voice Call stays compiled so config and doctor can name it,
+                // but production send/listen are unimplemented. The collector
+                // is the explicit owner: it keeps the family loop and refuses
+                // live listener registration until those operations exist.
+                "voice-call" => source_block_after_channel_loop(collector, "voice_call")
+                    .is_some_and(|loop_body| {
+                        loop_body.contains("skipping Voice Call until those operations exist")
+                            && !loop_body.contains("channels.push(ConfiguredChannel {")
+                    }),
                 _ => false,
             };
             assert!(
