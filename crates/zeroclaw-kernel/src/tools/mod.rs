@@ -26,6 +26,7 @@ pub mod shell;
 pub mod shell_env;
 #[doc(hidden)]
 pub use zeroclaw_infra::shell_output;
+mod memory_ceiling;
 pub mod spawn_subagent;
 mod subprocess_memory;
 mod task_ssh_sandbox;

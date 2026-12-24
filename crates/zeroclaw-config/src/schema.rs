@@ -17245,9 +17245,11 @@ pub struct RuntimeProfileConfig {
     /// Shell subprocess timeout in seconds. `0` inherits the global timeout.
     /// Parent-subset enforced for subagents.
     pub shell_timeout_secs: u64,
-    /// Opt-in native shell/skill subprocess RSS threshold in MiB. `0` disables
-    /// monitoring. Visible descendants are sampled while the command runs;
-    /// this is not a hard allocation ceiling and can overshoot between samples.
+    /// Opt-in native shell/skill subprocess memory threshold in MiB. `0` disables
+    /// monitoring. Linux applies a cgroup v2 `memory.max` ceiling when the host
+    /// can delegate one; Windows applies a Job Object job-memory limit. The
+    /// resident-memory watchdog still samples the command and its visible
+    /// descendants, including on macOS, and can overshoot between samples.
     /// Shared resident pages may be counted more than once. Container runtimes
     /// must use their own memory limits. A monitoring failure stops the
     /// command; on macOS that includes a command that starts a descendant
