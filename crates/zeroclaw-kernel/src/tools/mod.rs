@@ -4480,6 +4480,7 @@ mod tests {
         assert!(built.poll_handle.is_none());
         assert!(built.ask_user_handle.is_none());
         let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "lean",
             security: &security,
