@@ -46685,11 +46685,17 @@ mod tests {
     async fn agent_routing_config_edits_retire_the_old_channel_generation() {
         for (prop, value) in [
             ("agents.route_owner.enabled", json!(false)),
-            ("agents.route_owner.channels", json!(["cli"])),
+            (
+                "agents.route_owner.channels",
+                json!(["telegram.route_test"]),
+            ),
         ] {
             let tmp = tempfile::TempDir::new().unwrap();
             let mut config = make_secret_test_config(&tmp);
             config.create_map_key("agents", "route_owner").unwrap();
+            config
+                .create_map_key("channels.telegram", "route_test")
+                .unwrap();
             config.save().await.unwrap();
             let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
 
@@ -46704,6 +46710,36 @@ mod tests {
                 "{prop} must retire the fixed inbound AgentRouter generation"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_agent_routing_edit_does_not_retire_the_channel_generation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config.create_map_key("agents", "route_owner").unwrap();
+        config.save().await.unwrap();
+        let config_path = config.config_path.clone();
+        let before = std::fs::read(&config_path).unwrap();
+        let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
+
+        let err = dispatcher
+            .handle_config_set(&json!({
+                "prop": "agents.route_owner.channels",
+                "value": ["cli"],
+            }))
+            .await
+            .expect_err("a bare CLI flag is not a configured channel alias");
+
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(err.message.contains("[invalid_format]"));
+        assert!(err.message.contains("agents.route_owner.channels[0]"));
+        assert!(
+            dispatcher.ctx.config.read().agents["route_owner"]
+                .channels
+                .is_empty()
+        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), before);
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -858,9 +858,13 @@ fn config_set_rejected_by_the_daemon_saves_nothing() {
         "an edit the daemon rejects must fail\n{}",
         describe(&output)
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = "a user with no permission profile holds no grants and cannot authenticate";
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Authorization config rejected"),
-        "stderr must carry the daemon's reason\n{}",
+        stderr.contains("[validation_failed]")
+            && stderr.contains("users.bob.permission_profiles is required")
+            && stderr.contains(reason),
+        "stderr must carry the daemon's structured validation reason\n{}",
         describe(&output)
     );
     assert!(
@@ -1265,10 +1269,11 @@ fn config_set_leaves_no_uncompilable_policy_pending() {
         describe(&output)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = "a user with no permission profile holds no grants and cannot authenticate";
     assert!(
         stderr.contains("[validation_failed]")
             && stderr.contains("users.bob.permission_profiles is required")
-            && stderr.contains("a user with no permission profile holds no grants and cannot authenticate"),
+            && stderr.contains(reason),
         "stderr must identify the missing permission profile\n{}",
         describe(&output)
     );
