@@ -11546,8 +11546,9 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 let canvas_store_for_gateway = canvas_store_for_gateway.clone();
                 let canvas_store_for_channels = canvas_store_for_channels.clone();
                 let mut registry = daemon::DaemonRegistry::new();
-                // An empty supervised registry forbids one-shot clients
-                // from bypassing readiness while the first listener starts.
+                // Until the supervisor publishes its channels the registry is
+                // empty, not absent. An ACP session opened meanwhile would
+                // otherwise build channel clients of its own.
                 #[cfg(feature = "agent-runtime")]
                 zeroclaw_channels::orchestrator::prepare_live_channel_registry(true);
                 #[cfg(feature = "agent-runtime")]
