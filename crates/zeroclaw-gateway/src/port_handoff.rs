@@ -516,6 +516,10 @@ mod tests {
     #[tokio::test]
     async fn gateway_port_handoff_local_rpc_refuses_busy_and_moves_on_retry() {
         use zeroclaw_runtime::rpc::{context::RpcContext, local, session::SessionStore};
+        assert!(
+            std::env::var_os("ZEROCLAW_SOCKET").is_none(),
+            "ZEROCLAW_SOCKET would point this test at a live daemon; unset it"
+        );
         let tmp = tempfile::tempdir().unwrap();
         let (mut config, listener, _stop) = fixture(false).await;
         config.config_path = tmp.path().join("config.toml");
