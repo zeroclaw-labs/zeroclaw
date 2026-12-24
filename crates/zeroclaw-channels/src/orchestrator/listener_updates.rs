@@ -715,7 +715,7 @@ mod tests {
             }
             adjust(&mut config);
 
-            let authority = LiveConfigAuthority::new(config);
+            let authority = LiveConfigAuthority::for_tests(config);
             let cancel = CancellationToken::new();
             let (daemon, stop) = (authority.clone(), cancel.clone());
             let channels = zeroclaw_spawn::spawn!(async move {
