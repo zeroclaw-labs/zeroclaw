@@ -956,6 +956,15 @@ impl GitOperationsTool {
                 raw_path
             );
         }
+        // Git also writes the new worktree's `.git` link file. The tracked-file
+        // listing never contains it, so check it here before Git runs.
+        let link = target.join(".git");
+        if !self.metadata_path_is_authorized(&link, true) {
+            anyhow::bail!(crate::i18n::get_required_tool_string_with_args(
+                "tool-git-operations-error-repository-not-authorized",
+                &[("path", &link.display().to_string())],
+            ));
+        }
         Ok(target)
     }
 
@@ -9634,6 +9643,38 @@ mod tests {
         assert!(
             !result.success,
             "materializing a denied path through worktree add must be refused"
+        );
+        assert!(!wt.exists(), "a blocked worktree add must create nothing");
+    }
+
+    #[tokio::test]
+    async fn worktree_add_rejected_when_the_new_git_link_is_denied() {
+        // The target root and every tracked file are allowed; only the `.git`
+        // link file Git creates in the new worktree is denied.
+        let tmp = TempDir::new().unwrap();
+        bootstrap_repo(tmp.path(), &["notes.txt"]).await;
+        let root = tmp.path().canonicalize().unwrap();
+        let wt = root.join("wt");
+
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: root.clone(),
+            deny_write: vec![wt.join(".git")],
+            ..SecurityPolicy::default()
+        });
+        let tool = test_tool_with_security(security);
+
+        let outcome = tool
+            .execute(json!({
+                "operation": "worktree",
+                "subcommand": "add",
+                "worktree_path": wt.to_str().unwrap(),
+            }))
+            .await;
+
+        assert!(
+            outcome.as_ref().map_or(true, |result| !result.success),
+            "creating a denied `.git` link through worktree add must be refused"
         );
         assert!(!wt.exists(), "a blocked worktree add must create nothing");
     }
