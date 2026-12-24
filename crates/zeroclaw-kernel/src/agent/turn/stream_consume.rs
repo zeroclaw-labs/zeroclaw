@@ -396,7 +396,7 @@ async fn consume_provider_streaming_response_inner(
                     let partial_text = if delivered.trim().is_empty() {
                         String::new()
                     } else {
-                        delivered.to_owned()
+                        super::redact::scrub_credentials(delivered)
                     };
                     let message = err.to_string();
                     let cause = zeroclaw_providers::ReliableProviderTerminalFailure::from_error(
@@ -480,7 +480,7 @@ async fn consume_provider_streaming_response_inner(
                     return Err(StreamInterruptedAfterOutput {
                         check_tool_effects: may_have_tool_work
                             || outcome.saw_pre_executed_tool_activity,
-                        partial_text: forwarded_text,
+                        partial_text: super::redact::scrub_credentials(&forwarded_text),
                         message,
                         usage,
                         cause,

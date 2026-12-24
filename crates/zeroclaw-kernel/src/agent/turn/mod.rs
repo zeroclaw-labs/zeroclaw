@@ -2789,12 +2789,21 @@ async fn run_tool_call_loop_scoped<'a>(
         let pre_hook_messages = provider_request_messages.clone();
         let mut hook_selected_model = None;
 
-        if let Some(hooks) = modifying_llm_hooks_for_request(
-            base_ctx.hooks,
-            &provider_request_messages,
-            turn_id,
+        let private_history = crate::agent::prompt::provider_messages_carry_session_prompt_content(
+            &collapsed.messages,
             config.is_none_or(|c| c.channels.session_prompts_enabled),
-        ) {
+        );
+        if let Some(hooks) = (!private_history)
+            .then(|| {
+                modifying_llm_hooks_for_request(
+                    base_ctx.hooks,
+                    &provider_request_messages,
+                    turn_id,
+                    config.is_none_or(|c| c.channels.session_prompts_enabled),
+                )
+            })
+            .flatten()
+        {
             let mut candidate_model = active_model.to_string();
             match hooks
                 .run_before_llm_call(&mut provider_request_messages, &mut candidate_model)
@@ -12523,7 +12532,7 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
-    async fn run_tool_call_loop_delivers_turn_scoped_tiff_without_disk_or_history_bytes() {
+    async fn run_tool_call_loop_delivers_typed_tiff_attachment_without_disk_bytes() {
         let workspace = tempfile::TempDir::new().expect("temporary workspace");
         let source_path = workspace.path().join("scan.tiff");
         std::fs::write(&source_path, one_pixel_tiff()).expect("write TIFF fixture");
@@ -12580,7 +12589,7 @@ mod tool_lifecycle_abandonment_tests {
             message
                 .attachments
                 .iter()
-                .any(|attachment| attachment.target.starts_with("zeroclaw-ephemeral-png:"))
+                .any(|attachment| attachment.target.starts_with("data:image/png;base64,"))
         }));
         assert!(
             history
@@ -12637,7 +12646,7 @@ mod tool_lifecycle_abandonment_tests {
                         .iter()
                         .find(|attachment| {
                             attachment.kind == zeroclaw_api::media::AttachmentKind::Image
-                                && attachment.target.starts_with("zeroclaw-ephemeral-png:")
+                                && attachment.target.starts_with("data:image/png;base64,")
                         })
                         .map(|attachment| attachment.target.clone())
                 })
@@ -12668,7 +12677,7 @@ mod tool_lifecycle_abandonment_tests {
         .await
         .expect("both loop invocations share the outer attachment scope");
 
-        assert!(reference.starts_with("zeroclaw-ephemeral-png:"));
+        assert!(reference.starts_with("data:image/png;base64,"));
         assert!(
             source_path.exists(),
             "the source TIFF is user-owned and remains"
@@ -12683,7 +12692,7 @@ mod tool_lifecycle_abandonment_tests {
                 .is_some_and(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
         );
 
-        let expired_result = run_scripted_loop_with_budget(
+        let reentered_result = run_scripted_loop_with_budget(
             &provider,
             &registry,
             &observer,
@@ -12697,15 +12706,14 @@ mod tool_lifecycle_abandonment_tests {
             None,
         )
         .await;
-        let error = expired_result.expect_err("the attachment must expire with its outer scope");
-        assert!(
-            format!("{error:#}").contains("provider call omitted the declared image"),
-            "the expired attachment should be stripped before dispatch: {error:#}"
+        assert_eq!(
+            reentered_result.expect("typed attachment remains reusable"),
+            "done"
         );
         assert_eq!(
             *provider.calls.lock().expect("provider call counter lock"),
             4,
-            "the provider received the request without the expired image"
+            "the provider received the typed attachment on every re-entry"
         );
     }
 }
