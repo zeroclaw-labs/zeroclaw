@@ -3027,11 +3027,23 @@ impl AnthropicModelProvider {
             .usage
             .as_ref()
             .is_none_or(|usage| usage.input_tokens.is_none());
-        let observation = if top_input_missing && terminal.well_formed {
-            Self::merge_terminal_usage(terminal.usage.as_ref(), top.as_ref())
-        } else {
-            Self::merge_terminal_usage(top.as_ref(), terminal.usage.as_ref())
-        };
+        let terminal_has_larger_known_input = terminal
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.input_tokens)
+            .is_some_and(|input| {
+                input
+                    > top
+                        .as_ref()
+                        .and_then(|usage| usage.input_tokens)
+                        .unwrap_or(0)
+            });
+        let observation =
+            if top_input_missing && (terminal.well_formed || terminal_has_larger_known_input) {
+                Self::merge_terminal_usage(terminal.usage.as_ref(), top.as_ref())
+            } else {
+                Self::merge_terminal_usage(top.as_ref(), terminal.usage.as_ref())
+            };
         let terminal_chargeability = if response.stop_reason.as_deref() != Some("refusal")
             || top
                 .as_ref()
@@ -12270,6 +12282,12 @@ data: {\"type\":\"message_stop\"}\n\n";
                     serde_json::json!({"cache_read_input_tokens":5000,"output_tokens":5}),
                     serde_json::json!({"type":"fallback_message","model":"model-b","input_tokens":412}),
                     5000,
+                    5,
+                ),
+                (
+                    serde_json::json!({"cache_read_input_tokens":4,"output_tokens":5}),
+                    serde_json::json!({"type":"fallback_message","model":"model-b","input_tokens":50,"cache_read_input_tokens":"bad","output_tokens":5}),
+                    50,
                     5,
                 ),
             ] {
