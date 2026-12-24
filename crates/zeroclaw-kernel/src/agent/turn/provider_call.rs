@@ -961,6 +961,7 @@ mod payload_capture_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .unwrap();
@@ -1129,6 +1130,7 @@ mod payload_capture_tests {
             ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .unwrap();
@@ -1236,6 +1238,7 @@ mod payload_capture_tests {
             ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .unwrap();
@@ -1352,6 +1355,7 @@ mod payload_capture_tests {
             ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .unwrap();
@@ -1474,6 +1478,7 @@ mod payload_capture_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            &std::collections::HashSet::new(),
         )
         .await
         .unwrap();
