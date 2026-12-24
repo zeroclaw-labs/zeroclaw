@@ -5129,12 +5129,15 @@ mod tests {
         let registered = tools.iter().find(|tool| tool.name() == "delegate").unwrap();
         for entry in [delegate.as_ref() as &dyn Tool, registered.as_ref()] {
             for (action, missing) in [("cancel_task", "task_id"), ("await_sessions", "task_ids")] {
-                let management = entry
-                    .execute(serde_json::json!({"action":action}))
-                    .await
-                    .unwrap_err();
+                // The first reports a missing parameter as an error, the
+                // second as a result that failed.
+                let request = serde_json::json!({"action":action});
+                let management = match entry.execute(request).await {
+                    Ok(result) => result.error.unwrap(),
+                    Err(error) => error.to_string(),
+                };
                 assert_eq!(
-                    management.to_string(),
+                    management,
                     format!("Missing '{missing}' parameter for {action}")
                 );
             }
