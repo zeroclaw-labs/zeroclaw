@@ -215,9 +215,21 @@ leave a session `pending` until it installs the change and reports
 revision while the record still identifies the original change.
 
 Each profile owns its endpoint and model ID. Two profiles can point to the
-same endpoint and serve different models. Editing the shared profile itself,
-changing routes or sending a batch can still return `SESSION_BUSY`. Direct
-file edits and dashboard writes follow their existing reload rules.
+same endpoint and serve different models.
+
+A single `config/set` on an existing profile uses the same handoff for
+`temperature`, `max_tokens`, `timeout_secs`, `model`, `api_key` and `uri`. It
+reaches every session that uses the profile directly, through a route or as a
+fallback. If the running turn switches models itself, the session keeps that
+choice and its next turn combines it with the saved settings.
+
+`applied_live` covers only settings the installed provider reads. A fallback's
+`temperature`, for example, has no session record because each session takes
+its temperature from its own profile.
+
+Other profile fields, route changes and batches can still return
+`SESSION_BUSY`. Direct file edits and dashboard writes follow their existing
+reload rules.
 
 ## Reload access
 

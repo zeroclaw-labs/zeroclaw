@@ -2199,6 +2199,13 @@ impl Agent {
         self.automatic_model_routing = false;
     }
 
+    /// Whether a turn chose the current model and RPC has yet to reconcile
+    /// that choice with an edit saved meanwhile.
+    #[doc(hidden)]
+    pub fn turn_model_switched(&self) -> bool {
+        self.switched_in_turn
+    }
+
     /// RPC consumes this signal once, while holding both the canonical session
     /// and its agent, before reconciling a queued profile with the last turn.
     #[doc(hidden)]
@@ -2214,9 +2221,8 @@ impl Agent {
     /// after cancellation before the previous task entered the stream.
     #[doc(hidden)]
     pub fn pin_stream_generation(&mut self) {
-        // Admission has reconciled any pending edit from the previous turn,
-        // including a handler dropped before its normal finish boundary.
-        self.switched_in_turn = false;
+        // Admission has already settled the previous turn's model switch. It
+        // leaves the signal set only while an edit still waits for that model.
         self.sync_config_generation();
         self.stream_generation_pinned = true;
     }
