@@ -169,7 +169,7 @@ Inbound senders are gated through [peer groups](./peer-groups.md). Some channels
 
 ### Tool-round progress status
 
-`channels.tool_status_mode` controls the draft progress status emitted after the model requests tool calls. It applies globally to all orchestrated streaming channels (including Lark, Telegram, Slack, and Matrix) and is read from the live config at turn start.
+`channels.tool_status_mode` controls the draft progress status emitted after the model requests tool calls. It applies globally to the shared channel orchestrator and CLI streaming status output, and is read from the live config at turn start. Gateway web chat, ZeroCode, RPC, and ACP agent turns do not emit this channel draft status and are unchanged.
 
 | Mode | Draft status |
 |---|---|
@@ -177,7 +177,7 @@ Inbound senders are gated through [peer groups](./peer-groups.md). Some channels
 | `detailed` | Legacy tool-call summary with the tool-call count and elapsed seconds |
 | `off` | No tool-round status line |
 
-`off` suppresses only this tool-round status line; tool start/completion progress, other draft updates, and the final reply are unchanged. `channels.show_tool_calls` still controls separate observer tool-notification messages, not this draft status. Set the mode with `zeroclaw config set channels.tool_status_mode thinking`.
+`off` suppresses only this tool-round status line; tool start/completion progress, other draft updates, and the final reply are unchanged. Channel draft policies still apply: Telegram drops raw progress status text and renders typed lifecycle/reasoning progress according to its own settings, so `detailed` does not expose the tool-call count there; Slack normalizes legacy status lines to its lifecycle labels, so `detailed` appears as its standard planning status rather than the tool-call count; Lark, Matrix, and ordinary draft surfaces render the emitted status text subject to their own scrubbing and limits. `channels.show_tool_calls` still controls separate observer tool-notification messages, not this draft status. Set the mode with `zeroclaw config set channels.tool_status_mode thinking`.
 
 ### Model fallback notices
 

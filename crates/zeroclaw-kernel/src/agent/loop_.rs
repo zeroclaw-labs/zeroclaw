@@ -1341,6 +1341,10 @@ async fn agent_turn_with_sop_reassembly(
                 context_limits,
                 context_limits_resolver: None,
                 knobs: &LoopKnobs {
+                    tool_status_mode: config.map_or(
+                        zeroclaw_config::schema::ToolStatusMode::default(),
+                        |config| config.channels.tool_status_mode,
+                    ),
                     provider_attempt_allowlist,
                     ..LoopKnobs::default()
                 },
@@ -1925,6 +1929,11 @@ async fn run_inner(
         execution_admission.as_ref(),
         &overrides,
     )?;
+    let tool_status_mode = execution_capability
+        .as_ref()
+        .map_or(config.channels.tool_status_mode, |capability| {
+            capability.config_handle().read().channels.tool_status_mode
+        });
     let capabilities = match source {
         AgentCapabilitySource::Supplied(capabilities) => capabilities,
         AgentCapabilitySource::FromConfig(build) => build(&config),
@@ -2798,6 +2807,7 @@ async fn run_inner(
                                         context_limits,
                                         context_limits_resolver: None,
                                         knobs: &LoopKnobs {
+                                            tool_status_mode,
                                             provider_attempt_allowlist:
                                                 active_effort_provider_refs.clone(),
                                             ..LoopKnobs::default()
@@ -3417,6 +3427,7 @@ async fn run_inner(
                                             context_limits,
                                             context_limits_resolver: None,
                                             knobs: &LoopKnobs {
+                                                tool_status_mode,
                                                 provider_attempt_allowlist:
                                                     active_effort_provider_refs.clone(),
                                                 summary_compaction:
@@ -13870,44 +13881,16 @@ This is an example, not an invocation."#;
         );
     }
 
-    #[tokio::test]
-    async fn run_tool_call_loop_sanitizes_native_tool_call_text_before_display_and_history() {
+    async fn run_native_count_tool_turn(
+        model_provider: ScriptedModelProvider,
+        knobs: LoopKnobs,
+    ) -> (String, Vec<DraftEvent>, Vec<ChatMessage>, Arc<AtomicUsize>) {
         let turn_id = uuid::Uuid::new_v4().to_string();
-        let model_provider = ScriptedModelProvider {
-            responses: Arc::new(Mutex::new(VecDeque::from(vec![
-                ChatResponse {
-                    text: Some(
-                        "<think>private chain of thought</think>Task started. Waiting 30 seconds before checking status."
-                            .into(),
-                    ),
-                    tool_calls: vec![ToolCall {
-                        id: "call_wait".into(),
-                        name: "count_tool".into(),
-                        arguments: r#"{"value":"A"}"#.into(),
-                        extra_content: None,
-                    }],
-                    usage: None,
-                    reasoning_content: Some("provider reasoning".into()),
-                },
-                ChatResponse {
-                    text: Some("Final answer".into()),
-                    tool_calls: Vec::new(),
-                    usage: None,
-                    reasoning_content: None,
-                },
-            ]))),
-            capabilities: ProviderCapabilities {
-                native_tool_calling: true,
-                ..ProviderCapabilities::default()
-            },
-        };
-
         let invocations = Arc::new(AtomicUsize::new(0));
         let tools_registry =
             crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
                 CountingTool::new("count_tool", Arc::clone(&invocations)),
             )]);
-
         let mut history = vec![
             ChatMessage::system("test-system"),
             ChatMessage::user("run tool calls"),
@@ -13948,7 +13931,7 @@ This is an example, not an invocation."#;
                 context_limits: test_context_limits(0),
                 context_limits_resolver: None,
                 receipt_generator: None,
-                knobs: &LoopKnobs::default(),
+                knobs: &knobs,
                 security: None,
             },
             history: &mut history,
@@ -13980,6 +13963,41 @@ This is an example, not an invocation."#;
         while let Some(delta) = rx.recv().await {
             deltas.push(delta);
         }
+        (result, deltas, history, invocations)
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_loop_sanitizes_native_tool_call_text_before_display_and_history() {
+        let model_provider = ScriptedModelProvider {
+            responses: Arc::new(Mutex::new(VecDeque::from(vec![
+                ChatResponse {
+                    text: Some(
+                        "<think>private chain of thought</think>Task started. Waiting 30 seconds before checking status."
+                            .into(),
+                    ),
+                    tool_calls: vec![ToolCall {
+                        id: "call_wait".into(),
+                        name: "count_tool".into(),
+                        arguments: r#"{"value":"A"}"#.into(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: Some("provider reasoning".into()),
+                },
+                ChatResponse {
+                    text: Some("Final answer".into()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                },
+            ]))),
+            capabilities: ProviderCapabilities {
+                native_tool_calling: true,
+                ..ProviderCapabilities::default()
+            },
+        };
+        let (result, deltas, history, invocations) =
+            run_native_count_tool_turn(model_provider, LoopKnobs::default()).await;
 
         assert!(
             deltas
@@ -14052,92 +14070,23 @@ This is an example, not an invocation."#;
             ToolStatusMode::Detailed,
             ToolStatusMode::Off,
         ] {
-            let turn_id = uuid::Uuid::new_v4().to_string();
             let model_provider = ScriptedModelProvider::from_native_tool_calls(
                 vec![("call_1", "count_tool", r#"{"value":"A"}"#)],
                 "Final answer",
             );
-            let invocations = Arc::new(AtomicUsize::new(0));
-            let tools_registry =
-                crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
-                    CountingTool::new("count_tool", Arc::clone(&invocations)),
-                )]);
-            let mut history = vec![
-                ChatMessage::system("test-system"),
-                ChatMessage::user("run tool calls"),
-            ];
-            let observer = NoopObserver;
-            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
             let knobs = LoopKnobs {
                 draft_reasoning: StreamReasoningMode::Off,
                 tool_status_mode: mode,
                 ..LoopKnobs::default()
             };
-
-            let result = run_tool_call_loop(ToolLoop {
-                parent_agent_alias: None,
-                served_route_sink: None,
-                sop_reassembly: None,
-                capability_binding: None,
-                exec: ResolvedAgentExecution {
-                    model_access: ResolvedModelAccess {
-                        model_provider: &model_provider,
-                        provider_name: "mock-provider",
-                        model: "mock-model",
-                        dispatch_model: "mock-model",
-                        temperature: Some(0.0),
-                    },
-                    tools_registry: &tools_registry,
-                    observer: &observer,
-                    silent: true,
-                    approval: None,
-                    multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
-                    config: None,
-                    max_tool_iterations: 4,
-                    hooks: None,
-                    excluded_tools: &[],
-                    dedup_exempt_tools: &[],
-                    activated_tools: None,
-                    model_switch_callback: None,
-                    pacing: &zeroclaw_config::schema::PacingConfig::default(),
-                    strict_tool_parsing: false,
-                    parallel_tools: false,
-                    max_tool_result_chars: 0,
-                    keep_tool_context_turns: 2,
-                    context_limits: test_context_limits(0),
-                    context_limits_resolver: None,
-                    receipt_generator: None,
-                    knobs: &knobs,
-                    security: None,
-                },
-                history: &mut history,
-                history_has_trim_breadcrumb: &mut false,
-                injected_memory_preamble: &mut None,
-                channel_name: "telegram",
-                channel_reply_target: None,
-                cancellation_token: None,
-                on_delta: Some(tx),
-                shared_budget: None,
-                channel: None,
-                collected_receipts: None,
-                event_tx: None,
-                steering: None,
-                new_messages_out: None,
-                image_cache: None,
-                memory: None,
-                ingress: IngressContext::sub_turn(),
-                agent_alias: None,
-                turn_id: &turn_id,
-            })
-            .await
-            .expect("tool loop should complete");
-
-            let mut statuses = Vec::new();
-            while let Some(delta) = rx.recv().await {
-                if let StreamDelta::Status(text) = delta {
-                    statuses.push(text);
-                }
-            }
+            let (result, deltas, _, _) = run_native_count_tool_turn(model_provider, knobs).await;
+            let statuses: Vec<String> = deltas
+                .into_iter()
+                .filter_map(|delta| match delta {
+                    StreamDelta::Status(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
             assert_eq!(result, "Final answer");
 
             match mode {

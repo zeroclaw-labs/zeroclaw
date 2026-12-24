@@ -31972,6 +31972,93 @@ runtime_profile = "hinted"
     }
 
     #[tokio::test]
+    async fn process_channel_message_tool_round_status_follows_live_config_mode() {
+        use zeroclaw_config::schema::ToolStatusMode;
+
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let mut runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(ToolCallingModelProvider),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(MockPriceTool)],
+        );
+        let live_config =
+            zeroclaw_config::live::LiveConfig::new(zeroclaw_config::schema::Config::default());
+        Arc::make_mut(&mut runtime_ctx).live_config = live_config.handle();
+
+        for (index, mode) in [
+            ToolStatusMode::Thinking,
+            ToolStatusMode::Detailed,
+            ToolStatusMode::Off,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                let mut updated = live_config.snapshot();
+                updated.channels.tool_status_mode = mode;
+                live_config
+                    .publish(live_config.next_revision().unwrap(), updated)
+                    .expect("live config publishes");
+            }
+            channel_impl.progress_messages.lock().await.clear();
+            let mut msg = message_sent_hook_test_message();
+            msg.id = format!("tool-status-{index}");
+            msg.sender = format!("alice-{index}");
+            msg.reply_target = format!("chat-{index}");
+
+            process_channel_message(runtime_ctx.clone(), msg, CancellationToken::new()).await;
+
+            let progress = channel_impl.progress_messages.lock().await.clone();
+            let tool_round_thinking = progress
+                .iter()
+                .filter(|text| *text == "\u{1f914} Thinking...")
+                .count();
+            let detailed = progress
+                .iter()
+                .any(|text| text.starts_with("\u{1f4ac} Got 1 tool call(s) ("));
+
+            match mode {
+                ToolStatusMode::Thinking => {
+                    assert_eq!(
+                        tool_round_thinking, 2,
+                        "{mode:?}: tool round adds a second liveness line: {progress:?}"
+                    );
+                    assert!(
+                        !detailed,
+                        "{mode:?} must not expose tool counts: {progress:?}"
+                    );
+                }
+                ToolStatusMode::Detailed => {
+                    assert_eq!(
+                        tool_round_thinking, 1,
+                        "{mode:?}: detailed replaces the tool-round liveness line: {progress:?}"
+                    );
+                    assert!(
+                        detailed,
+                        "{mode:?}: detailed must expose the legacy tool-round summary: {progress:?}"
+                    );
+                }
+                ToolStatusMode::Off => {
+                    assert_eq!(
+                        tool_round_thinking, 1,
+                        "{mode:?}: off must not add a tool-round liveness line: {progress:?}"
+                    );
+                    assert!(
+                        !detailed,
+                        "{mode:?} must not expose tool counts: {progress:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn process_channel_message_cancellation_cancels_the_draft() {
         let token = CancellationToken::new();
         let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));

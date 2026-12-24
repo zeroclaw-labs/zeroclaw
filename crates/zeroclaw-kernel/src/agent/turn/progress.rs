@@ -12,11 +12,7 @@ use zeroclaw_config::schema::ToolStatusMode;
 
 const MAX_PROGRESS_VALUE_CHARS: usize = 60;
 
-/// Render the tool-round progress status for the configured mode.
-///
-/// `Detailed` preserves the historical tool-call count and duration line for
-/// explicit opt-in, `Thinking` emits the liveness-only thinking line, and
-/// `Off` emits nothing.
+/// Build the configured tool-round progress status, or `None` when suppressed.
 pub(crate) fn render_tool_round_status(
     mode: ToolStatusMode,
     iteration: usize,
@@ -109,8 +105,13 @@ mod tests {
     }
 
     #[test]
-    fn default_tool_status_mode_is_user_friendly_thinking() {
-        assert_eq!(ToolStatusMode::default(), ToolStatusMode::Thinking);
+    fn loop_knobs_default_tool_status_uses_schema_default() {
+        use crate::agent::turn::knobs::LoopKnobs;
+
+        assert_eq!(
+            LoopKnobs::default().tool_status_mode,
+            ToolStatusMode::default()
+        );
     }
 
     #[test]
