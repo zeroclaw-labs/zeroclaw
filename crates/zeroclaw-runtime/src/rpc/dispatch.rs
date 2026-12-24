@@ -41657,28 +41657,11 @@ mod tests {
             }
         }
 
-        #[async_trait::async_trait]
-        impl zeroclaw_api::model_provider::ModelProvider for BudgetTripProvider {
-            fn supports_native_tools(&self) -> bool {
-                true
-            }
-
-            async fn chat_with_system(
+        impl BudgetTripProvider {
+            fn next_response(
                 &self,
-                _system_prompt: Option<&str>,
-                _message: &str,
-                _model: &str,
-                _temperature: Option<f64>,
-            ) -> anyhow::Result<String> {
-                Ok("unused".into())
-            }
-
-            async fn chat(
-                &self,
-                request: zeroclaw_providers::ChatRequest<'_>,
-                _model: &str,
-                _temperature: Option<f64>,
-            ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+                request: &zeroclaw_providers::ChatRequest<'_>,
+            ) -> zeroclaw_providers::ChatResponse {
                 let seen = request
                     .messages
                     .iter()
@@ -41701,12 +41684,20 @@ mod tests {
                             ))
                             .unwrap();
                     }
-                    return Ok(zeroclaw_providers::ChatResponse {
+                    let (name, arguments) = if call == 2 {
+                        ("huge_output", json!({}).to_string())
+                    } else {
+                        (
+                            "calculator",
+                            json!({"function":"add","values":[call, 1]}).to_string(),
+                        )
+                    };
+                    return zeroclaw_providers::ChatResponse {
                         text: Some(format!("visible progress {call}")),
                         tool_calls: vec![zeroclaw_providers::ToolCall {
                             id: format!("budget-call-{call}"),
-                            name: "calculator".into(),
-                            arguments: json!({"function":"add","values":[call, 1]}).to_string(),
+                            name: name.into(),
+                            arguments,
                             extra_content: None,
                         }],
                         usage: Some(zeroclaw_api::model_provider::TokenUsage {
@@ -41715,16 +41706,114 @@ mod tests {
                             ..Default::default()
                         }),
                         reasoning_content: Some("hidden reasoning".into()),
-                    });
+                    };
                 }
-                Ok(zeroclaw_providers::ChatResponse {
+                zeroclaw_providers::ChatResponse {
                     text: Some("continued after restore".into()),
                     tool_calls: vec![],
                     usage: None,
                     reasoning_content: None,
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl zeroclaw_api::model_provider::ModelProvider for BudgetTripProvider {
+            fn supports_native_tools(&self) -> bool {
+                true
+            }
+
+            fn supports_streaming(&self) -> bool {
+                true
+            }
+
+            fn supports_streaming_tool_events(&self) -> bool {
+                true
+            }
+
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok("unused".into())
+            }
+
+            async fn chat(
+                &self,
+                request: zeroclaw_providers::ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+                Ok(self.next_response(&request))
+            }
+
+            fn stream_chat(
+                &self,
+                request: zeroclaw_providers::ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+                _options: zeroclaw_providers::traits::StreamOptions,
+            ) -> futures_util::stream::BoxStream<
+                'static,
+                zeroclaw_providers::traits::StreamResult<zeroclaw_providers::traits::StreamEvent>,
+            > {
+                use futures_util::StreamExt as _;
+
+                let response = self.next_response(&request);
+                let mut events = Vec::new();
+                if let Some(text) = response.text {
+                    events.push(Ok(zeroclaw_providers::traits::StreamEvent::TextDelta(
+                        zeroclaw_providers::traits::StreamChunk::delta(text),
+                    )));
+                }
+                if let Some(reasoning) = response.reasoning_content {
+                    events.push(Ok(
+                        zeroclaw_providers::traits::StreamEvent::ReasoningFinalized(reasoning),
+                    ));
+                }
+                for call in response.tool_calls {
+                    events.push(Ok(zeroclaw_providers::traits::StreamEvent::ToolCall(call)));
+                }
+                if let Some(usage) = response.usage {
+                    events.push(Ok(zeroclaw_providers::traits::StreamEvent::Usage(usage)));
+                }
+                events.push(Ok(zeroclaw_providers::traits::StreamEvent::Final));
+                futures_util::stream::iter(events).boxed()
+            }
+        }
+
+        struct HugeOutputTool;
+
+        #[async_trait::async_trait]
+        impl zeroclaw_api::tool::Tool for HugeOutputTool {
+            fn name(&self) -> &str {
+                "huge_output"
+            }
+
+            fn description(&self) -> &str {
+                "returns a tool result larger than the ACP persistence bound"
+            }
+
+            fn parameters_schema(&self) -> serde_json::Value {
+                json!({"type": "object"})
+            }
+
+            async fn execute(
+                &self,
+                _args: serde_json::Value,
+            ) -> anyhow::Result<crate::tools::ToolResult> {
+                Ok(crate::tools::ToolResult {
+                    success: true,
+                    output: "H".repeat(16 * 1024 + 64).into(),
+                    error: None,
                 })
             }
         }
+
+        zeroclaw_api::mock_tool_attribution!(HugeOutputTool);
 
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = make_acp_test_config(&tmp);
@@ -41791,7 +41880,10 @@ mod tests {
                 requests: Arc::clone(&requests),
             }))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
-                vec![Box::new(crate::tools::CalculatorTool::new())],
+                vec![
+                    Box::new(crate::tools::CalculatorTool::new()),
+                    Box::new(HugeOutputTool),
+                ],
             ))
             .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
             .observer(Arc::new(crate::observability::noop::NoopObserver))
@@ -41848,6 +41940,26 @@ mod tests {
             "progress stays in the unfinished checkpoint until restore"
         );
 
+        let reopened = zeroclaw_infra::acp_session_store::AcpSessionStore::new(&data_dir).unwrap();
+        assert!(
+            reopened
+                .load_session(sid)
+                .unwrap()
+                .unwrap()
+                .messages
+                .is_empty(),
+            "a restarted store must still see the unfinished checkpoint, not durable rows"
+        );
+        assert!(
+            reopened
+                .recover_turn_checkpoint(
+                    sid,
+                    &crate::i18n::get_required_cli_string("turn-stream-interrupted"),
+                )
+                .unwrap(),
+            "reopening the persisted session must recover the budget-failed checkpoint"
+        );
+
         let first_restore = dispatcher
             .handle_session_messages_for_test(&json!({"session_id": sid}))
             .await
@@ -41861,8 +41973,18 @@ mod tests {
             restored.contains("visible progress 1") && restored.contains("visible progress 2"),
             "restored transcript must keep streamed assistant text: {restored}"
         );
+        let first_call = restored
+            .find("budget-call-1")
+            .expect("restored transcript must keep the first completed tool call");
+        let second_call = restored
+            .find("budget-call-2")
+            .expect("restored transcript must keep the second completed tool call");
         assert!(
-            restored.contains("calculator") && restored.contains("budget-call-1"),
+            first_call < second_call,
+            "completed tool calls must retain their order: {restored}"
+        );
+        assert!(
+            restored.contains("calculator") && restored.contains("huge_output"),
             "restored transcript must keep completed tool activity: {restored}"
         );
         assert!(
@@ -41872,6 +41994,18 @@ mod tests {
         assert!(
             !restored.contains("hidden reasoning"),
             "hidden reasoning must not become durable: {restored}"
+        );
+        assert!(
+            !restored.to_ascii_lowercase().contains("approval"),
+            "approval prompts must not become newly durable: {restored}"
+        );
+        assert!(
+            restored.contains("…[truncated]"),
+            "persisted tool output must stay bounded: {restored}"
+        );
+        assert!(
+            !restored.contains(&"H".repeat(16 * 1024 + 64)),
+            "the unbounded tool result must not be stored in full: {restored}"
         );
 
         let second_restore = dispatcher
@@ -41892,6 +42026,10 @@ mod tests {
         assert!(
             provider_json.contains("budget-call-1") && provider_json.contains("budget-call-2"),
             "provider replay must keep completed tool pairs: {provider_json}"
+        );
+        assert!(
+            !provider_json.contains("budget-call-3"),
+            "unmatched native tool exchanges must stay out of provider replay: {provider_json}"
         );
         assert!(
             !provider_json.contains("[stream interrupted]"),
