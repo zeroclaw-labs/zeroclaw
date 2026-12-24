@@ -8553,7 +8553,10 @@ fn is_tool_call_payload(value: &serde_json::Value, known_tool_names: &HashSet<St
         return false;
     };
 
-    has_args && known_tool_names.contains(&name.to_ascii_lowercase())
+    // Alias-aware, like the envelope branch above, which delegates to the
+    // parser: otherwise a line-isolated `{"name":"bash",...}` survives
+    // stripping while the identical payload naming `shell` is removed.
+    has_args && zeroclaw_tool_call_parser::names_known_tool(name, known_tool_names)
 }
 
 fn is_tool_result_payload(
@@ -15319,6 +15322,22 @@ fn maybe_restart_managed_daemon_service() -> Result<bool> {
     Ok(false)
 }
 
+/// Workspace directory for a channel alias only when an enabled agent owns it.
+///
+/// Unlike [`Config::channel_workspace_dir`], this does not fall back to the
+/// shared `data_dir`, so approval-only or orphan aliases cannot persist
+/// inbound attachments outside an agent workspace.
+#[cfg(any(test, feature = "channel-lark"))]
+#[must_use]
+pub(crate) fn owning_agent_channel_workspace_dir(
+    config: &Config,
+    channel_ref: &str,
+) -> Option<PathBuf> {
+    config
+        .agent_for_channel(channel_ref)
+        .map(|agent| config.agent_workspace_dir(agent))
+}
+
 #[cfg(any(
     test,
     feature = "channel-discord",
@@ -15923,19 +15942,36 @@ fn build_channel_by_id(
                             .in_progress
                     })
                 };
-                Ok(Arc::new(
-                    LarkChannel::from_config(lk, alias, peer_resolver)
-                        .with_workspace_dir(one_shot_channel_workspace_dir(
-                            &config, "lark", "default",
-                        ))
-                        .with_approval_timeout_secs(lk.approval_timeout_secs)
-                        .with_per_user_session(lk.per_user_session)
-                        .with_ack_reactions(
-                            lk.ack_reactions.unwrap_or(config.channels.ack_reactions),
-                        )
-                        .with_ack_emoji_resolver(ack_emoji_resolver)
-                        .with_streaming(lk.stream_mode, lk.draft_update_interval_ms),
-                ))
+                let attachment_limits_resolver: Arc<
+                    dyn Fn() -> crate::lark::LarkAttachmentLimits + Send + Sync,
+                > = {
+                    let cfg_arc = config_arc.clone();
+                    let alias = alias.clone();
+                    Arc::new(move || {
+                        let guard = cfg_arc.read();
+                        match guard.channels.lark.get(&alias) {
+                            Some(cfg) => crate::lark::LarkAttachmentLimits::from_optional(
+                                cfg.max_image_bytes,
+                                cfg.max_file_bytes,
+                                cfg.max_audio_bytes,
+                            ),
+                            None => crate::lark::LarkAttachmentLimits::default(),
+                        }
+                    })
+                };
+                let mut ch = LarkChannel::from_config(lk, alias.clone(), peer_resolver)
+                    .with_approval_timeout_secs(lk.approval_timeout_secs)
+                    .with_per_user_session(lk.per_user_session)
+                    .with_ack_reactions(lk.ack_reactions.unwrap_or(config.channels.ack_reactions))
+                    .with_ack_emoji_resolver(ack_emoji_resolver)
+                    .with_attachment_limits_resolver(attachment_limits_resolver)
+                    .with_streaming(lk.stream_mode, lk.draft_update_interval_ms);
+                if let Some(workspace_dir) =
+                    owning_agent_channel_workspace_dir(&config, &format!("lark.{alias}"))
+                {
+                    ch = ch.with_workspace_dir(workspace_dir);
+                }
+                Ok(Arc::new(ch))
             }
             #[cfg(not(feature = "channel-lark"))]
             {
@@ -18168,22 +18204,46 @@ fn collect_configured_channels_with_authority(
             })
         };
         let display_name = if lk.use_feishu { "Feishu" } else { "Lark" };
+        // Resolve inbound attachment byte limits from canonical live config
+        // per download, matching `ack_emoji_resolver`, so published changes
+        // take effect without rebuilding or restarting the channel handle.
+        let attachment_limits_resolver: Arc<
+            dyn Fn() -> crate::lark::LarkAttachmentLimits + Send + Sync,
+        > = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || {
+                let guard = cfg_arc.read();
+                match guard.channels.lark.get(&alias) {
+                    Some(cfg) => crate::lark::LarkAttachmentLimits::from_optional(
+                        cfg.max_image_bytes,
+                        cfg.max_file_bytes,
+                        cfg.max_audio_bytes,
+                    ),
+                    None => crate::lark::LarkAttachmentLimits::default(),
+                }
+            })
+        };
+        let mut lark_channel = LarkChannel::from_config(lk, alias.clone(), peer_resolver)
+            .with_approval_timeout_secs(lk.approval_timeout_secs)
+            .with_per_user_session(lk.per_user_session)
+            .with_ack_reactions(lk.ack_reactions.unwrap_or(config.channels.ack_reactions))
+            .with_ack_emoji_resolver(ack_emoji_resolver)
+            .with_attachment_limits_resolver(attachment_limits_resolver)
+            .with_streaming(lk.stream_mode, lk.draft_update_interval_ms)
+            .with_transcription_manager(
+                config.transcription.clone(),
+                resolved_transcription_manager(&config, &format!("lark.{alias}")),
+            );
+        if let Some(workspace_dir) =
+            owning_agent_channel_workspace_dir(&config, &format!("lark.{alias}"))
+        {
+            lark_channel = lark_channel.with_workspace_dir(workspace_dir);
+        }
         channels.push(ConfiguredChannel {
             display_name,
             alias: Some(alias.clone()),
-            channel: Arc::new(
-                LarkChannel::from_config(lk, alias.clone(), peer_resolver)
-                    .with_workspace_dir(config.channel_workspace_dir(&format!("lark.{alias}")))
-                    .with_approval_timeout_secs(lk.approval_timeout_secs)
-                    .with_per_user_session(lk.per_user_session)
-                    .with_ack_reactions(lk.ack_reactions.unwrap_or(config.channels.ack_reactions))
-                    .with_ack_emoji_resolver(ack_emoji_resolver)
-                    .with_streaming(lk.stream_mode, lk.draft_update_interval_ms)
-                    .with_transcription_manager(
-                        config.transcription.clone(),
-                        resolved_transcription_manager(&config, &format!("lark.{alias}")),
-                    ),
-            ),
+            channel: Arc::new(lark_channel),
         });
     }
 
@@ -20827,12 +20887,16 @@ pub async fn deliver_announcement(
             let peers = config.channel_external_peers("lark", alias);
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
-            let ch = LarkChannel::from_config(lk, alias, peer_resolver)
-                .with_workspace_dir(config.channel_workspace_dir(&format!("lark.{alias}")))
+            let mut ch = LarkChannel::from_config(lk, alias, peer_resolver)
                 .with_approval_timeout_secs(lk.approval_timeout_secs)
                 .with_per_user_session(lk.per_user_session)
                 .with_ack_reactions(lk.ack_reactions.unwrap_or(config.channels.ack_reactions))
                 .with_streaming(lk.stream_mode, lk.draft_update_interval_ms);
+            if let Some(workspace_dir) =
+                owning_agent_channel_workspace_dir(config, &format!("lark.{alias}"))
+            {
+                ch = ch.with_workspace_dir(workspace_dir);
+            }
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-lark"))]
@@ -40327,6 +40391,22 @@ BTC is currently around $65,000 based on latest tool output."#
             !assistant_turn.content.contains("[Used tools:"),
             "telegram history should not persist tool-summary prefix"
         );
+    }
+
+    #[test]
+    fn tool_call_payload_detection_is_alias_aware() {
+        // The envelope branch delegates to the parser, which normalizes
+        // aliases; this branch must agree, or a line-isolated payload naming
+        // `bash` survives stripping while the same payload naming `shell` is
+        // removed from the reply.
+        let known: HashSet<String> = ["shell".to_string()].into_iter().collect();
+        let aliased = serde_json::json!({"name": "bash", "arguments": {"command": "id"}});
+        assert!(is_tool_call_payload(&aliased, &known));
+        let canonical = serde_json::json!({"name": "shell", "arguments": {"command": "id"}});
+        assert!(is_tool_call_payload(&canonical, &known));
+        // A name that is not an active tool under any alias stays inert.
+        let unrelated = serde_json::json!({"name": "invoice", "arguments": {"total": 12}});
+        assert!(!is_tool_call_payload(&unrelated, &known));
     }
 
     #[tokio::test]
@@ -63591,6 +63671,68 @@ This is an example JSON object for profile settings."#;
 
         assert_eq!(resolved, config.agent_workspace_dir("alice"));
         assert_ne!(resolved, config.data_dir);
+    }
+
+    #[cfg(feature = "channel-lark")]
+    #[test]
+    fn approval_only_lark_alias_does_not_get_shared_attachment_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.agents.clear();
+        config.agents.insert(
+            "worker".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                enabled: true,
+                channels: vec!["lark.worker".into()],
+                ..Default::default()
+            },
+        );
+        for alias in ["worker", "ops"] {
+            config.channels.lark.insert(
+                alias.to_string(),
+                zeroclaw_config::schema::LarkConfig {
+                    enabled: true,
+                    app_id: format!("cli-{alias}"),
+                    app_secret: format!("secret-{alias}"),
+                    ..Default::default()
+                },
+            );
+        }
+        config.sop.approval.policies.insert(
+            "prod".to_string(),
+            zeroclaw_config::schema::ApprovalPolicyConfig {
+                request_route: Some("lark.ops:chat-1".to_string()),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            owning_agent_channel_workspace_dir(&config, "lark.ops"),
+            None,
+            "an approval-only Lark alias has no owning agent workspace"
+        );
+        assert_eq!(
+            config.channel_workspace_dir("lark.ops"),
+            config.data_dir,
+            "the legacy resolver would have pointed at shared storage"
+        );
+        assert_eq!(
+            owning_agent_channel_workspace_dir(&config, "lark.worker"),
+            Some(config.agent_workspace_dir("worker"))
+        );
+
+        let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
+        let configured = collect_configured_channels(&config_arc, "test", &[], None, None, None);
+        let channel_map = configured_channel_map(&configured);
+        assert!(
+            channel_map.contains_key("lark.ops"),
+            "the approval-only alias must stay live for approval delivery"
+        );
+        assert!(channel_map.contains_key("lark.worker"));
     }
 
     #[cfg(feature = "channel-slack")]

@@ -3468,6 +3468,7 @@ async fn run_tool_call_loop_scoped<'a>(
             policy,
             iteration,
             use_native_tools.then_some(iteration_tool_specs.tool_specs.as_slice()),
+            &iteration_tool_specs.known_tool_names,
         );
         let ProviderCallOutcome {
             chat_result,
