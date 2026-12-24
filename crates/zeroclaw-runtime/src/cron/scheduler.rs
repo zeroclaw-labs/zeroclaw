@@ -4019,14 +4019,18 @@ mod tests {
             std::fs::write(&program, script).unwrap();
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
-        // Silent for eight seconds, which is less than a launcher is given.
+        // Silent for eight seconds, which is less than a launcher is given. A
+        // wrapped command is written down, not run.
         install(
             backend,
             format!(
                 "#!/bin/sh\n\
-                 [ \"$1\" = \"{question}\" ] || exit 0\n\
                  cd \"${{0%/*}}\" || exit 1\n\
-                 echo asked >> asked\n\
+                 case \"$1\" in\n\
+                 {question}) echo asked >> asked ;;\n\
+                 --version|--help) exit 0 ;;\n\
+                 *) echo \"$*\" >> launched; exit 0 ;;\n\
+                 esac\n\
                  i=0\n\
                  while [ ! -e answer ]; do\n\
                  i=$((i+1))\n\
@@ -4061,27 +4065,35 @@ mod tests {
         profile.sandbox_backend = Some(backend.into());
         let security = test_security(&config);
         let unsandboxed = SecurityPolicy::for_agent(&config, UNSANDBOXED).unwrap();
-        let job = test_job("echo ran");
-        let run = |alias, security| {
+        let other = test_job("echo ran");
+        let waiting: Vec<_> = (0..WAITING)
+            .map(|n| test_job(&format!("echo waited-{n}")))
+            .collect();
+        let run = |alias, security, job| {
             Box::pin(execute_job_with_retry(
-                &config, security, alias, &job, None, false, None, None, None,
+                &config, security, alias, job, None, false, None, None, None,
             ))
         };
-        let asked = || {
-            std::fs::read_to_string(bin.join("asked"))
-                .unwrap_or_default()
-                .lines()
-                .count()
+        let lines = |file: &str| -> Vec<String> {
+            let text = std::fs::read_to_string(bin.join(file)).unwrap_or_default();
+            text.lines().map(str::to_owned).collect()
         };
+        let asked = || lines("asked").len();
         let gave_up = || bin.join("gave-up").exists();
 
         let (waited, (other_job, in_time)) = tokio::join!(
-            futures_util::future::join_all((0..WAITING).map(|_| run(TEST_AGENT, &security))),
+            futures_util::future::join_all(
+                waiting.iter().map(|job| run(TEST_AGENT, &security, job))
+            ),
             async {
-                while asked() < WAITING && !gave_up() {
-                    time::sleep(Duration::from_millis(10)).await;
-                }
-                let other_job = run(UNSANDBOXED, &unsandboxed).await;
+                time::timeout(Duration::from_secs(60), async {
+                    while asked() < WAITING && !gave_up() {
+                        time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("each waiting job asks its launcher");
+                let other_job = run(UNSANDBOXED, &unsandboxed, &other).await;
                 let in_time = !gave_up();
                 std::fs::write(bin.join("answer"), "").unwrap();
                 (other_job, in_time)
@@ -4096,6 +4108,15 @@ mod tests {
         );
         for (success, output) in waited {
             assert!(success, "{output}");
+        }
+        let launched = lines("launched");
+        assert_eq!(launched.len(), WAITING, "{launched:?}");
+        for n in 0..WAITING {
+            let command = format!("echo waited-{n}");
+            assert!(
+                launched.iter().any(|line| line.contains(&command)),
+                "`{command}` was not launched: {launched:?}"
+            );
         }
     }
 
