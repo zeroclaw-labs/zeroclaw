@@ -4627,18 +4627,15 @@ data: [DONE]
         };
         let secs = |s| std::time::Duration::from_secs(s);
 
-        assert_eq!(
-            bound_for(Some(3600)),
-            crate::StreamIdleBound::Configurable(secs(3600))
-        );
+        assert_eq!(bound_for(Some(3600)), crate::StreamIdleBound(secs(3600)));
         // Unset or below the floor keeps the 300 s default.
         assert_eq!(
             bound_for(None),
-            crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT)
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT)
         );
         assert_eq!(
             bound_for(Some(120)),
-            crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT)
+            crate::StreamIdleBound(crate::STREAM_IDLE_TIMEOUT)
         );
     }
 

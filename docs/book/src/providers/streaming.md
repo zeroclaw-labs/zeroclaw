@@ -87,14 +87,14 @@ answer or running an unfinished tool call. Already-streamed text is not
 printed again. A buffered CLI response can include a labelled partial; it
 does not become a completed assistant message.
 
-Streaming clients use byte-idle timeouts: 300 seconds for OpenAI Responses and
-OpenAI-compatible providers, and 90 seconds for Anthropic. On OpenAI Responses
-and OpenAI-compatible providers, setting `timeout_secs` above 300 on the
-provider raises the idle bound to match; the bound is never lowered below the
-default. Each received body read resets the relevant timeout, so active
-generations are not constrained by the whole-request timeout used for
-non-streaming calls. Connection setup, response headers, and buffered error
-bodies remain bounded.
+Streaming clients use byte-idle timeouts: 300 seconds for OpenAI Responses,
+OpenAI-compatible, Codex, and OpenRouter providers, and 90 seconds for
+Anthropic. On OpenAI Responses, OpenAI-compatible, Codex, and OpenRouter
+providers, setting `timeout_secs` above 300 on the provider raises the idle
+bound to match; the bound is never lowered below the default. Each received
+body read resets the relevant timeout, so active generations are not
+constrained by the whole-request timeout used for non-streaming calls.
+Connection setup, response headers, and buffered error bodies remain bounded.
 
 ## Non-streaming providers
 
