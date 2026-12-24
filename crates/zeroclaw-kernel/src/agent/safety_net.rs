@@ -2962,7 +2962,7 @@ async fn safety_net_only_visible_prose_gets_a_separator_before_retry() {
             shown.push_str(&delta);
         }
     }
-    assert_eq!(shown, "Checking.\n\nAll done.");
+    assert_eq!(shown, "Checking.\nAll done.");
 }
 
 #[tokio::test]

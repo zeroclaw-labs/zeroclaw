@@ -3717,33 +3717,18 @@ async fn run_tool_call_loop_scoped<'a>(
             // are settled but never accepted — project them before retrying
             // with a fresh vec or returning the fallback.
             emit_rejected_attempt_usage(ctx.event_tx, &attempts).await;
-            // The stream normalizer drops the newline tail. Restore the
-            // original visible separator before the retry or diagnostic, but
-            // leave a forwarded space alone.
+            // The stream normalizer drops a newline tail. Restore one break
+            // before the retry or diagnostic, but leave a forwarded space alone.
             let prose = streamed_visible_text.trim_end();
-            let raw_separator_len = streamed_visible_text
-                .strip_prefix(prose)
-                .map(|tail| {
-                    tail.chars()
-                        .take_while(|character| matches!(character, '\n' | '\r'))
-                        .count()
-                        .min(2)
-                })
-                .unwrap_or(0);
-            if !prose.is_empty() && !streamed_visible_text.ends_with(['\n', '\r']) {
-                // The text guard may have already consumed the raw newline
-                // tail while deciding that the following bytes are a
-                // protocol candidate. A malformed retry still needs a stable
-                // visual boundary, so use the preserved count when present
-                // and the standard blank-line boundary otherwise.
-                let separator = "\n".repeat(if raw_separator_len > 0 {
-                    raw_separator_len
-                } else {
-                    2
-                });
-                events::emit_posthoc_turn_chunk(event_tx.as_ref(), &separator).await;
+            if !prose.is_empty()
+                && !streamed_visible_text.ends_with(['\n', '\r'])
+                && streamed_visible_text
+                    .strip_prefix(prose)
+                    .is_some_and(|tail| tail.contains(['\n', '\r']))
+            {
+                events::emit_posthoc_turn_chunk(event_tx.as_ref(), "\n").await;
                 if let Some(tx) = &on_delta {
-                    let _ = tx.send(StreamDelta::Text(separator)).await;
+                    let _ = tx.send(StreamDelta::Text("\n".to_string())).await;
                 }
             }
             malformed_tool_protocol_retries += 1;

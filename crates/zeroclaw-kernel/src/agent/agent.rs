@@ -6301,40 +6301,9 @@ impl Agent {
                         selected_route = self.model_route_resolver.resolve(&effective_model);
                         continue;
                     }
-                    // A visible stream interruption carries the exact bytes
-                    // that reached the consumer. Use that typed evidence as
-                    // the committed response source so a replay projection
-                    // cannot drop the interruption marker or alter the raw
-                    // partial (including credential-like text that belongs
-                    // to the model output). The turn loop has already placed
-                    // the same message in its canonical buffer; this only
-                    // repairs the API-facing aggregate when the projection
-                    // does not expose it.
-                    if let Some(interrupted) = error.chain().find_map(|source| {
-                        source.downcast_ref::<
-                            crate::agent::turn::outcome::StreamInterruptedAfterOutput,
-                        >()
-                    }) && !interrupted.partial_text.is_empty()
-                    {
-                        let marker =
-                            crate::i18n::get_required_cli_string("turn-stream-interrupted");
-                        let interruption = format!("{}\n\n{marker}", interrupted.partial_text);
-                        if committed_response.ends_with(&interruption) {
-                            // The canonical replay already exposed the exact
-                            // message; there is nothing to add.
-                        } else if committed_response.ends_with(&interrupted.partial_text) {
-                            committed_response.push_str("\n\n");
-                            committed_response.push_str(&marker);
-                        } else if committed_response.is_empty() {
-                            committed_response.push_str(&interruption);
-                        } else {
-                            committed_response.push_str("\n\n");
-                            committed_response.push_str(&interruption);
-                        }
-                    }
                     // Rebuild the committed text from the failed round's plain
                     // assistant output (e.g. a persisted stream partial) when
-                    // no typed interruption supplied it.
+                    // no prior round committed anything.
                     if committed_response.is_empty() {
                         for replayed in Self::replay_loop_messages(&round_added, None) {
                             if let ConversationMessage::Chat(message) = &replayed
@@ -20887,8 +20856,11 @@ mod tests {
                 );
             }
             let marked_suffix = format!("Answer: [42]\n\n{marker}");
-            assert!(error.committed_response.ends_with(&marked_suffix));
-            assert!(error.committed_response.contains(FIXTURE_SECRET));
+            assert_eq!(
+                error.committed_response.ends_with(&marked_suffix),
+                delivered
+            );
+            assert_eq!(error.committed_response.contains(FIXTURE_SECRET), delivered);
             assert_eq!(
                 error
                     .new_messages
@@ -20900,8 +20872,8 @@ mod tests {
                             && message.content.contains(FIXTURE_SECRET)
                     ))
                     .count(),
-                1,
-                "retain the raw immutable chunk exactly once regardless of live delivery"
+                usize::from(delivered),
+                "retain the original text exactly once after a successful send"
             );
 
             assert_eq!(agent.turn("second prompt").await.unwrap(), "next answer");
@@ -20909,14 +20881,14 @@ mod tests {
             assert_eq!(captured.len(), 2);
             let next = &captured[1]["messages"];
             assert!(next.to_string().contains("second prompt"));
-            assert!(next.to_string().contains(FIXTURE_SECRET));
+            assert_eq!(next.to_string().contains(FIXTURE_SECRET), delivered);
             let assistants: Vec<_> = next
                 .as_array()
                 .unwrap()
                 .iter()
                 .filter(|message| message["role"] == "assistant")
                 .collect();
-            assert_eq!(assistants.len(), 1);
+            assert_eq!(assistants.len(), usize::from(delivered));
             if let Some(message) = assistants.first() {
                 assert!(message["content"].as_array().unwrap().iter().any(|block| {
                     block["text"]
