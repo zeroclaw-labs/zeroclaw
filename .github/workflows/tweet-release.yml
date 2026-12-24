@@ -196,37 +196,20 @@ jobs:
               "$RELEASE_TAG" "$FEAT_LIST")
           fi
 
-          # X/Twitter counts any URL as 23 chars (t.co shortening).
-          # Extract the URL (if present), truncate the BODY to fit, then
-          # re-append the URL so it is never chopped.
-          URL=""
-          BODY="$TWEET"
-
-          # Pull URL out of existing tweet text or use RELEASE_URL
-          FOUND_URL=$(echo "$TWEET" | grep -oE 'https?://[^ ]+' | tail -1 || true)
-          if [ -n "$FOUND_URL" ]; then
-            URL="$FOUND_URL"
-            BODY=$(echo "$TWEET" | sed "s|${URL}||" | sed -e 's/[[:space:]]*$//')
-          elif [ -n "$RELEASE_URL" ]; then
-            URL="$RELEASE_URL"
+          # One final X check for composed notes, the commit-list fallback,
+          # and manual tweet_text. Weighted Unicode, emoji clusters, NFC, and
+          # every URL count against 280. A trailing release URL is preserved.
+          if [ -z "$(printf '%s' "$TWEET" | grep -oE 'https?://[^ ]+' | tail -1 || true)" ] \
+            && [ -n "$RELEASE_URL" ]; then
+            TWEET="$(printf '%s\n\n%s' "$TWEET" "$RELEASE_URL")"
           fi
-
-          if [ -n "$URL" ]; then
-            # URL counts as 23 chars on X + 2 chars for \n\n separator = 25
-            MAX_BODY=$((280 - 25))
-            if [ ${#BODY} -gt $MAX_BODY ]; then
-              BODY="${BODY:0:$((MAX_BODY - 3))}..."
-            fi
-            TWEET=$(printf "%s\n\n%s" "$BODY" "$URL")
-          else
-            if [ ${#TWEET} -gt 280 ]; then
-              TWEET="${TWEET:0:277}..."
-            fi
-          fi
+          TWEET="$(printf '%s' "$TWEET" | python3 scripts/ci/x_post_length.py fit \
+            --limit 280 --warn-label "tweet-release")"
+          WEIGHT="$(printf '%s' "$TWEET" | python3 scripts/ci/x_post_length.py weight)"
 
           echo "--- Tweet preview ---"
           echo "$TWEET"
-          echo "--- ${#TWEET} chars ---"
+          echo "--- ${WEIGHT} weighted chars ---"
 
           {
             echo "text<<TWEET_EOF"
