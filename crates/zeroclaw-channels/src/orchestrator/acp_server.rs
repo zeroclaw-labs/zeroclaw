@@ -6,9 +6,10 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use uuid::Uuid;
 use zeroclaw_api::agent::ToolArtifact;
 use zeroclaw_api::elicitation::ElicitationCapabilities;
@@ -115,6 +116,31 @@ impl Default for AcpServerConfig {
             max_sessions: 10,
             session_timeout_secs: 3600,
         }
+    }
+}
+
+/// Daemon-scoped ACP session lifecycle. Gateway connections share one domain
+/// so finalization gates and exclusive live-session leases survive reconnects.
+/// Standalone servers keep a private domain.
+pub struct AcpLifecycleDomain {
+    session_gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    live_owners: std::sync::Mutex<HashMap<String, u64>>,
+    next_owner: AtomicU64,
+}
+
+impl Default for AcpLifecycleDomain {
+    fn default() -> Self {
+        Self {
+            session_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            live_owners: std::sync::Mutex::new(HashMap::new()),
+            next_owner: AtomicU64::new(1),
+        }
+    }
+}
+
+impl AcpLifecycleDomain {
+    fn allocate_owner(&self) -> u64 {
+        self.next_owner.fetch_add(1, Ordering::Relaxed)
     }
 }
 
@@ -231,8 +257,18 @@ pub struct AcpServer {
     /// persisting — even in the window after `session/close`/`session/stop` have
     /// removed the live map entry — so a concurrent restore cannot seed a
     /// replacement agent from pre-append rows. Keyed by session id. Close, stop,
-    /// rejected restore, and idle reaping reclaim entries the map solely owns.
+    /// rejected restore, idle reaping, and connection release reclaim entries
+    /// the map solely owns. Gateway connections share this map through
+    /// [`AcpLifecycleDomain`].
     session_gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Shared lifecycle owner for gates and exclusive live-session leases.
+    lifecycle: Arc<AcpLifecycleDomain>,
+    /// Connection identity inside [`Self::lifecycle`]. A live session may be
+    /// restored on another connection only after this owner releases it.
+    owner_id: u64,
+    /// In-flight JSON-RPC request tasks spawned by [`Self::process_line`].
+    inflight_requests: Arc<AtomicUsize>,
+    requests_idle: Arc<Notify>,
     store: Option<Arc<AcpSessionStore>>,
     /// Shared canvas store from the gateway / daemon supervisor.  When set,
     /// agents created by this server write canvas frames to the same store
@@ -390,6 +426,8 @@ impl AcpServer {
         writer_rx: Option<mpsc::Receiver<String>>,
         store: Option<Arc<AcpSessionStore>>,
     ) -> Self {
+        let lifecycle = Arc::new(AcpLifecycleDomain::default());
+        let owner_id = lifecycle.allocate_owner();
         Self {
             config_source,
             agent_lifecycle,
@@ -400,7 +438,11 @@ impl AcpServer {
             cancel_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering_senders: Arc::new(std::sync::Mutex::new(HashMap::new())),
             loading_sessions: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
-            session_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_gates: Arc::clone(&lifecycle.session_gates),
+            lifecycle,
+            owner_id,
+            inflight_requests: Arc::new(AtomicUsize::new(0)),
+            requests_idle: Arc::new(Notify::new()),
             store,
             canvas_store: None,
             sop_engine: None,
@@ -622,6 +664,16 @@ impl AcpServer {
         self
     }
 
+    /// Share a daemon-scoped lifecycle domain with this connection. Call
+    /// before the server handles requests so gates and live-session leases
+    /// are visible to every connection on the same domain.
+    pub fn with_lifecycle_domain(mut self, domain: Arc<AcpLifecycleDomain>) -> Self {
+        self.owner_id = domain.allocate_owner();
+        self.session_gates = Arc::clone(&domain.session_gates);
+        self.lifecycle = domain;
+        self
+    }
+
     /// Run the ACP server, reading JSON-RPC requests from stdin and writing
     /// responses/notifications to stdout.
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -721,6 +773,12 @@ impl AcpServer {
             self.process_line(trimmed).await;
         }
 
+        // Disconnect must wait out in-flight prompts so a reconnecting client
+        // cannot restore from pre-append rows, then drop this connection's
+        // live sessions and release their exclusive leases.
+        self.wait_for_inflight_requests().await;
+        self.release_connection().await;
+
         Ok(())
     }
 
@@ -755,8 +813,12 @@ impl AcpServer {
                     return;
                 }
                 let server = Arc::clone(self);
+                server.inflight_requests.fetch_add(1, Ordering::SeqCst);
                 ::zeroclaw_spawn::spawn!(async move {
                     server.handle_request(request).await;
+                    if server.inflight_requests.fetch_sub(1, Ordering::SeqCst) == 1 {
+                        server.requests_idle.notify_waiters();
+                    }
                 });
             }
             Err(e) => {
@@ -1113,7 +1175,10 @@ impl AcpServer {
         {
             let sessions = self.sessions.lock().await;
             let mut loading = self.loading_sessions.lock().await;
-            if sessions.contains_key(&session_id) || loading.contains(&session_id) {
+            if sessions.contains_key(&session_id)
+                || loading.contains(&session_id)
+                || self.session_owned_by_other(&session_id)
+            {
                 return Err(RpcError {
                     code: INVALID_PARAMS,
                     message: format!("Session already active: {session_id}"),
@@ -1142,6 +1207,13 @@ impl AcpServer {
                     data: None,
                 });
             }
+            if !self.claim_session(&session_id) {
+                return Err(RpcError {
+                    code: INVALID_PARAMS,
+                    message: format!("Session already active: {session_id}"),
+                    data: None,
+                });
+            }
             loading.insert(session_id.clone());
         }
 
@@ -1164,7 +1236,7 @@ impl AcpServer {
         {
             Ok(agent) => agent,
             Err(e) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 let model_provider = config
                     .agent(&agent_alias)
                     .map(|a| a.model_provider.to_string())
@@ -1271,7 +1343,7 @@ impl AcpServer {
                 }),
             };
             if let Some(error) = error {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(error);
             }
         }
@@ -1279,7 +1351,7 @@ impl AcpServer {
         let lifecycle_lease = match admission.publish() {
             Ok(lease) => lease,
             Err(error) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 if let Some(store) = &self.store {
                     let store = Arc::clone(store);
                     let sid = session_id.clone();
@@ -1503,7 +1575,10 @@ impl AcpServer {
                     data: None,
                 });
             }
-            if sessions.contains_key(&session_id) || loading.contains(&session_id) {
+            if sessions.contains_key(&session_id)
+                || loading.contains(&session_id)
+                || self.session_owned_by_other(&session_id)
+            {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -1512,6 +1587,15 @@ impl AcpServer {
                         .with_attrs(::serde_json::json!({"session_id": session_id})),
                     "ACP session/load rejected: session already active"
                 );
+                return Err(RpcError {
+                    code: INVALID_PARAMS,
+                    message: format!(
+                        "Session already active: {session_id}. Call session/close first."
+                    ),
+                    data: None,
+                });
+            }
+            if !self.claim_session(&session_id) {
                 return Err(RpcError {
                     code: INVALID_PARAMS,
                     message: format!(
@@ -1529,7 +1613,7 @@ impl AcpServer {
         let data = match data {
             Ok(d) => d,
             Err(e) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(e);
             }
         };
@@ -1548,7 +1632,7 @@ impl AcpServer {
         {
             Ok(admission) => admission,
             Err(error) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(Self::agent_admission_error(error));
             }
         };
@@ -1570,7 +1654,7 @@ impl AcpServer {
         let (mut agent, consolidation_memory) = match agent_result {
             Ok(a) => a,
             Err(e) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(e);
             }
         };
@@ -1628,7 +1712,7 @@ impl AcpServer {
             )
             .await
             {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(RpcError {
                     code: INTERNAL_ERROR,
                     message: format!("Failed to persist restored history trim: {e}"),
@@ -1691,7 +1775,7 @@ impl AcpServer {
         let lifecycle_lease = match admission.publish() {
             Ok(lease) => lease,
             Err(error) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(Self::agent_admission_error(error));
             }
         };
@@ -1835,7 +1919,10 @@ impl AcpServer {
                     data: None,
                 });
             }
-            if sessions.contains_key(&session_id) || loading.contains(&session_id) {
+            if sessions.contains_key(&session_id)
+                || loading.contains(&session_id)
+                || self.session_owned_by_other(&session_id)
+            {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -1844,6 +1931,15 @@ impl AcpServer {
                         .with_attrs(::serde_json::json!({"session_id": session_id})),
                     "ACP session/resume rejected: session already active"
                 );
+                return Err(RpcError {
+                    code: INVALID_PARAMS,
+                    message: format!(
+                        "Session already active: {session_id}. Call session/close first."
+                    ),
+                    data: None,
+                });
+            }
+            if !self.claim_session(&session_id) {
                 return Err(RpcError {
                     code: INVALID_PARAMS,
                     message: format!(
@@ -1861,7 +1957,7 @@ impl AcpServer {
         let data = match data {
             Ok(d) => d,
             Err(e) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(e);
             }
         };
@@ -1880,7 +1976,7 @@ impl AcpServer {
         {
             Ok(admission) => admission,
             Err(error) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(Self::agent_admission_error(error));
             }
         };
@@ -1902,7 +1998,7 @@ impl AcpServer {
         let (mut agent, consolidation_memory) = match agent_result {
             Ok(a) => a,
             Err(e) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(e);
             }
         };
@@ -1954,7 +2050,7 @@ impl AcpServer {
             )
             .await
             {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(RpcError {
                     code: INTERNAL_ERROR,
                     message: format!("Failed to persist restored history trim: {e}"),
@@ -1983,7 +2079,7 @@ impl AcpServer {
         let lifecycle_lease = match admission.publish() {
             Ok(lease) => lease,
             Err(error) => {
-                self.loading_sessions.lock().await.remove(&session_id);
+                self.release_loading_reservation(&session_id).await;
                 return Err(Self::agent_admission_error(error));
             }
         };
@@ -2154,6 +2250,7 @@ impl AcpServer {
         // solely owns.
         drop(finalize_guard);
         drop(finalize_gate);
+        self.release_session_claim(session_id);
         self.reclaim_session_gate(session_id);
         Ok(serde_json::json!({}))
     }
@@ -3053,8 +3150,104 @@ impl AcpServer {
             reaped_ids
         };
         for session_id in reaped_ids {
+            self.release_session_claim(&session_id);
             self.reclaim_session_gate(&session_id);
         }
+    }
+
+    async fn wait_for_inflight_requests(&self) {
+        loop {
+            let notified = self.requests_idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inflight_requests.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    /// Drop this connection's live sessions after in-flight work has finished
+    /// and release their exclusive leases so another connection can restore.
+    async fn release_connection(&self) {
+        let session_ids: Vec<String> = {
+            let sessions = self.sessions.lock().await;
+            sessions.keys().cloned().collect()
+        };
+        for session_id in session_ids {
+            let finalize_gate = self.session_gate(&session_id);
+            let finalize_guard = finalize_gate.lock().await;
+            let session_arc = {
+                let mut sessions = self.sessions.lock().await;
+                sessions.remove(&session_id)
+            };
+            if let Some(session_arc) = session_arc {
+                let session = session_arc.lock().await;
+                session.agent.channel_handles().unregister_channel("acp");
+                drop(session);
+            }
+            self.remove_cancel_token(&session_id);
+            self.remove_steering_sender(&session_id);
+            drop(finalize_guard);
+            drop(finalize_gate);
+            self.release_session_claim(&session_id);
+            self.reclaim_session_gate(&session_id);
+        }
+        for session_id in self.release_owner_claims() {
+            self.reclaim_session_gate(&session_id);
+        }
+    }
+
+    async fn release_loading_reservation(&self, session_id: &str) {
+        self.loading_sessions.lock().await.remove(session_id);
+        self.release_session_claim(session_id);
+    }
+
+    fn session_owned_by_other(&self, session_id: &str) -> bool {
+        let owners = self.lifecycle.live_owners.lock().expect(
+            "live_owners lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+        );
+        owners
+            .get(session_id)
+            .is_some_and(|owner| *owner != self.owner_id)
+    }
+
+    fn claim_session(&self, session_id: &str) -> bool {
+        let mut owners = self.lifecycle.live_owners.lock().expect(
+            "live_owners lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+        );
+        match owners.get(session_id) {
+            Some(owner) if *owner != self.owner_id => false,
+            Some(_) => true,
+            None => {
+                owners.insert(session_id.to_string(), self.owner_id);
+                true
+            }
+        }
+    }
+
+    fn release_session_claim(&self, session_id: &str) {
+        let mut owners = self.lifecycle.live_owners.lock().expect(
+            "live_owners lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+        );
+        if owners.get(session_id) == Some(&self.owner_id) {
+            owners.remove(session_id);
+        }
+    }
+
+    fn release_owner_claims(&self) -> Vec<String> {
+        let mut owners = self.lifecycle.live_owners.lock().expect(
+            "live_owners lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+        );
+        let ids: Vec<String> = owners
+            .iter()
+            .filter(|(_, owner)| **owner == self.owner_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            owners.remove(id);
+        }
+        ids
     }
 
     /// Reclaim a session's finalization gate so `session_gates` does not grow for
@@ -3718,6 +3911,7 @@ impl AcpServer {
         // (guard + Arc clone) must be gone before reclamation.
         drop(finalize_guard);
         drop(finalize_gate);
+        self.release_session_claim(session_id);
         self.reclaim_session_gate(session_id);
         Ok(serde_json::json!({
             "sessionId": session_id,
@@ -4615,6 +4809,17 @@ impl Drop for RestoreGate<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.server.reclaim_session_gate(&self.session_id);
+        }
+    }
+}
+
+impl Drop for AcpServer {
+    fn drop(&mut self) {
+        // Connection release is async and waits for in-flight prompts. Drop is
+        // the safety net for tests and abandoned handles: leftover leases from
+        // this owner must not pin a session after the last server Arc is gone.
+        for session_id in self.release_owner_claims() {
+            self.reclaim_session_gate(&session_id);
         }
     }
 }
@@ -10532,6 +10737,273 @@ mod tests {
             server.session_gates.lock().unwrap().is_empty(),
             "close after an idle-reaped restore must reclaim the replacement gate"
         );
+    }
+
+    fn shared_lifecycle_server(
+        config: Config,
+        store: Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
+        domain: Arc<AcpLifecycleDomain>,
+    ) -> Arc<AcpServer> {
+        let (writer_tx, _rx) = tokio::sync::mpsc::channel::<String>(8);
+        Arc::new(
+            AcpServer::new_with_writer_and_store(
+                config,
+                AcpServerConfig::default(),
+                writer_tx,
+                store,
+            )
+            .with_lifecycle_domain(domain),
+        )
+    }
+
+    #[tokio::test]
+    async fn shared_lifecycle_rejects_load_while_another_connection_owns_session() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let other = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let err = other
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect_err("a second connection must not restore a live session");
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(
+            err.message.contains("already active"),
+            "cross-connection restore must use the already-active rejection: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_lifecycle_allows_load_after_owner_closes() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let other = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        owner
+            .handle_session_close(&serde_json::json!({ "sessionId": session_id }))
+            .await
+            .expect("owner close must succeed");
+
+        other
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("another connection must restore after the owner closes");
+    }
+
+    #[tokio::test]
+    async fn shared_lifecycle_load_waits_for_other_connection_prompt_commit() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let other = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        {
+            let session = owner
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .expect("session must be active");
+            session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
+        }
+
+        let before = store
+            .load_session(&session_id)
+            .unwrap()
+            .expect("session record exists")
+            .messages
+            .len();
+
+        let session_arc = owner
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .expect("session must be active");
+        let session_guard = session_arc.lock().await;
+
+        let prompt_server = Arc::clone(&owner);
+        let prompt_sid = session_id.clone();
+        let prompt = zeroclaw_spawn::spawn!(async move {
+            prompt_server
+                .handle_session_prompt(
+                    &serde_json::json!({ "sessionId": prompt_sid, "prompt": "hi" }),
+                    &serde_json::json!(1),
+                )
+                .await
+        });
+
+        let gate = owner.session_gate(&session_id);
+        loop {
+            if gate.try_lock().is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(gate);
+
+        let load_server = Arc::clone(&other);
+        let load_sid = session_id.clone();
+        let load_cwd = cwd.path().to_string_lossy().to_string();
+        let load = zeroclaw_spawn::spawn!(async move {
+            load_server
+                .handle_session_load(&serde_json::json!({
+                    "sessionId": load_sid,
+                    "cwd": load_cwd
+                }))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !load.is_finished(),
+            "restore on another connection must wait for the in-flight prompt gate"
+        );
+
+        drop(session_guard);
+        prompt
+            .await
+            .unwrap()
+            .expect_err("empty terminal provider must fail the prompt after persistence");
+        let err = load
+            .await
+            .unwrap()
+            .expect_err("restore must still reject while the owner connection holds the session");
+        assert_eq!(err.code, INVALID_PARAMS);
+
+        let after_prompt = store
+            .load_session(&session_id)
+            .unwrap()
+            .expect("session record exists")
+            .messages
+            .len();
+        assert!(
+            after_prompt > before,
+            "the waiting restore must observe the committed prompt transcript"
+        );
+
+        owner
+            .handle_session_close(&serde_json::json!({ "sessionId": session_id }))
+            .await
+            .expect("owner close must succeed");
+        other
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("restore after close must succeed");
+    }
+
+    #[tokio::test]
+    async fn connection_release_lets_another_connection_restore() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let other = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        owner.release_connection().await;
+
+        other
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("disconnect release must let another connection restore");
     }
 
     #[test]
