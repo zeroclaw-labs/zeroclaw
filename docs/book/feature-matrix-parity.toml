@@ -27,6 +27,7 @@
 #                  runtimes), docs/providers/, docs/concepts/model-providers/,
 #                  scripts/lib/official-external-provider-catalog.json
 #     tools     -> src/agents/core-tool-facts.ts, src/agents/core-coding-tools.ts
+#     tts/stt   -> see the 2026-12-23 speech-provider walk below
 #   Hermes:   https://github.com/NousResearch/hermes-agent
 #     @ b1730c13bf27946c1285d0a4e052fad947140a0d
 #     channels  -> plugins/platforms/, gateway/platforms/webhook.py,
@@ -37,6 +38,25 @@
 #                  apps/docs/content/en/integrations/providers.md
 #     tools     -> tools/toolsets.py _HERMES_CORE_TOOLS, tools/file_tools.py,
 #                  tools/terminal_tool.py
+#     tts/stt   -> see the 2026-12-23 speech-provider walk below
+#
+# Speech-provider walk (checked 2026-12-23). Channel, model-provider, and
+# default-tool cells above stay pinned to the 2026-12-09 SHAs. TTS and
+# transcription cells were walked at:
+#   OpenClaw: https://github.com/openclaw/openclaw
+#     @ 705e1137e158f61c4f6d71420572fed61faff0ec
+#     tts -> docs/tools/tts/quickstart.md plugin inventory,
+#            extensions/{openai,elevenlabs,google,microsoft}/,
+#            skills/sherpa-onnx-tts/
+#     stt -> docs/nodes/audio.md plugin inventory,
+#            extensions/{openai,groq,deepgram,google}/,
+#            src/media-understanding/ (whisper-cli auto-detect)
+#   Hermes:   https://github.com/NousResearch/hermes-agent
+#     @ 062877be89ea5c029e2e4eda592b28aa876ded00
+#     tts -> speech/command_provider.py BUILTIN_TTS_PROVIDERS,
+#            speech/synthesis/{providers,local,openai_compatible}.py
+#     stt -> speech/transcription/{transcriber,cloud,local,settings}.py,
+#            plugin-catalog/deepgram-voice.yaml
 #   Hermes moved platforms and providers out of core into catalog plugins; those
 #   were walked at the SHA its plugin-catalog/*.yaml pins:
 #     NousResearch/hermes-official-plugins
@@ -596,6 +616,93 @@ hermes = "supported"
 [providers.custom]
 openclaw = "supported"
 hermes = "supported"
+
+# ── TTS provider slots ──────────────────────────────────────────────────────
+# Walked from TtsProviders::slot_names(). ZeroClaw `google` is Cloud
+# Text-to-Speech (texttospeech.googleapis.com). OpenClaw and Hermes `google` /
+# `gemini` TTS is Gemini generateContent / Gemini TTS, a different product, so
+# those cells are partial. OpenClaw has no Piper family; sherpa-onnx-tts can
+# load a Piper voice model through a skill, which is not a piper TTS slot.
+# Title search on 2026-12-23 found no open OpenClaw piper issue.
+#
+# OpenClaw TTS
+#   openai, elevenlabs, edge: supported. Included plugins register
+#     speechProviders (extensions/openai, elevenlabs, microsoft).
+#   google: partial. extensions/google/speech-provider.ts uses Gemini TTS.
+#   piper: none. No piper speech provider; local CLI is a generic command path.
+# Hermes TTS
+#   openai, elevenlabs, edge, piper: supported. BUILTIN_TTS_PROVIDERS.
+#   google: partial. Built-in `gemini` TTS, not Cloud Text-to-Speech.
+
+[tts.openai]
+openclaw = "supported"
+hermes = "supported"
+
+[tts.elevenlabs]
+openclaw = "supported"
+hermes = "supported"
+
+[tts.google]
+openclaw = "partial"
+hermes = "partial"
+
+[tts.edge]
+openclaw = "supported"
+hermes = "supported"
+
+[tts.piper]
+openclaw = "none"
+hermes = "supported"
+
+# ── Transcription provider slots ────────────────────────────────────────────
+# Walked from TranscriptionProviders::slot_names(). ZeroClaw `google` is Cloud
+# Speech-to-Text (speech.googleapis.com). OpenClaw and Hermes Google STT is
+# Gemini transcription, so those cells are partial. Hermes Deepgram is a
+# community-tier catalog plugin (plugin-catalog/deepgram-voice.yaml) and does
+# not count as support. Title search on 2026-12-23 found no accepted Deepgram
+# or AssemblyAI plan on Hermes, and no AssemblyAI plan on OpenClaw.
+#
+# OpenClaw STT
+#   groq: supported. Official @openclaw/groq-provider registers transcribeAudio.
+#   openai, deepgram: supported. Included plugins.
+#   assemblyai: none. No module.
+#   google: partial. Gemini batch/realtime transcription.
+#   local_whisper: supported. Auto-detects whisper-cli / whisper on PATH.
+#   custom: partial. tools.media.models CLI entries and baseUrl overrides.
+# Hermes STT
+#   groq, openai, local_whisper: supported. Built-in STT providers.
+#   deepgram: none. Community catalog plugin only.
+#   assemblyai: none. No module.
+#   google: partial. Built-in Gemini transcription.
+#   custom: partial. local_command and user command STT providers.
+
+[transcription.groq]
+openclaw = "supported"
+hermes = "supported"
+
+[transcription.openai]
+openclaw = "supported"
+hermes = "supported"
+
+[transcription.deepgram]
+openclaw = "supported"
+hermes = "none"
+
+[transcription.assemblyai]
+openclaw = "none"
+hermes = "none"
+
+[transcription.google]
+openclaw = "partial"
+hermes = "partial"
+
+[transcription.local_whisper]
+openclaw = "supported"
+hermes = "supported"
+
+[transcription.custom]
+openclaw = "partial"
+hermes = "partial"
 
 # ── Default tools ───────────────────────────────────────────────────────────
 # The six default tools are generic runtime capability, mapped by capability,
