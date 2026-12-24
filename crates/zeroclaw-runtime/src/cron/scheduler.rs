@@ -533,9 +533,16 @@ async fn next_scheduler_tick(
         };
         if reanchor || interval.period() != period {
             let now = time::Instant::now();
-            let next = last_poll.checked_add(period).unwrap_or(now).max(now);
+            let due = last_poll + period;
+            let overdue = due <= now;
+            let next = if overdue { now + period } else { due };
             *interval = time::interval_at(next, period);
             interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+            // Waiting for a timer here would let the next edit put the poll off
+            // again.
+            if overdue {
+                return now;
+            }
             reanchor = false;
         }
         tokio::select! {
@@ -2506,6 +2513,37 @@ mod tests {
         assert!(pending.as_mut().poll(&mut cx).is_pending());
         let next = pending.await;
         assert_eq!(next - start, Duration::from_secs(MIN_POLL_SECONDS));
+    }
+
+    /// A timer rounds up to a whole millisecond, so one set for the current
+    /// instant is seldom ready at once. Waiting for it would let the next edit
+    /// put an overdue poll off again.
+    #[tokio::test(start_paused = true)]
+    async fn live_scheduler_period_takes_an_overdue_poll_at_once() {
+        let mut config = Config::default();
+        config.reliability.scheduler_poll_secs = 60;
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let handle = authority.live_handle();
+        let mut interval = time::interval(Duration::from_secs(60));
+        let start = interval.tick().await;
+        time::advance(Duration::from_micros(10_000_500)).await;
+        config.reliability.scheduler_poll_secs = 5;
+        authority.publish_for_test(config);
+        let now = time::Instant::now();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let mut tick = std::pin::pin!(next_scheduler_tick(
+                &mut interval,
+                Some(start),
+                Some(&handle)
+            ));
+            assert_eq!(tick.as_mut().poll(&mut cx), std::task::Poll::Ready(now));
+        }
+        assert_eq!(interval.tick().await - now, Duration::from_secs(5));
+        assert_eq!(
+            interval.missed_tick_behavior(),
+            time::MissedTickBehavior::Skip
+        );
     }
 
     #[tokio::test(start_paused = true)]
