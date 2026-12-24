@@ -18959,7 +18959,7 @@ impl ChannelsConfig {
                 kind: "voice-call",
                 config_key: "voice_call",
                 name: "Voice Call",
-                desc: "outbound voice call channel",
+                desc: "voice call channel scaffold; production send and listen are not implemented",
                 configured: !self.voice_call.is_empty(),
             },
             ChannelInfo {
