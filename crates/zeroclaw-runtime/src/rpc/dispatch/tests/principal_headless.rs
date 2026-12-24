@@ -154,6 +154,10 @@ fn probe_args(target: &str, job: &str) -> Value {
 
 #[async_trait]
 impl zeroclaw_api::model_provider::ModelProvider for HeadlessToolProbe {
+    fn supports_native_tools(&self) -> bool {
+        true
+    }
+
     async fn chat_with_system(
         &self,
         _: Option<&str>,

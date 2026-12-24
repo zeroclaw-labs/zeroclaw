@@ -25772,6 +25772,10 @@ mod tests {
     #[cfg(unix)]
     #[async_trait]
     impl zeroclaw_api::model_provider::ModelProvider for ShellEnvironmentProbe {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
         async fn chat_with_system(
             &self,
             _system_prompt: Option<&str>,

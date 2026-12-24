@@ -8,6 +8,10 @@ struct SopEntryProbe {
 
 #[async_trait]
 impl zeroclaw_api::model_provider::ModelProvider for SopEntryProbe {
+    fn supports_native_tools(&self) -> bool {
+        true
+    }
+
     async fn chat_with_system(
         &self,
         _system_prompt: Option<&str>,
