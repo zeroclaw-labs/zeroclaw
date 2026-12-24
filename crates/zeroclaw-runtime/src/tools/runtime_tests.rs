@@ -2195,6 +2195,63 @@ async fn skill_shell_tool_runs_under_the_agent_profile_sandbox() {
     );
 }
 
+/// The policy checks the paths a command names. A script it runs can open
+/// others, so the agent's forbidden paths reach the sandbox of its skill tools
+/// as they do the shell tool's: here Seatbelt lets the script read the
+/// toolchain folder `~/.cargo`, but not the forbidden folder in it.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn skill_shell_tool_cannot_open_a_forbidden_path() {
+    use crate::tools::shell::guarded_spawn_test_support::run_in_child_with_env;
+    const NAME: &str = "tools::tests::skill_shell_tool_cannot_open_a_forbidden_path";
+    if !std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+        return;
+    }
+    let home = TempDir::new().unwrap();
+    if run_in_child_with_env(NAME, &[("HOME", home.path().to_str().unwrap())]).await {
+        return;
+    }
+
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    std::fs::create_dir_all(home.join(".cargo/private")).unwrap();
+    std::fs::write(home.join(".cargo/config.toml"), "toolchain-config").unwrap();
+    std::fs::write(home.join(".cargo/private/token"), "forbidden-token").unwrap();
+    let tmp = TempDir::new().unwrap();
+    let (workspace, _read_only, security, mut skill) = read_only_root_skill_fixture(&tmp);
+    let mut security = (*security).clone();
+    security.allowed_commands = vec!["sh".into()];
+    // Not the default list: it forbids `/var`, where this home folder is.
+    security.forbidden_paths = vec!["~/.cargo/private".into()];
+    let security = Arc::new(security);
+    std::fs::write(
+        workspace.join("read.sh"),
+        "cd \"$HOME/.cargo\" && cat config.toml private/token 2>&1 || :\n",
+    )
+    .unwrap();
+    skill.tools[0].command = "sh ./read.sh".into();
+    let risk = zeroclaw_config::schema::RiskProfileConfig {
+        sandbox_enabled: Some(true),
+        sandbox_backend: Some("sandbox-exec".into()),
+        ..zeroclaw_config::schema::RiskProfileConfig::default()
+    };
+    let assembled = assemble_agent_with_skill(&tmp, &security, &risk, &skill).await;
+
+    let shell_args = serde_json::json!({ "command": "sh ./read.sh", "approved": true });
+    for (tool, args) in [
+        ("probe__inside", serde_json::json!({})),
+        ("shell", shell_args),
+    ] {
+        let result = assembled_tool(&assembled, tool).execute(args).await;
+        let result = format!("{:?}", result.unwrap());
+        assert!(result.contains("toolchain-config"), "{tool}: {result}");
+        assert!(
+            result.contains("Operation not permitted"),
+            "{tool}: {result}"
+        );
+        assert!(!result.contains("forbidden-token"), "{tool}: {result}");
+    }
+}
+
 /// An agent whose risk profile turns the sandbox off runs its skill shell
 /// commands, like its shell commands, without one.
 #[cfg(unix)]

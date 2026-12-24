@@ -2323,6 +2323,29 @@ mod tests {
         );
     }
 
+    /// A sandbox does not expand `~`, so it gets a forbidden path under the
+    /// home folder as an absolute one.
+    #[test]
+    fn the_sandbox_is_told_which_paths_the_policy_forbids() {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .expect("the test process has a home folder");
+        let forbids = |path: &str| {
+            sandbox_roots(&SecurityPolicy {
+                forbidden_paths: vec![path.into()],
+                ..SecurityPolicy::default()
+            })
+            .forbidden
+        };
+        assert_eq!(forbids("~/.cargo/private"), [home.join(".cargo/private")]);
+        assert_eq!(forbids("~"), [home]);
+        assert_eq!(
+            forbids("/srv/private"),
+            [std::path::PathBuf::from("/srv/private")]
+        );
+    }
+
     /// Host task SSH and OS-sandboxed commands are mutually exclusive in a
     /// daemon. The guarded shell holds every caller to that whatever sandbox
     /// it was handed: one that did not come from `agent_shell_sandbox` does

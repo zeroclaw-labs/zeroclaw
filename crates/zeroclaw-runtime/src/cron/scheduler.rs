@@ -3998,6 +3998,55 @@ mod tests {
         }
     }
 
+    /// The policy checks the paths a job names. A script the job runs can open
+    /// others, so the agent's forbidden paths reach the job's sandbox too: here
+    /// Seatbelt lets the script read the toolchain folder `~/.cargo`, but not
+    /// the forbidden folder in it.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn scheduled_shell_job_cannot_open_a_forbidden_path() {
+        use crate::tools::shell::guarded_spawn_test_support::run_in_child_with_env;
+        const NAME: &str =
+            "cron::scheduler::tests::scheduled_shell_job_cannot_open_a_forbidden_path";
+        if !std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+            eprintln!("sandbox-exec not available; skipping");
+            return;
+        }
+        let home = TempDir::new().unwrap();
+        if run_in_child_with_env(NAME, &[("HOME", home.path().to_str().unwrap())]).await {
+            return;
+        }
+
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::fs::create_dir_all(home.join(".cargo/private")).unwrap();
+        std::fs::write(home.join(".cargo/config.toml"), "toolchain-config").unwrap();
+        std::fs::write(home.join(".cargo/private/token"), "forbidden-token").unwrap();
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        let profile = config.risk_profiles.get_mut(TEST_AGENT).unwrap();
+        profile.sandbox_enabled = Some(true);
+        profile.sandbox_backend = Some("sandbox-exec".into());
+        profile.allowed_commands = vec!["sh".into()];
+        // Not the default list: it forbids `/var`, where this home folder is.
+        profile.forbidden_paths = vec!["~/.cargo/private".into()];
+        let security = test_security(&config);
+        std::fs::write(
+            security.workspace_dir.join("read.sh"),
+            "cd \"$HOME/.cargo\" && cat config.toml private/token 2>&1 || :\n",
+        )
+        .unwrap();
+        let job = test_job("sh ./read.sh");
+
+        let (success, output) = Box::pin(execute_job_with_retry(
+            &config, &security, TEST_AGENT, &job, None, false, None, None, None,
+        ))
+        .await;
+
+        assert!(success && output.contains("toolchain-config"), "{output}");
+        assert!(output.contains("Operation not permitted"), "{output}");
+        assert!(!output.contains("forbidden-token"), "{output}");
+    }
+
     /// Nine jobs whose sandbox launcher stays silent when it is asked
     /// `question`, and one job that needs no sandbox, all polled on one task as
     /// the scheduler polls its jobs. The one runs while the nine wait, and the
