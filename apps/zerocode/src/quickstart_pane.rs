@@ -4166,6 +4166,33 @@ mod tests {
     }
 
     #[test]
+    fn channel_alias_duplicate_is_caught_from_in_progress_drafts() {
+        let snap = model_provider_snapshot(Vec::new());
+        let form = FieldFormModal {
+            selector: Selector::Channels,
+            type_key: "telegram".into(),
+            alias: "telegram2".into(),
+            model_catalog_state: ModelCatalogState::NotApplicable,
+            model_catalog_attempts: 0,
+            fields: vec![channel_alias_row("telegram2")],
+            cursor: 0,
+        };
+        let drafts = vec![ChannelDraft {
+            channel_type: "telegram".into(),
+            alias: "telegram2".into(),
+            fields: std::collections::HashMap::new(),
+            mode: SelectorMode::Fresh,
+        }];
+
+        let error =
+            channel_alias_duplicate_error(Some(&snap), &form, &drafts).expect("draft duplicate");
+
+        assert_eq!(error.step, QuickstartStep::Channels);
+        assert_eq!(error.field, "alias");
+        assert!(error.message.contains("telegram.telegram2"));
+    }
+
+    #[test]
     fn submit_is_excluded_from_completeness() {
         // Regression: can_create walked Selector::ALL including Submit,
         // and is_satisfied(Submit) is always false, so Create could
