@@ -143,36 +143,26 @@ Live, audit-only (`cargo deny`'s resolved graph no longer pulls these
 in, but they remain in `Cargo.lock` and `cargo audit` reads the whole
 lockfile — remove from `audit.toml` only once the crate is either
 dropped from `Cargo.lock` entirely, e.g. via `cargo update` or a
-dependency bump, or every locked version of it is patched/unaffected
-per the advisory):
+dependency bump, every locked version of it is patched/unaffected
+per the advisory, or the advisory itself is withdrawn):
 
 - **`lru` (`RUSTSEC-2026-0253`)**: informational unsoundness in the
   retained 0.16 Nostr cache dependency, outside the current default
   cargo-deny graph. Track the dependency migration in #9602; remove
   the ignore when the affected retained copy is repaired or removed.
-- **GTK3 stack (11 entries, `RUSTSEC-2024-0411..-0420`, `-0429`)**:
-  `gdk`/`gtk`/`atk`-family gtk-rs bindings and `glib`. Present in
-  `Cargo.lock` — `zeroclaw-desktop` (Tauri) was removed in PR #8544
-  and reintroduced in PR #8565 — but not needed by `cargo deny`'s
-  current default-target resolved graph (`cargo deny check bans` and
-  `check advisories` both pass clean without these ignores). Do not
-  assume this means the crates are gone from the tree; re-check with
-  `grep '^name = "<crate>"$' Cargo.lock` before removing from
-  `audit.toml`. Tracking #8519.
-- **`unic-*` (5 entries, `RUSTSEC-2025-0075`, `-0080`, `-0081`,
-  `-0098`, `-0100`)**: Unicode data tables, previously transitive via
-  `pulldown-cmark` and `mime_guess`. Same drift as above; tracking
-  #8519.
 - **macro / font helpers (1 entry, `RUSTSEC-2024-0388`)**:
-  `derivative`. Same drift; tracking #8519.
-- **`bincode` (`RUSTSEC-2025-0141`)**: previously transitive via
-  `probe-rs builtin-targets`. Same drift; tracking #8519.
+  `derivative`. Present in `Cargo.lock` but not in cargo-deny's
+  resolved graph; tracking #8519.
+- **`bincode` (`RUSTSEC-2025-0141`)**: locked `bincode` 2.0.1 remains
+  unmaintained. Present in `Cargo.lock` but not in cargo-deny's
+  resolved graph; tracking #8519.
 - **`instant` (`RUSTSEC-2024-0384`)**: informational-only unmaintained
-  advisory. Same drift; tracking #8519.
+  advisory. Present in `Cargo.lock` but not in cargo-deny's resolved
+  graph; tracking #8519.
 
 Resolved (safe to drop from both files — either the crate is gone
-from `Cargo.lock` entirely, or every locked version is patched /
-unaffected by the advisory):
+from `Cargo.lock` entirely, every locked version is patched /
+unaffected by the advisory, or the advisory itself was withdrawn):
 
 - **`rand` (`RUSTSEC-2026-0097`)**: re-entrancy unsoundness in a
   custom global logger. `Cargo.lock` still resolves `rand` 0.8.6,
@@ -180,6 +170,17 @@ unaffected by the advisory):
   [advisory](https://rustsec.org/advisories/RUSTSEC-2026-0097.html)
   marks all three of those versions as patched, so no locked copy is
   affected and the ignore is no longer needed.
+- **GTK3 stack (11 entries, `RUSTSEC-2024-0411..-0420`, `-0429`)**:
+  the ten gtk-rs GTK3 unmaintained advisories were withdrawn on
+  2026-08-14 after gtk-rs resumed maintenance. `glib` 0.22.11 is
+  patched for `RUSTSEC-2024-0429` (`>=0.20.0`). The crates remain in
+  `Cargo.lock` through the desktop stack, but `cargo audit` no longer
+  reports these IDs, so the audit-only ignores are removed.
+- **`unic-*` (5 entries, `RUSTSEC-2025-0075`, `-0080`, `-0081`,
+  `-0098`, `-0100`)**: `unic-char-range`, `unic-common`,
+  `unic-char-property`, `unic-ucd-version`, and `unic-ucd-ident` are
+  absent from `Cargo.lock`. `unic-langid` remains locked and is a
+  different crate family.
 
 **Process for this category:**
 
@@ -193,13 +194,14 @@ unaffected by the advisory):
   and it can change on the next dependency bump or feature change
   without the crate leaving `Cargo.lock`. It only drops out of
   `audit.toml` once the crate is either gone from `Cargo.lock`
-  entirely or every locked version of it is patched/unaffected per the
-  advisory. Removing an audit-only entry while a still-affected
-  version remains locked reports the finding again: vulnerability
-  advisories fail the audit, while maintenance/informational findings
-  remain allowed warnings under the configured bare invocation. Always
-  check `Cargo.lock` and the advisory's patched-version range directly,
-  not just `cargo deny`'s last result.
+  entirely, every locked version of it is patched/unaffected per the
+  advisory, or the advisory itself is withdrawn. Removing an audit-only
+  entry while a still-affected version remains locked reports the
+  finding again: vulnerability advisories fail the audit, while
+  maintenance/informational findings remain allowed warnings under the
+  configured bare invocation. Always check `Cargo.lock`, the advisory's
+  patched-version range, and whether the advisory is withdrawn, not
+  just `cargo deny`'s last result.
 
 ---
 
@@ -208,23 +210,24 @@ unaffected by the advisory):
 - **#8519**: *Reconcile cargo-audit ignores and remediate wasmtime-wasi
   CVEs.* Master issue for the audit/deny drift. The wasmtime-wasi CVE
   bundle is fully remediated (PR #8542, then PR #9589) and no longer
-  needs an ignore in either file. The GTK3 stack, unic-*, macro/font
-  helpers, `bincode`, and `instant` are no longer needed in
-  `deny.toml` (removed from the resolved dependency graph) but remain
-  audit-only ignores in `.cargo/audit.toml` until they're gone from
-  `Cargo.lock`. `rand` is removed from both files because every
-  locked version (0.8.6, 0.9.4, 0.10.1) is patched per the advisory,
-  not because the crate left `Cargo.lock`. Remaining deny+audit live
-  ignore: `rustls-pemfile`. Remaining audit-only ignores:
-  `lru` (1, tracked in #9602), the `cookie` 0.16.2 waiver (1, tracked in
-  #12693), plus the 19 lockfile-stale entries above.
+  needs an ignore in either file. The GTK3 stack and unic-* ignores
+  are removed from `.cargo/audit.toml`: the GTK3 unmaintained
+  advisories were withdrawn, `glib` 0.22.11 is patched, and the five
+  unic crates left `Cargo.lock`. `derivative`, `bincode`, and
+  `instant` remain audit-only ignores because those crates are still
+  locked and still reported. `rand` is removed from both files because
+  every locked version (0.8.6, 0.9.4, 0.10.1) is patched per the
+  advisory, not because the crate left `Cargo.lock`. Remaining
+  deny+audit live ignore: `rustls-pemfile`. Remaining audit-only
+  ignores: `lru` (1, tracked in #9602), the `cookie` 0.16.2 waiver
+  (1, tracked in #12693), plus `derivative`, `bincode`, and `instant`.
 - **#9899**: *Remove the `matrix-sdk -> imbl` advisory waivers.* Closed by
   the `matrix-sdk` 0.19 bump. The resolved graph and `Cargo.lock` no longer
   contain `bitmaps` or an affected `imbl-sized-chunks`, so
   `RUSTSEC-2026-0247`, `RUSTSEC-2026-0292`, and the separate visible
   `RUSTSEC-2025-0167` warning are all gone, and the waiver text is out of
   both tool files and this document.
-- **#11429**: *Remove the `anymap2` maintenance exception after Matrix migrates.* Matrix SDK 0.20.0 removes `anymap2` from the locked graph, so #12322 removes the obsolete `RUSTSEC-2026-0319` exception from `deny.toml`. Close the tracking issue after that change merges.
+- **#11429**: *Remove the `anymap2` maintenance exception after Matrix migrates.* Matrix SDK 0.20.0 removed `anymap2` from the locked graph, and #12322 removed the obsolete `RUSTSEC-2026-0319` exception from `deny.toml`. The tracking issue is still open pending an explicit close.
 - **#12252**: *Accept the `pin-utils` maintenance advisory (RUSTSEC-2026-0441) until `async-imap` moves off it.* The RUSTSEC-2026-0441 exception is present only in `deny.toml`. Keep this issue open until the email dependency update removes `pin-utils` from the resolved graph, then remove the exception and update this inventory.
 - **#12320**: *Security job fails on every build: RUSTSEC-2026-0459.* Owns
   the bundled SQLite advisory. The patched graph uses `rusqlite` 0.41.1
@@ -266,12 +269,20 @@ two tools have drifted again. Open or update the tracking issue.
 
 ## Change log
 
-- Pending merge (#12322): remove `RUSTSEC-2026-0459` from both tool files
-  with the patched SQLite 3.54.1 upgrade and published Matrix SDK 0.20.0.
-  The temporary Matrix vendor directory and path patch are removed. The
-  Matrix update also removes `anymap2` from `Cargo.lock`, so its obsolete
-  `RUSTSEC-2026-0319` deny-only exception is removed (#11429). Record the
-  merge date here when this change lands.
+- 2026-12-23: Removed 16 stale audit-only ignores from `.cargo/audit.toml`.
+  The ten gtk-rs GTK3 unmaintained advisories (`RUSTSEC-2024-0411`
+  through `-0420`) were withdrawn on 2026-08-14. `glib` 0.22.11 is
+  patched for `RUSTSEC-2024-0429`. The five unic crates named by
+  `RUSTSEC-2025-0075`, `-0080`, `-0081`, `-0098`, and `-0100` are
+  absent from `Cargo.lock`. `deny.toml` already had no matching
+  advisory ignores. Remaining audit-only unmaintained ignores:
+  `derivative`, `bincode`, and `instant`.
+- 2026-12-19: Merged #12322. Removed `RUSTSEC-2026-0459` from both tool
+  files with the patched SQLite 3.54.1 upgrade and published Matrix SDK
+  0.20.0. The temporary Matrix vendor directory and path patch are
+  removed. The Matrix update also removes `anymap2` from `Cargo.lock`,
+  so its obsolete `RUSTSEC-2026-0319` deny-only exception is removed
+  (#11429).
 - 2026-11-23: Updated `cookie` 0.18.1 to 0.18.3 and added `RUSTSEC-2026-0594`
   (`cookie` 0.16.2) to `.cargo/audit.toml` only, with its category 1 entry
   above.
