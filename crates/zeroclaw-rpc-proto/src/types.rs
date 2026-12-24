@@ -2006,7 +2006,8 @@ rpc_type! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tokens_used: Option<u64>,
         /// Sum of `usage_by_provider[*].cost_usd`; absent when the sum is
-        /// not positive (an unpriced turn).
+        /// not positive. This can mean unpriced usage or a known zero cost;
+        /// absence alone does not distinguish them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub cost_usd: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
