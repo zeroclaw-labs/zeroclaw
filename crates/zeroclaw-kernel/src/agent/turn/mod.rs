@@ -3721,7 +3721,7 @@ async fn run_tool_call_loop_scoped<'a>(
             // original visible separator before the retry or diagnostic, but
             // leave a forwarded space alone.
             let prose = streamed_visible_text.trim_end();
-            let raw_separator_len = response_text
+            let raw_separator_len = streamed_visible_text
                 .strip_prefix(prose)
                 .map(|tail| {
                     tail.chars()

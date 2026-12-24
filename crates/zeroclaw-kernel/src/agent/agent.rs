@@ -6301,9 +6301,26 @@ impl Agent {
                         selected_route = self.model_route_resolver.resolve(&effective_model);
                         continue;
                     }
+                    // A visible stream interruption carries the exact bytes
+                    // that reached the consumer. Use that typed evidence as
+                    // the committed response source so a replay projection
+                    // cannot drop the interruption marker or alter the raw
+                    // partial (including credential-like text that belongs
+                    // to the model output). The turn loop has already placed
+                    // the same message in its canonical buffer; this only
+                    // repairs the API-facing aggregate when the projection
+                    // does not expose it.
+                    if committed_response.is_empty()
+                        && let Some(interrupted) = error
+                            .downcast_ref::<crate::agent::turn::outcome::StreamInterruptedAfterOutput>()
+                        && !interrupted.partial_text.is_empty()
+                    {
+                        let marker = crate::i18n::get_required_cli_string("turn-stream-interrupted");
+                        committed_response = format!("{}\n\n{marker}", interrupted.partial_text);
+                    }
                     // Rebuild the committed text from the failed round's plain
                     // assistant output (e.g. a persisted stream partial) when
-                    // no prior round committed anything.
+                    // no typed interruption supplied it.
                     if committed_response.is_empty() {
                         for replayed in Self::replay_loop_messages(&round_added, None) {
                             if let ConversationMessage::Chat(message) = &replayed
