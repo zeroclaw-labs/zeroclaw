@@ -16385,9 +16385,11 @@ fn build_channel_by_id(
         "voice-call" => {
             #[cfg(feature = "channel-voice-call")]
             {
-                let (alias, vc) = bare_voice_call_instance(&config)
+                bare_voice_call_instance(&config)
                     .context("Voice Call channel is not configured")?;
-                Ok(Arc::new(VoiceCallChannel::new(alias.clone(), vc.clone())))
+                anyhow::bail!(channel_runtime_cli_string(
+                    "channel-voice-call-unimplemented"
+                ));
             }
             #[cfg(not(feature = "channel-voice-call"))]
             {
@@ -18868,11 +18870,15 @@ fn collect_configured_channels_with_authority(
             );
             continue;
         }
-        channels.push(ConfiguredChannel {
-            display_name: "Voice Call",
-            alias: Some(alias.clone()),
-            channel: Arc::new(VoiceCallChannel::new(alias.clone(), vc.clone())),
-        });
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            &format!(
+                "Voice Call channel '{alias}' is configured, but production send/listen \
+                 are not implemented; skipping Voice Call until those operations exist."
+            )
+        );
     }
 
     #[cfg(not(feature = "channel-voice-call"))]
@@ -60993,7 +60999,7 @@ This is an example JSON object for profile settings."#;
 
     #[cfg(feature = "channel-voice-call")]
     #[test]
-    fn collect_configured_channels_builds_voice_call_with_credentials() {
+    fn collect_configured_channels_skips_enabled_voice_call_until_implemented() {
         let mut config = Config::default();
         config.channels.voice_call.insert(
             "default".to_string(),
@@ -61009,10 +61015,10 @@ This is an example JSON object for profile settings."#;
         let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
         let channels = collect_configured_channels(&config_arc, "test", &[], None, None, None);
         assert!(
-            channels
+            !channels
                 .iter()
                 .any(|entry| entry.display_name == "Voice Call"),
-            "enabled Voice Call with credentials must be collected"
+            "enabled Voice Call must not be collected while production send/listen are unimplemented"
         );
     }
 
@@ -65429,7 +65435,7 @@ This is an example JSON object for profile settings."#;
 
     #[cfg(feature = "channel-voice-call")]
     #[test]
-    fn build_channel_by_id_configured_voice_call_succeeds() {
+    fn build_channel_by_id_configured_voice_call_is_unimplemented() {
         let mut config = Config::default();
         config.channels.voice_call.insert(
             "default".to_string(),
@@ -65450,8 +65456,14 @@ This is an example JSON object for profile settings."#;
         );
         let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
         match build_channel_by_id(&config_arc, "voice-call") {
-            Ok(channel) => assert_eq!(channel.name(), "voice_call"),
-            Err(e) => panic!("should succeed when voice-call is configured: {e}"),
+            Err(e) => {
+                let err_msg = e.to_string();
+                assert!(
+                    err_msg.contains("not implemented"),
+                    "expected unimplemented Voice Call error, got: {err_msg}"
+                );
+            }
+            Ok(_) => panic!("configured Voice Call must not construct a live channel"),
         }
     }
 
@@ -71397,6 +71409,26 @@ Done."#;
             bare_voice_call_instance(&config).map(|(alias, _)| alias.as_str()),
             Some("backup")
         );
+    }
+
+    #[cfg(feature = "channel-voice-call")]
+    #[tokio::test]
+    async fn send_channel_message_refuses_unimplemented_voice_call() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.voice_call.insert(
+            "main".to_string(),
+            zeroclaw_config::scattered_types::VoiceCallConfig {
+                enabled: true,
+                account_id: "AC_TEST".into(),
+                auth_token: "test_token".into(),
+                from_number: "+15551234567".into(),
+                ..Default::default()
+            },
+        );
+        let err = send_channel_message(&config, "voice-call", "+15550100", "hi")
+            .await
+            .expect_err("Voice Call send must fail until production delivery exists");
+        assert!(format!("{err:#}").contains("not implemented"), "{err:#}");
     }
 
     #[tokio::test]

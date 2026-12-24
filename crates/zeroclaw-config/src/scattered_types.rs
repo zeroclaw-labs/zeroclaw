@@ -940,7 +940,7 @@ impl crate::traits::ChannelConfig for VoiceCallConfig {
         "Voice Call"
     }
     fn desc() -> &'static str {
-        "outbound voice call channel"
+        "voice call channel scaffold; production send and listen are not implemented"
     }
 }
 

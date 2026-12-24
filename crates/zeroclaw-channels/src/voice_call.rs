@@ -409,79 +409,35 @@ impl Channel for VoiceCallChannel {
         "voice_call"
     }
 
-    async fn send(&self, message: &SendMessage) -> Result<()> {
-        // For active calls, TTS the message to the caller
-        if let Some(ref thread_ts) = message.thread_ts {
-            let calls = self.active_calls.lock().await;
-            if let Some(record) = calls.get(thread_ts)
-                && record.state == CallState::InProgress
-            {
-                ::zeroclaw_log::record!(
-                    DEBUG,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_attrs(::serde_json::json!({"call_id": thread_ts})),
-                    &format!("would TTS message to active call: {}", message.content)
-                );
-                // TTS synthesis + streaming would be handled by the
-                // telephony model_provider's media stream API in production.
-                return Ok(());
-            }
-        }
-
-        ::zeroclaw_log::record!(
-            DEBUG,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-            &format!("voice_call send (no active call): {}", message.content)
-        );
-        Ok(())
+    async fn send(&self, _message: &SendMessage) -> Result<()> {
+        bail!(zeroclaw_runtime::i18n::get_required_cli_string(
+            "channel-voice-call-unimplemented-send"
+        ))
     }
 
-    async fn listen(&self, tx: mpsc::Sender<ChannelMessage>) -> Result<()> {
-        let port = self.config.webhook_port;
-        let active_calls = self.active_calls.clone();
-        let _tx = tx.clone();
-
-        ::zeroclaw_log::record!(
-            INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
-                ::serde_json::json!({"port": port, "model_provider": self.config.model_provider})
-            ),
-            "voice call webhook server starting"
-        );
-
-        let app = axum::Router::new()
-            .route("/voice/health", axum::routing::get(|| async { "ok" }))
-            .with_state(active_calls);
-
-        let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
-            .await
-            .map_err(|e| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                    "Failed to bind voice webhook server"
-                );
-                anyhow::Error::msg(format!("Failed to bind voice webhook server: {e}"))
-            })?;
-
-        axum::serve(listener, app).await.map_err(|e| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                "Voice webhook server error"
-            );
-            anyhow::Error::msg(format!("Voice webhook server error: {e}"))
-        })?;
-
-        Ok(())
+    async fn listen(&self, _tx: mpsc::Sender<ChannelMessage>) -> Result<()> {
+        bail!(zeroclaw_runtime::i18n::get_required_cli_string(
+            "channel-voice-call-unimplemented-listen"
+        ))
     }
 
     async fn health_check(&self) -> bool {
-        // Check we can reach the model_provider API
+        if !self.config.has_required_credentials() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "reason": "configuration",
+                        "model_provider": self.config.model_provider
+                    })),
+                "voice call health check failed: configuration incomplete"
+            );
+            return false;
+        }
+
+        // Production send/listen are not implemented, so a reachable provider
+        // API must not be reported as a healthy Voice Call channel.
         let test_url = match self.config.model_provider {
             VoiceProvider::Twilio => {
                 format!(
@@ -503,10 +459,22 @@ impl Channel for VoiceCallChannel {
         match self.client.get(&test_url).send().await {
             Ok(resp) => {
                 // 401 is expected without valid auth — it means the API is reachable
-                resp.status().is_success() || resp.status().as_u16() == 401
+                let reachable = resp.status().is_success() || resp.status().as_u16() == 401;
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "reason": if reachable { "unimplemented" } else { "provider" },
+                            "model_provider": self.config.model_provider,
+                            "provider_reachable": reachable
+                        })),
+                    "voice call health check failed: send/listen not implemented"
+                );
+                false
             }
             Err(e) => {
-                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"error": format!("{}", e), "model_provider": self.config.model_provider})), "voice call health check failed");
+                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"reason": "provider", "error": format!("{}", e), "model_provider": self.config.model_provider})), "voice call health check failed: provider unreachable");
                 false
             }
         }
@@ -822,6 +790,46 @@ mod tests {
         assert_eq!(json, "\"telnyx\"");
         let parsed: VoiceProvider = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, VoiceProvider::Telnyx);
+    }
+
+    #[tokio::test]
+    async fn send_returns_unimplemented_error() {
+        let channel = VoiceCallChannel::new("testbot", test_config());
+        let err = channel
+            .send(&SendMessage::new("hello", "+15559876543"))
+            .await
+            .expect_err("Voice Call send must not report success");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("not implemented"),
+            "expected unimplemented send error, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn listen_returns_unimplemented_error_without_binding() {
+        let channel = VoiceCallChannel::new("testbot", test_config());
+        let (tx, _rx) = mpsc::channel(1);
+        let err = channel
+            .listen(tx)
+            .await
+            .expect_err("Voice Call listen must not mount a production listener");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("not implemented"),
+            "expected unimplemented listen error, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_check_fails_when_configuration_is_incomplete() {
+        let mut config = test_config();
+        config.account_id.clear();
+        let channel = VoiceCallChannel::new("testbot", config);
+        assert!(
+            !channel.health_check().await,
+            "missing credentials must fail health without treating the channel as live"
+        );
     }
 
     #[tokio::test]
