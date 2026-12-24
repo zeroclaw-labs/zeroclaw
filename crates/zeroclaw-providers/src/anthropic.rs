@@ -2717,6 +2717,13 @@ impl AnthropicModelProvider {
         top: Option<&TokenUsage>,
         entry: Option<&TokenUsage>,
     ) -> Option<TokenUsage> {
+        let complete_and_coherent = |usage: &TokenUsage| {
+            usage.input_tokens.is_some_and(|input| {
+                let cached = usage.cached_input_tokens.unwrap_or(0);
+                let written = usage.cache_creation_input_tokens.unwrap_or(0);
+                cached <= input && written <= input.saturating_sub(cached)
+            }) && usage.output_tokens.is_some()
+        };
         if top.is_none() && entry.is_none() {
             return None;
         }
@@ -2724,8 +2731,7 @@ impl AnthropicModelProvider {
         // a conflicting iteration can otherwise exceed its input total and
         // discard a usable lower bound during downstream validation.
         if let Some(top) = top
-            && top.input_tokens.is_some()
-            && top.output_tokens.is_some()
+            && complete_and_coherent(top)
         {
             let mut observation = top.clone();
             observation.reasoning_tokens = observation
@@ -2743,8 +2749,7 @@ impl AnthropicModelProvider {
         // that could pair one input total with another attempt view's cache
         // partition. These observations describe the same physical attempt.
         if let Some(entry) = entry
-            && entry.input_tokens.is_some()
-            && entry.output_tokens.is_some()
+            && complete_and_coherent(entry)
         {
             let mut observation = entry.clone();
             observation.reasoning_tokens = observation
@@ -11555,6 +11560,29 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(merged.reasoning_tokens, Some(0));
         assert_eq!(merged.provider_total_tokens, Some(12));
         assert_eq!(merged.provider_cost_usd, Some(0.0));
+    }
+
+    #[test]
+    fn terminal_usage_prefers_a_coherent_complete_observation() {
+        let invalid = TokenUsage {
+            input_tokens: Some(4),
+            output_tokens: Some(2),
+            cached_input_tokens: Some(5),
+            ..TokenUsage::default()
+        };
+        let valid = TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(3),
+            cached_input_tokens: Some(5),
+            ..TokenUsage::default()
+        };
+        for (first, second) in [(&invalid, &valid), (&valid, &invalid)] {
+            let observed = AnthropicModelProvider::merge_terminal_usage(Some(first), Some(second))
+                .expect("coherent observation");
+            assert_eq!(observed.input_tokens, Some(10));
+            assert_eq!(observed.output_tokens, Some(3));
+            assert_eq!(observed.cached_input_tokens, Some(5));
+        }
     }
 
     fn accounted_body(iterations: serde_json::Value) -> serde_json::Value {
