@@ -2181,7 +2181,7 @@ fn native_dispatch_policy(
     let Some(live) = authority.or_else(|| live.cloned()) else {
         return Ok(None);
     };
-    let policy = if capability.is_some_and(|cap| cap.owns_cron_policy(agent_alias, security)) {
+    let policy = if capability.is_some_and(|cap| cap.owns_scheduled_policy(agent_alias, security)) {
         NativeToolPolicy::for_scheduled_run(live, agent_alias, config, Arc::clone(security))?
     } else {
         NativeToolPolicy::new(live, agent_alias, config, Arc::clone(security))
@@ -4663,11 +4663,15 @@ mod tests {
             .unwrap()
             .push("cron_add".into());
         let owner = Arc::new(scheduled);
-        let capability = admission.cron_registry_capability(&owner);
+        let capability = admission.scheduled_registry_capability(&owner);
         let live = capability.config_handle();
-        assert!(!capability.owns_cron_policy("other", &owner));
-        assert!(!capability.owns_cron_policy("worker", &Arc::new((*owner).clone())));
-        assert!(!admission.capability().owns_cron_policy("worker", &owner));
+        assert!(!capability.owns_scheduled_policy("other", &owner));
+        assert!(!capability.owns_scheduled_policy("worker", &Arc::new((*owner).clone())));
+        assert!(
+            !admission
+                .capability()
+                .owns_scheduled_policy("worker", &owner)
+        );
         let source =
             native_dispatch_policy(Some(&live), Some(&capability), "worker", &config, &owner)
                 .unwrap()
@@ -4682,7 +4686,7 @@ mod tests {
         assert!(
             native_dispatch_policy(
                 Some(&live),
-                Some(&admission.cron_registry_capability(&missing)),
+                Some(&admission.scheduled_registry_capability(&missing)),
                 "worker",
                 &config,
                 &missing

@@ -90,8 +90,9 @@ impl NativeToolPolicy {
         }
     }
 
-    /// The admitted scheduler supplies its run workspace and appends extra
-    /// tool exclusions. Neither is a user-selected session or a new root.
+    /// The scheduler, or the driver of a headless SOP step, supplies the run
+    /// workspace and appends extra tool exclusions. Neither is a user-selected
+    /// session or a new root.
     pub fn for_scheduled_run(
         live: LiveConfigHandle,
         agent: &str,

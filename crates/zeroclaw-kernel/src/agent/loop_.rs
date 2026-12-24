@@ -2058,6 +2058,13 @@ async fn run_inner(
             Some(sec) => sec,
             None => Arc::new(SecurityPolicy::for_agent(&config, agent_alias)?),
         };
+        // A cron job and a headless SOP step run under their agent's policy
+        // with exclusions the runtime added for that run. A subagent shares
+        // its parent's policy and already holds the parent's registration.
+        let scheduled_run = matches!(
+            internal_principal,
+            Some(zeroclaw_api::ingress::InternalPrincipal::Cron { .. })
+        ) || (sop_step_scope.is_some() && !is_subagent_caller);
 
         let agent_provider_resolved = config
             .resolved_model_provider_for_agent(agent_alias)
@@ -2133,11 +2140,10 @@ async fn run_inner(
                 live_config: execution_capability
                     .as_ref()
                     .map(AgentExecutionCapability::config_handle),
-                execution_capability: match (&internal_principal, &turn_admission) {
-                    (
-                        Some(zeroclaw_api::ingress::InternalPrincipal::Cron { .. }),
-                        Some(admission),
-                    ) => Some(admission.cron_registry_capability(&security)),
+                execution_capability: match &turn_admission {
+                    Some(admission) if scheduled_run => {
+                        Some(admission.scheduled_registry_capability(&security))
+                    }
                     _ => execution_capability.clone(),
                 },
                 acp_sessions: None,
