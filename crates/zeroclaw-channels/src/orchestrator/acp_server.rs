@@ -126,6 +126,10 @@ pub struct AcpLifecycleDomain {
     session_gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     live_owners: std::sync::Mutex<HashMap<String, u64>>,
     next_owner: AtomicU64,
+    /// Test-only pause immediately before a connection releases a live-session
+    /// claim. Lets a regression park close/stop in the claim-release window.
+    #[cfg(test)]
+    claim_release_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 
 impl Default for AcpLifecycleDomain {
@@ -134,6 +138,8 @@ impl Default for AcpLifecycleDomain {
             session_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             live_owners: std::sync::Mutex::new(HashMap::new()),
             next_owner: AtomicU64::new(1),
+            #[cfg(test)]
+            claim_release_barrier: std::sync::Mutex::new(None),
         }
     }
 }
@@ -141,6 +147,28 @@ impl Default for AcpLifecycleDomain {
 impl AcpLifecycleDomain {
     fn allocate_owner(&self) -> u64 {
         self.next_owner.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn set_claim_release_barrier(&self, barrier: Arc<tokio::sync::Barrier>) {
+        *self.claim_release_barrier.lock().expect(
+            "claim_release_barrier lock poisoned — invariant: test-only pause install is a short assignment",
+        ) = Some(barrier);
+    }
+
+    #[cfg(test)]
+    async fn wait_claim_release_barrier(&self) {
+        let barrier = self
+            .claim_release_barrier
+            .lock()
+            .expect(
+                "claim_release_barrier lock poisoned — invariant: test-only pause lookup is a short clone",
+            )
+            .clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
     }
 }
 
@@ -2245,12 +2273,19 @@ impl AcpServer {
         );
 
         drop(session);
+        // Release the exclusive lease before unlocking the finalization gate.
+        // `claim_session` is reentrant for this connection, so a waiting
+        // `session/load` could otherwise restore, reuse the claim, and then
+        // lose it when close finally released. Another connection could then
+        // restore the same session while this one still holds it live.
+        #[cfg(test)]
+        self.lifecycle.wait_claim_release_barrier().await;
+        self.release_session_claim(session_id);
         // Both owners we added (guard + Arc clone) must be gone before
         // reclamation: `reclaim_session_gate` only removes entries the map
         // solely owns.
         drop(finalize_guard);
         drop(finalize_gate);
-        self.release_session_claim(session_id);
         self.reclaim_session_gate(session_id);
         Ok(serde_json::json!({}))
     }
@@ -3150,7 +3185,22 @@ impl AcpServer {
             reaped_ids
         };
         for session_id in reaped_ids {
-            self.release_session_claim(&session_id);
+            // Hold the finalization gate across claim release, matching
+            // close/stop. Reap removes the live entry first, so a restore
+            // can otherwise reuse this connection's claim and then lose it
+            // when the reaper finally drops the lease.
+            let finalize_gate = self.session_gate(&session_id);
+            let finalize_guard = finalize_gate.lock().await;
+            let restored = {
+                let sessions = self.sessions.lock().await;
+                let loading = self.loading_sessions.lock().await;
+                sessions.contains_key(&session_id) || loading.contains(&session_id)
+            };
+            if !restored {
+                self.release_session_claim(&session_id);
+            }
+            drop(finalize_guard);
+            drop(finalize_gate);
             self.reclaim_session_gate(&session_id);
         }
     }
@@ -3188,9 +3238,11 @@ impl AcpServer {
             }
             self.remove_cancel_token(&session_id);
             self.remove_steering_sender(&session_id);
+            // Same claim-release ordering as `session/close`: keep the gate
+            // until the lease is gone so a restore cannot reuse it.
+            self.release_session_claim(&session_id);
             drop(finalize_guard);
             drop(finalize_gate);
-            self.release_session_claim(&session_id);
             self.reclaim_session_gate(&session_id);
         }
         for session_id in self.release_owner_claims() {
@@ -3907,11 +3959,17 @@ impl AcpServer {
             "ACP session stopped"
         );
         drop(session);
-        // Same reclaim ordering as `session/close`: both owners we added
-        // (guard + Arc clone) must be gone before reclamation.
+        // Same claim-release ordering as `session/close`: drop the lease
+        // before unlocking the gate so a same-connection restore cannot
+        // reuse the claim and then lose it.
+        #[cfg(test)]
+        self.lifecycle.wait_claim_release_barrier().await;
+        self.release_session_claim(session_id);
+        // Both owners we added (guard + Arc clone) must be gone before
+        // reclamation: `reclaim_session_gate` only removes entries the map
+        // solely owns.
         drop(finalize_guard);
         drop(finalize_gate);
-        self.release_session_claim(session_id);
         self.reclaim_session_gate(session_id);
         Ok(serde_json::json!({
             "sessionId": session_id,
@@ -11004,6 +11062,105 @@ mod tests {
             }))
             .await
             .expect("disconnect release must let another connection restore");
+    }
+
+    async fn assert_same_connection_restore_keeps_claim_after_release(stop: bool) {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let other = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        domain.set_claim_release_barrier(Arc::clone(&barrier));
+
+        let release_server = Arc::clone(&owner);
+        let release_sid = session_id.clone();
+        let release = zeroclaw_spawn::spawn!(async move {
+            if stop {
+                release_server
+                    .handle_session_stop(&serde_json::json!({ "sessionId": release_sid }))
+                    .await
+            } else {
+                release_server
+                    .handle_session_close(&serde_json::json!({ "sessionId": release_sid }))
+                    .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+            .await
+            .expect("close/stop must reach the claim-release pause");
+
+        let load_server = Arc::clone(&owner);
+        let load_sid = session_id.clone();
+        let load_cwd = cwd.path().to_string_lossy().to_string();
+        let load = zeroclaw_spawn::spawn!(async move {
+            load_server
+                .handle_session_load(&serde_json::json!({
+                    "sessionId": load_sid,
+                    "cwd": load_cwd
+                }))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+            .await
+            .expect("close/stop must resume after the claim-release pause");
+        release
+            .await
+            .unwrap()
+            .expect("close/stop must succeed after the claim-release pause");
+        tokio::time::timeout(Duration::from_secs(5), load)
+            .await
+            .expect("same-connection restore must finish after close/stop releases the gate")
+            .unwrap()
+            .expect("same-connection restore must succeed after close/stop");
+
+        let err = other
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect_err("another connection must not restore a session the owner just reloaded");
+        assert_eq!(err.code, INVALID_PARAMS);
+        assert!(
+            err.message.contains("already active"),
+            "cross-connection restore must still see the reloaded owner claim: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_releases_claim_before_same_connection_restore_can_reuse_it() {
+        assert_same_connection_restore_keeps_claim_after_release(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_releases_claim_before_same_connection_restore_can_reuse_it() {
+        assert_same_connection_restore_keeps_claim_after_release(true).await;
     }
 
     #[test]
