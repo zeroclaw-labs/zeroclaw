@@ -129,6 +129,22 @@ verifies installed WASM payloads. Only one scan runs at a time; a concurrent
 request receives `503 Service Unavailable` and may retry. The endpoint does not
 cache admitted package state between requests.
 
+## Runtime activity
+
+`GET /api/config/activity` returns only `{"busy": boolean}` from the live
+admission coordinator, including admission in progress. It is registered on
+the configuration route group, so a scoped OIDC principal needs only the
+`Config:Read` grant to use it. Configuration helpers can therefore probe idle
+without presenting the shared pairing token.
+
+`GET /api/sessions/running?activity_only=true` exposes the same typing with the
+normal sessions endpoint's pairing authentication. Both projections skip
+transcript reads and history reduction. The result is a point-in-time
+observation, not an admission lock.
+
+Omitting `activity_only`, or setting it to `false`, preserves the running-session
+list response with its additional `busy` field.
+
 ## Per-property CRUD
 
 | Method | Path | Purpose |
@@ -141,8 +157,18 @@ cache admitted package state between requests.
 | `DELETE` | `/api/config/prop?path=...` | Reset one field to its default. Secrets respond with `{path, populated: false}`. |
 | `OPTIONS` | `/api/config/prop?path=...` | Per-field schema fragment. |
 | `GET` | `/api/config/list?prefix=...` | Enumerate every reachable path with type and category. Secret entries carry `{path, populated, is_secret: true}` and no value. |
+| `GET` | `/api/config/drift` | Report reload differences. Use `?for_write=true` to inspect a PATCH conflict before startup fills in built-in approvals. |
 | `POST` | `/api/config/init?section=...` | Instantiate `None` nested sections with defaults. Dynamic-map aliases are not created here; use `POST /api/config/map-key`. |
 | `POST` | `/api/config/migrate` | Apply on-disk schema migration in place. Mirrors `zeroclaw config migrate`. |
+
+A missing built-in approval on an existing default risk profile does not need a
+reload if startup would recreate exactly the running list. The write guard still
+compares the stored list. If that comparison fails (for example, the loader
+cannot recover a malformed file), both `GET /api/config/drift?for_write=true`
+and a PATCH without an explicit drift override return HTTP 409
+`config_changed_externally`. The PATCH stops before applying any operations.
+The normal reload view still returns an empty list on comparison failure.
+Use `true` or `false` for `for_write`; an invalid boolean returns HTTP 400.
 
 ## Atomic batch writes: JSON Patch
 
@@ -203,7 +229,7 @@ Frontends and scripts match against the code; UI matches against the path.
 | `value_type_mismatch` | 400 | The submitted JSON value cannot coerce into the target type. |
 | `op_not_supported` | 400 | JSON Patch op is `move` / `copy` / unknown. |
 | `secret_test_forbidden` | 400 | JSON Patch `test` op targeted a secret path. |
-| `config_changed_externally` | 409 | The on-disk config drifted from the in-memory copy. (See drift detection.) |
+| `config_changed_externally` | 409 | The on-disk config differs from the running copy or could not be compared. |
 | `reload_failed` | 500 | The save succeeded but daemon reload could not pick up the new state; on-disk reverted. |
 | `internal_error` | 500 | Unclassified server-side failure. |
 
@@ -270,6 +296,22 @@ closing the socket, or aborting the turn, fails the waiting tool at once.
 
 A dashboard sign-in session that is not an administrator session chats through
 the daemon core instead. The capability has no effect on that path.
+
+## Chat WebSocket memory consolidation
+
+For `/ws/chat` connections handled locally by the gateway, `memory.auto_save` controls automatic memory consolidation. When enabled, the gateway skips user messages shorter than 20 characters. For messages of 20 characters or more, it can summarise the completed turn in a daily note and record durable facts.
+
+A test harness or measurement job can opt out of consolidation for one connection by setting `consolidate_memory=false`.
+
+```text
+/ws/chat?agent=<alias>&session_id=<id>&consolidate_memory=false
+```
+
+Omitting the parameter or setting it to `true` leaves `memory.auto_save` in control. The parameter does not affect explicit memory tool calls or scoped dashboard sessions that chat through the daemon core.
+
+For a successful turn handled locally, the gateway includes `turn_id` in the `done` frame. If consolidation runs, match this value to the INFO event’s `trace_id`. The event and the frame can arrive in either order. Scoped dashboard sessions that chat through the daemon core receive neither this `turn_id` nor this consolidation record.
+
+The `WS memory consolidation stored` and `WS memory consolidation failed` events include the session key and a report of completed writes. The report lists the daily note key (`daily_key`), new core keys (`core_keys`), keys of existing rows updated by a merge (`merged_keys`) and a count of skipped duplicates (`duplicates_skipped`). These fields omit memory contents. Failure events also include diagnostic error text.
 
 ## Event stream contract
 

@@ -2028,12 +2028,18 @@ pub(crate) async fn sessions_running(
     State(state): State<AppState>,
     cutover: Cutover,
     headers: HeaderMap,
+    query: Query<crate::api::RunningSessionsQuery>,
 ) -> Response {
     let Some(Extension(CutoverWebChat { store, turns })) = cutover else {
-        return crate::api::handle_api_sessions_running(State(state), headers)
+        return crate::api::handle_api_sessions_running(State(state), headers, query)
             .await
             .into_response();
     };
+    if query.activity_only {
+        return crate::api::handle_api_sessions_running(State(state), headers, query)
+            .await
+            .into_response();
+    }
     webchat_store_result(&state, &headers, store, move |store| {
         let sessions: Vec<_> = store
             .operator_webchats()?
@@ -3639,6 +3645,37 @@ mod tests {
         assert_eq!(next["type"], "done", "{next}");
         assert!(next.get("context_input_tokens").is_none(), "{next}");
         assert!(next.get("context_input_tokens_source").is_none(), "{next}");
+    }
+
+    #[tokio::test]
+    async fn codex_usage_is_not_granted_by_a_scoped_chat() {
+        use crate::api_codex_usage as usage;
+        let fixture = Fixture::new().await;
+        let addr = serve(fixture.router()).await;
+        let (alice, _) = fixture.sign_in("alice").await;
+        let mut socket = open_chat(addr, &alice, "support", "scoped-usage")
+            .await
+            .expect("alice may chat with support");
+        await_frame(&mut socket, "session_start").await;
+        socket
+            .send(ClientMessage::Text(
+                json!({"type": "connect"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        await_frame(&mut socket, "connected").await;
+        socket
+            .send(ClientMessage::Text(
+                json!({"type": usage::REQUEST, "request_id": 10})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            await_frame(&mut socket, "codex_usage").await,
+            usage::unavailable(10, "not_permitted")
+        );
     }
 
     #[tokio::test]

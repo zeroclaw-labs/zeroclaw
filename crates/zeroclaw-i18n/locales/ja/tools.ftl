@@ -28,14 +28,16 @@ tool-cloud-ops = クラウド変換アドバイザリーツール。IaCプラン
 tool-cloud-patterns = クラウドパターンライブラリ。ワークロード説明を指定すると、適用可能なクラウドネイティブアーキテクチャパターン（コンテナ化、サーバーレス、データベース現代化など）を提案します。
 tool-composio = Composio経由で1000以上のアプリ（Gmail、Notion、GitHub、Slack等）でアクションを実行します。action='list'で利用可能なアクション（パラメータ名を含む）を確認します。action='execute'でaction_name/tool_slugとparamsを指定して実行します。正確なparamsが不確実な場合は、'text'に自然言語の説明を記述してください（Composioが正しいパラメータをNLPで解決します）。action='list_accounts'またはaction='connected_accounts'でOAuth接続アカウントを一覧表示します。action='connect'でapp/auth_config_idを指定するとOAuth URLが取得できます。connected_account_idは省略すると自動解決されます。
 tool-content-search = ワークスペース内のregexパターンでファイルコンテンツを検索します。ripgrep（rg）をサポートし、grepまたは内部検索をフォールバックとして使用。出力モード：'content'（マッチ行とコンテキスト）、'files_with_matches'（ファイルパスのみ）、'count'（ファイルごとのマッチ数）。例：pattern='fn main'、include='*.rs'、output_mode='content'。
-tool-cron-add = cron/at/everyスケジュール付きのスケジュール済みcronジョブ（シェルまたはエージェント）を作成します。job_type='agent'でPromptを使用してAIエージェントをスケジュール実行します。出力をチャネル（Discord、Telegram、Slack、Mattermost、Matrix）に配信するには、delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}を設定します。これは、チャネル経由でユーザーにスケジュール/遅延メッセージを送信するための推奨ツールです。
-tool-cron-list = すべてのスケジュール済みcronジョブを一覧表示
+tool-cron-add = cron/at/after/everyスケジュール付きのスケジュール済みcronジョブ（シェルまたはエージェント）を作成します。job_type='agent'でpromptを使用してAIエージェントをスケジュール実行します。「10分後」や「2時間後」のような相対的な1回限りのリマインダーでは、schedule={"{"}"kind":"after","after_seconds":...{"}"}を使用してください。ランタイムはツール実行時の現在時刻で解決します。出力を設定済みチャネルに配信するには、delivery={"{"}"mode":"announce","channel":"discord","to":"<channel_id_or_chat_id>"{"}"}を設定します。発信元の会話にスレッドで返す必要があるwebhook配信では、delivery.thread_id="<reply_target>"も設定してください。deliveryを省略した場合、返信先のある対応チャネルのターンでのみ、現在の会話が既定の配信先になります。それ以外ではmode 'none'のままです。delivery.modeが'none'の場合、出力は実行履歴に記録され、チャネル配信は試行されません。作成されたジョブ出力にdelivery_configured=trueがある場合を除き、リマインダーに配信先があると言ってはいけません。これは、チャネル経由でユーザーにスケジュール/遅延メッセージを送信するための推奨ツールです。
+tool-cron-add-param-delivery = 各実行後にジョブ出力をチャネルへ送信する任意の配信設定。返信先のある対応チャネルのターンから作成された場合、省略されたフィールドは既定でその会話へannounceで返します。それ以外でdeliveryを省略するとmode 'none'のままとなり、出力は実行履歴に記録されますが、チャネル配信は試行されません。
+tool-cron-list = このエージェントが所有するスケジュール済みcronジョブを配信設定とともに一覧表示します。delivery_configured=falseは、ジョブ出力が記録されるものの、配信チャネルの宛先が設定されていないことを意味します。
 tool-cron-remove = IDでcronジョブを削除
-tool-cron-run = cronジョブを即座に強制実行し、実行履歴を記録
+tool-cron-run = cronジョブを即座に強制実行し、実行履歴を記録します。outputフィールドは実行出力であり、配信の証拠ではありません。そこにあるリマインダー本文を、ユーザーがメッセージを受け取った、または今後受け取る証拠として扱わないでください。delivery、output_delivered、delivery_configuredを使って配信を正確に説明してください。
 tool-cron-runs = cronジョブの最近の実行履歴を一覧表示
 tool-cron-update = 既存のcronジョブにパッチを適用（スケジュール、コマンド、プロンプト、有効、配信、モデル等）
 tool-data-management = 共有データディレクトリの保持プレビューとストレージ統計
 tool-delegate = 特殊なエージェントへの小タスクの委譲。用途：異なるモデルから利益を得られるタスク（例：高速要約、深い推論、コード生成）。サブエージェントはデフォルトで単一のプロンプトを実行します。ランタイムプロファイルが agentic の委譲先は、フィルタ済みツール呼び出しループで反復できます。
+tool-escalate-to-human = アクティブなチャンネルに構造化メッセージを送信し、担当者に対応を依頼します。緊急度が高い場合や重大な場合は `[escalation] alert_channels` の各チャンネルにも通知します。これらはアクティブなチャンネルに配信できない場合の代替先にもなります。アクティブなチャンネルには重複して通知しません。返信を待たずに通知を依頼した場合、`alerted_to` に通知を受け付けたチャンネルが表示されます。空のリストはアクティブなチャンネルのみに届いたことを示します。`wait_for_response` を有効にすると担当者の返信を待ち、受信時は返信だけを返します。代替チャンネルだけが受け付けた場合はその一覧を返し、このターンでは返信を受け取れません。その場合は再送しないでください。
 tool-file-edit = 完全一致する文字列を新しいコンテンツに置き換えてファイルを編集
 tool-file-download = 設定済みのリモートエンドポイントからファイルをダウンロードし、エージェントのワークスペースに書き込みます。取得するドキュメントの識別子とワークスペース相対の宛先パスを指定します。エンドポイントURLはホスト設定で固定されており、モデルが制御することはありません。バイトは直接ディスクにストリーミングされ、モデルのコンテキストには読み込まれません。HTTPステータス、書き込まれたバイト数、宛先パスを返します。
 tool-file-download-param-document-id = 設定済みのエンドポイントから取得するドキュメントの識別子。

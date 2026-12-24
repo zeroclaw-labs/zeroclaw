@@ -3632,7 +3632,11 @@ fn soft_wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.min(u16::MAX as usize) as u16;
     crate::input_bar::wrap_visual_lines(text, width)
         .into_iter()
-        .map(|line| text[line.start..line.end].to_string())
+        .map(|line| {
+            text.get(line.start..line.end)
+                .unwrap_or_default()
+                .to_string()
+        })
         .collect()
 }
 
@@ -6180,6 +6184,7 @@ pub(crate) mod tests {
     fn session_shortcut_targets_follow_visible_code_then_chat_order() {
         let summary = |pane_kind, session_id: &str| chat::SidebarSessionSummary {
             session_id: session_id.to_string(),
+            session_name: None,
             agent_alias: "test".to_string(),
             message_count: 0,
             status: chat::SidebarStatus::Ready,
@@ -6231,6 +6236,7 @@ pub(crate) mod tests {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
         let summary = |pane_kind, session_id: &str| chat::SidebarSessionSummary {
             session_id: session_id.to_string(),
+            session_name: None,
             agent_alias: "test".to_string(),
             message_count: 0,
             status: chat::SidebarStatus::Ready,

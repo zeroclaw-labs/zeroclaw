@@ -417,9 +417,9 @@ zc-quickstart-new-provider-heading = Create new provider
 zc-quickstart-provider-alias-exists = Alias `{ $alias }` already exists. Pick another alias or use the existing provider.
 
 zc-quickstart-risk-locked-down = Locked Down
-zc-quickstart-risk-locked-down-desc = Tight defaults. Workspace-only fs, approval on med/high risk.
+zc-quickstart-risk-locked-down-desc = Tight defaults. Workspace-only files; medium risk needs approval, high-risk commands stay blocked even when allowlisted.
 zc-quickstart-risk-balanced = Balanced
-zc-quickstart-risk-balanced-desc = Day-to-day defaults. Approval on risky ops. Recommended.
+zc-quickstart-risk-balanced-desc = Day-to-day defaults. Workspace-scoped and sandboxed; high-risk commands stay blocked even when allowlisted. Recommended.
 zc-quickstart-risk-yolo = YOLO
 zc-quickstart-risk-yolo-desc = Full autonomy. No approval gates. Use on disposable machines only.
 
@@ -607,6 +607,12 @@ zc-chat-help-navigate = Navigate
 zc-chat-help-select-agent = Select agent
 zc-chat-help-quit = Quit
 zc-chat-help-switch-session = Switch session
+zc-chat-help-rename-session = /rename-session [name] — edit the current Chat session name
+zc-chat-rename-chat-only = Only Chat sessions support renaming.
+zc-chat-rename-invalid = Use a single line of up to { $limit } characters without control characters.
+zc-chat-rename-unchanged = This session already has that name.
+zc-chat-rename-done = Session renamed.
+zc-chat-rename-failed = Could not confirm the rename. Check the saved session list.
 zc-chat-help-load-session = /load-session [name|id] — resume a saved session
 zc-keybinding-focus-session = Focus session { $n }
 zc-chat-help-close = Close

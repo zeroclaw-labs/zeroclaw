@@ -564,6 +564,7 @@ mod tests {
             arguments_summary: "[FILE:report.txt]".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: true,
         };
         assert!(
@@ -1030,6 +1031,7 @@ mod tests {
             arguments_summary: "git status --short".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -1090,6 +1092,7 @@ mod tests {
             arguments_summary: "git commit".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -1122,6 +1125,7 @@ mod tests {
             arguments_summary: "git push".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
         let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1159,6 +1163,7 @@ mod tests {
                 "new_string": "let x = 2;"
             })),
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -1236,6 +1241,7 @@ mod tests {
                 "new_string": "let x = 2;"
             })),
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -1286,6 +1292,7 @@ mod tests {
                 "new_string": "b"
             })),
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -1326,6 +1333,7 @@ mod tests {
             arguments_summary: "edit foo.rs".to_string(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
@@ -1374,6 +1382,7 @@ mod tests {
                 "encoding": "base64"
             })),
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: false,
         };
 
