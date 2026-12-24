@@ -256,6 +256,16 @@ async fn consume_provider_streaming_response_inner(
     normalize: bool,
 ) -> Result<StreamedChatOutcome> {
     let request_tools = request.tools;
+    // The request is consumed below. Retain only the fact that the
+    // conversation could include external work, never arguments or results.
+    let may_have_tool_work = request_tools.is_some_and(|tools| !tools.is_empty())
+        || guard_tools.is_some_and(|tools| !tools.is_empty())
+        || request.messages.iter().any(|message| {
+            message.role == "tool"
+                || message.is_pruned_tool_exchange_summary()
+                || (message.role == "user"
+                    && message.content.trim_start().starts_with("[Tool results]"))
+        });
     let mut whitespace = normalize.then(RoundVisibleText::default);
     let mut provider_stream = ProviderDispatch::from_ref(model_provider)
         .stream_chat_with_tool_round_policy(
@@ -394,6 +404,8 @@ async fn consume_provider_streaming_response_inner(
                     )
                     .with_terminal_cause(anyhow::Error::new(err));
                     return Err(StreamInterruptedAfterOutput {
+                        check_tool_effects: may_have_tool_work
+                            || outcome.saw_pre_executed_tool_activity,
                         partial_text,
                         usage,
                         message,
@@ -466,6 +478,8 @@ async fn consume_provider_streaming_response_inner(
                     )
                     .with_terminal_cause(anyhow::Error::new(err));
                     return Err(StreamInterruptedAfterOutput {
+                        check_tool_effects: may_have_tool_work
+                            || outcome.saw_pre_executed_tool_activity,
                         partial_text: forwarded_text,
                         message,
                         usage,

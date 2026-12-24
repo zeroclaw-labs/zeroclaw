@@ -1552,6 +1552,8 @@ turn-interrupted-by-user = [interrupted by user]
 # on this path, so the wording names the channel, not a user.
 turn-cancelled-client-rpc = [turn cancelled via client]
 turn-stream-interrupted = [stream interrupted]
+turn-interrupted-continue-text = The model stream stopped after partial output. Review the last visible text and ask to continue from there without repeating earlier work.
+turn-interrupted-verify-work = The model stream stopped after output began. Check which actions completed before continuing. Do not repeat any action whose result is still unknown.
 turn-single-tool-rounds-prompt = Use at most one tool call in each response. Wait for its result before choosing another tool call.
 turn-single-tool-rounds-unsupported = [Single-tool rounds are unavailable on the current provider route. Continuing with batch tool calls.]
 turn-single-tool-rounds-violation = The provider returned multiple tool calls under single-tool policy. No tools from this response were executed.
