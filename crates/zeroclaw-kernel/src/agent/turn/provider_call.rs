@@ -196,7 +196,9 @@ pub(crate) async fn announce_llm_request(
 
     // Fire void hook before LLM call
     if let Some(hooks) = ctx.hooks {
-        hooks.fire_llm_input(request_messages, active_model).await;
+        let exported_messages =
+            crate::agent::prompt::redact_session_prompt_tool_exchanges_for_export(request_messages);
+        hooks.fire_llm_input(&exported_messages, active_model).await;
     }
 
     llm_started_at
