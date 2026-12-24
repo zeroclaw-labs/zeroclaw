@@ -3960,7 +3960,13 @@ async fn run_tool_call_loop_scoped<'a>(
                     .await?;
             }
 
-            let msg = ChatMessage::assistant(response_text.to_string());
+            let msg = if assistant_history.tool_calls.is_empty()
+                && assistant_history.reasoning_content.is_some()
+            {
+                assistant_history
+            } else {
+                ChatMessage::assistant(response_text.to_string())
+            };
             turn_state.push_dual(msg);
             // Compaction runs whether or not the provider reported usage: its
             // own estimate decides the trigger when the measurement is absent.

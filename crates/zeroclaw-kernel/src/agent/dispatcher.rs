@@ -51,11 +51,30 @@ impl ToolDispatcher for XmlToolDispatcher {
             .iter()
             .flat_map(|message| match message {
                 ConversationMessage::Chat(chat) => vec![chat.clone()],
-                ConversationMessage::AssistantToolCalls { text, .. } => {
-                    vec![ChatMessage::assistant(text.clone().unwrap_or_default())]
+                ConversationMessage::AssistantToolCalls {
+                    text, tool_calls, ..
+                } => {
+                    let mut content = text.clone().unwrap_or_default();
+                    for call in tool_calls {
+                        if !content.is_empty() {
+                            content.push('\n');
+                        }
+                        let arguments = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                            .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone()));
+                        let envelope = serde_json::json!({
+                            "name": call.name,
+                            "arguments": arguments,
+                        });
+                        let _ = write!(content, "<tool_call>{envelope}</tool_call>");
+                    }
+                    vec![ChatMessage::assistant(content)]
                 }
                 ConversationMessage::ToolResults(results) => {
                     let mut content = String::new();
+                    let attachments = results
+                        .iter()
+                        .flat_map(|result| result.attachments.iter().cloned())
+                        .collect::<Vec<_>>();
                     for result in results {
                         let _ = writeln!(
                             content,
@@ -63,7 +82,6 @@ impl ToolDispatcher for XmlToolDispatcher {
                             result.tool_call_id, result.content
                         );
                     }
-                    let attachments: Vec<AttachmentReference> = Vec::new();
                     vec![ChatMessage::user(render_prompt_tool_carrier(
                         &content,
                         &attachments,

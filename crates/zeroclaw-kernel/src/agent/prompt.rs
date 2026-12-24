@@ -168,22 +168,31 @@ pub fn redact_session_prompt_history_for_export(
     let mut exported: Vec<ChatMessage> = Vec::with_capacity(messages.len());
     let mut assistant_index: Option<usize> = None;
     for message in messages {
-        let is_sensitive_call = session_prompts_enabled
-            && message.role == "assistant"
-            && session_prompt_tool_call_envelope_mentioned(&message.content);
+        let is_sensitive_call =
+            session_prompts_enabled
+                && message.role == "assistant"
+                && (message.tool_calls.iter().any(|call| {
+                    session_prompt_tool_names().contains(&call.name.to_ascii_lowercase())
+                }) || session_prompt_tool_call_envelope_mentioned(&message.content));
         let is_native_result = message.role == "tool";
         let is_text_protocol_result = message.role == "user";
         let host_marked_native_result = is_native_result
-            && serde_json::from_str::<serde_json::Value>(&message.content).is_ok_and(|value| {
-                value
-                    .get(SESSION_PROMPT_HISTORY_RESULT_KEY)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-                    && value
-                        .get("content")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some()
-            });
+            && (message
+                .tool_result
+                .as_ref()
+                .is_some_and(|result| result.session_prompt_tool_result)
+                || serde_json::from_str::<serde_json::Value>(&message.content).is_ok_and(
+                    |value| {
+                        value
+                            .get(SESSION_PROMPT_HISTORY_RESULT_KEY)
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                            && value
+                                .get("content")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some()
+                    },
+                ));
         // Keep sensitivity on the carrier itself: whole-turn selection and
         // partial export must not depend on a preceding assistant surviving.
         // This is reserved host protocol, not a flag in arbitrary user JSON.
@@ -213,6 +222,7 @@ pub fn redact_session_prompt_history_for_export(
             // redacts that assistant record too, without changing provider
             // history or relying on the original model-selected tool name.
             exported[index].content = SESSION_PROMPT_TOOL_EXCHANGE_EXPORT_MARKER.to_string();
+            exported[index].tool_calls.clear();
         }
 
         if message.role == "assistant" {
@@ -254,6 +264,7 @@ pub fn redact_session_prompt_history_for_export(
             ChatMessage {
                 role: message.role.clone(),
                 content,
+                attachments: Vec::new(),
                 ..message.clone()
             }
         } else if message.role == "system" {
