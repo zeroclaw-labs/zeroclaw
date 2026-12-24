@@ -4235,7 +4235,6 @@ impl AnthropicModelProvider {
         } else {
             thinking_config
         };
-        let fallbacks_sent = fallbacks.is_some();
         let mut extra_betas: Vec<&str> = thinking_binding_betas(thinking_config.as_ref()).to_vec();
         if fallbacks_sent {
             extra_betas.push(ANTHROPIC_SERVER_FALLBACK_BETA);

@@ -1744,6 +1744,7 @@ struct ExecutionScript {
     tool_executions: usize,
     tool_names: Vec<String>,
     nested_task_status: Option<TaskStatus>,
+    tree_remaining: Vec<usize>,
 }
 
 struct GoalReplayProvider(Arc<StdMutex<ExecutionScript>>);
@@ -1986,6 +1987,7 @@ impl ScriptedLease {
             Some(ScriptedFault::RealOwnBudgetTreeSummary)
         )
         .then(|| zeroclaw_runtime::agent::execution_tree_budget::ExecutionTreeBudget::root(3));
+        let observed_tree_budget = shared_budget.clone();
         let mut breadcrumb = false;
         let mut preamble = None;
         let result =
@@ -2052,6 +2054,13 @@ impl ScriptedLease {
                     }),
                 )
                 .await;
+        if let Some(budget) = observed_tree_budget {
+            self.script
+                .lock()
+                .unwrap()
+                .tree_remaining
+                .push(budget.remaining());
+        }
         if let Some(ScriptedFault::RealOwnBudgetBadHistory(fault)) =
             self.script.lock().unwrap().fault
         {
@@ -3253,6 +3262,7 @@ impl EngineFixture {
                 tool_executions: 0,
                 tool_names: Vec::new(),
                 nested_task_status: None,
+                tree_remaining: Vec::new(),
             })),
             control_db: directory.path().join("control/control_plane.db"),
             ledger_file: directory.path().join("state/costs.jsonl"),
@@ -4461,6 +4471,9 @@ async fn assert_real_tool_turn_checkpoints_before_goal_budget_pause(fault: Scrip
     {
         let script = fixture.driver.script.lock().unwrap();
         assert_eq!(script.provider_requests.len(), 2);
+        if matches!(fault, ScriptedFault::RealOwnBudgetTreeSummary) {
+            assert_eq!(script.tree_remaining, [0]);
+        }
         assert!((1..=2).contains(&script.tool_executions));
         assert_eq!(
             script
