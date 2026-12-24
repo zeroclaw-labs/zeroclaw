@@ -129,6 +129,17 @@ validate_app() {
   esac
 }
 
+# Validate the apps named with --apps against the checkout.
+validate_user_apps() {
+  case "$USER_APPS" in
+  "" | none) return 0 ;;
+  esac
+  discover_apps
+  for app in $(printf '%s' "$USER_APPS" | tr ',[:space:]' '\n'); do
+    validate_app "$app"
+  done
+}
+
 # ── Feature validation ────────────────────────────────────────────
 
 validate_feature() {
@@ -1060,6 +1071,9 @@ if [ "$INSTALL_MODE" = "source" ]; then
     if [ -n "$USER_FEATURES" ]; then
       warn "[dry-run] Feature validation was skipped because the source checkout is unavailable; user-provided features will be validated during an actual run."
     fi
+    if [ -n "$USER_APPS" ] && [ "$USER_APPS" != "none" ]; then
+      warn "[dry-run] App validation was skipped because the source checkout is unavailable; user-provided apps will be validated during an actual run."
+    fi
     info "[dry-run] Would clone $REPO_URL into $INSTALL_DIR"
     info "[dry-run] Would build from that checkout and install to $CARGO_HOME/bin"
     exit 0
@@ -1147,6 +1161,7 @@ if [ "$INSTALL_MODE" = "source" ]; then
   # Resolving these presets through Cargo can compile the registry tool.
   if [ "$DRY_RUN" = true ] && { [ "$PRESET" = "full" ] || [ "$PRESET" = "cli-only" ]; }; then
     validate_user_features
+    validate_user_apps
     info "[dry-run] Would resolve the $PRESET feature preset before building and installing to $CARGO_HOME/bin"
     exit 0
   fi

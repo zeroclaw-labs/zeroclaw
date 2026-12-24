@@ -3138,6 +3138,78 @@ pub struct ObscurifyModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+// ── TrustedRouter ──
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TrustedRouterEndpoint {
+    #[default]
+    Default,
+}
+
+impl TrustedRouterEndpoint {
+    /// Canonical TrustedRouter endpoint. Single source of truth:
+    /// `CompatFamilySpec::DEFAULT_URL` for `TrustedRouterModelProviderConfig`
+    /// references this const so the schema and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.trustedrouter.com/v1";
+}
+
+impl ModelEndpoint for TrustedRouterEndpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.trustedrouter"]
+pub struct TrustedRouterModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod trustedrouter_tests {
+    use super::*;
+
+    #[test]
+    fn trustedrouter_endpoint_uri() {
+        assert_eq!(
+            TrustedRouterEndpoint::Default.uri(),
+            "https://api.trustedrouter.com/v1"
+        );
+    }
+
+    #[test]
+    fn trustedrouter_config_defaults_empty() {
+        let cfg = TrustedRouterModelProviderConfig::default();
+        assert!(cfg.base.api_key.is_none());
+        assert!(cfg.base.model.is_none());
+    }
+
+    #[test]
+    fn trustedrouter_alias_round_trips_through_config() {
+        let toml = r#"
+[providers.models.trustedrouter.default]
+model = "trustedrouter/auto"
+"#;
+        let config: Config = toml::from_str(toml).expect("trustedrouter alias deserializes");
+        let alias = config
+            .providers
+            .models
+            .trustedrouter
+            .get("default")
+            .expect("trustedrouter.default present");
+        assert_eq!(alias.base.model.as_deref(), Some("trustedrouter/auto"));
+    }
+}
+
 // ── Inference.net ──
 
 #[derive(
@@ -4629,6 +4701,7 @@ impl_default_family_endpoint! {
     LowRefusalModelProviderConfig,
     HopscotchModelProviderConfig,
     ObscurifyModelProviderConfig,
+    TrustedRouterModelProviderConfig,
     InferenceNetModelProviderConfig,
     MartllmModelProviderConfig,
     AtmorouterModelProviderConfig,
@@ -22654,6 +22727,25 @@ pub struct LarkConfig {
     #[tab(Behavior)]
     #[serde(default = "default_draft_update_interval_ms")]
     pub draft_update_interval_ms: u64,
+
+    /// Optional maximum inbound image download size in bytes. When `None`,
+    /// defaults to 10 MiB (`10 * 1024 * 1024`). Must be greater than zero.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub max_image_bytes: Option<usize>,
+
+    /// Optional maximum inbound non-image file download/inline size in bytes.
+    /// When `None`, defaults to 512 KiB (`512 * 1024`). Must be greater than
+    /// zero.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub max_file_bytes: Option<usize>,
+
+    /// Optional maximum inbound audio download size in bytes. When `None`,
+    /// defaults to 25 MiB (`25 * 1024 * 1024`). Must be greater than zero.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub max_audio_bytes: Option<u64>,
 }
 
 impl Default for LarkConfig {
@@ -28519,6 +28611,29 @@ impl Config {
                 "transcription.max_audio_bytes",
                 "transcription.max_audio_bytes must be greater than zero"
             );
+        }
+        for (alias, cfg) in &self.channels.lark {
+            if matches!(cfg.max_image_bytes, Some(0)) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("channels.lark.{alias}.max_image_bytes"),
+                    "channels.lark.{alias}.max_image_bytes must be greater than zero"
+                );
+            }
+            if matches!(cfg.max_file_bytes, Some(0)) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("channels.lark.{alias}.max_file_bytes"),
+                    "channels.lark.{alias}.max_file_bytes must be greater than zero"
+                );
+            }
+            if matches!(cfg.max_audio_bytes, Some(0)) {
+                validation_bail!(
+                    InvalidNumericRange,
+                    format!("channels.lark.{alias}.max_audio_bytes"),
+                    "channels.lark.{alias}.max_audio_bytes must be greater than zero"
+                );
+            }
         }
         if self.channels.max_concurrent_per_channel == 0 {
             retainable_bail!(
@@ -42949,6 +43064,9 @@ default_temperature = 0.7
                 ack_reactions: None,
                 stream_mode: StreamMode::default(),
                 draft_update_interval_ms: default_draft_update_interval_ms(),
+                max_image_bytes: None,
+                max_file_bytes: None,
+                max_audio_bytes: None,
             },
         );
 
@@ -46349,6 +46467,9 @@ default_model = "legacy-model"
                 ack_reactions: None,
                 stream_mode: StreamMode::default(),
                 draft_update_interval_ms: default_draft_update_interval_ms(),
+                max_image_bytes: None,
+                max_file_bytes: None,
+                max_audio_bytes: None,
             },
         );
         config.save().await.unwrap();
@@ -49052,6 +49173,9 @@ api_token = "tok"
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: default_draft_update_interval_ms(),
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let json = serde_json::to_string(&lc).unwrap();
         let parsed: LarkConfig = serde_json::from_str(&json).unwrap();
@@ -49084,6 +49208,9 @@ api_token = "tok"
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: default_draft_update_interval_ms(),
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let toml_str = toml::to_string(&lc).unwrap();
         let parsed: LarkConfig = toml::from_str(&toml_str).unwrap();
@@ -49100,6 +49227,64 @@ api_token = "tok"
         assert!(parsed.verification_token.is_none());
         assert!(!parsed.mention_only);
         assert!(!parsed.use_feishu);
+        assert!(parsed.max_image_bytes.is_none());
+        assert!(parsed.max_file_bytes.is_none());
+        assert!(parsed.max_audio_bytes.is_none());
+    }
+
+    #[test]
+    async fn lark_config_attachment_limits_roundtrip_and_reject_zero() {
+        let mut config = Config::default();
+        config.channels.lark.insert(
+            "ops".into(),
+            LarkConfig {
+                enabled: true,
+                app_id: "cli_test".into(),
+                app_secret: "secret".into(),
+                max_image_bytes: Some(2 * 1024 * 1024),
+                max_file_bytes: Some(128 * 1024),
+                max_audio_bytes: Some(5 * 1024 * 1024),
+                ..Default::default()
+            },
+        );
+        config
+            .validate()
+            .expect("positive attachment limits should validate");
+
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let parsed = parse_test_config(&toml_str);
+        let lark = parsed.channels.lark.get("ops").unwrap();
+        assert_eq!(lark.max_image_bytes, Some(2 * 1024 * 1024));
+        assert_eq!(lark.max_file_bytes, Some(128 * 1024));
+        assert_eq!(lark.max_audio_bytes, Some(5 * 1024 * 1024));
+
+        type LarkLimitSetter = fn(&mut LarkConfig);
+        let cases: [(&str, LarkLimitSetter); 3] = [
+            ("max_image_bytes", |cfg| cfg.max_image_bytes = Some(0)),
+            ("max_file_bytes", |cfg| cfg.max_file_bytes = Some(0)),
+            ("max_audio_bytes", |cfg| cfg.max_audio_bytes = Some(0)),
+        ];
+        for (field, setter) in cases {
+            let mut bad = Config::default();
+            let mut lark = LarkConfig {
+                enabled: true,
+                app_id: "cli_test".into(),
+                app_secret: "secret".into(),
+                ..Default::default()
+            };
+            setter(&mut lark);
+            bad.channels.lark.insert("ops".into(), lark);
+            let err = bad
+                .validate()
+                .expect_err("zero limit must fail")
+                .to_string();
+            assert!(
+                err.contains(&format!(
+                    "channels.lark.ops.{field} must be greater than zero"
+                )),
+                "unexpected error for {field}: {err}"
+            );
+        }
     }
 
     #[test]

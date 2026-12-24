@@ -3562,6 +3562,7 @@ async fn run_tool_call_loop_scoped<'a>(
             policy,
             iteration,
             use_native_tools.then_some(iteration_tool_specs.tool_specs.as_slice()),
+            &iteration_tool_specs.known_tool_names,
             dispatch_start,
         );
         let ProviderCallOutcome {
@@ -14584,6 +14585,229 @@ mod tool_lifecycle_abandonment_tests {
         assert_eq!(visible, "visible\nanswer");
         assert_eq!(draft, "visible\nanswer");
         assert_eq!(rejected_usage, 1);
+    }
+
+    struct EnvelopeCountingTool(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl zeroclaw_api::attribution::Attributable for EnvelopeCountingTool {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Tool(zeroclaw_api::attribution::ToolKind::Plugin)
+        }
+
+        fn alias(&self) -> &str {
+            "echo"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for EnvelopeCountingTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+
+        fn description(&self) -> &str {
+            "Counts executions in the envelope regression"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        async fn execute(&self, _: serde_json::Value) -> anyhow::Result<crate::tools::ToolResult> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::tools::ToolResult {
+                success: true,
+                output: "executed".into(),
+                error: None,
+            })
+        }
+    }
+
+    struct EnvelopeObservation {
+        output: String,
+        event_text: String,
+        draft_text: String,
+        accepted_usage: usize,
+        rejected_usage: usize,
+        accounting: Arc<ObservedTurnSettlement>,
+        tool_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn observe_envelope_turn(
+        provider: &dyn ModelProvider,
+        goal: bool,
+    ) -> EnvelopeObservation {
+        let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = registry_with(vec![Box::new(EnvelopeCountingTool(tool_calls.clone()))]);
+        let observer = NoopObserver;
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::user("hi")];
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(128);
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel(128);
+        let accounting = Arc::new(ObservedTurnSettlement::default());
+        let goal_accounting = goal.then(|| {
+            accounting.clone() as Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting>
+        });
+        let output = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+            .scope(
+                goal_accounting,
+                run_scripted_loop_with_events_and_delta(
+                    provider,
+                    &registry,
+                    &observer,
+                    None,
+                    &pacing,
+                    "envelope-integration",
+                    false,
+                    None,
+                    &mut history,
+                    100_000,
+                    None,
+                    Some(event_tx),
+                    Some(delta_tx),
+                    None,
+                ),
+            )
+            .await
+            .expect("the scripted turn should complete");
+        let mut event_text = String::new();
+        let mut accepted_usage = 0;
+        let mut rejected_usage = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                TurnEvent::Chunk { delta } => event_text.push_str(&delta),
+                TurnEvent::Usage {
+                    input_tokens: Some(80),
+                    output_tokens: Some(5),
+                    accepted,
+                    ..
+                } => {
+                    if accepted {
+                        accepted_usage += 1;
+                    } else {
+                        rejected_usage += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut draft_text = String::new();
+        while let Ok(delta) = delta_rx.try_recv() {
+            if let StreamDelta::Text(text) = delta {
+                draft_text.push_str(&text);
+            }
+        }
+        EnvelopeObservation {
+            output,
+            event_text,
+            draft_text,
+            accepted_usage,
+            rejected_usage,
+            accounting,
+            tool_calls,
+        }
+    }
+
+    fn assert_envelope_accounting(observed: &EnvelopeObservation, goal: bool, count: usize) {
+        use std::sync::atomic::Ordering;
+
+        assert_eq!(observed.tool_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(observed.accounting.releases.load(Ordering::SeqCst), 0);
+        let settlements = observed.accounting.settlements.lock().unwrap();
+        assert_eq!(settlements.len(), if goal { count } else { 0 });
+        for settlement in settlements.iter() {
+            assert_eq!(settlement.events.len(), 1);
+            assert_eq!(settlement.events[0].usage.input_tokens, Some(80));
+            assert_eq!(settlement.events[0].usage.output_tokens, Some(5));
+        }
+    }
+
+    fn envelope_response(text: &str) -> ChatResponse {
+        ChatResponse {
+            text: Some(text.into()),
+            tool_calls: Vec::new(),
+            usage: Some(zeroclaw_providers::traits::TokenUsage {
+                input_tokens: Some(80),
+                output_tokens: Some(5),
+                ..Default::default()
+            }),
+            reasoning_content: None,
+        }
+    }
+
+    const LEAKED_ECHO_ENVELOPE: &str = "visible\n{\"content\":\"One moment.\",\"tool_code\":\"print(echo(\\\"ls\\\"))\",\"tool_name\":\"echo\"}";
+
+    #[tokio::test]
+    async fn known_tool_envelope_is_withheld_and_accounted_before_retry() {
+        use std::sync::atomic::Ordering;
+
+        for goal in [false, true] {
+            let stream = MalformedStreamProvider {
+                text: LEAKED_ECHO_ENVELOPE.into(),
+                retry_answer: Some("answer".into()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let observed = observe_envelope_turn(&stream, goal).await;
+            assert_eq!(stream.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(observed.output, "answer");
+            assert_eq!(observed.event_text, "visible\nanswer");
+            assert_eq!(observed.draft_text, "visible\nanswer");
+            assert_eq!((observed.rejected_usage, observed.accepted_usage), (1, 1));
+            assert_envelope_accounting(&observed, goal, 2);
+
+            let nonstream = ScriptedProvider {
+                calls: Mutex::new(0),
+                responses: Mutex::new(vec![
+                    envelope_response(LEAKED_ECHO_ENVELOPE),
+                    envelope_response("answer"),
+                ]),
+            };
+            let observed = observe_envelope_turn(&nonstream, goal).await;
+            assert_eq!(*nonstream.calls.lock().unwrap(), 2);
+            assert_eq!(observed.output, "answer");
+            assert!(!observed.event_text.contains("tool_code"));
+            assert!(!observed.draft_text.contains("tool_code"));
+            assert_eq!((observed.rejected_usage, observed.accepted_usage), (1, 1));
+            assert_envelope_accounting(&observed, goal, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn benign_json_remains_visible_and_is_accounted_once() {
+        use std::sync::atomic::Ordering;
+
+        let provider = MalformedStreamProvider {
+            text: "visible\n{\"retries\":3,\"timeout_ms\":1000}".into(),
+            retry_answer: None,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let observed = observe_envelope_turn(&provider, true).await;
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(observed.output, provider.text);
+        assert_eq!(observed.event_text, provider.text);
+        assert_eq!(observed.draft_text, provider.text);
+        assert_eq!((observed.rejected_usage, observed.accepted_usage), (0, 1));
+        assert_envelope_accounting(&observed, true, 1);
+    }
+
+    #[tokio::test]
+    async fn repeated_envelope_returns_notice_after_both_attempts_settle() {
+        use std::sync::atomic::Ordering;
+
+        let provider = MalformedStreamProvider {
+            text: LEAKED_ECHO_ENVELOPE.into(),
+            retry_answer: None,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let observed = observe_envelope_turn(&provider, true).await;
+        let notice =
+            crate::i18n::get_required_cli_string("cli-agent-error-protocol-guard-withheld");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(observed.output, notice);
+        assert_eq!(observed.event_text, format!("visible\nvisible\n{notice}"));
+        assert_eq!(observed.draft_text, format!("visible\nvisible\n{notice}"));
+        assert_eq!((observed.rejected_usage, observed.accepted_usage), (2, 0));
+        assert_envelope_accounting(&observed, true, 2);
     }
 
     #[tokio::test]
