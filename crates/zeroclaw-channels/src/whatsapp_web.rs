@@ -9938,6 +9938,7 @@ mod tests {
                 model: None,
                 max_audio_bytes: 100 * 1024 * 1024,
                 timeout_secs: 300,
+                normalize_audio: false,
             }),
             ..Default::default()
         };
@@ -10099,6 +10100,7 @@ mod tests {
                 model: None,
                 max_audio_bytes: 100 * 1024 * 1024,
                 timeout_secs: 30,
+                normalize_audio: false,
             }),
             ..Default::default()
         };
@@ -10288,6 +10290,7 @@ mod tests {
                 model: None,
                 max_audio_bytes: 100 * 1024 * 1024,
                 timeout_secs: 30,
+                normalize_audio: false,
             }),
             ..Default::default()
         };
@@ -10423,6 +10426,7 @@ mod tests {
                 model: None,
                 max_audio_bytes: 100 * 1024 * 1024,
                 timeout_secs: 30,
+                normalize_audio: false,
             }),
             ..Default::default()
         };
@@ -10599,6 +10603,7 @@ mod tests {
                 model: None,
                 max_audio_bytes: 100 * 1024 * 1024,
                 timeout_secs: 30,
+                normalize_audio: false,
             }),
             ..Default::default()
         };
