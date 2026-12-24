@@ -2800,6 +2800,47 @@ impl AnthropicModelProvider {
         })
     }
 
+    /// Keep the larger usable lower bounds for an incomplete terminal view.
+    /// Cache counters stay together with their corresponding input total.
+    fn merge_partial_terminal_usage(
+        top: Option<&TokenUsage>,
+        entry: Option<&TokenUsage>,
+    ) -> Option<TokenUsage> {
+        let output = top
+            .and_then(|usage| usage.output_tokens)
+            .max(entry.and_then(|usage| usage.output_tokens));
+        let eligible_input = |usage: &TokenUsage| {
+            let input = usage.input_tokens?;
+            input
+                .checked_sub(usage.cached_input_tokens.unwrap_or(0))?
+                .checked_sub(usage.cache_creation_input_tokens.unwrap_or(0))?;
+            input.checked_add(output.unwrap_or(0))?;
+            Some(input)
+        };
+        let input_record = match (top.and_then(eligible_input), entry.and_then(eligible_input)) {
+            (Some(top_input), Some(entry_input)) if entry_input > top_input => entry,
+            (Some(_), _) => top,
+            (None, Some(_)) => entry,
+            (None, None) => return Self::merge_terminal_usage(top, entry),
+        }?;
+
+        Some(TokenUsage {
+            input_tokens: input_record.input_tokens,
+            output_tokens: output,
+            cached_input_tokens: input_record.cached_input_tokens,
+            cache_creation_input_tokens: input_record.cache_creation_input_tokens,
+            reasoning_tokens: top
+                .and_then(|usage| usage.reasoning_tokens)
+                .or_else(|| entry.and_then(|usage| usage.reasoning_tokens)),
+            provider_total_tokens: top
+                .and_then(|usage| usage.provider_total_tokens)
+                .or_else(|| entry.and_then(|usage| usage.provider_total_tokens)),
+            provider_cost_usd: top
+                .and_then(|usage| usage.provider_cost_usd)
+                .or_else(|| entry.and_then(|usage| usage.provider_cost_usd)),
+        })
+    }
+
     /// Detect a nonconforming response whose top-level usage already sums the
     /// iteration records, so those observations must not be added again.
     fn iteration_sum_matches_top(entries: &[IterationRecord], top: Option<&TokenUsage>) -> bool {
@@ -2957,11 +2998,12 @@ impl AnthropicModelProvider {
             && iterations[0].model.is_none()
             && top_model.is_some()
             && !blocks.iter().any(|block| block.kind == "fallback");
+        let top_has_both_counters = response
+            .usage
+            .as_ref()
+            .is_some_and(|usage| usage.input_tokens.is_some() && usage.output_tokens.is_some());
         let settled = terminal.well_formed
-            && response
-                .usage
-                .as_ref()
-                .is_some_and(|usage| usage.input_tokens.is_some() && usage.output_tokens.is_some())
+            && top_has_both_counters
             && (single_unidentified_message
                 || terminal
                     .model
@@ -3020,27 +3062,11 @@ impl AnthropicModelProvider {
                 }
             };
         }
-        let top_input_missing = response
-            .usage
-            .as_ref()
-            .is_none_or(|usage| usage.input_tokens.is_none());
-        let terminal_has_larger_known_input = terminal
-            .usage
-            .as_ref()
-            .and_then(|usage| usage.input_tokens)
-            .is_some_and(|input| {
-                input
-                    > top
-                        .as_ref()
-                        .and_then(|usage| usage.input_tokens)
-                        .unwrap_or(0)
-            });
-        let observation =
-            if top_input_missing && (terminal.well_formed || terminal_has_larger_known_input) {
-                Self::merge_terminal_usage(terminal.usage.as_ref(), top.as_ref())
-            } else {
-                Self::merge_terminal_usage(top.as_ref(), terminal.usage.as_ref())
-            };
+        let observation = if top_has_both_counters {
+            Self::merge_terminal_usage(top.as_ref(), terminal.usage.as_ref())
+        } else {
+            Self::merge_partial_terminal_usage(top.as_ref(), terminal.usage.as_ref())
+        };
         let terminal_chargeability = if response.stop_reason.as_deref() != Some("refusal")
             || top
                 .as_ref()
@@ -12213,6 +12239,100 @@ data: {\"type\":\"message_stop\"}\n\n";
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn partial_terminal_usage_keeps_larger_counts_without_mixing_cache() {
+        use crate::dispatch::AttemptUsageOutcome;
+        use serde_json::json;
+
+        let cases = [
+            (
+                "top input, iteration cache and output",
+                json!({"input_tokens": 10}),
+                json!({"cache_read_input_tokens": 4, "output_tokens": 2}),
+                ("unknown", Some(10), Some(2), None),
+            ),
+            (
+                "top cache and output, iteration input",
+                json!({"cache_read_input_tokens": 4, "output_tokens": 5}),
+                json!({"input_tokens": 50}),
+                ("unknown", Some(50), Some(5), None),
+            ),
+            (
+                "iteration has larger input but neither reports output",
+                json!({"input_tokens": 10}),
+                json!({"input_tokens": 2, "cache_read_input_tokens": 40}),
+                ("invalid", Some(42), None, Some(40)),
+            ),
+            (
+                "iteration has larger cache, top has larger output",
+                json!({"cache_read_input_tokens": 4, "output_tokens": 5}),
+                json!({"cache_read_input_tokens": 50, "output_tokens": 3}),
+                ("unknown", Some(50), Some(5), Some(50)),
+            ),
+            (
+                "top input exceeds the complete iteration",
+                json!({"input_tokens": 100}),
+                json!({"input_tokens": 50, "output_tokens": 2}),
+                ("unknown", Some(100), Some(2), None),
+            ),
+            (
+                "top output exceeds the complete iteration",
+                json!({"cache_read_input_tokens": 4, "output_tokens": 5}),
+                json!({"input_tokens": 50, "output_tokens": 2}),
+                ("unknown", Some(50), Some(5), None),
+            ),
+            (
+                "iteration input overflows with known output",
+                json!({"cache_read_input_tokens": 4, "output_tokens": 5}),
+                json!({"input_tokens": u64::MAX}),
+                ("unknown", Some(4), Some(5), Some(4)),
+            ),
+        ];
+
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for stop in ["refusal", "max_tokens"] {
+            for (case, top, iteration, wanted) in &cases {
+                let mut iteration = iteration.clone();
+                iteration["type"] = json!("fallback_message");
+                iteration["model"] = json!("model-b");
+                let mut usage = top.clone();
+                usage["iterations"] = json!([iteration]);
+                let outcome = accounted_messages_response(
+                    json!({"model": "model-b", "stop_reason": stop, "content": [], "usage": usage}),
+                    true,
+                )
+                .await;
+                assert!(outcome.result.is_err(), "{stop}: {case}");
+                let [attempt] = outcome.accounting.attempts() else {
+                    panic!("expected one attempt for {stop}: {case}");
+                };
+                assert_eq!(attempt.provider_ref(), "test");
+                assert_eq!(attempt.model(), "model-b");
+                assert!(attempt.is_model_attributed());
+                let (kind, usage) = match attempt.outcome() {
+                    AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(usage),
+                    } => ("unknown", usage),
+                    AttemptUsageOutcome::Invalid { observed, .. } => ("invalid", observed),
+                    other => panic!("expected an incomplete attempt for {stop}: {case}: {other:?}"),
+                };
+                actual.push((
+                    stop,
+                    *case,
+                    (
+                        kind,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cached_input_tokens,
+                    ),
+                ));
+                expected.push((stop, *case, *wanted));
+            }
+        }
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test]
