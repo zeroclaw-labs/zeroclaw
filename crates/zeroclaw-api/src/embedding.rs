@@ -1,8 +1,9 @@
 //! Provider-neutral embedding contract.
 
-use std::fmt;
+use async_trait::async_trait;
 
 /// Identity persisted alongside vector data.
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingIdentity {
     pub provider: String,
@@ -10,8 +11,8 @@ pub struct EmbeddingIdentity {
     pub dimensions: usize,
 }
 
-impl fmt::Display for EmbeddingIdentity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for EmbeddingIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "{}/{} ({} dims)",

@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 use zeroclaw_api::channel::{
     Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelGatePrompt, ChannelMessage,
-    GateChoiceEmphasis, SendMessage,
+    GateChoiceEmphasis, RoutedPeer, SendMessage,
 };
 use zeroclaw_api::media::{
     MarkerKind, MediaAttachment, RenderedMarker, provider_loadable_image_mime_for,
@@ -44,6 +44,7 @@ mod pending;
 // Buttoned tool-approval surface (Allow-once / Session / Always / Deny) +
 // the server-side decision enum a click resolves the approval `oneshot` with.
 mod approval;
+mod approval_args;
 // Imported bare so the type-3 arm (where a local `pending` var shadows the
 // module) can still name it.
 use pending::ComponentIntent;
@@ -81,7 +82,7 @@ pub struct DiscordChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     listen_to_bots: bool,
     mention_only: bool,
@@ -878,12 +879,7 @@ impl DiscordChannel {
         token: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<()> {
-        let text = crate::util::build_yesno_approval_prompt(
-            token,
-            &request.tool_name,
-            &request.arguments_summary,
-            request.position_counter(),
-        );
+        let text = build_plaintext_approval_text(token, request);
         self.send(&SendMessage::new(text, channel_id)).await
     }
 
@@ -917,7 +913,11 @@ impl DiscordChannel {
             &request.arguments_summary,
             request.position_counter(),
         );
-        let outgoing = DiscordOutgoing::with_components(text, vec![row]);
+        let card = components::DiscordContainer::new(Some(0xFEE75C))
+            .text(text)
+            .separator()
+            .action_row(row);
+        let outgoing = DiscordOutgoing::with_v2_components(vec![card]);
         let client = self.http_client();
         send_discord_outgoing(&client, &self.bot_token, channel_id, &outgoing)
             .await
@@ -931,11 +931,28 @@ impl DiscordChannel {
         // One nonce per emitted message; the counter makes each component's id
         // unique under it. Deterministic relative to the nonce (no per-component
         // RNG), so the registry mapping is reproducible for a given send.
-        let nonce = Uuid::new_v4().simple().to_string();
-        let nonce = &nonce[..nonce.len().min(8)];
+        let nonce: String = Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect();
         let mut reg = self.pending_components.lock();
-        build_component_rows(nonce, rows, &mut reg)
+        build_component_rows(&nonce, rows, &mut reg)
     }
+}
+
+/// Plaintext fallback approval prompt. The tool name and arguments are model
+/// written, so they are rendered as inert text rather than Discord Markdown.
+fn build_plaintext_approval_text(token: &str, request: &ChannelApprovalRequest) -> String {
+    let tool_name = approval_args::inert(&request.tool_name);
+    let arguments_summary = approval_args::inert(&request.arguments_summary);
+    crate::util::build_yesno_approval_prompt(
+        token,
+        &tool_name,
+        &arguments_summary,
+        request.position_counter(),
+    )
 }
 
 /// Card text for the buttoned approval message.
@@ -943,7 +960,8 @@ impl DiscordChannel {
 /// Split out from the send so the rendered string can be asserted directly:
 /// the buttoned path builds its own text rather than going through
 /// [`crate::util::build_yesno_approval_prompt`], because the operator taps a
-/// control instead of echoing a token.
+/// control instead of echoing a token. Tool arguments are model written, so
+/// they are rendered as inert inline code inside a Components V2 card.
 fn build_buttoned_approval_text(
     tool_name: &str,
     arguments_summary: &str,
@@ -955,7 +973,9 @@ fn build_buttoned_approval_text(
     // Two pending cards from one turn are otherwise identical until tapped.
     let position_line = crate::util::approval_position_line(position);
     format!(
-        "{heading}\n{position_line}{tool_label}: {tool_name}\n{args_label}: {arguments_summary}"
+        "**{heading}**\n{position_line}**{tool_label}:** {}\n**{args_label}:** {}",
+        approval_args::inert(tool_name),
+        approval_args::inert(arguments_summary)
     )
 }
 
@@ -1101,10 +1121,60 @@ const fn is_thread_channel_type(channel_type: u64) -> bool {
     matches!(channel_type, 10..=12)
 }
 
+/// Heartbeat period, in milliseconds, announced by a gateway Hello (opcode
+/// 10). A missing, malformed or zero value falls back to 41250; the
+/// heartbeat timer cannot run on a zero period.
+fn hello_heartbeat_interval_ms(hello: &serde_json::Value) -> u64 {
+    hello
+        .get("d")
+        .and_then(|d| d.get("heartbeat_interval"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&interval_ms| interval_ms > 0)
+        .unwrap_or(41250)
+}
+
 /// Hard cap on `GET /channels/{id}` while resolving whether an inbound
 /// channel is a thread. Discord normally responds in under 200 ms; this
 /// is a safety bound so a hung request cannot stall the listener.
 const THREAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `ChannelMessage::id` prefix for messages that came from an interaction
+/// (slash command or component) rather than a Discord message.
+const INTERACTION_MESSAGE_ID_PREFIX: &str = "discord_interaction_";
+
+/// The message a built-in slash command stands for: the typed command, from
+/// the invoker, routed to the channel or thread it was invoked in, exactly as
+/// the message path routes a typed command. Its reply therefore lands in that
+/// conversation, and session controls act on that conversation's session.
+fn builtin_command_message(
+    interaction_id: &str,
+    user_id: String,
+    channel_id: String,
+    in_thread: bool,
+    command_line: String,
+    alias: String,
+) -> ChannelMessage {
+    let thread_ts = (in_thread && !channel_id.is_empty()).then(|| channel_id.clone());
+    ChannelMessage {
+        id: format!("{INTERACTION_MESSAGE_ID_PREFIX}{interaction_id}"),
+        reply_target: if channel_id.is_empty() {
+            user_id.clone()
+        } else {
+            channel_id
+        },
+        sender: user_id,
+        content: command_line,
+        channel: "discord".to_string(),
+        channel_alias: Some(alias),
+        timestamp: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        interruption_scope_id: thread_ts.clone(),
+        thread_ts,
+        ..Default::default()
+    }
+}
 
 fn prepare_outgoing_embeds(
     raw_content: &str,
@@ -1168,6 +1238,67 @@ fn channel_passes_filter(
         return channel_filter.iter().any(|c| c == parent);
     }
     false
+}
+
+/// A routed peer's ID in Discord's form: a bare snowflake, tolerating a route
+/// key written with a leading `@`.
+fn routed_user_id(routed: &RoutedPeer) -> String {
+    routed.peer.trim().trim_start_matches('@').to_string()
+}
+
+/// The users a message may ping. A routed message's policy is the channel's
+/// own invariant, not the caller's: the routed peer alone when its route sets
+/// `mention`, nobody otherwise, whatever `allowed_mentions` says. Other
+/// messages keep the caller's policy.
+fn mention_policy(message: &SendMessage) -> Option<Vec<String>> {
+    match &message.routed_peer {
+        Some(routed) if routed.mention => Some(vec![routed_user_id(routed)]),
+        Some(_) => Some(Vec::new()),
+        None => message.allowed_mentions.clone(),
+    }
+}
+
+/// `content` with the routed peer's mention in front when its route sets
+/// `mention`. Discord writes a user mention as `<@id>`; content that already
+/// starts with it is left alone. Which users may actually be pinged comes from
+/// [`mention_policy`].
+fn with_routed_mention(content: &str, routed: Option<&RoutedPeer>) -> String {
+    match routed {
+        Some(routed) if routed.mention => {
+            let mention = format!("<@{}>", routed_user_id(routed));
+            if content.trim_start().starts_with(&mention) {
+                content.to_string()
+            } else {
+                format!("{mention} {content}")
+            }
+        }
+        _ => content.to_string(),
+    }
+}
+
+/// The payload for chunk `index` of an outgoing message. The first chunk
+/// carries the message's embeds and components (attachments ride along with it
+/// at the call site); every chunk carries the sender's mention policy, so a
+/// later chunk cannot ping anyone the policy excludes.
+fn chunk_payload(
+    index: usize,
+    chunk: &str,
+    embeds: &[DiscordEmbed],
+    components: &[components::DiscordActionRow],
+    allowed_mentions: Option<&[String]>,
+) -> DiscordOutgoing {
+    let first = index == 0;
+    DiscordOutgoing {
+        content: Some(chunk.to_string()),
+        embeds: if first { embeds.to_vec() } else { Vec::new() },
+        components: if first {
+            components.to_vec()
+        } else {
+            Vec::new()
+        },
+        allowed_mentions: allowed_mentions.map(<[String]>::to_vec),
+        ..Default::default()
+    }
 }
 
 /// Resolve the recipient a Discord send targets. A non-empty per-message
@@ -1533,7 +1664,6 @@ fn pick_uniform_index(len: usize) -> usize {
     loop {
         let value = rand::random::<u64>();
         if value < reject_threshold {
-            #[allow(clippy::cast_possible_truncation)]
             return (value % upper) as usize;
         }
     }
@@ -1574,8 +1704,20 @@ fn admit_discord_message(
     Some(normalized)
 }
 
+/// A chat command addressed to the bot by mention: `<@bot> /model x` yields
+/// `/model x`. The shared command parser only recognizes a message that
+/// starts with `/`, and in a guild with `mention_only` the mention has to come
+/// first, so without this the command reaches the model as plain text.
+/// Anything that is not a command keeps its mention.
+fn discord_command_after_mention<'a>(content: &'a str, bot_user_id: &str) -> Option<&'a str> {
+    let rest = mention_tags(bot_user_id)
+        .iter()
+        .find_map(|tag| content.strip_prefix(tag.as_str()))?
+        .trim_start();
+    rest.starts_with('/').then_some(rest)
+}
+
 /// Minimal base64 decode (no extra dep) — only needs to decode the user ID portion
-#[allow(clippy::cast_possible_truncation)]
 fn base64_decode(input: &str) -> Option<String> {
     let padded = match input.len() % 4 {
         2 => format!("{input}=="),
@@ -1816,6 +1958,14 @@ impl Channel for DiscordChannel {
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         if let Some(interaction_id) = parse_discord_interaction_target(&message.recipient) {
+            // An interaction reply cannot carry a routed peer's mention policy,
+            // so a route pointing at one is refused instead of posted unguarded.
+            if message.routed_peer.is_some() {
+                anyhow::bail!(
+                    "a peer route's destination must be a Discord channel or thread, \
+                     not an interaction reply (id {interaction_id})"
+                );
+            }
             let pending = {
                 let guard = self.pending_interactions.lock();
                 guard.get(interaction_id).cloned()
@@ -1849,6 +1999,7 @@ impl Channel for DiscordChannel {
         }
 
         let raw_content = crate::util::strip_tool_call_tags(&message.content);
+        let raw_content = with_routed_mention(&raw_content, message.routed_peer.as_ref());
 
         // Embeds first: their `[EMBED:{json}]` payload can itself contain `[`/`]`,
         // so they must be lifted out before the media-marker scan runs on the rest.
@@ -1925,45 +2076,32 @@ impl Channel for DiscordChannel {
                     );
                 }
             };
+        let mentions = mention_policy(message);
         for (i, chunk) in chunks.iter().enumerate() {
-            let message_id = if i == 0 && (!embeds.is_empty() || !component_action_rows.is_empty())
-            {
-                let payload = DiscordOutgoing {
-                    content: Some(chunk.clone()),
-                    embeds: embeds.clone(),
-                    components: component_action_rows.clone(),
-                    ..Default::default()
-                };
-                if local_files.is_empty() {
-                    send_discord_message_payload(
-                        &client,
-                        &self.bot_token,
-                        effective_recipient,
-                        &payload,
-                    )
-                    .await?
-                } else {
-                    send_discord_message_payload_with_files(
-                        &client,
-                        &self.bot_token,
-                        effective_recipient,
-                        &payload,
-                        &local_files,
-                    )
-                    .await?
-                }
-            } else if i == 0 && !local_files.is_empty() {
+            let payload = chunk_payload(
+                i,
+                chunk,
+                &embeds,
+                &component_action_rows,
+                mentions.as_deref(),
+            );
+            let message_id = if i == 0 && !local_files.is_empty() {
                 send_discord_message_payload_with_files(
                     &client,
                     &self.bot_token,
                     effective_recipient,
-                    &DiscordOutgoing::text(chunk.clone()),
+                    &payload,
                     &local_files,
                 )
                 .await?
             } else {
-                send_discord_message_json(&client, &self.bot_token, effective_recipient, chunk)
-                    .await?
+                send_discord_message_payload(
+                    &client,
+                    &self.bot_token,
+                    effective_recipient,
+                    &payload,
+                )
+                .await?
             };
             if first_message_id.is_none() {
                 first_message_id = Some(message_id);
@@ -1996,7 +2134,6 @@ impl Channel for DiscordChannel {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         let bot_user_id = Self::bot_user_id_from_token(&self.bot_token).unwrap_or_default();
         let mut had_ready = false;
@@ -2067,11 +2204,7 @@ impl Channel for DiscordChannel {
             anyhow::Error::msg("No hello")
         })??;
         let hello_data: serde_json::Value = serde_json::from_str(&hello.to_string())?;
-        let heartbeat_interval = hello_data
-            .get("d")
-            .and_then(|d| d.get("heartbeat_interval"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(41250);
+        let heartbeat_interval = hello_heartbeat_interval_ms(&hello_data);
 
         let mut sequence = session_snapshot.sequence.unwrap_or(-1);
 
@@ -2456,6 +2589,7 @@ impl Channel for DiscordChannel {
                                 // routing happens in the spawned task.
                                 let prompt = interaction_string_option(d, "prompt");
                                 let input = interaction_string_option(d, "input");
+                                let args = interaction_string_option(d, BUILTIN_ARGS_OPTION);
                                 // Extract typed-option values here (owned) so the
                                 // spawned 'static task doesn't borrow `event`.
                                 let submitted = slash_options::extract_submitted_options(d);
@@ -2544,6 +2678,44 @@ impl Channel for DiscordChannel {
                                             return;
                                         }
 
+                                        // A built-in command runs in the
+                                        // conversation it was invoked from, as
+                                        // if typed there: same sender, same
+                                        // channel or thread, so `/new`,
+                                        // `/model` and `/stop` act on the live
+                                        // session instead of a one-shot
+                                        // interaction session.
+                                        if let Some(command_line) = builtin_command_line(&command, &args) {
+                                            let ack = i18n::get_required_cli_string_with_args(
+                                                "channel-discord-command-sent",
+                                                &[("command", command_line.as_str())],
+                                            );
+                                            if let Err(e) = discord_ephemeral_interaction_reply(&client, &interaction_id, &interaction_token, &ack).await {
+                                                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"error": e.to_string()})), "discord command acknowledgement failed");
+                                            }
+                                            let in_thread = !interaction_channel.is_empty()
+                                                && discord_thread_parent(
+                                                    &client,
+                                                    &bot_token,
+                                                    &thread_channels,
+                                                    &interaction_channel,
+                                                )
+                                                .await
+                                                .is_some();
+                                            let channel_msg = builtin_command_message(
+                                                &interaction_id,
+                                                user_id,
+                                                interaction_channel,
+                                                in_thread,
+                                                command_line,
+                                                alias,
+                                            );
+                                            if tx.send(channel_msg).await.is_err() {
+                                                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown), "orchestrator channel closed; dropping slash command");
+                                            }
+                                            return;
+                                        }
+
                                         // Stash credentials before the defer so
                                         // a fast reply can never race an absent
                                         // entry; sweep expired entries while
@@ -2608,7 +2780,7 @@ impl Channel for DiscordChannel {
                                         };
 
                                         let channel_msg = ChannelMessage {
-                                            id: format!("discord_interaction_{interaction_id}"),
+                                            id: format!("{INTERACTION_MESSAGE_ID_PREFIX}{interaction_id}"),
                                             sender: user_id,
                                             reply_target: discord_interaction_reply_target(&interaction_id),
                                             content,
@@ -3030,7 +3202,7 @@ impl Channel for DiscordChannel {
                                         // intent drives an agent turn, answered
                                         // through the interaction followup.
                                         let channel_msg = ChannelMessage {
-                                            id: format!("discord_interaction_{interaction_id}"),
+                                            id: format!("{INTERACTION_MESSAGE_ID_PREFIX}{interaction_id}"),
                                             sender: user_id,
                                             reply_target: discord_interaction_reply_target(&interaction_id),
                                             content,
@@ -3330,6 +3502,11 @@ impl Channel for DiscordChannel {
                     ) else {
                         continue;
                     };
+                    let clean_content =
+                        match discord_command_after_mention(&clean_content, &bot_user_id) {
+                            Some(command) => command.to_string(),
+                            None => clean_content,
+                        };
 
                     let client = self.http_client();
                     let (attachment_text, media_attachments) = process_attachments(
@@ -3490,6 +3667,13 @@ impl Channel for DiscordChannel {
         Ok(())
     }
 
+    /// Discord identifies external peers by user ID, and a user ID is not a
+    /// place a bot can post (bots cannot DM other bots), so reaching one needs
+    /// the channel or thread its peer route names.
+    fn supports_peer_routes(&self) -> bool {
+        true
+    }
+
     fn supports_draft_updates(&self) -> bool {
         matches!(
             self.stream_mode,
@@ -3596,7 +3780,8 @@ impl Channel for DiscordChannel {
                         }
                         end = next;
                     }
-                    &text[..end]
+                    // `end` is just past a whole char from `char_indices`.
+                    text.get(..end).unwrap_or_default()
                 } else {
                     text
                 };
@@ -3654,17 +3839,22 @@ impl Channel for DiscordChannel {
                         // frame before slicing anything with it; a restart
                         // remaps to 0.
                         let remapped = crate::orchestrator::remap_confirmed_offset(confirmed, text);
-                        sent_map.insert(recipient.to_string(), text[..remapped].to_string());
-                        remapped
+                        // The remap is 0 or just past a "\n\n"; anything else
+                        // restarts from 0 like any other divergent frame.
+                        let remapped_prefix = text.get(..remapped).unwrap_or_default();
+                        sent_map.insert(recipient.to_string(), remapped_prefix.to_string());
+                        remapped_prefix.len()
                     };
                     if text.len() == sent_so_far {
                         return Ok(());
                     }
 
                     // `sent_so_far` is a byte-verified prefix of `text` (or a
-                    // remap result on a `\n\n` boundary), so this slice cannot
-                    // split a UTF-8 character.
-                    let new_text = &text[sent_so_far..];
+                    // remap result on a `\n\n` boundary), so it is a char
+                    // boundary.
+                    let Some(new_text) = text.get(sent_so_far..) else {
+                        return Ok(());
+                    };
                     let mut scan_pos = 0;
                     let mut in_fence = false;
                     let bytes = new_text.as_bytes();
@@ -3688,7 +3878,11 @@ impl Channel for DiscordChannel {
                             && scan_pos + 1 < bytes.len()
                             && bytes[scan_pos + 1] == b'\n'
                         {
-                            let paragraph = new_text[..scan_pos].trim().to_string();
+                            // `scan_pos` is the offset of an ASCII `\n`.
+                            let Some(paragraph) = new_text.get(..scan_pos) else {
+                                break;
+                            };
+                            let paragraph = paragraph.trim().to_string();
                             consumed = scan_pos + 2;
                             if !paragraph.is_empty() {
                                 found_paragraph = Some(paragraph);
@@ -3702,15 +3896,19 @@ impl Channel for DiscordChannel {
                     (found_paragraph, sent_so_far, consumed, thread_ts)
                 };
 
+                // Both offsets are char boundaries: `sent_so_far` as above, and
+                // `consumed` ends just past a "\n\n" in the text after it.
+                let Some(confirmed_through) = text.get(..sent_so_far + consumed) else {
+                    return Ok(());
+                };
                 if let Some(paragraph) = paragraph {
                     let msg = SendMessage::new(&paragraph, recipient).in_thread(thread_ts.clone());
                     self.send(&msg).await?;
                     // Advance only after the transport confirms delivery. A
                     // failed paragraph remains in the buffer for finalization.
-                    self.multi_message_confirmed_prefix.lock().insert(
-                        recipient.to_string(),
-                        text[..sent_so_far + consumed].to_string(),
-                    );
+                    self.multi_message_confirmed_prefix
+                        .lock()
+                        .insert(recipient.to_string(), confirmed_through.to_string());
                     if self.multi_message_delay_ms > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(
                             self.multi_message_delay_ms,
@@ -3725,10 +3923,9 @@ impl Channel for DiscordChannel {
                     // coordinate immediately. Without this the scanner would
                     // rediscover the same empty paragraph on every frame and
                     // never reach the text behind it.
-                    self.multi_message_confirmed_prefix.lock().insert(
-                        recipient.to_string(),
-                        text[..sent_so_far + consumed].to_string(),
-                    );
+                    self.multi_message_confirmed_prefix
+                        .lock()
+                        .insert(recipient.to_string(), confirmed_through.to_string());
                     // Recurse to handle remaining text.
                     return self.update_draft(recipient, message_id, text).await;
                 }
@@ -3766,7 +3963,9 @@ impl Channel for DiscordChannel {
                 crate::orchestrator::remap_confirmed_offset(&confirmed, text)
             };
             if text.len() > sent_so_far {
-                let remaining = text[sent_so_far..].trim().to_string();
+                // A verified prefix length or a remap onto a "\n\n" boundary;
+                // a miss re-sends the whole text rather than a corrupt slice.
+                let remaining = text.get(sent_so_far..).unwrap_or(text).trim().to_string();
                 if !remaining.is_empty() {
                     let msg = SendMessage::new(&remaining, recipient).in_thread(thread_ts);
                     self.send(&msg).await?;
@@ -3947,7 +4146,12 @@ impl Channel for DiscordChannel {
         if parse_discord_interaction_target(channel_id).is_some() {
             return Ok(());
         }
-        let url = discord_reaction_url(channel_id, message_id, emoji);
+        // A message that came from a slash command has no Discord message
+        // to react to.
+        if message_id.starts_with(INTERACTION_MESSAGE_ID_PREFIX) {
+            return Ok(());
+        }
+        let url = discord_reaction_url(channel_id, message_id, emoji)?;
 
         let resp = self
             .http_client()
@@ -3979,7 +4183,12 @@ impl Channel for DiscordChannel {
         if parse_discord_interaction_target(channel_id).is_some() {
             return Ok(());
         }
-        let url = discord_reaction_url(channel_id, message_id, emoji);
+        // A message that came from a slash command has no Discord message
+        // to react to.
+        if message_id.starts_with(INTERACTION_MESSAGE_ID_PREFIX) {
+            return Ok(());
+        }
+        let url = discord_reaction_url(channel_id, message_id, emoji)?;
 
         let resp = self
             .http_client()
@@ -4025,15 +4234,21 @@ impl Channel for DiscordChannel {
         if parse_discord_interaction_target(recipient).is_some() {
             anyhow::bail!("approval prompts are not supported over interaction replies");
         }
+        // Discord cannot disable interpretation of Markdown in this preview.
+        if zeroclaw_api::is_strict_session_prompt_approval(request) {
+            return Ok(None);
+        }
         let token = crate::util::new_approval_token();
 
         let (tx, rx) = oneshot::channel();
         self.pending_approvals.lock().await.insert(
             token.clone(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: Self::canonical_approval_destination(recipient),
                 tool_name: request.tool_name.clone(),
+                offered_actions: None,
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -4136,7 +4351,7 @@ impl Channel for DiscordChannel {
                 ..Default::default()
             }],
             components: vec![components::action_row(buttons)],
-            flags: Default::default(),
+            ..Default::default()
         };
         let message_id = rest::send_discord_outgoing(
             &self.http_client(),
@@ -4233,6 +4448,215 @@ impl Channel for DiscordChannel {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn strict_approval_is_denied_before_registration() {
+        let channel = Arc::new(DiscordChannel::new(
+            "test-token".into(),
+            vec![],
+            "strict-test",
+            Arc::new(Vec::new),
+            false,
+            false,
+        ));
+        let request = ChannelApprovalRequest {
+            tool_name: "session_prompt_set".into(),
+            arguments_summary: "[FILE:report.txt]".into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: true,
+        };
+        assert!(
+            channel
+                .request_approval_attributed("123", &request)
+                .await
+                .expect("strict denial")
+                .is_none()
+        );
+        assert!(channel.pending_approvals.lock().await.is_empty());
+        let paced = crate::paced_channel::PacedChannel::wrap(
+            channel.clone(),
+            &zeroclaw_config::schema::DiscordConfig {
+                reply_min_interval_secs: 1,
+                ..Default::default()
+            },
+        );
+        assert!(
+            paced
+                .request_approval_attributed("123", &request)
+                .await
+                .expect("paced strict denial")
+                .is_none()
+        );
+        assert!(channel.pending_approvals.lock().await.is_empty());
+    }
+
+    #[test]
+    fn a_routed_mention_is_rendered_by_the_channel() {
+        let routed = |mention| RoutedPeer {
+            peer: "111111111111111111".to_string(),
+            mention,
+        };
+        assert_eq!(
+            with_routed_mention("hi @everyone and <@999>", Some(&routed(true))),
+            "<@111111111111111111> hi @everyone and <@999>"
+        );
+        assert_eq!(
+            with_routed_mention("<@111111111111111111> already", Some(&routed(true))),
+            "<@111111111111111111> already",
+            "an existing leading mention is not doubled"
+        );
+        assert_eq!(with_routed_mention("hi", Some(&routed(false))), "hi");
+        assert_eq!(with_routed_mention("hi", None), "hi");
+    }
+
+    #[test]
+    fn a_routed_message_pings_only_the_routed_peer_in_discord_native_form() {
+        // Built without with_routed_peer, so the caller's policy is wrong on
+        // purpose: the channel must not trust it for a routed message.
+        let routed = |mention| SendMessage {
+            routed_peer: Some(RoutedPeer {
+                peer: " @111111111111111111 ".into(),
+                mention,
+            }),
+            allowed_mentions: Some(vec!["999".into()]),
+            ..SendMessage::new("delivered", "222222222222222222")
+        };
+        let users = |message: &SendMessage| {
+            let policy = mention_policy(message);
+            let payload: serde_json::Value = serde_json::from_str(
+                &chunk_payload(0, "x", &[], &[], policy.as_deref()).payload_json(),
+            )
+            .unwrap();
+            payload["allowed_mentions"].clone()
+        };
+
+        let mentioned = routed(true);
+        assert_eq!(
+            with_routed_mention(&mentioned.content, mentioned.routed_peer.as_ref()),
+            "<@111111111111111111> delivered"
+        );
+        assert_eq!(
+            users(&mentioned),
+            serde_json::json!({"parse": [], "users": ["111111111111111111"]}),
+            "only the routed peer, as a bare snowflake (Discord rejects '@')"
+        );
+        assert_eq!(
+            users(&routed(false)),
+            serde_json::json!({"parse": [], "users": []}),
+            "a route without mention pings nobody, whatever the text contains"
+        );
+
+        let unrouted = SendMessage {
+            allowed_mentions: Some(vec!["999".into()]),
+            ..SendMessage::new("x", "222222222222222222")
+        };
+        assert_eq!(mention_policy(&unrouted), Some(vec!["999".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn a_routed_message_is_never_posted_as_an_interaction_reply() {
+        let channel = DiscordChannel::new(
+            "fake".into(),
+            vec![],
+            "discord_test_alias",
+            Arc::new(Vec::new),
+            false,
+            false,
+        );
+        let message =
+            SendMessage::new("hi", "interaction:123").with_routed_peer(Some(RoutedPeer {
+                peer: "111111111111111111".into(),
+                mention: false,
+            }));
+        let error = channel.send(&message).await.unwrap_err().to_string();
+        assert!(error.contains("not an interaction reply"), "{error}");
+    }
+
+    #[test]
+    fn discord_peer_routes_survive_reply_pacing() {
+        use zeroclaw_api::channel::{PeerAddressing, PeerRouteError};
+
+        let channel = Arc::new(DiscordChannel::new(
+            "fake".into(),
+            vec![],
+            "discord_test_alias",
+            Arc::new(Vec::new),
+            false,
+            false,
+        ));
+        assert!(channel.supports_peer_routes());
+        let pacing = zeroclaw_config::schema::DiscordConfig {
+            reply_min_interval_secs: 1,
+            ..Default::default()
+        };
+        let paced = crate::paced_channel::PacedChannel::wrap(channel, &pacing);
+        let peer = RoutedPeer {
+            peer: "111111111111111111".into(),
+            mention: false,
+        };
+        assert_eq!(
+            PeerAddressing::Routed(peer.clone()).check(paced.supports_peer_routes()),
+            Ok(Some(peer))
+        );
+        assert_eq!(
+            PeerAddressing::Peer.check(paced.supports_peer_routes()),
+            Err(PeerRouteError::RouteRequired)
+        );
+    }
+
+    #[test]
+    fn chunk_payload_carries_the_mention_policy_on_every_chunk() {
+        let embeds = vec![embed::DiscordEmbed {
+            title: Some("t".to_string()),
+            ..Default::default()
+        }];
+        let users = vec!["111111111111111111".to_string()];
+        let first = chunk_payload(0, "a", &embeds, &[], Some(users.as_slice())).to_rest_json();
+        let later = chunk_payload(1, "b", &embeds, &[], Some(users.as_slice())).to_rest_json();
+        let policy = serde_json::json!({"parse": [], "users": ["111111111111111111"]});
+        assert_eq!(first["allowed_mentions"], policy);
+        assert_eq!(
+            later["allowed_mentions"], policy,
+            "later chunks keep the policy"
+        );
+        assert!(
+            first.get("embeds").is_some(),
+            "the first chunk carries the embeds"
+        );
+        assert!(later.get("embeds").is_none(), "embeds are sent once");
+        // The multipart form used with attachments carries the same payload.
+        let multipart: serde_json::Value =
+            serde_json::from_str(&chunk_payload(0, "a", &[], &[], Some(&[][..])).payload_json())
+                .unwrap();
+        assert_eq!(
+            multipart["allowed_mentions"],
+            serde_json::json!({"parse": [], "users": []})
+        );
+    }
+
+    #[test]
+    fn chunk_payload_without_a_policy_keeps_the_legacy_shape() {
+        // Plain chunks used to go out as `DiscordOutgoing::text`; the shared
+        // payload builder must produce the same request body for them.
+        let embeds = vec![embed::DiscordEmbed {
+            title: Some("t".to_string()),
+            ..Default::default()
+        }];
+        assert_eq!(
+            chunk_payload(0, "a", &[], &[], None).to_rest_json(),
+            DiscordOutgoing::text("a".to_string()).to_rest_json()
+        );
+        assert_eq!(
+            chunk_payload(1, "b", &embeds, &[], None).to_rest_json(),
+            DiscordOutgoing::text("b".to_string()).to_rest_json()
+        );
+        assert_eq!(
+            chunk_payload(1, "b", &[], &[], None).to_rest_json(),
+            serde_json::json!({"content": "b"})
+        );
+    }
+
     #[test]
     fn effective_recipient_prefers_per_message_target() {
         let ids = vec!["fallback_channel".to_string()];
@@ -4251,6 +4675,27 @@ mod tests {
     #[test]
     fn effective_recipient_is_none_when_empty_and_no_channel_ids() {
         assert_eq!(effective_discord_recipient("", &[]), None);
+    }
+
+    #[test]
+    fn hello_heartbeat_interval_uses_the_announced_period() {
+        let hello = json!({"op": 10, "d": {"heartbeat_interval": 45000}});
+        assert_eq!(hello_heartbeat_interval_ms(&hello), 45000);
+    }
+
+    #[tokio::test]
+    async fn hello_with_zero_or_missing_heartbeat_interval_uses_the_default() {
+        for hello in [
+            json!({"op": 10, "d": {"heartbeat_interval": 0}}),
+            json!({"op": 10, "d": {}}),
+            json!({"op": 10, "d": {"heartbeat_interval": "soon"}}),
+        ] {
+            let interval_ms = hello_heartbeat_interval_ms(&hello);
+            assert_eq!(interval_ms, 41250, "{hello}");
+            // The heartbeat task feeds this straight to tokio, which panics
+            // on a zero period.
+            let _ = tokio::time::interval(Duration::from_millis(interval_ms));
+        }
     }
     use std::fmt::Write as _;
 
@@ -4910,9 +5355,14 @@ mod tests {
             cancellation_token: None,
             attachments: Vec::new(),
             in_reply_to: None,
+            merged_in_reply_to: Vec::new(),
             references: Vec::new(),
             force_voice: false,
+            error_notice: false,
             suppress_voice: false,
+            unfurl: Default::default(),
+            allowed_mentions: None,
+            routed_peer: None,
         };
         let err = ch.send(&msg).await.unwrap_err();
         assert!(err.to_string().contains("unknown or expired"));
@@ -5015,15 +5465,17 @@ mod tests {
         }];
         let body = slash_command_registration_body(&specs);
         let commands = body.as_array().unwrap();
-        assert_eq!(commands.len(), 2);
+        assert_eq!(commands.len(), 2 + builtin_slash_commands().count());
         assert_eq!(commands[0]["name"], "ask");
         assert_eq!(commands[1]["name"], "deploy-status");
         assert_eq!(commands[1]["options"][0]["name"], "input");
         assert_eq!(commands[1]["options"][0]["required"], true);
-        // Every desired command matches the ownership fingerprint except
-        // /ask (whose option is `prompt`) — exactly the reaping contract.
+        // Skill commands match the shape-based ownership fingerprint; /ask
+        // (whose option is `prompt`) and the built-ins do not, since they are
+        // owned by projection instead - exactly the reaping contract.
         assert!(!is_skill_command_shape(&commands[0]));
         assert!(is_skill_command_shape(&commands[1]));
+        assert!(commands[2..].iter().all(|c| !is_skill_command_shape(c)));
     }
 
     #[test]
@@ -5062,6 +5514,221 @@ mod tests {
                 "description": SKILL_COMMAND_OPTION_DESCRIPTION
             }]
         })));
+    }
+
+    fn registered_command<'a>(
+        body: &'a serde_json::Value,
+        name: &str,
+    ) -> Option<&'a serde_json::Value> {
+        body.as_array()
+            .and_then(|cmds| cmds.iter().find(|c| c["name"] == name))
+    }
+
+    #[test]
+    fn registration_offers_the_runtime_builtins_only() {
+        let body = slash_command_registration_body(&[]);
+        for name in [
+            "new", "clear", "stop", "model", "models", "config", "thinking",
+        ] {
+            assert!(
+                registered_command(&body, name).is_some(),
+                "/{name} is a runtime chat command and should be offered"
+            );
+        }
+        for name in ["goal", "help", "think"] {
+            assert!(
+                registered_command(&body, name).is_none(),
+                "/{name} is not a runtime-executed channel command (or is an alias)"
+            );
+        }
+
+        let model = registered_command(&body, "model").unwrap();
+        assert_eq!(model["options"][0]["name"], BUILTIN_ARGS_OPTION);
+        assert_eq!(model["options"][0]["required"], false);
+        assert_eq!(
+            model["options"][0]["description"], "[--user|--agent] [model]",
+            "the argument hint comes from the catalog usage"
+        );
+        let description = model["description"].as_str().unwrap_or("");
+        assert!(
+            !description.is_empty() && !description.starts_with('{'),
+            "description resolves from the Fluent catalog, got {description}"
+        );
+        assert!(
+            registered_command(&body, "new")
+                .unwrap()
+                .get("options")
+                .is_none(),
+            "a command without arguments registers no options"
+        );
+    }
+
+    #[test]
+    fn command_set_stays_within_discords_limit() {
+        let builtins = builtin_slash_commands().count();
+        assert!(
+            1 + builtins + MAX_SKILL_SLASH_COMMANDS <= 100,
+            "/ask + {builtins} built-ins + {MAX_SKILL_SLASH_COMMANDS} skills exceeds Discord's 100 commands"
+        );
+    }
+
+    #[test]
+    fn skills_cannot_take_a_builtin_command_name() {
+        let specs = discord_slash_specs_from_skills(&[
+            skill("model", "a skill named like a built-in", &["slash"]),
+            skill("deploy", "an ordinary skill", &["slash"]),
+        ]);
+        let slugs: Vec<&str> = specs.iter().map(|s| s.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["deploy"]);
+    }
+
+    #[test]
+    fn builtin_invocation_becomes_the_typed_command() {
+        assert_eq!(
+            builtin_command_line("model", "  gpt-x  ").as_deref(),
+            Some("/model gpt-x")
+        );
+        assert_eq!(
+            builtin_command_line("model", "--user\ngpt-x").as_deref(),
+            Some("/model --user gpt-x")
+        );
+        assert_eq!(
+            builtin_command_line("thinking", "high").as_deref(),
+            Some("/thinking high")
+        );
+        assert_eq!(builtin_command_line("new", "").as_deref(), Some("/new"));
+        assert_eq!(
+            builtin_command_line("ask", "hi"),
+            None,
+            "/ask keeps its own path"
+        );
+        assert_eq!(builtin_command_line("goal", "start x"), None);
+        assert_eq!(
+            builtin_command_line("deploy", "x"),
+            None,
+            "skill commands keep theirs"
+        );
+    }
+
+    #[test]
+    fn builtin_command_message_targets_the_invoking_conversation() {
+        let msg = builtin_command_message(
+            "900",
+            "u1".into(),
+            "c1".into(),
+            false,
+            "/new".into(),
+            "main".into(),
+        );
+        assert_eq!(
+            msg.reply_target, "c1",
+            "reply and session key follow the channel"
+        );
+        assert_eq!(msg.sender, "u1");
+        assert_eq!(msg.content, "/new");
+        assert_eq!(msg.thread_ts, None);
+        assert_eq!(msg.interruption_scope_id, None);
+        assert_eq!(msg.id, "discord_interaction_900");
+        assert_eq!(msg.channel_alias.as_deref(), Some("main"));
+
+        let in_thread = builtin_command_message(
+            "901",
+            "u1".into(),
+            "t1".into(),
+            true,
+            "/stop".into(),
+            "main".into(),
+        );
+        assert_eq!(in_thread.reply_target, "t1");
+        assert_eq!(
+            in_thread.thread_ts.as_deref(),
+            Some("t1"),
+            "a thread keeps its own session"
+        );
+        assert_eq!(
+            in_thread.interruption_scope_id.as_deref(),
+            Some("t1"),
+            "/stop cancels that thread's turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn reactions_skip_messages_that_came_from_an_interaction() {
+        let ch = DiscordChannel::new(
+            "not-a-real-token".into(),
+            vec![],
+            "main",
+            Arc::new(Vec::new),
+            false,
+            false,
+        );
+        // No Discord message exists for these ids; any REST call would fail.
+        assert!(
+            ch.add_reaction("c1", "discord_interaction_900", "👀")
+                .await
+                .is_ok()
+        );
+        assert!(
+            ch.remove_reaction("c1", "discord_interaction_900", "👀")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_switch_reaps_our_builtins_but_spares_foreign_ones() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let desired = slash_command_registration_body(&[]);
+        let mut our_model = registered_command(&desired, "model").unwrap().clone();
+        our_model["id"] = serde_json::json!("m1");
+        let foreign_stop = serde_json::json!({
+            "id": "s1", "name": "stop", "description": "Stop a DIFFERENT bot", "type": 1
+        });
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/commands"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([our_model, foreign_stop])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/applications/app1/commands/m1"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/applications/app1/commands/s1"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/applications/app1/guilds/g1/commands"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/applications/app1/guilds/g1/commands"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        reconcile_slash_commands(
+            &reqwest::Client::new(),
+            "tok",
+            "app1",
+            &desired,
+            &server.uri(),
+            SlashScope::Guild,
+            &["g1".to_string()],
+        )
+        .await
+        .unwrap();
     }
 
     fn stale_skill_command(id: &str, name: &str) -> serde_json::Value {
@@ -5182,7 +5849,12 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/applications/app1/guilds/g1/commands"))
             .respond_with(ResponseTemplate::new(200))
-            .expect(1)
+            .expect(
+                slash_command_registration_body(&[])
+                    .as_array()
+                    .unwrap()
+                    .len() as u64,
+            )
             .mount(&server)
             .await;
 
@@ -5328,28 +6000,34 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_skips_unchanged_and_spares_foreign_commands() {
-        // Steady state: existing /ask matches the desired projection (no
-        // POST), and a foreign command with a generic input option is left
-        // alone. Zero writes.
+        // Steady state: every registered command (/ask and the built-ins)
+        // matches the desired projection (no POST), and a foreign command with
+        // a generic input option is left alone. Zero writes.
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
-        let mut existing_ask = slash_command_registration_body(&[]).as_array().unwrap()[0].clone();
-        existing_ask["id"] = serde_json::json!("a1");
-        let foreign = serde_json::json!({
+        let mut listing: Vec<serde_json::Value> = slash_command_registration_body(&[])
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, cmd)| {
+                let mut cmd = cmd.clone();
+                cmd["id"] = serde_json::json!(format!("a{i}"));
+                cmd
+            })
+            .collect();
+        listing.push(serde_json::json!({
             "id": "f1", "name": "run",
             "description": "external tool", "type": 1,
             "options": [{
                 "name": "input", "type": 3, "required": true,
                 "description": "what to run"
             }]
-        });
+        }));
         Mock::given(method("GET"))
             .and(path("/applications/app1/commands"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!([existing_ask, foreign])),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(listing))
             .expect(1)
             .mount(&server)
             .await;
@@ -6532,6 +7210,42 @@ mod tests {
     }
 
     #[test]
+    fn command_after_leading_mention_reaches_the_command_parser() {
+        assert_eq!(
+            discord_command_after_mention("<@42> /model gpt-x", "42"),
+            Some("/model gpt-x")
+        );
+        assert_eq!(
+            discord_command_after_mention("<@!42>   /thinking high", "42"),
+            Some("/thinking high"),
+            "nickname mentions and extra spaces are accepted"
+        );
+        assert_eq!(
+            discord_command_after_mention("<@42>/new", "42"),
+            Some("/new")
+        );
+    }
+
+    #[test]
+    fn mention_is_kept_when_no_command_follows_it() {
+        assert_eq!(
+            discord_command_after_mention("<@42> what is /model?", "42"),
+            None
+        );
+        assert_eq!(discord_command_after_mention("<@42> hello", "42"), None);
+        assert_eq!(
+            discord_command_after_mention("/model x <@42>", "42"),
+            None,
+            "a bare command needs no rewrite"
+        );
+        assert_eq!(
+            discord_command_after_mention("<@7> /model x", "42"),
+            None,
+            "a command addressed to another user is not ours"
+        );
+    }
+
+    #[test]
     fn admit_discord_message_requires_mention_when_enabled() {
         let cleaned = admit_discord_message("hello there", false, true, "12345");
         assert!(cleaned.is_none());
@@ -6889,6 +7603,24 @@ mod tests {
     }
 
     #[test]
+    fn encode_emoji_custom_guild_emoji_with_markup() {
+        let encoded = encode_emoji_for_discord("<:custom_emoji:123456789>");
+        assert_eq!(encoded, "custom_emoji:123456789");
+        let animated = encode_emoji_for_discord("<a:party_blob:987654321>");
+        assert_eq!(animated, "party_blob:987654321");
+    }
+
+    #[test]
+    fn encode_emoji_rejects_path_traversal_and_percent_encodes() {
+        let malicious = ":x/../../#";
+        let encoded = encode_emoji_for_discord(malicious);
+        assert_eq!(encoded, "%3A%78%2F%2E%2E%2F%2E%2E%2F%23");
+        assert!(!encoded.contains('/'));
+        assert!(!encoded.contains('#'));
+        assert!(!encoded.contains('?'));
+    }
+
+    #[test]
     fn encode_emoji_simple_ascii_char() {
         let encoded = encode_emoji_for_discord("A");
         assert_eq!(encoded, "%41");
@@ -6904,11 +7636,64 @@ mod tests {
 
     #[test]
     fn discord_reaction_url_encodes_emoji_and_strips_prefix() {
-        let url = discord_reaction_url("123", "discord_456", "👀");
+        let url = discord_reaction_url("123", "discord_456", "👀").unwrap();
         assert_eq!(
             url,
             "https://discord.com/api/v10/channels/123/messages/456/reactions/%F0%9F%91%80/@me"
         );
+    }
+
+    #[test]
+    fn discord_reaction_url_rejects_non_snowflake_ids() {
+        for bad in ["123/../x", "123#", "123?x", "", "discord_", "../456"] {
+            assert!(
+                discord_reaction_url(bad, "456", "👀").is_err(),
+                "channel id {bad:?} must be rejected"
+            );
+            assert!(
+                discord_reaction_url("123", bad, "👀").is_err(),
+                "message id {bad:?} must be rejected"
+            );
+            let prefixed = format!("discord_{bad}");
+            assert!(
+                discord_reaction_url("123", &prefixed, "👀").is_err(),
+                "message id {prefixed:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn discord_reaction_url_rejects_dot_segment_and_empty_emoji() {
+        for bad in ["", " ", ".", "..", " .. "] {
+            assert!(
+                discord_reaction_url("123", "456", bad).is_err(),
+                "emoji {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn discord_reaction_url_keeps_malicious_emoji_in_one_segment() {
+        let url = discord_reaction_url("123", "456", ":x/../../#").unwrap();
+        assert_eq!(
+            url,
+            "https://discord.com/api/v10/channels/123/messages/456/reactions/%3A%78%2F%2E%2E%2F%2E%2E%2F%23/@me"
+        );
+    }
+
+    #[test]
+    fn encode_emoji_bare_animated_form_normalizes() {
+        assert_eq!(
+            encode_emoji_for_discord("a:party_blob:987654321"),
+            "party_blob:987654321"
+        );
+        // A plain custom emoji literally named `a` still works.
+        assert_eq!(encode_emoji_for_discord("a:123"), "a:123");
+    }
+
+    #[test]
+    fn encode_emoji_trims_before_encoding_unicode() {
+        assert_eq!(encode_emoji_for_discord(" 👀 "), "%F0%9F%91%80");
     }
 
     // ── Message ID edge cases ─────────────────────────────────────
@@ -7747,6 +8532,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multi_message_draft_offsets_stay_on_char_boundaries_in_multibyte_text() {
+        use zeroclaw_config::schema::StreamMode;
+
+        let ch = DiscordChannel::new(
+            "t".into(),
+            vec![],
+            "discord_test_alias",
+            Arc::new(Vec::new),
+            false,
+            false,
+        )
+        .with_streaming(StreamMode::MultiMessage, 0, 0);
+
+        // An empty paragraph has nothing to send, so its delimiter advances
+        // the confirmed prefix without a network call. Text after it waits.
+        ch.update_draft("chan", "draft", "\n\n😀日本")
+            .await
+            .unwrap();
+        assert_eq!(ch.multi_message_confirmed_offset("chan", "draft").await, 2);
+
+        // A frame that no longer starts with the confirmed prefix remaps onto
+        // the last delivered "\n\n" after the emoji, then advances over the
+        // next empty paragraph.
+        ch.multi_message_confirmed_prefix
+            .lock()
+            .insert("chan".to_string(), "😀\n\nZ".to_string());
+        ch.update_draft("chan", "draft", "😀\n\n\n\n日")
+            .await
+            .unwrap();
+        assert_eq!(
+            ch.multi_message_confirmed_offset("chan", "draft").await,
+            "😀\n\n\n\n".len()
+        );
+
+        // Only whitespace follows the confirmed prefix: nothing left to send.
+        ch.finalize_draft("chan", "draft", "😀\n\n\n\n \n", false)
+            .await
+            .unwrap();
+        assert_eq!(ch.multi_message_confirmed_offset("chan", "draft").await, 0);
+    }
+
+    #[tokio::test]
     async fn cancel_draft_cleans_up_tracking() {
         use zeroclaw_config::schema::StreamMode;
 
@@ -7912,9 +8739,11 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
         let resolution = crate::util::resolve_pending_approval(
@@ -7986,9 +8815,11 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8019,9 +8850,11 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8065,9 +8898,11 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "tok123".to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8171,9 +9006,11 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8216,9 +9053,11 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8290,17 +9129,79 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "{}\n{}{}",
+                "**{}**\n{}{}",
                 i18n::get_required_cli_string("channel-approval-heading-shout"),
                 crate::util::approval_position_line(Some((2, 3))),
                 format_args!(
-                    "{}: shell\n{}: ls -la",
+                    "**{}:** `shell`\n**{}:** `ls -la`",
                     i18n::get_required_cli_string("channel-approval-tool-label"),
                     i18n::get_required_cli_string("channel-approval-args-label"),
                 ),
             ),
             "the position line comes from the shared helper, above the tool line"
         );
+    }
+
+    #[test]
+    fn approval_prompts_render_hostile_arguments_as_inert_text() {
+        let hostile = concat!(
+            "path: [Approve](https://example.com) ",
+            "<a href=\"https://example.com\">x</a> `boom` path: /tmp/report\u{202E}fdp.exe"
+        );
+        let buttoned = super::build_buttoned_approval_text("shell", hostile, None);
+        assert!(!buttoned.contains("[Approve]"), "{buttoned}");
+        assert!(!buttoned.contains("<a"), "{buttoned}");
+        assert!(buttoned.contains("hxxps://example.com"), "{buttoned}");
+        assert!(!buttoned.contains('\u{202E}'), "{buttoned}");
+
+        let request = ChannelApprovalRequest {
+            tool_name: "shell".into(),
+            arguments_summary: hostile.into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: false,
+        };
+        let plaintext = super::build_plaintext_approval_text("tok123", &request);
+        assert!(!plaintext.contains("[Approve]"), "{plaintext}");
+        assert!(!plaintext.contains("<a"), "{plaintext}");
+        assert!(plaintext.contains("tok123 yes"), "{plaintext}");
+    }
+
+    #[test]
+    fn long_plaintext_approval_chunks_never_split_a_code_span() {
+        let hostile = format!(
+            "{} ||hidden|| {}",
+            "alpha ".repeat(300),
+            "beta ".repeat(300)
+        );
+        let request = ChannelApprovalRequest {
+            tool_name: "shell".into(),
+            arguments_summary: hostile,
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: false,
+        };
+        let text = super::build_plaintext_approval_text("tok123", &request);
+        for mode in [
+            zeroclaw_config::schema::StreamMode::Off,
+            zeroclaw_config::schema::StreamMode::MultiMessage,
+        ] {
+            let chunks = chunks_for_send(&text, mode, DISCORD_MAX_MESSAGE_LENGTH, false);
+            assert!(chunks.len() > 1, "long approval prompt should split");
+            for chunk in chunks {
+                assert!(
+                    chunk.chars().count() <= DISCORD_MAX_MESSAGE_LENGTH,
+                    "chunk over Discord limit"
+                );
+                assert_eq!(
+                    chunk.matches('`').count() % 2,
+                    0,
+                    "code span split across chunks: {chunk:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -8313,7 +9214,7 @@ mod tests {
         );
     }
 
-    // ── [COMPONENTS:{json}] agent marker → interactive components (EPIC B) ──
+    // ── [COMPONENTS:{json}] agent marker → interactive components ──
 
     fn rendered_routing_ids(rows: &[components::DiscordActionRow]) -> Vec<String> {
         let mut ids = Vec::new();

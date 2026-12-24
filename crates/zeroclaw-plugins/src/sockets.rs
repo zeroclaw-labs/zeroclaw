@@ -864,15 +864,14 @@ mod tests {
                 rcgen::CertificateParams::new(vec!["Plugin Socket Test CA".to_string()])
                     .expect("test CA parameters");
             ca_parameters.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-            let ca = ca_parameters
-                .self_signed(&ca_key)
+            let ca = rcgen::CertifiedIssuer::self_signed(ca_parameters, &ca_key)
                 .expect("self-sign test CA");
 
             let server_key = rcgen::KeyPair::generate().expect("generate server key");
             let server_parameters = rcgen::CertificateParams::new(vec!["localhost".to_string()])
                 .expect("server parameters");
             let server = server_parameters
-                .signed_by(&server_key, &ca, &ca_key)
+                .signed_by(&server_key, &ca)
                 .expect("sign server certificate");
 
             let client_key = rcgen::KeyPair::generate().expect("generate client key");
@@ -880,7 +879,7 @@ mod tests {
                 rcgen::CertificateParams::new(vec!["plugin-client".to_string()])
                     .expect("client parameters");
             let client = client_parameters
-                .signed_by(&client_key, &ca, &ca_key)
+                .signed_by(&client_key, &ca)
                 .expect("sign client certificate");
 
             Self {
