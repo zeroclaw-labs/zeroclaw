@@ -21034,6 +21034,21 @@ pub struct MatrixConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub interrupt_on_new_message: bool,
+    /// Optional Matrix user ID of the operator to notify when an inbound
+    /// message is turned away by the sender allowlist (e.g.
+    /// `"@operator:example.org"`). When set, the channel delivers a short
+    /// heads-up DM naming the sender, the source room, and a bounded preview
+    /// of the turned-away message, plus an authorization hint. The sender
+    /// allowlist runs before room and mention filtering. Blank values behave
+    /// as unset. Restart or rebuild the Matrix listener to apply changes.
+    /// Unlike the Telegram owner notice there is no sender-echo guard:
+    /// Matrix sends no public stub to the turned-away sender, so the notice
+    /// is the only signal: an operator testing from an unauthorized MXID
+    /// still receives it. Notices are limited to one per (sender, room) pair
+    /// and one in total per alias every five minutes.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
     /// Streaming mode for progressive response delivery.
     /// `"off"` (default): single final message. `"partial"`: edit-in-place draft.
     /// `"single_message"`: progress draft plus separate final message.
@@ -43892,6 +43907,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
     #[test]
     async fn matrix_config_serde() {
         let mc = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -43937,6 +43953,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
     #[test]
     async fn matrix_config_toml_roundtrip() {
         let mc = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -44167,6 +44184,7 @@ access_token = "tok"
             matrix: HashMap::from([(
                 "default".to_string(),
                 MatrixConfig {
+                    owner_user_id: None,
                     ack_reaction_in_progress: None,
                     ack_reaction_done: None,
                     ack_reaction_error: None,
@@ -56387,6 +56405,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn matrix_secret_fields_discovered() {
         let mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56431,6 +56450,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn matrix_secret_fields_empty_not_set() {
         let mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56480,6 +56500,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn set_secret_updates_field() {
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56518,6 +56539,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
     #[test]
     async fn set_secret_unknown_name_fails() {
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56567,6 +56589,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                owner_user_id: None,
                 ack_reaction_in_progress: None,
                 ack_reaction_done: None,
                 ack_reaction_error: None,
@@ -56615,6 +56638,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                owner_user_id: None,
                 ack_reaction_in_progress: None,
                 ack_reaction_done: None,
                 ack_reaction_error: None,
@@ -56668,6 +56692,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         config.channels.matrix.insert(
             "default".to_string(),
             MatrixConfig {
+                owner_user_id: None,
                 ack_reaction_in_progress: None,
                 ack_reaction_done: None,
                 ack_reaction_error: None,
@@ -56789,6 +56814,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), true);
 
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56838,6 +56864,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), true);
 
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56883,6 +56910,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         let store = crate::secrets::SecretStore::new(dir.path(), false);
 
         let mut mx = MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
@@ -56923,6 +56951,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
 
     fn test_matrix_config() -> MatrixConfig {
         MatrixConfig {
+            owner_user_id: None,
             ack_reaction_in_progress: None,
             ack_reaction_done: None,
             ack_reaction_error: None,
