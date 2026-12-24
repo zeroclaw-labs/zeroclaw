@@ -10,8 +10,9 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -366,6 +367,37 @@ fn stdout_of(output: &std::process::Output, what: &str) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+/// The daemon's JSON-RPC handshake, sent as one line on its local socket.
+const RPC_INITIALIZE: &str =
+    r#"{"jsonrpc":"2.0","method":"initialize","params":{"protocol_version":1},"id":1}"#;
+
+fn rpc_initialize_ok(socket: &Path) -> bool {
+    let Ok(mut stream) = UnixStream::connect(socket) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .is_err()
+        || writeln!(stream, "{RPC_INITIALIZE}").is_err()
+    {
+        return false;
+    }
+    let mut response = [0_u8; 4096];
+    let Ok(read) = stream.read(&mut response) else {
+        return false;
+    };
+    String::from_utf8_lossy(&response[..read]).contains("\"result\"")
+}
+
+/// A CLI-only build has no HTTP gateway, so readiness is the local RPC
+/// socket. Builds that include the gateway also require that port to accept.
+fn daemon_is_ready(install_root: &Path, port: u16) -> bool {
+    if !rpc_initialize_ok(&install_root.join("data").join("daemon.sock")) {
+        return false;
+    }
+    !cfg!(feature = "gateway") || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+}
+
 fn assert_daemon_starts(install_root: &Path) {
     let port = TcpListener::bind(("127.0.0.1", 0))
         .expect("bind an ephemeral port")
@@ -397,6 +429,10 @@ fn assert_daemon_starts(install_root: &Path) {
             command.env_remove(&key);
         }
     }
+    let stdout_log = install_root.join("daemon.stdout.log");
+    let stderr_log = install_root.join("daemon.stderr.log");
+    let stdout = std::fs::File::create(&stdout_log).expect("create daemon stdout log");
+    let stderr = std::fs::File::create(&stderr_log).expect("create daemon stderr log");
     let mut child = command
         .args([
             "daemon",
@@ -406,8 +442,8 @@ fn assert_daemon_starts(install_root: &Path) {
         ])
         .env("ZEROCLAW_CONFIG_DIR", install_root)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .expect("spawn daemon against the CLI first-run config");
 
@@ -417,7 +453,7 @@ fn assert_daemon_starts(install_root: &Path) {
         if child.try_wait().expect("poll daemon").is_some() {
             break;
         }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        if daemon_is_ready(install_root, port) {
             ready = true;
             break;
         }
@@ -425,13 +461,11 @@ fn assert_daemon_starts(install_root: &Path) {
     }
 
     let _ = child.kill();
-    let output = child
-        .wait_with_output()
-        .expect("collect daemon output after shutdown");
+    let _ = child.wait();
+    let stdout = std::fs::read_to_string(&stdout_log).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
     assert!(
         ready,
-        "the daemon must start from the CLI first-run config\n--- stdout ---\n{}\n--- stderr ---\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        "the daemon must start from the CLI first-run config\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
     );
 }

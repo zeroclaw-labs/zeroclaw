@@ -65,7 +65,8 @@
 //! belongs in `tests/live/`, ignored by default.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+#[cfg(unix)]
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -543,6 +544,50 @@ fn free_local_port() -> u16 {
         .port()
 }
 
+/// The daemon's JSON-RPC handshake, sent as one line on its local socket.
+#[cfg(unix)]
+const RPC_INITIALIZE: &str =
+    r#"{"jsonrpc":"2.0","method":"initialize","params":{"protocol_version":1},"id":1}"#;
+
+#[cfg(unix)]
+fn rpc_initialize_ok(socket: &Path) -> bool {
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .is_err()
+        || writeln!(stream, "{RPC_INITIALIZE}").is_err()
+    {
+        return false;
+    }
+    let mut response = [0_u8; 4096];
+    let Ok(read) = stream.read(&mut response) else {
+        return false;
+    };
+    String::from_utf8_lossy(&response[..read]).contains("\"result\"")
+}
+
+/// A CLI-only build has no HTTP gateway, so readiness is the local RPC
+/// socket. Builds that include the gateway also require that port to accept.
+fn daemon_is_ready(install_root: &Path, port: u16, stdout_log: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = stdout_log;
+        if !rpc_initialize_ok(&install_root.join("data").join("daemon.sock")) {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let stdout = std::fs::read_to_string(stdout_log).unwrap_or_default();
+        if !stdout.contains("Listening for messages...") {
+            return false;
+        }
+    }
+    !cfg!(feature = "gateway") || TcpStream::connect(("127.0.0.1", port)).is_ok()
+}
+
 fn rewrite_gateway_for_startup(run: &FirstRun, port: u16) {
     let path = run.install_root().join("config.toml");
     let mut doc: toml::Value =
@@ -932,9 +977,10 @@ async fn first_run_webhook_channel_doctor_agrees_the_channel_is_configured() {
     );
 }
 
-/// `zeroclaw doctor` is the surface that disagreed with channel doctor in
-/// #8505. Run it as a child with an empty PATH so host CLI probes fail fast,
-/// and with a deadline so a wedged probe cannot hang the suite.
+/// `zeroclaw doctor` is the surface that disagreed with channel doctor when a
+/// first-run config looked channel-less. Run it as a child with an empty PATH
+/// so host CLI probes fail fast, and with a deadline so a wedged probe cannot
+/// hang the suite.
 #[tokio::test]
 async fn first_run_doctor_cli_agrees_the_channel_is_configured() {
     let run = FirstRun::quickstart(submission(
@@ -993,6 +1039,10 @@ async fn first_run_daemon_starts_from_the_generated_config() {
             command.env_remove(&key);
         }
     }
+    let stdout_log = run.install_root().join("daemon.stdout.log");
+    let stderr_log = run.install_root().join("daemon.stderr.log");
+    let stdout = std::fs::File::create(&stdout_log).expect("create daemon stdout log");
+    let stderr = std::fs::File::create(&stderr_log).expect("create daemon stderr log");
     let mut child = command
         .args([
             "daemon",
@@ -1002,8 +1052,8 @@ async fn first_run_daemon_starts_from_the_generated_config() {
         ])
         .env("ZEROCLAW_CONFIG_DIR", run.install_root())
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .expect("spawn daemon against the first-run config");
 
@@ -1013,7 +1063,7 @@ async fn first_run_daemon_starts_from_the_generated_config() {
         if child.try_wait().expect("poll daemon").is_some() {
             break;
         }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        if daemon_is_ready(run.install_root(), port, &stdout_log) {
             ready = true;
             break;
         }
@@ -1021,14 +1071,12 @@ async fn first_run_daemon_starts_from_the_generated_config() {
     }
 
     let _ = child.kill();
-    let output = child
-        .wait_with_output()
-        .expect("collect daemon output after shutdown");
+    let _ = child.wait();
+    let stdout = std::fs::read_to_string(&stdout_log).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
     assert!(
         ready,
-        "the daemon must start from the generated first-run config\n--- stdout ---\n{}\n--- stderr ---\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        "the daemon must start from the generated first-run config\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
     );
 
     run.assert_loader_lists_agents(&["bot"]);
