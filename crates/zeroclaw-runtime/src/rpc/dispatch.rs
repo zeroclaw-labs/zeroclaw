@@ -41628,10 +41628,9 @@ mod tests {
         assert!(store.load_session(failed_sid).unwrap().unwrap().messages.iter().any(|message| matches!(message, ConversationMessage::Chat(chat) if chat.content == "question")));
     }
 
-    /// Issue #10659: a Code/ACP turn that streams text and completes tool
-    /// work, then dies on the next daily-budget check, must restore that
-    /// progress after reopen without duplicating it or replaying unsafe
-    /// tool state.
+    /// A Code/ACP turn that streams text and completes tool work, then dies
+    /// on the next daily-budget check, must restore that progress after
+    /// reopen without duplicating it or replaying unsafe tool state.
     #[tokio::test]
     async fn acp_budget_exceeded_turn_restores_checkpointed_progress() {
         use zeroclaw_config::cost::types::TokenUsage;
