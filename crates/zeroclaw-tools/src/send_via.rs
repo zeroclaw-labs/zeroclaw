@@ -1928,7 +1928,7 @@ mod tests {
             }
             assert!(sent.read().is_empty(), "{name}: nothing may be sent");
             assert!(
-                routing.lock().unwrap().is_empty(),
+                routing.lock().unwrap().routes.is_empty(),
                 "{name}: no route may be queued"
             );
         }
@@ -1969,7 +1969,7 @@ mod tests {
             );
         }
         assert!(sent.read().is_empty());
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     #[tokio::test]
@@ -2001,7 +2001,7 @@ mod tests {
         assert!(result.success, "{}", result.output);
         let out: serde_json::Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(out["destination"], THREAD);
-        let entry = routing.lock().unwrap()[0].clone();
+        let entry = routing.lock().unwrap().routes[0].clone();
         assert_eq!(entry.recipient.as_deref(), Some(THREAD));
         assert_eq!(
             entry.routed_peer(),
@@ -2047,7 +2047,7 @@ mod tests {
             );
         }
         assert!(sent.read().is_empty(), "a route is never silently ignored");
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     #[tokio::test]
@@ -2078,7 +2078,7 @@ mod tests {
             );
         }
         assert!(sent.read().is_empty(), "a route is never silently ignored");
-        assert!(routing.lock().unwrap().is_empty());
+        assert!(routing.lock().unwrap().routes.is_empty());
     }
 
     #[test]
