@@ -81,11 +81,15 @@ curl -s "http://127.0.0.1:3000/en/reference/feature-matrix.html" -o /tmp/fm-live
 ```
 
 Parse out the Channel, Provider slot, TTS provider slot, Transcription provider
-slot, and Tool tables. The full walked key set (for providers this is dozens of
-slots, not a handful) is what you must account for. If no server is running,
-walk the registries directly: the channel inventory (`ChannelsConfig::channels`),
-`canonical_model_provider_slots`, `TtsProviders::slot_names`,
-`TranscriptionProviders::slot_names`, and `default_tools`.
+slot, Tool, Built-in tool, Board, Transport, Peripheral tool, Autonomy level,
+and Sandbox backend tables. The full walked key set (for providers this is
+dozens of slots, not a handful) is what you must account for. If no server is
+running, walk the registries directly: the channel inventory
+(`ChannelsConfig::channels`), `canonical_model_provider_slots`,
+`TtsProviders::slot_names`, `TranscriptionProviders::slot_names`,
+`default_tools`, `BUILTIN_TOOLS` (minus the default-tool names),
+`known_boards`, `TransportKind`, `BASE_TOOLS`, `AutonomyLevel`, and
+`SandboxBackend`.
 
 ### Step 2: Shallow-clone both competitors
 
@@ -145,7 +149,8 @@ Every key must correspond to a walked row, in the page's canonical order. Keep
 the header's `Sources` block current (repo URLs, the pinned clone-HEAD SHA per
 repo from Step 2, per-section walk paths, and the `checked` date). For a
 brand-new comparison concept that is not part of the
-walked channel/provider/TTS/transcription/tool registries (SOP, for instance), it does not belong
+walked channel/provider/TTS/transcription/tool/hardware/autonomy/sandbox
+registries (SOP, for instance), it does not belong
 in this TOML; hand-author a small section in `feature-matrix.md` itself with a
 static table and note that it is hand-recorded rather than code-walked.
 
@@ -159,8 +164,10 @@ cargo test -p xtask --lib feature_matrix
 ```
 
 `parity_join_produces_rows_without_stale_keys`,
-`channel_column_is_all_supported_from_walk`, and
-`speech_provider_columns_are_all_supported_from_walk` must pass.
+`channel_column_is_all_supported_from_walk`,
+`speech_provider_columns_are_all_supported_from_walk`,
+`gated_hardware_and_sandbox_rows_are_partial`, and
+`builtin_tools_skip_default_tools_and_mark_feature_gates` must pass.
 
 ### Step 7: Regenerate and confirm live
 
