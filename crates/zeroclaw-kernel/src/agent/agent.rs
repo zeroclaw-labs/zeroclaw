@@ -9044,6 +9044,7 @@ mod tests {
                 anyhow::bail!("chat path must not be used for this probe");
             };
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(text.to_string()),
                 tool_calls: vec![],
                 usage: None,
@@ -9450,6 +9451,7 @@ mod tests {
                 _: Option<f64>,
             ) -> Result<zeroclaw_providers::ChatResponse> {
                 Ok(zeroclaw_providers::ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("tool request".into()),
                     tool_calls: vec![zeroclaw_providers::ToolCall {
                         id: "fallback-tool".into(),
@@ -9625,6 +9627,7 @@ mod tests {
                 ),
             });
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -12409,6 +12412,7 @@ mod tests {
     async fn direct_agent_strict_tool_parsing_ignores_xml_dispatcher_calls() {
         let provider = Box::new(MockModelProvider {
             responses: Mutex::new(vec![zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(
                     r#"<tool_call>{"name":"echo","arguments":{"value":"ignored"}}</tool_call>"#
                         .into(),
@@ -20120,6 +20124,7 @@ mod tests {
                 responses: Mutex::new(
                     (0..2)
                         .map(|_| zeroclaw_providers::ChatResponse {
+                            output_blocks: Vec::new(),
                             text: Some("done".into()),
                             tool_calls: vec![],
                             usage: None,
@@ -20410,6 +20415,7 @@ mod tests {
             ) -> Result<zeroclaw_providers::ChatResponse> {
                 if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
                     return Ok(zeroclaw_providers::ChatResponse {
+                        output_blocks: Vec::new(),
                         text: Some("final".into()),
                         tool_calls: vec![],
                         usage: None,

@@ -853,6 +853,7 @@ mod graceful_summary_metering_tests {
                     .unwrap()
             );
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("wrap-up summary".into()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -1165,6 +1166,7 @@ mod graceful_summary_metering_tests {
                 .join("\n");
             self.seen.lock().unwrap().push(joined);
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("wrap-up summary".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,

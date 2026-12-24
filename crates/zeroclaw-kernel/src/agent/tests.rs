@@ -914,6 +914,7 @@ async fn turn_rejects_empty_text_response() {
 #[tokio::test]
 async fn turn_rejects_none_text_response() {
     let model_provider = Box::new(ScriptedModelProvider::new(vec![ChatResponse {
+        output_blocks: Vec::new(),
         text: None,
         tool_calls: vec![],
         usage: None,

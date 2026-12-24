@@ -1521,6 +1521,7 @@ mod tests {
             session_context_seen: Arc::clone(&session_context_seen),
             responses: std::sync::Mutex::new(vec![
                 ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(
                         r#"<tool_call>
 {"name":"session_prompt_set","arguments":{"id":"task","content":"persisted marker"}}
@@ -1532,6 +1533,7 @@ mod tests {
                     reasoning_content: None,
                 },
                 ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("done".into()),
                     tool_calls: Vec::new(),
                     usage: None,

@@ -7932,6 +7932,7 @@ mod active_route_context_tests {
         };
         let call_ctx = base_ctx.for_route("custom.vision", "vision-model", vision_limits);
         let response = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("done".to_string()),
             tool_calls: Vec::new(),
             usage: Some(TokenUsage {
@@ -11092,6 +11093,7 @@ mod tool_lifecycle_abandonment_tests {
         let provider = ScriptedProvider {
             calls: Mutex::new(0),
             responses: Mutex::new(vec![ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: (0..4)
                     .map(|i| {
@@ -11225,6 +11227,7 @@ mod tool_lifecycle_abandonment_tests {
     async fn preflight_refusal_survives_hook_cancelled_result_before_it() {
         let repeated = |id: &str| tool_call(id, "repeat", serde_json::json!({"n":1}));
         let response = |tool_calls| ChatResponse {
+            output_blocks: Vec::new(),
             text: None,
             tool_calls,
             usage: None,

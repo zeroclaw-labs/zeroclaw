@@ -18715,6 +18715,7 @@ This is an example, not an invocation."#;
         use zeroclaw_providers::reliable::ReliableModelProvider;
 
         let rejected = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some("   ".to_string()),
             tool_calls: Vec::new(),
             usage: Some(zeroclaw_providers::traits::TokenUsage {

@@ -67,6 +67,7 @@ impl zeroclaw_api::model_provider::ModelProvider for SessionToolsAfterSteering {
                 .collect();
         }
         Ok(zeroclaw_providers::ChatResponse {
+            output_blocks: Vec::new(),
             text: (call > 1).then(|| "steering probe complete".into()),
             // Ask even when the tool was not offered: execution must refuse it too.
             tool_calls: if call == 1 {
