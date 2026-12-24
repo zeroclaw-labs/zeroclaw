@@ -21,11 +21,13 @@ use futures_util::FutureExt;
 use parking_lot::Mutex;
 use serde_json::json;
 use std::any::Any;
+use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use zeroclaw_api::channel::{PeerAddressing, PeerRouteError};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::multi_agent::{PeerRouteLookup, lookup_peer_route};
@@ -34,6 +36,34 @@ use zeroclaw_tools::send_via::routed_peer;
 
 const PEER_SETTLEMENT_RETRY_DELAY: Duration = Duration::from_millis(25);
 const PEER_SETTLEMENT_MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+const PEER_CANCEL_ERROR: &str = "cancelled by sender request";
+
+fn peer_inbox_cancels() -> &'static Mutex<HashMap<String, CancellationToken>> {
+    static CANCELS: std::sync::OnceLock<Mutex<HashMap<String, CancellationToken>>> =
+        std::sync::OnceLock::new();
+    CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_peer_inbox_cancel(task_id: &str) -> CancellationToken {
+    let token = CancellationToken::new();
+    peer_inbox_cancels()
+        .lock()
+        .insert(task_id.to_string(), token.clone());
+    token
+}
+
+fn take_peer_inbox_cancel(task_id: &str) -> Option<CancellationToken> {
+    peer_inbox_cancels().lock().remove(task_id)
+}
+
+fn peer_inbox_visible_to_sender(task: &TaskRecord, sender_alias: &str) -> bool {
+    task.kind == TaskKind::PeerInbox
+        && task.principal_id.as_deref() == Some(sender_alias)
+        && task
+            .originator_route
+            .as_deref()
+            .is_none_or(|route| !route.starts_with("plugin:"))
+}
 
 #[derive(Debug, Clone)]
 struct PeerInboxTask {
@@ -138,6 +168,127 @@ impl SendMessageToPeerTool {
         self.task_control_plane = Some(handle);
         self
     }
+
+    async fn cancel_peer_inbox_task(&self, args: &serde_json::Value) -> Result<ToolResult> {
+        let task_id = args
+            .get("task_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                anyhow::Error::msg(crate::i18n::get_required_cli_string(
+                    "peer-delivery-cancel-missing-task-id",
+                ))
+            })?;
+        if uuid::Uuid::parse_str(task_id).is_err() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string_with_args(
+                    "peer-delivery-cancel-invalid-task-id",
+                    &[("task_id", task_id)],
+                )),
+            });
+        }
+
+        let control_plane = match self
+            .task_control_plane
+            .clone()
+            .or_else(|| global_control_plane().cloned())
+        {
+            Some(handle) => handle,
+            None => {
+                let config = self.current_config();
+                match crate::control_plane::non_daemon_control_plane(&config.data_dir).await {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        return Ok(ToolResult {
+                            success: false,
+                            output: ToolOutput::default(),
+                            error: Some(crate::i18n::get_required_cli_string_with_args(
+                                "peer-delivery-control-plane-unavailable",
+                                &[("error", &format!("{error:#}"))],
+                            )),
+                        });
+                    }
+                }
+            }
+        };
+
+        let Some(snapshot) = control_plane.store.get_snapshot(task_id).await? else {
+            return Ok(peer_cancel_not_found(task_id));
+        };
+        if !peer_inbox_visible_to_sender(&snapshot.task, &self.sender_alias) {
+            return Ok(peer_cancel_not_found(task_id));
+        }
+        if snapshot.task.status != TaskStatus::Running {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string_with_args(
+                    "peer-delivery-cancel-not-running",
+                    &[
+                        ("task_id", task_id),
+                        ("status", &format!("{:?}", snapshot.task.status)),
+                    ],
+                )),
+            });
+        }
+
+        let won = control_plane
+            .store
+            .transition_terminal(
+                task_id,
+                TaskStatus::Cancelled,
+                None,
+                Some(PEER_CANCEL_ERROR.into()),
+            )
+            .await?;
+        if !won {
+            let status = control_plane
+                .store
+                .get(task_id)
+                .await?
+                .map(|task| format!("{:?}", task.status))
+                .unwrap_or_else(|| "missing".into());
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string_with_args(
+                    "peer-delivery-cancel-not-running",
+                    &[("task_id", task_id), ("status", &status)],
+                )),
+            });
+        }
+
+        let aborted = take_peer_inbox_cancel(task_id)
+            .inspect(CancellationToken::cancel)
+            .is_some();
+        Ok(ToolResult {
+            success: true,
+            output: crate::i18n::get_required_cli_string_with_args(
+                if aborted {
+                    "peer-delivery-cancelled"
+                } else {
+                    "peer-delivery-cancel-marked"
+                },
+                &[("task_id", task_id)],
+            )
+            .into(),
+            error: None,
+        })
+    }
+}
+
+fn peer_cancel_not_found(task_id: &str) -> ToolResult {
+    ToolResult {
+        success: false,
+        output: ToolOutput::default(),
+        error: Some(crate::i18n::get_required_cli_string_with_args(
+            "peer-delivery-cancel-not-found",
+            &[("task_id", task_id)],
+        )),
+    }
 }
 
 #[async_trait]
@@ -159,6 +310,10 @@ impl Tool for SendMessageToPeerTool {
         json!({
             "type": "object",
             "properties": {
+                "action": {
+                    "type": "string",
+                    "description": "Optional. `send` (default) delivers a message. `cancel` stops one in-process peer turn this agent started, using the task_id returned at acceptance."
+                },
                 "channel": {
                     "type": "string",
                     "description": "Channel ref to deliver on (e.g. 'telegram.prod'). Must be one of the agent's configured channels and a channel the target peer also listens on."
@@ -170,9 +325,13 @@ impl Tool for SendMessageToPeerTool {
                 "message": {
                     "type": "string",
                     "description": "The message body to deliver."
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "Durable peer-inbox task ID returned by an accepted in-process send. Required for `cancel`."
                 }
             },
-            "required": ["channel", "target", "message"]
+            "required": []
         })
     }
 
@@ -196,6 +355,27 @@ impl Tool for SendMessageToPeerTool {
                 output: ToolOutput::default(),
                 error: Some(error),
             });
+        }
+
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("send");
+        match action {
+            "send" => {}
+            "cancel" => return self.cancel_peer_inbox_task(&args).await,
+            other => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(crate::i18n::get_required_cli_string_with_args(
+                        "peer-delivery-unknown-action",
+                        &[("action", other)],
+                    )),
+                });
+            }
         }
 
         let channel = args
@@ -406,7 +586,9 @@ impl Tool for SendMessageToPeerTool {
             // active step scope across the same spawn edge.
             let parent_step_scope = crate::ports::sop::active_step_scope();
             let recipient_task_id = task.id.clone();
+            let cancel_token = register_peer_inbox_cancel(&task.id);
             zeroclaw_spawn::spawn!(async move {
+                let cancelled = cancel_token.clone();
                 let result = zeroclaw_spawn::scope_durable_task_id(
                     Some(recipient_task_id),
                     crate::ports::sop::with_inherited_step_scope(
@@ -445,22 +627,42 @@ impl Tool for SendMessageToPeerTool {
                                     ),
                                 ),
                             };
-                            run_peer_turn_with_panic_recovery(cost_ctx, turn_usage, turn).await
+                            tokio::select! {
+                                () = cancelled.cancelled() => {
+                                    Err(anyhow::Error::msg(PEER_CANCEL_ERROR))
+                                }
+                                result = run_peer_turn_with_panic_recovery(cost_ctx, turn_usage, turn) => {
+                                    result
+                                }
+                            }
                         },
                     ),
                 )
                 .await;
-                if let Err(error) = settle_peer_inbox_task(
-                    task_store.as_ref(),
-                    &PeerInboxTask {
-                        id: task_id.clone(),
-                        owner_pid: task_owner_pid,
-                        owner_boot_id: task_owner_boot_id.clone(),
-                    },
-                    result,
-                )
-                .await
-                {
+                let settlement = if cancel_token.is_cancelled() {
+                    settle_peer_inbox_cancelled(
+                        task_store.as_ref(),
+                        &PeerInboxTask {
+                            id: task_id.clone(),
+                            owner_pid: task_owner_pid,
+                            owner_boot_id: task_owner_boot_id.clone(),
+                        },
+                    )
+                    .await
+                } else {
+                    settle_peer_inbox_task(
+                        task_store.as_ref(),
+                        &PeerInboxTask {
+                            id: task_id.clone(),
+                            owner_pid: task_owner_pid,
+                            owner_boot_id: task_owner_boot_id.clone(),
+                        },
+                        result,
+                    )
+                    .await
+                };
+                take_peer_inbox_cancel(&task_id);
+                if let Err(error) = settlement {
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -680,6 +882,20 @@ where
     Ok(task)
 }
 
+async fn settle_peer_inbox_cancelled(
+    registry: &dyn TaskRegistry,
+    task: &PeerInboxTask,
+) -> Result<bool> {
+    settle_peer_inbox_terminal(
+        registry,
+        task,
+        TaskStatus::Cancelled,
+        None,
+        Some(PEER_CANCEL_ERROR.into()),
+    )
+    .await
+}
+
 async fn settle_peer_inbox_task(
     registry: &dyn TaskRegistry,
     task: &PeerInboxTask,
@@ -689,7 +905,16 @@ async fn settle_peer_inbox_task(
         Ok(response) => (TaskStatus::Completed, Some(response), None),
         Err(error) => (TaskStatus::Failed, None, Some(format!("{error:#}"))),
     };
+    settle_peer_inbox_terminal(registry, task, status, output, error).await
+}
 
+async fn settle_peer_inbox_terminal(
+    registry: &dyn TaskRegistry,
+    task: &PeerInboxTask,
+    status: TaskStatus,
+    output: Option<String>,
+    error: Option<String>,
+) -> Result<bool> {
     let mut failures = 0_u32;
     loop {
         match registry
@@ -787,7 +1012,9 @@ fn build_description() -> String {
          rejected at the tool boundary; the channel send only happens after \
          the peer-set check passes. Use the current channel ref unless the user \
          explicitly names another allowed channel. Do not pass peer group names \
-         as the `channel` parameter.",
+         as the `channel` parameter. An accepted in-process send returns a \
+         task_id; pass action=cancel with that task_id to stop the recipient \
+         turn this agent started.",
     )
 }
 
@@ -1362,6 +1589,44 @@ mod tests {
         assert!(snapshot.error.as_deref().is_some_and(|error| {
             error.contains("peer recipient turn panicked: synthetic recipient panic")
         }));
+    }
+
+    #[tokio::test]
+    async fn peer_inbox_cancel_wins_over_later_completion() {
+        let store = SqliteTaskStore::new_in_memory().expect("store");
+        let task = admit_peer_inbox_task(
+            Some(&store),
+            "boot-test",
+            "sender",
+            "recipient",
+            "telegram.prod",
+            || {},
+        )
+        .await
+        .expect("registration");
+        assert!(
+            store
+                .transition_terminal(
+                    &task.id,
+                    TaskStatus::Cancelled,
+                    None,
+                    Some(PEER_CANCEL_ERROR.into()),
+                )
+                .await
+                .expect("cancel transition")
+        );
+        assert!(
+            !settle_peer_inbox_task(&store, &task, Ok("late completion".into()))
+                .await
+                .expect("late settlement")
+        );
+        let snapshot = store
+            .get_snapshot(&task.id)
+            .await
+            .expect("snapshot")
+            .expect("task");
+        assert_eq!(snapshot.task.status, TaskStatus::Cancelled);
+        assert!(snapshot.output.is_none());
     }
 
     #[tokio::test]
@@ -3201,5 +3466,243 @@ mod tests {
             "refused send must not reach the provider"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_message_to_peer_cancels_only_the_senders_running_recipient_turn() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use zeroclaw_config::schema::{ModelProviderConfig, OllamaModelProviderConfig};
+
+        #[derive(Clone)]
+        struct RequestState {
+            requests: Arc<AtomicUsize>,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        async fn hang_first_request(
+            State(state): State<RequestState>,
+            Json(_body): Json<serde_json::Value>,
+        ) -> Json<serde_json::Value> {
+            let request = state.requests.fetch_add(1, Ordering::SeqCst);
+            if request == 0 {
+                state.entered.notify_one();
+                state.release.notified().await;
+            }
+            Json(json!({"choices": [{"message": {"content": "peer received"}}]}))
+        }
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route("/v1/chat/completions", post(hang_first_request))
+            .with_state(RequestState {
+                requests: Arc::clone(&requests),
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, router).await.expect("local provider");
+        });
+
+        let install = tempfile::TempDir::new().expect("isolated install");
+        let mut config = peer_policy_config(install.path());
+        config.agents.insert(
+            "other".into(),
+            AliasedAgentConfig {
+                channels: vec!["telegram.prod".into()],
+                risk_profile: "default".into(),
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config
+            .peer_groups
+            .get_mut("ops")
+            .expect("ops group")
+            .agents
+            .push(AgentAlias::new("other"));
+        config.agents.get_mut("recipient").unwrap().model_provider = "ollama.test".into();
+        config.providers.models.ollama.insert(
+            "test".into(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("mock-model".into()),
+                    uri: Some(format!("http://{address}")),
+                    timeout_secs: Some(30),
+                    ..ModelProviderConfig::default()
+                },
+                ..OllamaModelProviderConfig::default()
+            },
+        );
+
+        let control_plane = ControlPlaneHandle::open(&config.data_dir).expect("task store");
+        let task_store = Arc::clone(&control_plane.store);
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let config = Arc::new(config);
+        let sender = SendMessageToPeerTool::new_with_capability(
+            Arc::clone(&config),
+            "sender",
+            Some(authority.execution_capability()),
+        )
+        .expect("sender policy")
+        .with_control_plane(control_plane.clone());
+        let other = SendMessageToPeerTool::new_with_capability(
+            Arc::clone(&config),
+            "other",
+            Some(authority.execution_capability()),
+        )
+        .expect("other policy")
+        .with_control_plane(control_plane);
+
+        let accepted = sender
+            .execute(json!({
+                "channel": "telegram.prod",
+                "target": "recipient",
+                "message": "hold"
+            }))
+            .await
+            .expect("send returns a ToolResult");
+        assert!(accepted.success, "peer send rejected: {accepted:?}");
+        let task_id = accepted
+            .output
+            .split_once("task_id=")
+            .and_then(|(_, value)| value.strip_suffix(')'))
+            .map(str::to_string)
+            .expect("accepted output must contain a durable task id");
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("recipient reaches the paused provider");
+
+        let foreign = other
+            .execute(json!({
+                "action": "cancel",
+                "task_id": task_id
+            }))
+            .await
+            .expect("foreign cancel returns a ToolResult");
+        assert!(
+            !foreign.success,
+            "another sender must not cancel this peer task: {foreign:?}"
+        );
+        let still_running = task_store
+            .get_snapshot(&task_id)
+            .await
+            .unwrap()
+            .expect("task");
+        assert_eq!(still_running.task.status, TaskStatus::Running);
+
+        let cancelled = sender
+            .execute(json!({
+                "action": "cancel",
+                "task_id": task_id
+            }))
+            .await
+            .expect("cancel returns a ToolResult");
+        assert!(cancelled.success, "sender cancel rejected: {cancelled:?}");
+
+        let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = task_store.get_snapshot(&task_id).await.unwrap().unwrap();
+                if snapshot.task.status.is_terminal() {
+                    return snapshot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled peer task reaches a terminal state");
+        assert_eq!(terminal.task.status, TaskStatus::Cancelled);
+        assert!(terminal.output.is_none());
+
+        release.notify_waiters();
+        let again = sender
+            .execute(json!({
+                "action": "cancel",
+                "task_id": task_id
+            }))
+            .await
+            .expect("second cancel returns a ToolResult");
+        assert!(
+            !again.success,
+            "a cancelled peer task must stay cancelled: {again:?}"
+        );
+
+        let follow_up = sender
+            .execute(json!({
+                "channel": "telegram.prod",
+                "target": "recipient",
+                "message": "continue"
+            }))
+            .await
+            .expect("follow-up send returns a ToolResult");
+        assert!(
+            follow_up.success,
+            "unrelated later recipient work must still run: {follow_up:?}"
+        );
+        let follow_up_id = follow_up
+            .output
+            .split_once("task_id=")
+            .and_then(|(_, value)| value.strip_suffix(')'))
+            .map(str::to_string)
+            .expect("follow-up output must contain a durable task id");
+        let follow_up_terminal = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = task_store
+                    .get_snapshot(&follow_up_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if snapshot.task.status.is_terminal() {
+                    return snapshot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("follow-up peer task reaches a terminal state");
+        assert_eq!(follow_up_terminal.task.status, TaskStatus::Completed);
+        assert_eq!(
+            task_store
+                .get_snapshot(&task_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .task
+                .status,
+            TaskStatus::Cancelled
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn peer_inbox_cancel_visibility_is_sender_owned_and_skips_plugin_wakes() {
+        let mut task = TaskRecord {
+            id: "task".into(),
+            kind: TaskKind::PeerInbox,
+            agent: "recipient".into(),
+            status: TaskStatus::Running,
+            owner_pid: 1,
+            owner_boot_id: "boot".into(),
+            heartbeat_at: None,
+            depth: 0,
+            parent_id: None,
+            originator_route: Some("telegram.prod".into()),
+            originator_chain: Vec::new(),
+            delivered: false,
+            idem_key: None,
+            principal_id: Some("sender".into()),
+            session_id: None,
+            execution_epoch: 0,
+            started_at: Utc::now().to_rfc3339(),
+            finished_at: None,
+        };
+        assert!(peer_inbox_visible_to_sender(&task, "sender"));
+        assert!(!peer_inbox_visible_to_sender(&task, "other"));
+        task.originator_route = Some("plugin:waker".into());
+        assert!(!peer_inbox_visible_to_sender(&task, "sender"));
     }
 }

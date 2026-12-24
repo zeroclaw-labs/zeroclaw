@@ -2047,6 +2047,13 @@ peer-delivery-route-conflict = target {$target} is routed differently on {$chann
 peer-delivery-routed = delivered to external peer {$target} on {$channel} by posting in {$destination}, the channel or thread its route names (readable by everyone there)
 peer-delivery-routed-failed = could not deliver to external peer {$target} on {$channel} in {$destination}, the channel or thread its route names: {$error}
 peer-delivery-accepted = accepted for in-process delivery to peer agent "{$recipient}" (task_id={$task_id})
+peer-delivery-unknown-action = Unknown action '{$action}'. Use send or cancel.
+peer-delivery-cancel-missing-task-id = Missing or empty 'task_id' parameter for cancel
+peer-delivery-cancel-invalid-task-id = Invalid task_id '{$task_id}': must be a valid UUID
+peer-delivery-cancel-not-found = No peer task found for task_id '{$task_id}'
+peer-delivery-cancel-not-running = Peer task '{$task_id}' is not running (status: {$status})
+peer-delivery-cancelled = Peer task '{$task_id}' cancelled: the recipient turn was aborted.
+peer-delivery-cancel-marked = Peer task '{$task_id}' marked cancelled.
 tool-git-operations-error-docker-runtime-write-unsupported = Git write commands are unavailable with the Docker runtime because they cannot be confined to its container.
 tool-spawn-subagent-model-hint-description = Optional. Run the SubAgent on the model of an operator-declared route instead of this agent's own model, e.g. a lighter or lower-reasoning one for broad, mechanical passes. Omit to use this agent's model.
 tool-spawn-subagent-error-model-hint-invalid = spawn_subagent: model_hint must be a non-empty string naming a configured route; omit it to run on this agent’s own model.
