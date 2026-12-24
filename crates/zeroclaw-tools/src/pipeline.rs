@@ -126,18 +126,35 @@ impl PipelineTool {
             .map(|t| t.as_ref())
     }
 
-    /// The tool a step named `name` runs. A memory tool of a pinned session
-    /// runs over the session's routed memory; the one captured when the
-    /// pipeline was built still points at the plane it was built over.
-    fn step_tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        let captured = self.tools.iter().find(|t| t.name() == name)?;
-        if let Some(routed) = self.session_memory.as_ref().and_then(|r| r.routed())
+    /// The tool step `index` runs. A memory tool of a pinned session runs
+    /// over the session's routed memory; the one captured when the pipeline
+    /// was built still points at the plane it was built over. That copy skips
+    /// the captured tool's own policy check, so the route makes it here.
+    fn step_tool(
+        &self,
+        index: usize,
+        name: &str,
+    ) -> std::result::Result<Arc<dyn Tool>, PipelineError> {
+        let captured = self
+            .tools
+            .iter()
+            .find(|t| t.name() == name)
+            .ok_or_else(|| PipelineError::UnknownTool(name.to_string()))?;
+        if let Some(route) = &self.session_memory
+            && let Some(routed) = route.routed()
             && let Some(tool) =
                 crate::session_memory::memory_tool_over(name, &routed.memory, &routed.security)
         {
-            return Some(tool);
+            route
+                .require_installed()
+                .map_err(|refusal| PipelineError::StepFailed {
+                    index,
+                    tool: name.to_string(),
+                    message: refusal.to_string(),
+                })?;
+            return Ok(tool);
         }
-        Some(Arc::clone(captured))
+        Ok(Arc::clone(captured))
     }
 
     fn policy_allows_exact_name(&self, name: &str) -> bool {
@@ -187,9 +204,7 @@ impl PipelineTool {
         let context = ToolExecutionContext::current().unwrap_or_default();
 
         for (i, step) in steps.iter().enumerate() {
-            let tool = self
-                .step_tool(&step.tool)
-                .ok_or_else(|| PipelineError::UnknownTool(step.tool.clone()))?;
+            let tool = self.step_tool(i, &step.tool)?;
 
             // Interpolate previous step results into args. The step is a
             // direct call, so it carries no approval whatever its args say.
@@ -237,9 +252,7 @@ impl PipelineTool {
         let context = ToolExecutionContext::current().unwrap_or_default();
 
         for (i, step) in steps.iter().enumerate() {
-            let tool_arc = self
-                .step_tool(&step.tool)
-                .ok_or_else(|| PipelineError::UnknownTool(step.tool.clone()))?;
+            let tool_arc = self.step_tool(i, &step.tool)?;
 
             // Clone what we need for the spawned task.
             let tool_name = step.tool.clone();

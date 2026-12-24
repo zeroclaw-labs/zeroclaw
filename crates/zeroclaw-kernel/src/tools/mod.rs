@@ -2266,9 +2266,18 @@ fn all_tools_with_runtime_on_thread(
     // of each taking a full `Config` clone: registry construction (per agent
     // build and per channel-message turn) previously paid three deep copies.
     let root_config_shared = Arc::new(root_config.clone());
+    let dispatch = native_dispatch_policy(
+        live_config.as_ref(),
+        execution_capability.as_ref(),
+        agent_alias,
+        root_config,
+        security,
+    )?;
     // One route for the tools here that start memory work of their own; the
     // sealed registry pins it when its session is pinned to an owner.
-    let session_memory = Arc::new(zeroclaw_tools::session_memory::SessionMemoryRoute::default());
+    let session_memory = Arc::new(
+        zeroclaw_tools::session_memory::SessionMemoryRoute::with_dispatch_policy(dispatch.as_ref()),
+    );
     // A registry built over memory that is already an owner's plane (a
     // delegated target, a SOP step, or a child run of an owned session)
     // belongs to that owner from the start. Pin its route now: nothing pins
@@ -2278,13 +2287,6 @@ fn all_tools_with_runtime_on_thread(
         let pinned = session_memory.pin(Arc::clone(&memory), Arc::clone(security));
         debug_assert!(pinned.is_ok(), "a fresh route holds no other handle");
     }
-    let dispatch = native_dispatch_policy(
-        live_config.as_ref(),
-        execution_capability.as_ref(),
-        agent_alias,
-        root_config,
-        security,
-    )?;
     let mut capability_slots = Vec::new();
     let mut native_memory = NativeMemoryProjection::default();
     let memory_origins = native_memory.origins.clone();
@@ -5068,6 +5070,175 @@ mod tests {
         let exhausted = reader.execute(public).await.unwrap();
         assert!(!exhausted.success);
         assert!(exhausted.error.unwrap().contains("Rate limit exceeded"));
+    }
+
+    /// A batch and a pipeline start native tools through the handles their
+    /// registry holds. A pipeline in a session pinned to its owner builds its
+    /// memory tools again over the owner's plane, and those copies have to
+    /// make the same check.
+    #[tokio::test]
+    async fn dispatch_binding_rechecks_every_batch_and_pipeline_step() {
+        use crate::agent::tool_execution::{
+            ToolDispatchContext, execute_tools_parallel, execute_tools_sequential,
+        };
+        use crate::tools::scoped::{ScopedAssembly, ScopedToolRegistry};
+        use zeroclaw_tool_call_parser::ParsedToolCall;
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.scheduler.enabled = false;
+        config.tools.optional = ["calculator", "memory_store", PipelineTool::NAME]
+            .map(String::from)
+            .to_vec();
+        config.pipeline.enabled = true;
+        config.pipeline.allowed_tools = vec!["calculator".into(), "memory_store".into()];
+        config
+            .risk_profiles
+            .insert("bound".into(), Default::default());
+        config.agents.insert(
+            "worker".into(),
+            AliasedAgentConfig {
+                risk_profile: "bound".into(),
+                ..Default::default()
+            },
+        );
+        let security = Arc::new(SecurityPolicy::for_agent(&config, "worker").unwrap());
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let owned: Arc<dyn Memory> = Arc::new(zeroclaw_memory::PrincipalPlaneMemory::new(
+            Arc::new(zeroclaw_memory::SqliteMemory::new("sqlite", tmp.path()).unwrap()),
+            zeroclaw_api::memory_traits::PrincipalScope::new("user:alice"),
+        ));
+        let built = all_tools_with_runtime(
+            Arc::new(config.clone()),
+            &security,
+            &config.risk_profiles["bound"],
+            "worker",
+            Arc::new(NativeRuntime::new()),
+            owned,
+            None,
+            None,
+            &config.browser,
+            &config.http_request,
+            &config.web_fetch,
+            &security.workspace_dir,
+            &config.agents,
+            None,
+            &config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(live.handle()),
+        )
+        .unwrap();
+        let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+            config: &config,
+            agent_alias: "worker",
+            security: &security,
+            built,
+            skills: &[],
+            runtime: Arc::new(NativeRuntime::new()),
+            caller_allowed: None,
+            connect_mcp: false,
+            connect_peripherals: false,
+            exclude_memory: false,
+            acp_delivery: false,
+            list_deferred_mcp_specs: false,
+            emit_assembly_logs: false,
+            mcp_registry: None,
+        })
+        .await;
+        let pipeline = assembled
+            .registry
+            .iter()
+            .find(|tool| tool.name() == PipelineTool::NAME)
+            .unwrap();
+        let refusal =
+            zeroclaw_config::policy::dispatch::DispatchPolicyError::BindingChanged.to_string();
+        let meta = crate::agent::turn::TurnMeta {
+            agent_alias: Some("worker"),
+            parent_agent_alias: None,
+            turn_id: "dispatch",
+            channel_name: "test",
+        };
+
+        for admitted in [true, false] {
+            if !admitted {
+                let mut disabled = config.clone();
+                disabled.agents.get_mut("worker").unwrap().enabled = false;
+                live.publish(live.next_revision().unwrap(), disabled)
+                    .unwrap();
+            }
+            let mut ran = Vec::new();
+            let mut record = |path: String, success: bool, output: &str| {
+                if success {
+                    ran.push(path);
+                } else {
+                    assert!(output.contains(&refusal), "{path}: {output}");
+                }
+            };
+            for parallel in [false, true] {
+                let calls = [
+                    (
+                        "calculator",
+                        serde_json::json!({"function": "add", "values": [1, 2]}),
+                    ),
+                    (
+                        "memory_store",
+                        serde_json::json!({"key": "note", "content": "kept"}),
+                    ),
+                ]
+                .map(|(name, arguments)| ParsedToolCall {
+                    name: name.into(),
+                    arguments,
+                    tool_call_id: None,
+                });
+                let dispatch = ToolDispatchContext {
+                    tools_registry: &assembled.registry,
+                    activated_tools: None,
+                    excluded_tools: &[],
+                    approval: None,
+                    model_switch_callback: None,
+                };
+                let observer = &crate::observability::NoopObserver;
+                let outcomes = if parallel {
+                    execute_tools_parallel(&calls, dispatch, &meta, observer, None, None, None, 0)
+                        .await
+                } else {
+                    execute_tools_sequential(
+                        &calls, dispatch, &meta, observer, None, None, None, 0, None,
+                    )
+                    .await
+                }
+                .unwrap();
+                for (call, completed) in calls.iter().zip(outcomes) {
+                    let outcome = completed.unwrap().outcome;
+                    record(
+                        format!("batch, parallel {parallel}: {}", call.name),
+                        outcome.success,
+                        &outcome.output,
+                    );
+                }
+                for call in calls {
+                    let step = serde_json::json!({"tool": &call.name, "args": call.arguments});
+                    let result = pipeline
+                        .execute(serde_json::json!({"steps": [step], "parallel": parallel}))
+                        .await
+                        .unwrap();
+                    record(
+                        format!("pipeline, parallel {parallel}: {}", call.name),
+                        result.success,
+                        result.error.as_deref().unwrap_or_default(),
+                    );
+                }
+            }
+            if admitted {
+                assert_eq!(ran.len(), 8, "every path works before the change: {ran:?}");
+            } else {
+                assert!(ran.is_empty(), "ran under a withdrawn binding: {ran:?}");
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
