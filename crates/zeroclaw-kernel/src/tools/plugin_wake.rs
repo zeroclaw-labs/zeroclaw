@@ -747,11 +747,14 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                             ),
                         ),
                     };
-                let result = crate::ports::sop::with_inherited_step_scope(
-                    plan.step_scope.clone(),
-                    zeroclaw_spawn::scope_plugin_wake_depth(
-                        plan.depth,
-                        run_wake_turn_with_panic_recovery(cost_ctx.clone(), turn_usage, turn),
+                let result = zeroclaw_spawn::scope_durable_task_id(
+                    Some(plan.task.id.clone()),
+                    crate::ports::sop::with_inherited_step_scope(
+                        plan.step_scope.clone(),
+                        zeroclaw_spawn::scope_plugin_wake_depth(
+                            plan.depth,
+                            run_wake_turn_with_panic_recovery(cost_ctx.clone(), turn_usage, turn),
+                        ),
                     ),
                 )
                 .await;
@@ -985,6 +988,7 @@ async fn admit_wake_task(
         owner_pid: std::process::id(),
         owner_boot_id: owner_boot_id.to_string(),
     };
+    let (parent_id, _) = crate::control_plane::current_parent_link(registry).await;
     registry
         .create(TaskRecord {
             id: task.id.clone(),
@@ -995,7 +999,7 @@ async fn admit_wake_task(
             owner_boot_id: task.owner_boot_id.clone(),
             heartbeat_at: None,
             depth,
-            parent_id: None,
+            parent_id,
             // The originating route is the plugin, not a channel: a wake has no
             // reply target a human could answer.
             originator_route: Some(format!("plugin:{package}")),

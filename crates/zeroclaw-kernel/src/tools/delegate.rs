@@ -4258,9 +4258,12 @@ impl DelegateTool {
                     DelegateAdmission::Prevalidated,
                     target_execution_admission.clone(),
                 ));
-                let worker = zeroclaw_api::REASONING_EFFORT_OVERRIDE.scope(
-                    parent_reasoning_effort,
-                    zeroclaw_api::NATIVE_THINKING_LEVEL.scope(parent_native_level, worker),
+                let worker = zeroclaw_spawn::scope_durable_task_id(
+                    Some(task_id_clone.clone()),
+                    zeroclaw_api::REASONING_EFFORT_OVERRIDE.scope(
+                        parent_reasoning_effort,
+                        zeroclaw_api::NATIVE_THINKING_LEVEL.scope(parent_native_level, worker),
+                    ),
                 );
 
                 // Race the delegation against cancellation
