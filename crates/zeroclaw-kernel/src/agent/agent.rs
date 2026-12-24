@@ -6316,7 +6316,8 @@ impl Agent {
                         >()
                     }) && !interrupted.partial_text.is_empty()
                     {
-                        let marker = crate::i18n::get_required_cli_string("turn-stream-interrupted");
+                        let marker =
+                            crate::i18n::get_required_cli_string("turn-stream-interrupted");
                         let interruption = format!("{}\n\n{marker}", interrupted.partial_text);
                         if committed_response.ends_with(&interruption) {
                             // The canonical replay already exposed the exact
