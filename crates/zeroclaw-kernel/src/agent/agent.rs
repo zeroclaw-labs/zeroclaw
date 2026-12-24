@@ -3695,10 +3695,7 @@ impl Agent {
                 || (live_registry::local_backend(config, agent_alias) && memory.name() == "sqlite"))
         {
             live_registry::RegistryRecipe::capture(
-                &tool_config,
-                agent_alias,
-                &runtime,
-                &memory,
+                &tool_request,
                 capabilities,
                 execution_capability.as_ref(),
                 acp_sessions.as_ref(),
@@ -3719,6 +3716,9 @@ impl Agent {
                 live_config: live_config.clone(),
                 execution_capability,
                 acp_sessions,
+                sandbox: registry_recipe
+                    .as_ref()
+                    .map(|recipe| recipe.sandbox.clone()),
             })?,
             None => tools::supplied_registry_base()?,
         };
@@ -7424,6 +7424,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
@@ -7744,6 +7745,7 @@ mod tests {
             &config,
             None,
             false,
+            None,
             None,
             None,
             None,
