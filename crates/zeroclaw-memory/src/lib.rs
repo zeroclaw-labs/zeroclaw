@@ -221,7 +221,7 @@ where
 /// Whether `timestamp` lies within the inclusive `since`/`until` recall bounds.
 /// RFC3339 values are compared as instants, since stored timestamps keep the
 /// offset of the host that wrote them; anything else keeps the text comparison.
-pub(crate) fn timestamp_in_range(
+pub fn timestamp_in_range(
     timestamp: &str,
     since: Option<&str>,
     until: Option<&str>,
