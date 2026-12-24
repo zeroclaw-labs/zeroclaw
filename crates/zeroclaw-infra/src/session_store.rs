@@ -653,8 +653,51 @@ impl SessionStore {
         messages: &[ChatMessage],
         breadcrumb_present: bool,
     ) -> std::io::Result<()> {
+        let empty = std::collections::BTreeMap::new();
+        self.replace_locked_with_prefixes(_guard, session_key, messages, breadcrumb_present, &empty)
+    }
+
+    fn restore_optional_sidecar(path: &Path, previous: Option<&[u8]>) {
+        match previous {
+            Some(bytes) => {
+                if let Some(parent) = path.parent()
+                    && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent)
+                    && tmp.write_all(bytes).is_ok()
+                    && tmp.flush().is_ok()
+                {
+                    let _ = publish_staged_rewrite(tmp, path);
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn replace_locked_with_prefixes(
+        &self,
+        _guard: &parking_lot::MutexGuard<'_, MutationState>,
+        session_key: &str,
+        messages: &[ChatMessage],
+        breadcrumb_present: bool,
+        prefixes: &std::collections::BTreeMap<usize, String>,
+    ) -> std::io::Result<()> {
         let previous_messages = self.load(session_key);
-        self.rewrite(session_key, messages)?;
+        let prefix_path = self.provider_prefixes_path(session_key);
+        let previous_prefixes = std::fs::read(&prefix_path).ok();
+
+        // Write the prefix sidecar first so a failure (e.g. unwritable or
+        // poisoned sidecar path) aborts before mutating the transcript or
+        // breadcrumb. Subsequent failures roll back earlier writes best-effort
+        // so the new transcript is never left paired with stale row-indexed
+        // prefixes.
+        self.write_provider_prefixes_unlocked(session_key, prefixes)?;
+
+        if let Err(e) = self.rewrite(session_key, messages) {
+            Self::restore_optional_sidecar(&prefix_path, previous_prefixes.as_deref());
+            return Err(e);
+        }
+
         let breadcrumb_write = std::fs::write(
             self.trim_breadcrumb_path(session_key),
             if breadcrumb_present {
@@ -664,11 +707,10 @@ impl SessionStore {
             },
         );
         if let Err(e) = breadcrumb_write {
-            // Best-effort: if this rewrite also fails, the transcript is left
-            // at the new value with the stale flag, and the caller must
-            // reconcile by reloading both files rather than trusting either
-            // write succeeded.
+            // Best-effort: roll back both transcript and prefix sidecar so
+            // they converge back to their pre-replace state together.
             let _ = self.rewrite(session_key, &previous_messages);
+            Self::restore_optional_sidecar(&prefix_path, previous_prefixes.as_deref());
             return Err(e);
         }
         Ok(())
@@ -1078,13 +1120,13 @@ impl SessionBackend for SessionStore {
         prefixes: &std::collections::BTreeMap<usize, String>,
     ) -> std::io::Result<()> {
         let guard = self.mutation_guard()?;
-        let previous_prefixes = self.read_provider_prefixes_unlocked(session_key);
-        self.replace_locked(&guard, session_key, messages, breadcrumb_present)?;
-        if let Err(e) = self.write_provider_prefixes_unlocked(session_key, prefixes) {
-            let _ = self.write_provider_prefixes_unlocked(session_key, &previous_prefixes);
-            return Err(e);
-        }
-        Ok(())
+        self.replace_locked_with_prefixes(
+            &guard,
+            session_key,
+            messages,
+            breadcrumb_present,
+            prefixes,
+        )
     }
 
     fn replace_conversation_state_if_exists(
@@ -2555,5 +2597,100 @@ mod tests {
             .unwrap();
         assert!(reopened.delete_session(key).unwrap());
         assert!(!store.provider_prefixes_path(key).exists());
+    }
+
+    #[test]
+    fn replace_conversation_state_clears_stale_provider_prefixes_sidecar() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let backend: &dyn SessionBackend = &store;
+        let key = "chan_clear_stale";
+
+        backend.append(key, &ChatMessage::user("old turn")).unwrap();
+        backend
+            .set_provider_prefix_for_message(key, "user", "old turn", "[turn-context] old\n\n")
+            .unwrap();
+        assert_eq!(backend.load_provider_prefixes(key).len(), 1);
+        assert!(store.provider_prefixes_path(key).exists());
+
+        backend
+            .replace_conversation_state(key, &[ChatMessage::user("new turn")], false)
+            .unwrap();
+
+        assert_eq!(backend.load(key).len(), 1);
+        assert_eq!(backend.load(key)[0].content, "new turn");
+        assert!(backend.load_provider_prefixes(key).is_empty());
+        assert!(!store.provider_prefixes_path(key).exists());
+    }
+
+    #[test]
+    fn replace_conversation_state_with_prefixes_rolls_back_on_sidecar_failure() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(tmp.path()).unwrap();
+        let backend: &dyn SessionBackend = &store;
+        let key = "chan_sidecar_fail";
+
+        backend
+            .append(key, &ChatMessage::user("pre-replace turn"))
+            .unwrap();
+        backend.set_session_trim_breadcrumb(key, false).unwrap();
+
+        // Poison the prefix sidecar path with a directory so writing it fails.
+        let prefix_path = store.provider_prefixes_path(key);
+        std::fs::create_dir(&prefix_path).unwrap();
+
+        let mut next_prefixes = std::collections::BTreeMap::new();
+        next_prefixes.insert(0, "[turn-context] new\n\n".to_string());
+        let err = backend.replace_conversation_state_with_prefixes(
+            key,
+            &[ChatMessage::user("new trimmed turn")],
+            true,
+            &next_prefixes,
+        );
+        assert!(err.is_err(), "poisoned prefix sidecar path must fail");
+
+        // Neither the transcript nor the breadcrumb may advance when the
+        // prefix sidecar cannot be persisted.
+        let messages = backend.load(key);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "pre-replace turn");
+        assert_eq!(
+            backend.get_session_trim_breadcrumb(key).unwrap(),
+            Some(false)
+        );
+
+        // Now remove the poisoned dir, seed a valid prefix sidecar, and poison
+        // the breadcrumb path instead: both transcript and prefix sidecar must
+        // roll back together.
+        std::fs::remove_dir(&prefix_path).unwrap();
+        backend
+            .set_provider_prefix_for_message(
+                key,
+                "user",
+                "pre-replace turn",
+                "[turn-context] old\n\n",
+            )
+            .unwrap();
+        let breadcrumb_path = store.trim_breadcrumb_path(key);
+        std::fs::remove_file(&breadcrumb_path).unwrap();
+        std::fs::create_dir(&breadcrumb_path).unwrap();
+
+        let err = backend.replace_conversation_state_with_prefixes(
+            key,
+            &[ChatMessage::user("new trimmed turn")],
+            true,
+            &next_prefixes,
+        );
+        assert!(err.is_err(), "poisoned breadcrumb path must fail");
+        let messages = backend.load(key);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "pre-replace turn");
+        assert_eq!(
+            backend
+                .load_provider_prefixes(key)
+                .get(&0)
+                .map(String::as_str),
+            Some("[turn-context] old\n\n")
+        );
     }
 }

@@ -2826,22 +2826,106 @@ fn shift_provider_prefixes_on_drain(
     *prefixes = shifted;
 }
 
-/// Re-apply saved per-row provider prefixes to historical user turns before
-/// sending them to the provider. Returns `(prefix, clean_content)` pairs for
-/// every row modified so a post-loop trim resync can strip and preserve them
-/// accurately.
-fn apply_provider_prefixes(
+/// Return indices of historical user turns that `normalize_cached_channel_turns`
+/// keeps as standalone rows without merging into an adjacent user turn and
+/// without touching any unclosed trailing user row(s). Only these rows are
+/// safe to collapse and re-prefix before normalization.
+fn replayable_standalone_user_indices(turns: &[ChatMessage]) -> std::collections::BTreeSet<usize> {
+    let mut standalone = std::collections::BTreeSet::new();
+    let mut expecting_user = true;
+    let mut last_kept_user: Option<usize> = None;
+
+    for (idx, turn) in turns.iter().enumerate() {
+        match (expecting_user, turn.role.as_str()) {
+            (_, "tool") => {
+                expecting_user = false;
+                last_kept_user = None;
+            }
+            (true, "user") => {
+                standalone.insert(idx);
+                last_kept_user = Some(idx);
+                expecting_user = false;
+            }
+            (false, "assistant") => {
+                expecting_user = true;
+                last_kept_user = None;
+            }
+            (false, "user")
+                if last_kept_user.is_some_and(|prev| {
+                    zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(
+                        &turns[prev].content,
+                    )
+                }) =>
+            {
+                // Kept separate from the breadcrumb row; still must be dropped
+                // if another user turn immediately merges into it below.
+                if let Some(prev) = last_kept_user {
+                    standalone.remove(&prev);
+                }
+                standalone.insert(idx);
+                last_kept_user = Some(idx);
+            }
+            (false, "user")
+                if last_kept_user
+                    .is_some_and(|prev| turns[prev].content.starts_with("[Tool results]\n")) =>
+            {
+                last_kept_user = Some(idx);
+            }
+            (false, "user") => {
+                // `normalize_cached_channel_turns` merges this row into `prev`;
+                // neither row may carry a saved historical prefix.
+                if let Some(prev) = last_kept_user {
+                    standalone.remove(&prev);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(last_idx) = turns.len().checked_sub(1) {
+        standalone.remove(&last_idx);
+    }
+    if let Some(tail_user) = last_kept_user {
+        standalone.remove(&tail_user);
+    }
+    standalone
+}
+
+/// Collapse inline `data:` image markers only at the given standalone
+/// historical user turn indices so subsequent prefix application records the
+/// exact post-collapse clean bytes.
+fn collapse_inline_image_payloads_at(
+    turns: &mut [ChatMessage],
+    indices: &std::collections::BTreeSet<usize>,
+) {
+    for &idx in indices {
+        let Some(turn) = turns.get_mut(idx) else {
+            continue;
+        };
+        if turn.role != "user" || !turn.content.contains("[IMAGE:data:") {
+            continue;
+        }
+        let (_, refs) = zeroclaw_providers::multimodal::parse_image_markers(&turn.content);
+        if refs.iter().any(|r| r.starts_with("data:")) {
+            turn.content = strip_inline_data_image_markers(&turn.content);
+        }
+    }
+}
+
+/// Re-apply saved per-row provider prefixes only to standalone historical user
+/// turns (those in `eligible_indices`). Returns `(prefix, clean_content)` pairs
+/// for every row modified so a post-loop trim resync can strip and preserve
+/// them accurately.
+fn apply_provider_prefixes_at(
     turns: &mut [ChatMessage],
     prefixes: &std::collections::BTreeMap<usize, String>,
-    exclude_last: bool,
+    eligible_indices: &std::collections::BTreeSet<usize>,
 ) -> Vec<(String, String)> {
     let mut applied = Vec::new();
-    let end = if exclude_last {
-        turns.len().saturating_sub(1)
-    } else {
-        turns.len()
-    };
-    for (idx, turn) in turns.iter_mut().take(end).enumerate() {
+    for &idx in eligible_indices {
+        let Some(turn) = turns.get_mut(idx) else {
+            continue;
+        };
         if turn.role != "user" {
             continue;
         }
@@ -2856,6 +2940,25 @@ fn apply_provider_prefixes(
         applied.push((prefix.clone(), clean));
     }
     applied
+}
+
+/// Re-apply saved per-row provider prefixes to historical user turns before
+/// sending them to the provider. Returns `(prefix, clean_content)` pairs for
+/// every row modified so a post-loop trim resync can strip and preserve them
+/// accurately.
+fn apply_provider_prefixes(
+    turns: &mut [ChatMessage],
+    prefixes: &std::collections::BTreeMap<usize, String>,
+    exclude_last: bool,
+) -> Vec<(String, String)> {
+    let mut eligible = replayable_standalone_user_indices(turns);
+    if !exclude_last
+        && let Some(last_idx) = turns.len().checked_sub(1)
+        && turns[last_idx].role == "user"
+    {
+        eligible.insert(last_idx);
+    }
+    apply_provider_prefixes_at(turns, prefixes, &eligible)
 }
 
 /// Compute the exact prefix string (recalled-memory context + channel
@@ -5436,16 +5539,12 @@ fn resync_sender_history_after_trim_with_prefixes(
         // mean the transcript half landed and the breadcrumb half did not
         // (or vice versa), so on error we reload the backend's actual
         // current state below instead of assuming nothing changed.
-        let replace_result = if published_prefixes.is_empty() {
-            store.replace_conversation_state(sender_key, &published_turns, breadcrumb_present)
-        } else {
-            store.replace_conversation_state_with_prefixes(
-                sender_key,
-                &published_turns,
-                breadcrumb_present,
-                &published_prefixes,
-            )
-        };
+        let replace_result = store.replace_conversation_state_with_prefixes(
+            sender_key,
+            &published_turns,
+            breadcrumb_present,
+            &published_prefixes,
+        );
         if let Err(e) = replace_result {
             ::zeroclaw_log::record!(
                 WARN,
@@ -11793,12 +11892,18 @@ async fn process_channel_message_body(
     let known_provider_prefixes = admitted_turn.provider_prefixes;
     let session_prompt_owner = admitted_turn.prompt_owner;
 
-    // Re-apply saved per-row provider prefixes (recalled memory + [turn-context]
-    // preamble) to historical user turns while keeping the durable/UI transcript
-    // clean and leaving the current (last) user turn for fresh composition below.
+    // Collapse inline data-URI images on standalone historical user turns
+    // BEFORE applying saved provider prefixes so `applied_prior_prefixes`
+    // records the exact post-collapse clean content and prefixes are never
+    // scanned for image markers or stacked onto merged/unclosed user turns.
     let mut replay_turns = known_prefix.clone();
-    let applied_prior_prefixes =
-        apply_provider_prefixes(&mut replay_turns, &known_provider_prefixes, true);
+    let replayable_user_indices = replayable_standalone_user_indices(&replay_turns);
+    collapse_inline_image_payloads_at(&mut replay_turns, &replayable_user_indices);
+    let applied_prior_prefixes = apply_provider_prefixes_at(
+        &mut replay_turns,
+        &known_provider_prefixes,
+        &replayable_user_indices,
+    );
 
     // Build history from per-sender conversation cache.
     let mut prior_turns = provider_ready_cached_turns(replay_turns);
@@ -13046,7 +13151,14 @@ async fn process_channel_message_body(
             )
     });
 
-    let current_turn_provider_prefix =
+    // Do not persist a provider prefix for an unclosed cancellation (no
+    // assistant closure will follow), so a subsequent merged turn cannot
+    // inherit a cancelled turn's `[turn-context]`.
+    let turn_left_unclosed_cancellation =
+        matches!(llm_result, LlmExecutionResult::Cancelled) && completed_turn_messages.is_empty();
+    let current_turn_provider_prefix = if turn_left_unclosed_cancellation {
+        None
+    } else {
         outgoing_user_turn_composed_content
             .as_deref()
             .and_then(|composed| {
@@ -13056,7 +13168,8 @@ async fn process_channel_message_body(
                     &outgoing_channel_prefix,
                     channel_injected_memory_preamble.as_ref(),
                 )
-            });
+            })
+    };
 
     // Attribute the closing event to the final route and attach aggregate
     // usage. Explicit completion records the normal duration; the guard's
@@ -19965,16 +20078,12 @@ fn hydrate_session_transcript(
     // reconciliation instead of converging.
     if truncated || durable_crumb != Some(crumb_present) {
         let persist_result = if truncated {
-            if provider_prefixes.is_empty() {
-                store.replace_conversation_state(session_key, &msgs, crumb_present)
-            } else {
-                store.replace_conversation_state_with_prefixes(
-                    session_key,
-                    &msgs,
-                    crumb_present,
-                    &provider_prefixes,
-                )
-            }
+            store.replace_conversation_state_with_prefixes(
+                session_key,
+                &msgs,
+                crumb_present,
+                &provider_prefixes,
+            )
         } else {
             store.set_session_trim_breadcrumb(session_key, crumb_present)
         };
@@ -60148,6 +60257,125 @@ api_key = "other-key"
         assert_eq!(prefixes.get(&0).map(String::as_str), Some(prior_prefix));
         assert_eq!(prefixes.get(&1), None);
         assert_eq!(prefixes.get(&2).map(String::as_str), Some(cur_prefix));
+    }
+
+    #[test]
+    fn historical_image_turn_strips_saved_prefix_after_inline_collapse_on_trim() {
+        let img_prefix =
+            "[Memory context] recalled [/Memory context]\n\n[turn-context] id=img-1\n\n\n\n";
+        let img_raw = "[2026-12-24 10:00:00 UTC] look [IMAGE:data:image/png;base64,AAAA]";
+        let cur_prefix = "[turn-context] id=cur-2\n\n\n\n";
+        let cur_raw = "[2026-12-24 10:01:00 UTC] follow-up";
+
+        let mut replay_turns = vec![
+            ChatMessage::user("older turn"),
+            ChatMessage::assistant("older reply"),
+            ChatMessage::user(img_raw),
+            ChatMessage::assistant("image reply"),
+            ChatMessage::user(cur_raw),
+        ];
+        let mut saved_prefixes = std::collections::BTreeMap::new();
+        saved_prefixes.insert(2, img_prefix.to_string());
+
+        let replayable = replayable_standalone_user_indices(&replay_turns);
+        collapse_inline_image_payloads_at(&mut replay_turns, &replayable);
+        let applied = apply_provider_prefixes_at(&mut replay_turns, &saved_prefixes, &replayable);
+        let mut prior_turns = provider_ready_cached_turns(replay_turns);
+        collapse_inline_image_payloads(&mut prior_turns);
+
+        // Simulate a trim that dropped the oldest exchange (indices 0..2) and
+        // kept the image turn plus the current turn (already composed).
+        let cur_composed = format!("{cur_prefix}{cur_raw}");
+        let mut retained = prior_turns[2..].to_vec();
+        retained.last_mut().unwrap().content = cur_composed.clone();
+
+        let (cleaned, prefixes) = strip_saved_prefixes_before_persist(
+            &retained,
+            Some(cur_raw),
+            Some(&cur_composed),
+            Some(cur_prefix),
+            &applied,
+        );
+
+        assert!(!cleaned[0].content.contains("[turn-context]"));
+        assert!(!cleaned[0].content.contains("[Memory context]"));
+        assert!(
+            cleaned[0]
+                .content
+                .contains("[Image attachment omitted from history]")
+        );
+        assert!(!cleaned[0].content.contains("data:image/png"));
+        assert_eq!(prefixes.get(&0).map(String::as_str), Some(img_prefix));
+        assert_eq!(cleaned[2].content, cur_raw);
+        assert_eq!(prefixes.get(&2).map(String::as_str), Some(cur_prefix));
+    }
+
+    #[test]
+    fn apply_provider_prefixes_skips_unclosed_and_merged_user_turns() {
+        // Case 1: unclosed cancelled turn directly before current user turn.
+        let mut trailing = vec![ChatMessage::user("m1"), ChatMessage::user("m2")];
+        let mut prefixes = std::collections::BTreeMap::new();
+        prefixes.insert(0, "[turn-context] message_id=m1\n\n".to_string());
+        let applied = apply_provider_prefixes(&mut trailing, &prefixes, true);
+        assert!(applied.is_empty());
+        assert_eq!(trailing[0].content, "m1");
+
+        // Case 2: cancelled turn followed by another sender's turn that merges
+        // into it during normalization before the assistant reply.
+        let mut merged = vec![
+            ChatMessage::user("alice m1"),
+            ChatMessage::user("bob m2"),
+            ChatMessage::assistant("bob reply"),
+            ChatMessage::user("alice m3"),
+        ];
+        let applied_merged = apply_provider_prefixes(&mut merged, &prefixes, true);
+        assert!(applied_merged.is_empty());
+        assert_eq!(merged[0].content, "alice m1");
+    }
+
+    #[test]
+    fn hydrate_session_transcript_clears_stale_jsonl_prefixes_when_truncation_drops_them() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap();
+        let backend: &dyn zeroclaw_infra::session_backend::SessionBackend = &store;
+        let key = "jsonl_trunc_stale_prefix";
+
+        // Seed more than MAX_CHANNEL_HISTORY messages where only the earliest
+        // (soon-to-be-dropped) user row has a saved provider prefix.
+        backend
+            .append(key, &ChatMessage::user("dropped-0"))
+            .unwrap();
+        backend
+            .set_provider_prefix_for_message(
+                key,
+                "user",
+                "dropped-0",
+                "[turn-context] stale-dropped\n\n",
+            )
+            .unwrap();
+        for i in 1..(MAX_CHANNEL_HISTORY + 4) {
+            let msg = if i % 2 == 1 {
+                ChatMessage::assistant(format!("a-{i}"))
+            } else {
+                ChatMessage::user(format!("u-{i}"))
+            };
+            backend.append(key, &msg).unwrap();
+        }
+        assert_eq!(backend.load_provider_prefixes(key).len(), 1);
+
+        let hydrated = hydrate_session_transcript(backend, key)
+            .expect("hydration must succeed")
+            .expect("session must be non-empty");
+        assert!(hydrated.provider_prefixes.is_empty());
+        assert!(
+            backend.load_provider_prefixes(key).is_empty(),
+            "truncated JSONL store must not retain stale provider prefixes"
+        );
+        // A second hydration reload must also observe no stale prefix on row 0.
+        let reloaded = hydrate_session_transcript(backend, key)
+            .expect("reload must succeed")
+            .expect("session must be non-empty");
+        assert!(reloaded.provider_prefixes.is_empty());
     }
 
     #[tokio::test]

@@ -227,7 +227,7 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
         );
 
         // 2. The follow-up is accepted as first sent. For exact-prefix KV
-        //    cache replay (#13549), the prior user turn replays its own saved
+        //    cache replay, the prior user turn replays its own saved
         //    `[turn-context]` preamble (`message_id=m1`) and the current turn
         //    carries its own (`message_id=m2`), with no stacking.
         let calls_before_follow_up = provider.calls.load(Ordering::SeqCst);
