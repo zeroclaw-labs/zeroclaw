@@ -283,7 +283,7 @@ async fn run_tool_call_loop_executes_queued_sop_steps_after_sop_execute() {
     let engine = Arc::new(Mutex::new(engine));
     let tools_registry =
         crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
-            crate::tools::SopExecuteTool::new(Arc::clone(&engine)),
+            crate::sop::tools::SopExecuteTool::new(Arc::clone(&engine)),
         )]);
 
     let mut history = vec![
@@ -535,7 +535,7 @@ async fn run_tool_call_loop_enforces_sop_step_tool_scope() {
         let seen_scope = Arc::new(Mutex::new(None));
         let denied_invocations = Arc::new(AtomicUsize::new(0));
         let tools_registry = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
-            Box::new(crate::tools::SopExecuteTool::new(Arc::clone(&engine))),
+            Box::new(crate::sop::tools::SopExecuteTool::new(Arc::clone(&engine))),
             mock_tool("tool_search"),
             Box::new(CountingTool::new(
                 "allowed_tool",

@@ -33259,7 +33259,7 @@ mod tests {
             engine
                 .lock()
                 .unwrap()
-                .active_dispatch_dedup_lookup(sop_name, dedup_key),
+                .active_dispatch_dedup_for_test(sop_name, dedup_key),
             None,
             "a terminal run must not keep suppressing a retry of the same work item"
         );
@@ -33292,7 +33292,7 @@ mod tests {
             "a run whose driver was refused is settled, not left active"
         );
         assert_eq!(
-            guard.active_dispatch_dedup_lookup(sop_name, dedup_key),
+            guard.active_dispatch_dedup_for_test(sop_name, dedup_key),
             None,
             "the producer key must not point at a run nothing will advance"
         );

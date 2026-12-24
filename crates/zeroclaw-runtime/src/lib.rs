@@ -28,7 +28,6 @@ pub use zeroclaw_kernel::announcement;
 pub use zeroclaw_config::browse;
 pub use zeroclaw_security::approval;
 
-pub mod calendar;
 pub mod composition;
 pub use zeroclaw_kernel::control_plane;
 // Re-export observability from zeroclaw-observability crate.
@@ -68,8 +67,11 @@ pub mod rpc;
 pub use zeroclaw_security::security;
 pub use zeroclaw_service as service;
 pub mod skills;
-pub mod sop;
 pub use zeroclaw_kernel::subagent;
+// The SOP and calendar modules now live in `crates/zeroclaw-sop`; re-exports here
+// preserve existing `zeroclaw_runtime::sop::*` and `zeroclaw_runtime::calendar::*`
+// paths so downstream crates and open PRs don't churn on move days.
+pub use zeroclaw_sop::{calendar, sop};
 pub mod tools;
 pub use zeroclaw_tools::verifiable_intent;
 pub use zeroclaw_tunnel as tunnel;

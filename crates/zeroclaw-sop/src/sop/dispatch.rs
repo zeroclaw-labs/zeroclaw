@@ -656,7 +656,7 @@ pub async fn dispatch_sop_event_to_deduplicated(
 
 /// Keeps a caller's authority valid until a synchronous SOP effect finishes.
 /// Callbacks must return this guard rather than just checking and releasing it.
-pub(crate) trait SopEffectGuard {}
+pub trait SopEffectGuard {}
 impl<T> SopEffectGuard for T {}
 
 type SopAdmissionCheck<'a> =
@@ -666,7 +666,7 @@ type SopAdmissionCheck<'a> =
 /// lock after decision-model waits, against the procedure that will actually
 /// start (including when a producer key would coalesce). No policy is stored on
 /// the engine or carried into running steps. Trusted non-RPC callers omit it.
-pub(crate) async fn dispatch_sop_event_to_authorized(
+pub async fn dispatch_sop_event_to_authorized(
     engine: &Arc<Mutex<SopEngine>>,
     audit: &SopAuditLogger,
     event: SopEvent,
@@ -4347,7 +4347,7 @@ mod tests {
         }
 
         /// Sends real events through dispatch with a live System One model.
-        /// Jev: `TYPESAFE_API_KEY=... cargo test -p zeroclaw-runtime live_decision -- --ignored --nocapture`
+        /// Jev: `TYPESAFE_API_KEY=... cargo test -p zeroclaw-sop live_decision -- --ignored --nocapture`
         /// Laya: also set `SYSTEMONE_BASE_URL=http://127.0.0.1:8000 SYSTEMONE_MODEL=laya`.
         #[tokio::test]
         #[ignore = "calls a live decision model"]

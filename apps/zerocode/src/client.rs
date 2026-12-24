@@ -5983,7 +5983,7 @@ mod sop_method_tests {
     }
 
     /// Wire fixture mirrored by `sop::graph` serialization tests in
-    /// zeroclaw-runtime. If this shape drifts, fix both sides together.
+    /// zeroclaw-sop. If this shape drifts, fix both sides together.
     fn graph_fixture() -> serde_json::Value {
         json!({
             "nodes": [

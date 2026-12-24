@@ -527,7 +527,7 @@ pub struct MethodContract {
 /// the owning crate so the contract document can say where to look.
 pub const EXTERNAL_TYPES: &[(&str, &str)] = &[
     // zeroclaw-runtime: fields are runtime-owned types (diagnostics, cron
-    // jobs, skill frontmatter, quickstart descriptors, SOP definitions).
+    // jobs, skill frontmatter, quickstart descriptors).
     ("DoctorRunResult", "zeroclaw-runtime"),
     ("SessionNewParams", "zeroclaw-runtime"),
     ("CronListResult", "zeroclaw-runtime"),
@@ -542,9 +542,10 @@ pub const EXTERNAL_TYPES: &[(&str, &str)] = &[
     ("QuickstartValidateResult", "zeroclaw-runtime"),
     ("QuickstartApplyResult", "zeroclaw-runtime"),
     ("QuickstartDismissParams", "zeroclaw-runtime"),
-    ("Sop", "zeroclaw-runtime"),
-    ("RunOverlay", "zeroclaw-runtime"),
-    ("TriggerSourceRegistry", "zeroclaw-runtime"),
+    // zeroclaw-sop: SOP definitions, run overlays and the trigger registry.
+    ("Sop", "zeroclaw-sop"),
+    ("RunOverlay", "zeroclaw-sop"),
+    ("TriggerSourceRegistry", "zeroclaw-sop"),
     // zeroclaw-api: JSON-RPC envelope-adjacent request types without schema
     // derives.
     ("FsListDirRequest", "zeroclaw-api"),

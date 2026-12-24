@@ -190,6 +190,7 @@ assert_selection "dynamically consumed plugin fixture" full '[]' 'Dynamically co
 for plugin_path in \
     'crates/zeroclaw-plugins/src/lib.rs' \
     'crates/zeroclaw-runtime/src/lib.rs' \
+    'crates/zeroclaw-sop/src/sop/engine.rs' \
     'crates/zeroclaw-config/src/lib.rs' \
     'tests/plugin_channel_runtime_e2e.rs' \
     'Cargo.toml' \
@@ -407,7 +408,7 @@ run(["scripts/install_windows_prebuilt.ps1"], (True, False, False, True))
 run(["docs/book/src/setup/windows.md"], (False, False, False, True))
 run(["setup.bat"], (True, True, True, True))
 run(["scripts/ci/windows_prebuilt.test.ps1"], (True, True, True, True))
-run(["crates/zeroclaw-runtime/src/sop/engine.rs", "src/main.rs"], (True, False, False, False))
+run(["crates/zeroclaw-runtime/src/rpc/dispatch.rs", "src/main.rs"], (True, False, False, False))
 run(["crates/zeroclaw-gateway/Cargo.toml"], (True, False, False, False))
 run(["crates/zeroclaw-gateway/build.rs"], (True, False, False, False))
 run(["crates/zeroclaw-config/src/lib.rs"], (True, True, False, True))

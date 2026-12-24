@@ -153,7 +153,7 @@ the instance.
 - ACP session store: `crates/zeroclaw-infra/src/acp_session_store.rs`
 - RPC live sessions: `crates/zeroclaw-runtime/src/rpc/session.rs`
 - Cron persistence: `crates/zeroclaw-runtime/src/cron/store.rs`
-- SOP persistence: `crates/zeroclaw-runtime/src/sop/store/`
+- SOP persistence: `crates/zeroclaw-sop/src/sop/store/`
 - Background task and goal supervision: `crates/zeroclaw-runtime/src/control_plane/`
 - Background delegation results: `crates/zeroclaw-runtime/src/tools/delegate.rs`
 - Logs: `crates/zeroclaw-log/`

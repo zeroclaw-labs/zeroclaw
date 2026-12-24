@@ -2257,6 +2257,16 @@ impl SopEngine {
             })
     }
 
+    /// The run a semantic producer key names, for tests outside this crate.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn active_dispatch_dedup_for_test(
+        &self,
+        sop_name: &str,
+        dedup_key: &str,
+    ) -> Option<String> {
+        self.active_dispatch_dedup_lookup(sop_name, dedup_key)
+    }
+
     /// Remember a semantic producer key for the run that just started.
     pub(crate) fn record_active_dispatch_dedup(
         &mut self,
@@ -2412,7 +2422,7 @@ impl SopEngine {
     /// Scope a synchronous RPC effect to a view of the canonical store that
     /// cannot wait behind a connection/writer lock while authority is held.
     /// Restore the ordinary store on success and on every returned error.
-    pub(crate) fn with_nonblocking_store<T>(
+    pub fn with_nonblocking_store<T>(
         &mut self,
         effect: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
@@ -19114,7 +19124,7 @@ type = "manual"
         // PausedCheckpoint to approve_step, because resolve_gate reports NotWaiting
         // for it. Without that routing the tool answers "not waiting for approval"
         // and a deterministic run is stuck unresumable through every surface.
-        use crate::tools::SopApproveTool;
+        use crate::sop::tools::SopApproveTool;
         use zeroclaw_api::tool::Tool;
 
         let mut engine = engine_with_sops(vec![deterministic_sop("det-cp")]);

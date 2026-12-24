@@ -20,7 +20,8 @@ flowchart TB
     end
 
     subgraph Core["Core"]
-        RT["zeroclaw-runtime<br/>agent loop · security · SOP · cron · subagents"]
+        RT["zeroclaw-runtime<br/>agent loop · security · cron · subagents"]
+        SOP["zeroclaw-sop<br/>procedures · approvals · triggers"]
         MEM["zeroclaw-memory<br/>SQLite · embeddings · consolidation"]
         CFG["zeroclaw-config<br/>schema · autonomy · secrets"]
     end
@@ -29,6 +30,7 @@ flowchart TB
     UI --> GW
     CH --> RT
     GW --> RT
+    RT --> SOP
     RT --> PR
     RT --> TL
     RT --> MEM
@@ -41,7 +43,8 @@ flowchart TB
 
 | Crate | Role |
 |---|---|
-| `zeroclaw-runtime` | Agent loop, security policy enforcement, SOP engine, cron scheduler, SubAgents, RPC layer for zerocode |
+| `zeroclaw-runtime` | Agent loop, security policy enforcement, cron scheduler, SubAgents, RPC layer for zerocode |
+| `zeroclaw-sop` | SOP engine and run stores, approvals, triggers, `sop_*` tools, calendar poller |
 | `zeroclaw-config` | TOML schema, secrets encryption, autonomy levels, workspace resolution |
 | `zeroclaw-api` | Public traits: `ModelProvider`, `Channel`, `Tool`, `Memory`, `Observer`, `RuntimeAdapter`, and `Peripheral`. The kernel ABI |
 | `zeroclaw-providers` | All LLM client impls (Anthropic, OpenAI, Ollama, ...) plus hint-based routing, retry, cooldown, and cross-profile fallback |
