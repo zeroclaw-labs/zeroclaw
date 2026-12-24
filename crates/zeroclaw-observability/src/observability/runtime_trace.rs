@@ -39,8 +39,9 @@ pub fn init_from_config(
 /// the installed sink's identity once. Mode and destination still require a
 /// reload and may be ahead of the active writer in the published config.
 pub fn bind_rolling_limit(live: zeroclaw_config::live::LiveConfigHandle) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use zeroclaw_config::schema::LogPersistence;
-    let (data_dir, configured_path, active) = {
+    let (data_dir, configured_path, active, limit) = {
         let config = live.read();
         if config.observability.log_persistence != LogPersistence::Rolling {
             return Ok(());
@@ -49,17 +50,25 @@ pub fn bind_rolling_limit(live: zeroclaw_config::live::LiveConfigHandle) -> anyh
             config.data_dir.clone(),
             config.observability.log_persistence_path.clone(),
             resolve_trace_path(&config.observability, &config.data_dir),
+            config.observability.log_persistence_max_entries,
         )
     };
+    let applied = AtomicUsize::new(limit);
     zeroclaw_log::writer::bind_rolling_limit(&active, move || {
-        // A publisher can be queued behind a caller awaiting a log flush.
-        // Keep the last applied cap and try again on the next append.
+        // The writer must not wait for the config: a publisher can be queued
+        // behind a caller that awaits a log flush. Until it can read the
+        // config the cap is unknown, as it may just have been raised.
         let config = live.try_read()?;
         let obs = &config.observability;
-        (obs.log_persistence == LogPersistence::Rolling
+        if obs.log_persistence == LogPersistence::Rolling
             && config.data_dir == data_dir
-            && obs.log_persistence_path == configured_path)
-            .then_some(obs.log_persistence_max_entries)
+            && obs.log_persistence_path == configured_path
+        {
+            applied.store(obs.log_persistence_max_entries, Ordering::Relaxed);
+        }
+        // The published config can describe a log that only a reload opens.
+        // Until then the open file keeps the last cap read for it.
+        Some(applied.load(Ordering::Relaxed))
     })
 }
 
@@ -99,51 +108,81 @@ pub fn find_event_by_id(path: &Path, id: &str) -> anyhow::Result<Option<LogEvent
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeroclaw_config::{live::LiveConfig, schema::Config};
+    use std::time::{Duration, Instant};
+    use zeroclaw_config::{
+        live::LiveConfig,
+        schema::{Config, LogPersistence},
+    };
+
+    fn rolling_config(data_dir: &Path, limit: usize) -> Config {
+        let mut config = Config {
+            data_dir: data_dir.to_owned(),
+            ..Default::default()
+        };
+        config.observability.log_persistence = LogPersistence::Rolling;
+        config.observability.log_persistence_max_entries = limit;
+        config
+    }
+
+    /// Records row `number` and returns the numbers the log then holds.
+    fn append(number: usize) -> Vec<usize> {
+        let mut event = LogEvent::new(
+            zeroclaw_log::Severity::Info,
+            "fixture",
+            zeroclaw_log::EventCategory::Agent,
+        );
+        event.message = Some(number.to_string());
+        zeroclaw_log::record_event(event);
+        zeroclaw_log::flush_within(Duration::from_secs(10)).unwrap();
+        std::fs::read_to_string(zeroclaw_log::active_log_path().unwrap())
+            .unwrap()
+            .lines()
+            .map(|row| {
+                let event: LogEvent = serde_json::from_str(row).unwrap();
+                event.message.unwrap().parse().unwrap()
+            })
+            .collect()
+    }
 
     /// A caller can wait for the writer while it holds a config read, with a
-    /// publisher queued behind that read. The writer has to get past the row
-    /// without the config, or the three wait on each other.
+    /// publisher queued behind that read. The writer has to get past its rows
+    /// without the config, or the three wait on each other. The cap may have
+    /// been raised since the writer last read it, so those rows trim nothing.
     #[test]
     fn the_writer_does_not_wait_for_a_queued_publisher() {
         let _writer = zeroclaw_log::__private_test_writer_lock();
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config {
-            data_dir: dir.path().to_owned(),
-            ..Default::default()
-        };
-        config.observability.log_persistence_max_entries = 3;
+        let config = rolling_config(dir.path(), 3);
         init_from_config(&config.observability, dir.path());
         let live = LiveConfig::new(config);
         bind_rolling_limit(live.handle()).unwrap();
-        let path = zeroclaw_log::active_log_path().unwrap();
-        let append = || {
-            zeroclaw_log::record_event(LogEvent::new(
-                zeroclaw_log::Severity::Info,
-                "fixture",
-                zeroclaw_log::EventCategory::Agent,
-            ));
-            zeroclaw_log::flush_within(std::time::Duration::from_secs(10)).unwrap();
-            std::fs::read_to_string(&path).unwrap().lines().count()
+        let publish = |limit| {
+            let mut next = live.handle().snapshot();
+            next.observability.log_persistence_max_entries = limit;
+            live.publish(live.next_revision().unwrap(), next).unwrap();
         };
-        assert_eq!(append(), 1);
-        assert_eq!(append(), 2);
+        publish(2);
+        assert_eq!(append(1), [1]);
+        assert_eq!(append(2), [1, 2]);
+        publish(100);
 
         let handle = live.handle();
         std::thread::scope(|scope| {
             let read = handle.read();
-            let mut next = (*read).clone();
-            next.observability.log_persistence_max_entries = 1;
-            let revision = live.next_revision().unwrap();
+            let (revision, unchanged) = (live.next_revision().unwrap(), (*read).clone());
             let publisher = live.clone();
-            scope.spawn(move || publisher.publish(revision, next).unwrap());
+            scope.spawn(move || publisher.publish(revision, unchanged).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(10);
             while handle.try_read().is_some() {
+                assert!(Instant::now() < deadline, "no publisher queued");
                 std::thread::yield_now();
             }
-            assert_eq!(append(), 3, "the last applied cap stays in force");
+            assert_eq!(append(3), [1, 2, 3]);
+            assert_eq!(append(4), [1, 2, 3, 4]);
             drop(read);
         });
-        assert_eq!(append(), 1, "the next row applies the published cap");
+        publish(1);
+        assert_eq!(append(5), [5], "the next lookup that succeeds trims again");
     }
 
     #[test]

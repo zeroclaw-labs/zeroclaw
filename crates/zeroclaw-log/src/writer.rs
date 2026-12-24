@@ -42,7 +42,7 @@ use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -158,26 +158,9 @@ enum WriterJob {
 /// `flush_for_test` to short-circuit on a dead worker rather than block.
 type WorkerDead = Arc<AtomicBool>;
 
-/// A rolling writer's row cap, looked up as it writes. Optional, installed
-/// once for this writer's lifetime. The log crate cannot depend on the config
-/// crate. Only the disk worker invokes the lookup.
-struct RollingLimit {
-    resolve: Box<dyn Fn() -> Option<usize> + Send + Sync>,
-    /// The cap in force. The installed file keeps the last applied one while
-    /// its replacement awaits reload.
-    applied: AtomicUsize,
-}
-
-impl RollingLimit {
-    /// The cap for one append. Sample once per append, so that the decision to
-    /// trim and the trim itself use the same number.
-    fn sample(&self) -> usize {
-        if let Some(next) = (self.resolve)() {
-            self.applied.store(next.max(1), Ordering::Relaxed);
-        }
-        self.applied.load(Ordering::Relaxed)
-    }
-}
+/// Looks up a rolling writer's row cap. The log crate cannot depend on the
+/// config crate. Only the disk worker calls it.
+type RollingLimit = Box<dyn Fn() -> Option<usize> + Send + Sync>;
 
 /// Why an event did not reach the log file. The discriminant indexes
 /// `LostEvents::counts`.
@@ -535,8 +518,9 @@ pub fn init_from_config(config: &LogConfig, workspace_dir: &Path) {
 }
 
 /// Bind a live row count to this installation's rolling file. The lookup
-/// returns `None` when a pending storage change targets a different sink.
-/// An old generation cannot replace a writer's existing binding.
+/// returns `None` when it cannot tell the cap at that moment: the row is kept
+/// and the trim left to a later one, because nothing restores what a stale cap
+/// discards. An old generation cannot replace a writer's existing binding.
 pub fn bind_rolling_limit(
     path: &Path,
     resolve: impl Fn() -> Option<usize> + Send + Sync + 'static,
@@ -553,10 +537,7 @@ pub fn bind_rolling_limit(
     state
         .shared
         .rolling_limit
-        .set(RollingLimit {
-            resolve: Box::new(resolve),
-            applied: AtomicUsize::new(state.policy.max_entries),
-        })
+        .set(Box::new(resolve))
         .map_err(|_| anyhow::anyhow!("rolling limit already bound"))
 }
 
@@ -1415,11 +1396,12 @@ fn append_row(state: &Arc<WorkerState>, value: &Value, check_tail: bool) -> Resu
 fn maintain_after_append(state: &Arc<WorkerState>) -> Result<()> {
     match state.policy.storage {
         StoragePolicy::Rolling => {
-            let max_entries = state
-                .shared
-                .rolling_limit
-                .get()
-                .map_or(state.policy.max_entries, RollingLimit::sample);
+            // One lookup per append, so that the decision to trim and the
+            // trim itself use the same number.
+            let max_entries = match state.shared.rolling_limit.get() {
+                Some(resolve) => resolve().map_or(usize::MAX, |limit| limit.max(1)),
+                None => state.policy.max_entries,
+            };
             trim_rolling_window(state, max_entries)?;
         }
         StoragePolicy::Rotating => {
@@ -3360,6 +3342,21 @@ mod tests {
         state.worker_dead.store(false, Ordering::Release);
     }
 
+    /// Installs a limit the test can change, `None` being a failed lookup.
+    fn bind_test_limit(
+        state: &Arc<WorkerState>,
+        limit: Option<usize>,
+    ) -> Arc<parking_lot::Mutex<Option<usize>>> {
+        let limit = Arc::new(parking_lot::Mutex::new(limit));
+        let current = Arc::clone(&limit);
+        let bound = state
+            .shared
+            .rolling_limit
+            .set(Box::new(move || *current.lock()));
+        assert!(bound.is_ok());
+        limit
+    }
+
     /// The worker also writes rows no producer queued. One of those trimming
     /// by the cap this writer started with would discard history that a
     /// raised limit keeps, and nothing can restore it.
@@ -3388,6 +3385,30 @@ mod tests {
         }
         assert!(logged.iter().any(|m| m == "from-the-worker"), "{logged:?}");
         assert_eq!(lost_event_notices(&path).len(), 1);
+    }
+
+    /// The limit may have been raised since the writer last read it. A row
+    /// that cannot look it up is kept and counted, and trims nothing.
+    #[test]
+    fn a_failed_limit_lookup_leaves_the_trim_to_a_later_row() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 2);
+        let limit = bind_test_limit(&state, None);
+        let rows_after = |message: &str| {
+            append_event(&state, message);
+            logged_messages(&state.policy.path).len()
+        };
+        assert_eq!(
+            [1, 2, 3, 4].map(|i| rows_after(&format!("row-{i}"))),
+            [1, 2, 3, 4]
+        );
+        *limit.lock() = Some(3);
+        assert_eq!(rows_after("row-5"), 3);
+        *limit.lock() = None;
+        assert_eq!([6, 7].map(|i| rows_after(&format!("row-{i}"))), [4, 5]);
+        *limit.lock() = Some(1);
+        assert_eq!(rows_after("row-8"), 1);
     }
 
     #[test]
