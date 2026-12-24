@@ -2283,7 +2283,7 @@ mod tests {
             .get_mut("refused_token")
             .unwrap()
             .bot_token = "41:AFTER-TEST-TOKEN".into();
-        let authority = LiveConfigAuthority::new(config.clone());
+        let authority = LiveConfigAuthority::for_tests(config.clone());
         let owner: Arc<dyn TelegramRotation> = Arc::new(Unconfirmed);
         authority.register_telegram_rotation("refused_token", owner.clone());
         let commit = authority.begin_config_commit().await.unwrap();
@@ -2350,7 +2350,7 @@ mod tests {
             .get_mut("refused_listener")
             .unwrap()
             .enabled = true;
-        let authority = LiveConfigAuthority::new(config.clone());
+        let authority = LiveConfigAuthority::for_tests(config.clone());
         let owner = Arc::new(Refusing);
         authority.register_listener_owner(owner.clone());
         let mut commit = authority.begin_config_commit().await.unwrap();
