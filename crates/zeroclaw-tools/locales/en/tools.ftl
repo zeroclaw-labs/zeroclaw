@@ -19,6 +19,9 @@ tool-backup = Create, list, verify, and restore shared data directory backups
 tool-browser = Web/browser automation with pluggable backends (agent-browser, rust-native, computer_use). Supports DOM actions plus optional OS-level actions (mouse_move, mouse_click, mouse_drag, key_type, key_press, screen_capture) through a computer-use sidecar. Use 'snapshot' to map interactive elements to refs (@e1, @e2). Enforces browser.allowed_domains for open actions.
 tool-browser-error-zero-timeout = browser.timeout_secs must be > 0
 tool-browser-error-action-timeout = agent-browser '{ $action }' timed out after { $seconds }s (browser.timeout_secs); the subprocess was killed
+tool-browser-error-probe-timeout = browser.backend='{ $backend }': agent-browser did not answer '--version' within { $seconds }s, so it was treated as unavailable. Check that `agent-browser --version` returns promptly on this host.
+tool-browser-error-auto-probe-timeout = browser.backend='auto' found no usable backend: agent-browser did not answer '--version' within { $seconds }s, and neither rust-native nor computer-use is available. Check that `agent-browser --version` returns promptly on this host.
+tool-browser-error-auto-probe-timeout-computer-use = browser.backend='auto' found no usable backend: agent-browser did not answer '--version' within { $seconds }s, rust-native is unavailable and computer-use is invalid ({ $error }). Check that `agent-browser --version` returns promptly on this host.
 
 tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI for interacting with web applications like Teams, Outlook, Jira, Confluence
 
@@ -455,6 +458,12 @@ tool-native-ssh-exit-255 = SSH returned status 255; this may be a remote command
 tool-native-ssh-latched = This SSH transport already failed in this task and will not reconnect.
 tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-managed known-hosts configuration.
 tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
+
+# send_via: external-peer routes
+tool-send-via-error-no-routed-peer = Peer group '{ $group }' has no routed external peer on '{ $channel }'. This channel identifies external peers by user, not by a place to post, so delivery needs an explicit route: add [peer_groups.{ $group }.routes."<peer>"] with destination = "<where to post>"
+tool-send-via-error-routes-unsupported = Peer group '{ $group }' sets routes, but '{ $channel }' does not support peer routes; remove [peer_groups.{ $group }.routes] or use a channel that supports them
+tool-send-via-error-several-routed-peers = Peer group '{ $group }' has several routed external peers on '{ $channel }' ({ $peers }), so send_via cannot choose one; use send_message_to_peer to address one peer
+tool-send-via-error-route-conflict = External peer '{ $peer }' is routed differently on '{ $channel }' by peer groups { $groups }; make those routes agree or keep the route in one group
 
 tool-send-via-error-no-active-reply = No active channel reply to redirect. To start or resume a conversation, call send_via with both `target` and a non-empty `body`.
 
