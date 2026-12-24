@@ -4041,9 +4041,10 @@ fn find_close_tag_json_aware(input: &str, close_tag: &str) -> Option<usize> {
 }
 
 /// Names of the known tools that protocol objects embedded in `text` invoke,
-/// in order of first appearance and without duplicates, spelled as the model
-/// wrote them. Empty when no known tool is named. Used to tell the model which
-/// call was withheld, so a refusal cannot be mistaken for a completed action.
+/// in order of first appearance, spelled as the model wrote them without
+/// surrounding whitespace. Spellings that differ only in ASCII case count as one
+/// name. Empty when no known tool is named. Used to tell the model which call was
+/// withheld, so a refusal cannot be mistaken for a completed action.
 pub fn embedded_tool_protocol_known_tool_names(
     text: &str,
     known_tool_names: &HashSet<String>,
@@ -4058,6 +4059,15 @@ pub fn embedded_tool_protocol_known_tool_names(
     names
 }
 
+fn push_known_tool_name(name: &str, known_tool_names: &HashSet<String>, names: &mut Vec<String>) {
+    let name = name.trim();
+    if names_known_tool(name, known_tool_names)
+        && !names.iter().any(|seen| seen.eq_ignore_ascii_case(name))
+    {
+        names.push(name.to_string());
+    }
+}
+
 fn collect_known_tool_names(
     value: &serde_json::Value,
     known_tool_names: &HashSet<String>,
@@ -4069,10 +4079,8 @@ fn collect_known_tool_names(
     // own names, so a stub naming an inactive tool cannot hide the envelope.
     if is_embedded_python_tool_stub(value)
         && let Some(name) = value.get("tool_name").and_then(serde_json::Value::as_str)
-        && names_known_tool(name, known_tool_names)
-        && !names.iter().any(|seen| seen == name)
     {
-        names.push(name.to_string());
+        push_known_tool_name(name, known_tool_names, names);
     }
     if classify_tool_protocol_json_value(value).is_some()
         || has_malformed_tool_protocol_json_signal(value)
@@ -4109,11 +4117,8 @@ fn push_protocol_object_tool_names(
         }
         return;
     };
-    if let Some(name) = object.get("name").and_then(serde_json::Value::as_str)
-        && names_known_tool(name, known_tool_names)
-        && !names.iter().any(|seen| seen == name)
-    {
-        names.push(name.to_string());
+    if let Some(name) = object.get("name").and_then(serde_json::Value::as_str) {
+        push_known_tool_name(name, known_tool_names, names);
     }
     if let Some(function) = object.get("function") {
         push_protocol_object_tool_names(function, known_tool_names, names);
@@ -9117,6 +9122,16 @@ mod known_tool_name_tests {
         assert_eq!(
             embedded_tool_protocol_known_tool_names(text, &known(&["file_write", "shell"])),
             vec!["file_write".to_string(), "shell".to_string()]
+        );
+    }
+
+    #[test]
+    fn spellings_of_one_tool_are_named_once_without_whitespace() {
+        let text = "Saving: {\"tool_calls\":[{\"name\":\" Shell \",\"arguments\":{}},\
+            {\"name\":\"shell\",\"arguments\":{}}]}";
+        assert_eq!(
+            embedded_tool_protocol_known_tool_names(text, &known(&["shell"])),
+            vec!["Shell".to_string()]
         );
     }
 

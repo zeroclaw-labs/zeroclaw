@@ -1452,7 +1452,8 @@ fn record_tool_context_collapse(
 /// history, so this is the only place the model learns what happened. When the
 /// payload named known tools it says which ones and that none of them ran, so a
 /// refusal cannot be mistaken for a completed action; otherwise it keeps the
-/// generic parse wording.
+/// generic parse wording. Models without native tool calling do issue calls as
+/// text, so the wording names the format, never text as such, as the reason.
 fn tool_call_rejection_feedback(tools: &[String]) -> String {
     if tools.is_empty() {
         return format!(
@@ -1471,12 +1472,11 @@ fn tool_call_rejection_feedback(tools: &[String]) -> String {
         .join(", ");
     format!(
         "{}\n\
-         Your previous response was withheld: it contained a call to {names} written as \
-         text inside the reply instead of issued as a tool call. ZeroClaw never runs calls \
-         written as text, so {names} did not run and nothing it would have produced exists. \
-         If you need the tool, issue the call through the tool-call interface with no \
-         surrounding prose; otherwise answer in natural language. Do not tell the user the \
-         action was done.",
+         Your previous response was withheld: it contained a call to {names} that was not \
+         in the supported tool-call format, so {names} did not run and nothing it would \
+         have produced exists. If you need the tool, issue the call again in the supported \
+         tool-call format with no surrounding prose; otherwise answer in natural language. \
+         Do not tell the user the action was done.",
         crate::agent::history_trim::TOOL_CALL_NOT_EXECUTED_PREFIX
     )
 }

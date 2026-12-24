@@ -11909,7 +11909,7 @@ mod tests {
         assert_eq!(
             invocations.load(Ordering::SeqCst),
             0,
-            "a call written as text must never run"
+            "the withheld call must not run"
         );
         let feedback = history
             .iter()
@@ -11929,6 +11929,11 @@ mod tests {
         assert!(
             feedback[0].contains("`file_write` did not run"),
             "{}",
+            feedback[0]
+        );
+        assert!(
+            feedback[0].contains("issue the call again in the supported tool-call format"),
+            "the wording must also hold for models that issue calls as text: {}",
             feedback[0]
         );
         assert!(
