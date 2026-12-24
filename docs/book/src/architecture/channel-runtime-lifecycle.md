@@ -89,6 +89,18 @@ After that, hand off a normalized `ChannelMessage`. Do not copy the rest of
 the lifecycle into the adapter unless the exception is narrow, documented,
 and tested.
 
+Shared channel dispatch stamps an `IngressContext` from adapter metadata:
+message id, channel family and alias, sender identity, external source, and
+untrusted classification. Pairing or allowlist admission does not make the
+content trusted, and message text cannot override those fields. Nested
+delegate, SOP, skill-review, and spawned sub-turns inherit that envelope
+instead of becoming trusted because they were dispatched internally. The
+default ingress policy remains `Loop`. Channel dispatch still passes
+`steering: None`; wiring mid-turn channel messages into the steering
+pipeline is [#10893](https://github.com/zeroclaw-labs/zeroclaw/issues/10893).
+CLI, cron, daemon, and embedded `Agent::turn` entries still use their
+constructor placeholders until those families migrate.
+
 ## Runtime turn responsibilities
 
 Channel turns use the shared runtime's result-aware recovery policy. Recovery

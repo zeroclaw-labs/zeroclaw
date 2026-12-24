@@ -329,6 +329,8 @@ libc = "0.2"
 # so channel test fixtures can mint the now-sealed `ChannelRuntimeContext`
 # tools registry. dev-dependency only: never enabled in the shipped channels lib.
 zeroclaw-runtime = { workspace = true, features = ["test-util"] }
+# Ingress admission probe for production channel-dispatch tests.
+zeroclaw-security = { workspace = true, features = ["test-util"] }
 zeroclaw-tools.workspace = true
 axum = { version = "0.8", default-features = false, features = [
   "http1",

@@ -620,6 +620,61 @@ async fn characterize_turn_origin_per_entry_point() {
     );
 }
 
+/// A spawned child under a scoped untrusted parent keeps that provenance.
+/// Internal dispatch alone must not upgrade trust.
+#[tokio::test]
+async fn spawned_child_inherits_scoped_untrusted_parent_provenance() {
+    use crate::security::ingress::with_test_policy_probe;
+    use zeroclaw_api::ingress::{SourceClass, Transport, TrustClass};
+
+    let h = Harness::new(Script::Reply, RuntimeProfileConfig::default());
+    let parent = IngressContext {
+        message_id: Some("parent-msg".into()),
+        source_class: SourceClass::External,
+        sender: Some("channel-actor".into()),
+        transport: Transport::Channel {
+            kind: "telegram".into(),
+            alias: "ops".into(),
+        },
+        trust: TrustClass::Untrusted,
+        origin: TurnOrigin::Channel,
+        internal_principal: None,
+        thread_ts: Some("thread-1".into()),
+    };
+    let security = Arc::new(
+        crate::security::SecurityPolicy::for_agent(&h.config, AGENT).expect("agent policy"),
+    );
+    let spawn = crate::tools::spawn_subagent::SpawnSubagentTool::new(
+        Arc::new(h.config.clone()),
+        AGENT,
+        security,
+    )
+    .with_capabilities(h.capabilities(), None);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let spawned = zeroclaw_api::TOOL_LOOP_INGRESS
+        .scope(
+            Some(parent.clone()),
+            with_test_policy_probe(
+                Arc::clone(&seen),
+                None,
+                spawn.execute(serde_json::json!({"prompt": "hello"})),
+            ),
+        )
+        .await
+        .expect("spawn returns a result");
+    assert!(spawned.success, "spawned child failed: {:?}", spawned.error);
+
+    let child = seen
+        .lock()
+        .first()
+        .and_then(|observation| observation.ingress.clone())
+        .expect("spawned child admission");
+    assert_eq!(child, IngressContext::derived_from(&parent));
+    assert_eq!(child.trust, TrustClass::Untrusted);
+    assert_eq!(child.source_class, SourceClass::External);
+    assert_ne!(child.trust, TrustClass::Trusted);
+}
+
 async fn run_with_factory(
     config: Config,
     build: fn(&Config) -> RuntimeCapabilities,

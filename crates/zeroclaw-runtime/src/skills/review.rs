@@ -209,10 +209,10 @@ pub async fn maybe_run_skill_review(
                 steering: None,
                 new_messages_out: Some(&mut fork_messages),
                 image_cache: None,
-                // Phase 1: stamp Internal/Trusted. Per-transport
-                // stamping lands in a later phase.
+                // Nested review keeps the parent turn's provenance when one
+                // is scoped; otherwise the unscoped placeholder remains.
                 memory: None,
-                ingress: zeroclaw_api::ingress::IngressContext::sub_turn(),
+                ingress: zeroclaw_api::ingress::IngressContext::derived_or_sub_turn(),
                 agent_alias,
                 parent_agent_alias: None,
                 turn_id: &turn_id,

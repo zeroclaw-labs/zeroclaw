@@ -6202,10 +6202,10 @@ impl DelegateTool {
                 steering: None,
                 new_messages_out: None,
                 image_cache: None,
-                // Phase 1: stamp Internal/Trusted. Per-transport
-                // stamping lands in a later phase.
+                // Nested work keeps the parent turn's provenance. Internal
+                // dispatch alone must not upgrade trust.
                 memory: None,
-                ingress: zeroclaw_api::ingress::IngressContext::sub_turn(),
+                ingress: zeroclaw_api::ingress::IngressContext::derived_or_sub_turn(),
                 agent_alias: Some(agent_name),
                 parent_agent_alias: (target_mode == DelegateExecutionMode::Independent)
                     .then_some(self.caller_alias.as_str()),
