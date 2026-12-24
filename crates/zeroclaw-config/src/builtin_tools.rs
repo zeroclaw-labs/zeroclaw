@@ -21,6 +21,7 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
 /// Native adapters for external services or separately installed applications.
 pub const EXTERNAL_TOOL_NAMES: &[&str] = &[
     "browser",
+    "capability_status",
     "browser_open",
     "browser_delegate",
     "screenshot",

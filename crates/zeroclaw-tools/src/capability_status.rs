@@ -1,0 +1,512 @@
+//! Read-only agent-facing capability readiness for the browser slice.
+//!
+//! Facts stay with their existing owners: `[browser]` configuration, the
+//! target agent's effective tool policy, compile-time backend support, and
+//! the browser implementation's bounded probes. This tool interprets those
+//! facts for guidance. It does not persist readiness, grant invocation
+//! authority, or treat `computer_use` as ordinary browser automation.
+
+use crate::browser::{
+    AgentBrowserProbe, BrowserBackendKind, probe_agent_browser_cli, rust_native_backend_available,
+    rust_native_backend_compiled,
+};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use zeroclaw_api::tool::{Tool, ToolResult};
+use zeroclaw_config::policy::SecurityPolicy;
+use zeroclaw_config::schema::BrowserConfig;
+
+const CAPABILITY_BROWSER: &str = "browser";
+
+/// Stable reason codes returned with the primary guidance state.
+pub mod reason {
+    pub const AUTOMATION_DISABLED: &str = "browser_automation_disabled";
+    pub const BACKEND_NOT_COMPILED: &str = "browser_backend_not_compiled";
+    pub const BACKEND_INVALID: &str = "browser_backend_invalid";
+    pub const AGENT_BROWSER_UNAVAILABLE: &str = "browser_agent_browser_unavailable";
+    pub const NATIVE_WEBDRIVER_UNAVAILABLE: &str = "browser_native_webdriver_unavailable";
+    pub const TOOL_EXCLUDED: &str = "browser_tool_excluded";
+    pub const BACKEND_AVAILABLE: &str = "browser_backend_available";
+    pub const COMPUTER_USE_UNRESOLVED: &str = "computer_use_desktop_contract_unresolved";
+    pub const PROBE_TIMED_OUT: &str = "browser_probe_timed_out";
+    pub const TIMEOUT_INVALID: &str = "browser_timeout_invalid";
+    pub const UNSUPPORTED_CAPABILITY: &str = "unsupported_capability";
+}
+
+/// Primary guidance states for the V1 browser query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityReadinessState {
+    Disabled,
+    UnsupportedBuild,
+    MissingConfiguration,
+    DependencyUnavailable,
+    PolicyBlocked,
+    Available,
+    Unknown,
+}
+
+impl CapabilityReadinessState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::UnsupportedBuild => "unsupported_build",
+            Self::MissingConfiguration => "missing_configuration",
+            Self::DependencyUnavailable => "dependency_unavailable",
+            Self::PolicyBlocked => "policy_blocked",
+            Self::Available => "available",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Point-in-time readiness derived from current owners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityReadiness {
+    pub capability: &'static str,
+    pub state: CapabilityReadinessState,
+    pub reason: &'static str,
+    pub backend: Option<&'static str>,
+    pub destination_policy_applies: bool,
+}
+
+/// Read-only `capability_status` tool. V1 accepts only `browser`.
+pub struct CapabilityStatusTool {
+    security: Arc<SecurityPolicy>,
+    automation_enabled: bool,
+    backend: String,
+    timeout_secs: u64,
+    native_headless: bool,
+    native_webdriver_url: String,
+    native_chrome_path: Option<String>,
+    browser_selected: bool,
+    /// Test-only override for the agent-browser binary path.
+    agent_browser_bin: Option<std::path::PathBuf>,
+}
+
+impl CapabilityStatusTool {
+    /// Construct from the browser config owner, the agent's tool selection,
+    /// and the live security policy handle.
+    pub fn new(
+        security: Arc<SecurityPolicy>,
+        browser: &BrowserConfig,
+        browser_selected: bool,
+    ) -> Self {
+        Self {
+            security,
+            automation_enabled: browser.automation_enabled,
+            backend: browser.backend.clone(),
+            timeout_secs: browser.timeout_secs,
+            native_headless: browser.native_headless,
+            native_webdriver_url: browser.native_webdriver_url.clone(),
+            native_chrome_path: browser.native_chrome_path.clone(),
+            browser_selected,
+            agent_browser_bin: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn set_agent_browser_bin_for_tests(&mut self, bin: std::path::PathBuf) {
+        self.agent_browser_bin = Some(bin);
+    }
+
+    /// Derive browser readiness from current owners. Never grants access.
+    pub async fn browser_readiness(&self) -> CapabilityReadiness {
+        if !self.automation_enabled {
+            return readiness(
+                CapabilityReadinessState::Disabled,
+                reason::AUTOMATION_DISABLED,
+                None,
+            );
+        }
+
+        if !self.browser_selected || !self.security.is_tool_allowed("browser") {
+            return readiness(
+                CapabilityReadinessState::PolicyBlocked,
+                reason::TOOL_EXCLUDED,
+                None,
+            );
+        }
+
+        if self.timeout_secs == 0 {
+            return readiness(
+                CapabilityReadinessState::MissingConfiguration,
+                reason::TIMEOUT_INVALID,
+                None,
+            );
+        }
+
+        let configured = match BrowserBackendKind::parse(&self.backend) {
+            Ok(kind) => kind,
+            Err(_) => {
+                return readiness(
+                    CapabilityReadinessState::MissingConfiguration,
+                    reason::BACKEND_INVALID,
+                    None,
+                );
+            }
+        };
+
+        match configured {
+            BrowserBackendKind::ComputerUse => readiness(
+                CapabilityReadinessState::Unknown,
+                reason::COMPUTER_USE_UNRESOLVED,
+                Some(configured.as_str()),
+            ),
+            BrowserBackendKind::RustNative => self.rust_native_readiness(configured),
+            BrowserBackendKind::AgentBrowser => self.agent_browser_readiness(configured).await,
+            BrowserBackendKind::Auto => self.auto_readiness().await,
+        }
+    }
+
+    fn rust_native_readiness(&self, configured: BrowserBackendKind) -> CapabilityReadiness {
+        if !rust_native_backend_compiled() {
+            return readiness(
+                CapabilityReadinessState::UnsupportedBuild,
+                reason::BACKEND_NOT_COMPILED,
+                Some(configured.as_str()),
+            );
+        }
+        if self.native_webdriver_url.trim().is_empty() {
+            return readiness(
+                CapabilityReadinessState::MissingConfiguration,
+                reason::BACKEND_INVALID,
+                Some(configured.as_str()),
+            );
+        }
+        if rust_native_backend_available(
+            self.native_headless,
+            &self.native_webdriver_url,
+            self.native_chrome_path.as_deref(),
+        ) {
+            readiness(
+                CapabilityReadinessState::Available,
+                reason::BACKEND_AVAILABLE,
+                Some(configured.as_str()),
+            )
+        } else {
+            readiness(
+                CapabilityReadinessState::DependencyUnavailable,
+                reason::NATIVE_WEBDRIVER_UNAVAILABLE,
+                Some(configured.as_str()),
+            )
+        }
+    }
+
+    async fn agent_browser_readiness(&self, configured: BrowserBackendKind) -> CapabilityReadiness {
+        match probe_agent_browser_cli(self.agent_browser_bin.as_deref()).await {
+            AgentBrowserProbe::Available => readiness(
+                CapabilityReadinessState::Available,
+                reason::BACKEND_AVAILABLE,
+                Some(configured.as_str()),
+            ),
+            AgentBrowserProbe::Unusable => readiness(
+                CapabilityReadinessState::DependencyUnavailable,
+                reason::AGENT_BROWSER_UNAVAILABLE,
+                Some(configured.as_str()),
+            ),
+            AgentBrowserProbe::TimedOut => readiness(
+                CapabilityReadinessState::Unknown,
+                reason::PROBE_TIMED_OUT,
+                Some(configured.as_str()),
+            ),
+        }
+    }
+
+    async fn auto_readiness(&self) -> CapabilityReadiness {
+        if rust_native_backend_compiled()
+            && rust_native_backend_available(
+                self.native_headless,
+                &self.native_webdriver_url,
+                self.native_chrome_path.as_deref(),
+            )
+        {
+            return readiness(
+                CapabilityReadinessState::Available,
+                reason::BACKEND_AVAILABLE,
+                Some(BrowserBackendKind::RustNative.as_str()),
+            );
+        }
+
+        match probe_agent_browser_cli(self.agent_browser_bin.as_deref()).await {
+            AgentBrowserProbe::Available => readiness(
+                CapabilityReadinessState::Available,
+                reason::BACKEND_AVAILABLE,
+                Some(BrowserBackendKind::AgentBrowser.as_str()),
+            ),
+            AgentBrowserProbe::TimedOut => readiness(
+                CapabilityReadinessState::Unknown,
+                reason::PROBE_TIMED_OUT,
+                Some(BrowserBackendKind::Auto.as_str()),
+            ),
+            AgentBrowserProbe::Unusable => {
+                // `auto` may still fall through to `computer_use` at execution
+                // time. That backend is not ordinary browser readiness, so the
+                // query stays unknown instead of reporting available.
+                readiness(
+                    CapabilityReadinessState::Unknown,
+                    reason::COMPUTER_USE_UNRESOLVED,
+                    Some(BrowserBackendKind::Auto.as_str()),
+                )
+            }
+        }
+    }
+
+    fn render_result(&self, report: &CapabilityReadiness) -> Value {
+        json!({
+            "capability": report.capability,
+            "state": report.state.as_str(),
+            "reason": report.reason,
+            "backend": report.backend,
+            "destination_policy_applies": report.destination_policy_applies,
+            "guidance": guidance_for(report),
+            "point_in_time": true,
+            "grants_access": false,
+        })
+    }
+}
+
+fn readiness(
+    state: CapabilityReadinessState,
+    reason: &'static str,
+    backend: Option<&'static str>,
+) -> CapabilityReadiness {
+    CapabilityReadiness {
+        capability: CAPABILITY_BROWSER,
+        state,
+        reason,
+        backend,
+        destination_policy_applies: true,
+    }
+}
+
+fn guidance_for(report: &CapabilityReadiness) -> String {
+    let key = match (report.state, report.reason) {
+        (CapabilityReadinessState::Disabled, _) => "tool-capability-status-guidance-disabled",
+        (CapabilityReadinessState::UnsupportedBuild, _) => {
+            "tool-capability-status-guidance-unsupported-build"
+        }
+        (CapabilityReadinessState::MissingConfiguration, _) => {
+            "tool-capability-status-guidance-missing-configuration"
+        }
+        (CapabilityReadinessState::DependencyUnavailable, _) => {
+            "tool-capability-status-guidance-dependency-unavailable"
+        }
+        (CapabilityReadinessState::PolicyBlocked, _) => {
+            "tool-capability-status-guidance-policy-blocked"
+        }
+        (CapabilityReadinessState::Available, _) => "tool-capability-status-guidance-available",
+        (CapabilityReadinessState::Unknown, reason::COMPUTER_USE_UNRESOLVED) => {
+            "tool-capability-status-guidance-unknown-computer-use"
+        }
+        (CapabilityReadinessState::Unknown, _) => "tool-capability-status-guidance-unknown-probe",
+    };
+    crate::i18n::get_required_tool_string(key)
+}
+
+#[async_trait]
+impl Tool for CapabilityStatusTool {
+    fn name(&self) -> &str {
+        "capability_status"
+    }
+
+    fn description(&self) -> &str {
+        "Report whether a named capability can satisfy an intent now. V1 accepts only capability=browser. Read-only point-in-time guidance: it does not enable backends, change policy, or grant browser access. Destination and action policy still apply to each request. computer_use stays unknown until the desktop-control contract is implemented."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "capability": {
+                    "type": "string",
+                    "enum": ["browser"],
+                    "description": "Capability to query. V1 supports only browser."
+                }
+            },
+            "required": ["capability"]
+        })
+    }
+
+    async fn execute(&self, args: Value) -> anyhow::Result<ToolResult> {
+        let capability = args
+            .get("capability")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if capability != CAPABILITY_BROWSER {
+            return Ok(ToolResult {
+                success: false,
+                output: json!({
+                    "capability": capability,
+                    "state": CapabilityReadinessState::Unknown.as_str(),
+                    "reason": reason::UNSUPPORTED_CAPABILITY,
+                    "guidance": crate::i18n::get_required_tool_string(
+                        "tool-capability-status-guidance-unsupported-capability"
+                    ),
+                    "point_in_time": true,
+                    "grants_access": false,
+                })
+                .into(),
+                error: Some(crate::i18n::get_required_tool_string(
+                    "tool-capability-status-error-unsupported-capability",
+                )),
+            });
+        }
+
+        let report = self.browser_readiness().await;
+        Ok(ToolResult::ok(self.render_result(&report)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroclaw_config::policy::SecurityPolicy;
+
+    fn browser_config() -> BrowserConfig {
+        BrowserConfig {
+            automation_enabled: true,
+            backend: "agent_browser".into(),
+            ..BrowserConfig::default()
+        }
+    }
+
+    fn tool_with(browser: BrowserConfig, security: SecurityPolicy) -> CapabilityStatusTool {
+        CapabilityStatusTool::new(Arc::new(security), &browser, true)
+    }
+
+    fn result_json(result: &ToolResult) -> Value {
+        result
+            .output
+            .data()
+            .cloned()
+            .unwrap_or_else(|| serde_json::from_str(result.output.as_str()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn disabled_browser_configuration_reports_disabled() {
+        let mut browser = browser_config();
+        browser.automation_enabled = false;
+        browser.backend = "computer_use".into();
+        let tool = tool_with(browser, SecurityPolicy::default());
+        let report = tool.browser_readiness().await;
+        assert_eq!(report.state, CapabilityReadinessState::Disabled);
+        assert_eq!(report.reason, reason::AUTOMATION_DISABLED);
+    }
+
+    #[tokio::test]
+    async fn excluded_browser_policy_reports_policy_blocked() {
+        let security = SecurityPolicy {
+            excluded_tools: Some(vec!["browser".into()]),
+            ..SecurityPolicy::default()
+        };
+        let tool = tool_with(browser_config(), security);
+        let report = tool.browser_readiness().await;
+        assert_eq!(report.state, CapabilityReadinessState::PolicyBlocked);
+        assert_eq!(report.reason, reason::TOOL_EXCLUDED);
+    }
+
+    #[tokio::test]
+    async fn unselected_browser_tool_reports_policy_blocked() {
+        let tool = CapabilityStatusTool::new(
+            Arc::new(SecurityPolicy::default()),
+            &browser_config(),
+            false,
+        );
+        let report = tool.browser_readiness().await;
+        assert_eq!(report.state, CapabilityReadinessState::PolicyBlocked);
+    }
+
+    #[tokio::test]
+    async fn unavailable_agent_browser_reports_dependency_unavailable() {
+        let mut tool = tool_with(browser_config(), SecurityPolicy::default());
+        tool.set_agent_browser_bin_for_tests(std::path::PathBuf::from(
+            "zeroclaw-test-missing-agent-browser",
+        ));
+        let report = tool.browser_readiness().await;
+        assert_eq!(
+            report.state,
+            CapabilityReadinessState::DependencyUnavailable
+        );
+        assert_eq!(report.reason, reason::AGENT_BROWSER_UNAVAILABLE);
+    }
+
+    #[cfg(not(feature = "browser-native"))]
+    #[tokio::test]
+    async fn missing_native_build_reports_unsupported_build() {
+        let mut browser = browser_config();
+        browser.backend = "rust_native".into();
+        let tool = tool_with(browser, SecurityPolicy::default());
+        let report = tool.browser_readiness().await;
+        assert_eq!(report.state, CapabilityReadinessState::UnsupportedBuild);
+        assert_eq!(report.reason, reason::BACKEND_NOT_COMPILED);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn available_agent_browser_backend_reports_available() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let binary = fixture.path().join("agent-browser");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut tool = tool_with(browser_config(), SecurityPolicy::default());
+        tool.set_agent_browser_bin_for_tests(binary);
+        let report = tool.browser_readiness().await;
+        assert_eq!(report.state, CapabilityReadinessState::Available);
+        assert_eq!(report.reason, reason::BACKEND_AVAILABLE);
+        assert_eq!(report.backend, Some("agent_browser"));
+        assert!(report.destination_policy_applies);
+    }
+
+    #[tokio::test]
+    async fn computer_use_stays_unknown_and_hides_endpoint_secrets() {
+        let mut browser = browser_config();
+        browser.backend = "computer_use".into();
+        browser.computer_use.endpoint = "http://127.0.0.1:8787/v1/actions".into();
+        browser.computer_use.api_key = Some("super-secret-sidecar-token".into());
+        let tool = tool_with(browser, SecurityPolicy::default());
+        let result = tool
+            .execute(json!({"capability": "browser"}))
+            .await
+            .unwrap();
+        assert!(result.success);
+        let payload = result_json(&result);
+        assert_eq!(payload["state"], "unknown");
+        assert_eq!(payload["reason"], reason::COMPUTER_USE_UNRESOLVED);
+        assert_eq!(payload["grants_access"], false);
+        let rendered = payload.to_string();
+        assert!(!rendered.contains("super-secret-sidecar-token"));
+        assert!(!rendered.contains("127.0.0.1:8787"));
+        assert!(!rendered.contains("/v1/actions"));
+    }
+
+    #[tokio::test]
+    async fn readiness_result_does_not_grant_browser_access() {
+        let tool = tool_with(browser_config(), SecurityPolicy::default());
+        let result = tool
+            .execute(json!({"capability": "browser"}))
+            .await
+            .unwrap();
+        let payload = result_json(&result);
+        assert_eq!(payload["grants_access"], false);
+        assert_eq!(payload["point_in_time"], true);
+        assert_eq!(payload["destination_policy_applies"], true);
+    }
+
+    #[tokio::test]
+    async fn unsupported_capability_is_rejected() {
+        let tool = tool_with(browser_config(), SecurityPolicy::default());
+        let result = tool.execute(json!({"capability": "voice"})).await.unwrap();
+        assert!(!result.success);
+        let payload = result_json(&result);
+        assert_eq!(payload["reason"], reason::UNSUPPORTED_CAPABILITY);
+    }
+}

@@ -333,6 +333,7 @@ fn full_chat_fixture_names() -> BTreeSet<String> {
         names.extend(
             [
                 "browser_open",
+                "capability_status",
                 "pushover",
                 "screenshot",
                 "weather",
