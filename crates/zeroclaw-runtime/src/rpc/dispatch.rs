@@ -49257,6 +49257,234 @@ mod tests {
         dispatcher.ctx.config_authority.publish_for_test(config);
         answer(&dispatcher, &sid).await.unwrap();
         assert!(store.get("user_msg").await.unwrap().is_some());
+
+        // Nor does a session that is paused already follow its agent.
+        for (prop, value, answers) in [
+            ("memory.backend", "none", true),
+            ("agents.test-agent.memory.backend", "markdown", false),
+            ("memory.backend", "sqlite", false),
+            ("memory.backend", "none", false),
+        ] {
+            dispatcher
+                .handle_config_set(&json!({"prop":prop,"value":value}))
+                .await
+                .unwrap();
+            let result = answer(&dispatcher, &sid).await;
+            assert_eq!(result.is_ok(), answers, "{prop} {value}: {result:?}");
+        }
+        assert_eq!(
+            live_store_receipt(&dispatcher, &sid).await["outcome"],
+            "queued_for_reload"
+        );
+    }
+
+    /// Memory that was turned off stays off in the session, whatever else was
+    /// edited. A knowledge tool turned on in the same save still has to wait.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_pauses_after_another_edit() {
+        for (prop, value) in [
+            ("gateway.port", json!(42_700)),
+            ("web_search.enabled", json!(false)),
+            ("memory.auto_save", json!(false)),
+            ("memory.response_cache_enabled", json!(true)),
+            (
+                "risk_profiles.test-profile.excluded_tools",
+                json!(["memory_store"]),
+            ),
+        ] {
+            let server = answering_model().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = live_store_fixture(&tmp, &server.uri());
+            config.web_search.enabled = true;
+            config.tools.optional = vec!["knowledge".into()];
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let agent = sessions.get_agent(&sid).await.unwrap();
+            let store = agent.lock().await.retained_store_for_test();
+            dispatcher
+                .handle_config_set(&json!({"prop":prop,"value":value}))
+                .await
+                .unwrap();
+            dispatcher
+                .handle_config_set_many(&json!({"sets":[
+                    {"prop":"memory.backend","value":"none"},
+                    {"prop":"knowledge.enabled","value":true}
+                ]}))
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let result = answer(&dispatcher, &sid).await;
+                assert!(result.is_ok(), "{prop}: {result:?}");
+            }
+            {
+                let agent = agent.lock().await;
+                assert_eq!(agent.retained_store_for_test().name(), "none", "{prop}");
+                assert!(!agent.tool_names().contains(&"knowledge"), "{prop}");
+                agent.store_through_tool_for_test("paused_tool").await;
+            }
+            for key in ["user_msg", "paused_tool"] {
+                assert!(store.get(key).await.unwrap().is_none(), "{prop}: {key}");
+            }
+            assert!(!tmp.path().join("graph.db").exists(), "{prop}");
+            assert_eq!(
+                live_store_receipt(&dispatcher, &sid).await["outcome"],
+                "applied_live",
+                "{prop}"
+            );
+            assert_eq!(
+                registry_state(&dispatcher, &sid).await["outcome"],
+                "queued_for_reload",
+                "{prop}"
+            );
+        }
+    }
+
+    /// Another edit may be the one that takes this memory away, so a paused
+    /// store does not come back after one. The session stops instead, because
+    /// without its memory it would forget what it is told next.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_never_resumes_after_another_edit() {
+        type Edit = fn(&mut Config);
+        let edits: [(&str, Edit); 4] = [
+            ("excluded", |config| {
+                let risk = config.risk_profiles.get_mut("test-profile").unwrap();
+                risk.excluded_tools.push("memory_recall".into());
+            }),
+            ("not saved", |config| config.memory.auto_save = false),
+            ("another profile", |config| {
+                let mut strict = config.risk_profiles["test-profile"].clone();
+                strict.allowed_tools = vec!["file_read".into()];
+                config.risk_profiles.insert("strict".into(), strict);
+                config.agents.get_mut("test-agent").unwrap().risk_profile = "strict".into();
+            }),
+            ("unrelated", |config| config.gateway.port += 1),
+        ];
+        let server = answering_model().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = live_store_fixture(&tmp, &server.uri());
+        let mut off = config.clone();
+        off.memory.backend = "none".into();
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let store = agent.lock().await.retained_store_for_test();
+        let switch = async |backend: &str| {
+            dispatcher
+                .handle_config_set(&json!({"prop":"memory.backend","value":backend}))
+                .await
+                .unwrap();
+        };
+        switch("none").await;
+        answer(&dispatcher, &sid).await.unwrap();
+        for (name, edit) in edits {
+            dispatcher
+                .ctx
+                .config_authority
+                .publish_for_test(off.clone());
+            edit_after_opening(&dispatcher, edit);
+            switch("sqlite").await;
+            for _ in 0..2 {
+                let refused = answer(&dispatcher, &sid).await.unwrap_err();
+                assert_eq!(refused.code, INVALID_PARAMS, "{name}");
+            }
+            assert_eq!(
+                agent.lock().await.retained_store_for_test().name(),
+                "none",
+                "{name}"
+            );
+            assert_eq!(
+                live_store_receipt(&dispatcher, &sid).await["outcome"],
+                "queued_for_reload",
+                "{name}"
+            );
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // Off again it answers, and with the other edit undone it resumes.
+        switch("none").await;
+        answer(&dispatcher, &sid).await.unwrap();
+        assert!(store.get("user_msg").await.unwrap().is_none());
+        dispatcher.ctx.config_authority.publish_for_test(off);
+        switch("sqlite").await;
+        answer(&dispatcher, &sid).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &agent.lock().await.retained_store_for_test(),
+            &store
+        ));
+        assert!(store.get("user_msg").await.unwrap().is_some());
+    }
+
+    /// A session that lost tools while it was paused gets neither those tools
+    /// nor its store back.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_never_returns_to_a_session_that_lost_tools() {
+        let server = answering_model().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = live_store_fixture(&tmp, &server.uri());
+        let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        for backend in ["none", "sqlite"] {
+            dispatcher
+                .handle_config_set(&json!({"prop":"memory.backend","value":backend}))
+                .await
+                .unwrap();
+            if backend == "none" {
+                answer(&dispatcher, &sid).await.unwrap();
+                agent
+                    .lock()
+                    .await
+                    .narrow_to_principal_tools(Some(&["file_read".into()]));
+            }
+        }
+        for _ in 0..2 {
+            let refused = answer(&dispatcher, &sid).await.unwrap_err();
+            assert_eq!(refused.code, INVALID_PARAMS);
+            let agent = agent.lock().await;
+            assert_eq!(agent.tool_names(), ["file_read"]);
+            assert_eq!(agent.retained_store_for_test().name(), "none");
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// Pausing memory builds a kept knowledge tool again, which opens its
+    /// database. Once the settings name another file, the old path must stay
+    /// as the operator left it.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_store_pause_leaves_a_moved_knowledge_database_alone() {
+        for moved in [false, true] {
+            let server = answering_model().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = live_store_fixture(&tmp, &server.uri());
+            config.tools.optional = vec!["knowledge".into()];
+            config.knowledge.enabled = true;
+            let (old, new) = (tmp.path().join("graph.db"), tmp.path().join("moved.db"));
+            let (dispatcher, _rx, sessions) = make_dispatcher_with_capture(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let agent = sessions.get_agent(&sid).await.unwrap();
+            if moved {
+                std::fs::rename(&old, &new).unwrap();
+                edit_after_opening(&dispatcher, |config| {
+                    config.knowledge.db_path = new.display().to_string();
+                });
+                answer(&dispatcher, &sid).await.unwrap();
+                let agent = agent.lock().await;
+                assert!(agent.tool_names().contains(&"knowledge"), "waits so far");
+            }
+            dispatcher
+                .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+                .await
+                .unwrap();
+            answer(&dispatcher, &sid).await.unwrap();
+            let agent = agent.lock().await;
+            assert_eq!(agent.retained_store_for_test().name(), "none");
+            assert_eq!(agent.tool_names().contains(&"knowledge"), !moved);
+            assert_eq!(old.exists(), !moved);
+        }
     }
 
     /// A pause saved in the web dashboard needs the same session outcome as one
@@ -49982,6 +50210,19 @@ mod tests {
             assert!(result.is_ok(), "{name}: {result:?}");
             assert!(!handle.lock().await.tool_names().contains(&"knowledge"));
             assert_eq!(held_rights(&handle, &url).await, before, "{name}");
+
+            #[cfg(unix)]
+            {
+                dispatcher
+                    .handle_config_set(&json!({"prop":"memory.backend","value":"none"}))
+                    .await
+                    .unwrap();
+                let result = answer(&dispatcher, &sid).await;
+                assert!(result.is_ok(), "{name}, paused: {result:?}");
+                let memory = handle.lock().await.retained_store_for_test();
+                assert_eq!(memory.name(), "none", "{name}");
+                assert_eq!(held_rights(&handle, &url).await, before, "{name}, paused");
+            }
         }
     }
 

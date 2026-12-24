@@ -50,7 +50,7 @@ fn store_identity(_: &Config) -> Option<(u64, u64)> {
 }
 
 /// Fingerprint every setting that could decide whether this session may gain
-/// the tool. What is not removed here counts, so a new setting is covered.
+/// something. What is not removed here counts, so a new setting is covered.
 fn recipe_key(config: &Config) -> Option<[u8; 32]> {
     let mut value = serde_json::to_value(config).ok()?;
     let sections = value.as_object_mut()?;
@@ -103,7 +103,6 @@ pub(super) struct RegistryRecipe {
     // can be resumed. No opening, importing, or minting an agent ID during
     // speculative preparation. Drop this handle when the recipe is revoked.
     original_store: Option<InstalledStore>,
-    backend: String,
     runtime: Arc<dyn RuntimeAdapter>,
     capabilities: RuntimeCapabilities,
     execution: AgentExecutionCapability,
@@ -152,7 +151,6 @@ impl RegistryRecipe {
                     })
                 })
                 .flatten(),
-            backend: config.memory.backend.clone(),
             runtime: runtime.clone(),
             capabilities: capabilities.clone(),
             execution: execution?.clone(),
@@ -160,12 +158,20 @@ impl RegistryRecipe {
         })
     }
 
-    /// A session may always give the tool up. It may gain the tool only while
+    /// Whether the session may gain what a switch now offers. Only while
     /// nothing else has changed since it opened: any other edit could be the
     /// one that denies it, moves its database or asks for an approval first.
-    fn may_take_up(&self, config: &Config) -> bool {
-        !config.knowledge.enabled || recipe_key(config) == Some(self.owner)
+    /// Giving something up needs no such check.
+    fn may_gain(&self, config: &Config) -> bool {
+        recipe_key(config) == Some(self.owner)
     }
+}
+
+/// The two things a rebuild can take from a session or give back to it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Holding {
+    knowledge: bool,
+    store: bool,
 }
 
 #[doc(hidden)]
@@ -224,24 +230,39 @@ impl Agent {
         assert!(result.success, "{:?}", result.error);
     }
 
-    /// `None` when the switch has to wait for the reload in this session.
+    fn holding(&self) -> Holding {
+        Holding {
+            knowledge: self.tools.iter().any(|tool| tool.name() == "knowledge"),
+            store: self.memory.name() != "none",
+        }
+    }
+
+    /// What the session should hold under `config` until the reload. It gives
+    /// up whatever was turned off, and gains only what [`RegistryRecipe::may_gain`]
+    /// lets it.
+    fn target(&self, source: &RegistryRecipe, config: &Config) -> Holding {
+        let held = self.holding();
+        let offered =
+            config.tools.is_enabled("knowledge") && self.security.is_tool_allowed("knowledge");
+        let knowledge =
+            config.knowledge.enabled && (held.knowledge || (offered && source.may_gain(config)));
+        let backend = zeroclaw_memory::configured_memory_backend(config, Some(&self.agent_alias));
+        let store = match (&source.original_store, backend.as_str()) {
+            (Some(_), "none") if config.memory.backend == "none" => false,
+            (Some(_), "sqlite") => held.store || source.may_gain(config),
+            _ => held.store,
+        };
+        Holding { knowledge, store }
+    }
+
+    /// `None` when the knowledge switch has to wait for the reload.
     #[doc(hidden)]
     pub fn registry_matches(&self, config: &Config) -> Option<bool> {
         let source = self.registry_recipe.as_ref()?;
-        if self.store_needs_handoff(config) {
+        if self.target(source, config) != self.holding() {
             return Some(false);
         }
-        if self.knowledge_matches(config) {
-            return Some(true);
-        }
-        let held = self.tools.iter().any(|t| t.name() == "knowledge");
-        (held != self.wants_knowledge(config) && source.may_take_up(config)).then_some(false)
-    }
-
-    fn wants_knowledge(&self, config: &Config) -> bool {
-        config.knowledge.enabled
-            && config.tools.is_enabled("knowledge")
-            && self.security.is_tool_allowed("knowledge")
+        self.knowledge_matches(config).then_some(true)
     }
 
     #[doc(hidden)]
@@ -250,7 +271,7 @@ impl Agent {
             .as_ref()
             .is_some_and(|source| source.opened.tools.is_enabled("knowledge"))
             && self.security.is_tool_allowed("knowledge")
-            && self.tools.iter().any(|t| t.name() == "knowledge") == config.knowledge.enabled
+            && self.holding().knowledge == config.knowledge.enabled
     }
 
     #[doc(hidden)]
@@ -270,13 +291,6 @@ impl Agent {
                 .is_some_and(|s| s.live.is_some())
             && (config.memory.backend == "none" || configured == "none" || self.store_paused)
             && self.memory.name() != configured
-    }
-
-    pub(crate) fn store_needs_handoff(&self, config: &Config) -> bool {
-        self.registry_recipe
-            .as_ref()
-            .is_some_and(|r| r.original_store.is_some())
-            && self.local_store_stale(config)
     }
 
     fn unchecked_sqlite(&self, config: &zeroclaw_config::live::LiveConfigReadGuard<'_>) -> bool {
@@ -330,19 +344,17 @@ impl Agent {
     pub fn local_store_matches(&self, config: &Config) -> bool {
         // A failed resume revokes its recipe but leaves the paused binding
         // in place. A later selection of that same mode is already effective.
-        if config.memory.backend == "none" {
-            return self.memory.name() == "none"
-                && self.inject_memory
+        let own = if config.memory.backend == "none" {
+            self.inject_memory
                 && self.memory_principal.is_none()
                 && self.supplied_capabilities.is_none()
-                && local_backend(config, &self.agent_alias);
-        }
-        self.registry_recipe
-            .as_ref()
-            .is_some_and(|r| r.original_store.is_some())
-            && local_backend(config, &self.agent_alias)
-            && self.memory.name()
-                == zeroclaw_memory::configured_memory_backend(config, Some(&self.agent_alias))
+        } else {
+            self.registry_recipe
+                .as_ref()
+                .is_some_and(|r| r.original_store.is_some())
+        };
+        own && self.memory.name()
+            == zeroclaw_memory::configured_memory_backend(config, Some(&self.agent_alias))
     }
 
     #[doc(hidden)]
@@ -378,29 +390,15 @@ impl Agent {
         live: &LiveConfigHandle,
         config: Arc<Config>,
     ) -> Result<Replacement> {
-        let handoff = self.store_needs_handoff(&config);
-        // Changing the store still needs every other setting as it was.
-        ensure!(
-            source.may_take_up(&config) && (!handoff || recipe_key(&config) == Some(source.owner)),
-            "tool assembly inputs changed"
-        );
-        ensure!(
-            source.backend == config.memory.backend
-                || (source.original_store.is_some() && local_backend(&config, &self.agent_alias)),
-            "storage identity changed"
-        );
         ensure!(
             self.memory_principal.is_none() && self.inject_memory,
             "unsupported memory scope"
         );
-        let memory = if handoff {
-            ensure!(
-                local_backend(&config, &self.agent_alias),
-                "unsupported memory transition"
-            );
-            if config.memory.backend == "none" {
-                Arc::new(zeroclaw_memory::NoneMemory::new("none")) as Arc<dyn Memory>
-            } else {
+        let (held, target) = (self.holding(), self.target(source, &config));
+        ensure!(target != held, "nothing this session may change");
+        let memory = match (held.store, target.store) {
+            (true, false) => Arc::new(zeroclaw_memory::NoneMemory::new("none")) as Arc<dyn Memory>,
+            (false, true) => {
                 let original = source
                     .original_store
                     .clone()
@@ -412,14 +410,17 @@ impl Agent {
                 );
                 original.memory
             }
-        } else {
-            self.memory.clone()
+            _ => self.memory.clone(),
         };
-        let (enabled, backend) = (config.knowledge.enabled, config.memory.backend.clone());
+        // A tool the session keeps opens its database again. Leave it out once
+        // the settings name another file: the old one may be gone by now.
+        let same_graph = config.knowledge.db_path == source.opened.knowledge.db_path;
         let mut config = source.opened.clone();
         let inputs = Arc::make_mut(&mut config);
-        inputs.knowledge.enabled = enabled;
-        inputs.memory.backend = backend;
+        inputs.knowledge.enabled = target.knowledge && same_graph;
+        if source.original_store.is_some() {
+            inputs.memory.backend = memory.name().to_string();
+        }
         let request = ToolRequest {
             config: &config,
             agent_alias: &self.agent_alias,
@@ -478,8 +479,7 @@ impl Agent {
             "replacement introduces a deferred registry"
         );
         ensure!(
-            assembled.registry.iter().any(|t| t.name() == "knowledge")
-                == self.wants_knowledge(&config),
+            assembled.registry.iter().any(|t| t.name() == "knowledge") == config.knowledge.enabled,
             "knowledge is unavailable under the installed policy"
         );
         // Catch incidental registry changes, including newly discovered
