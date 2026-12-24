@@ -2860,6 +2860,7 @@ async fn run_inner(
                                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                         &config.memory,
                                         config.effective_memory_recall_limit(agent_alias),
+                                        &config.security.nat64_prefixes,
                                     ),
                                 }),
                                 ingress: IngressContext::from_parts(
@@ -3483,6 +3484,7 @@ async fn run_inner(
                                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                             &config.memory,
                                             config.effective_memory_recall_limit(agent_alias),
+                                            &config.security.nat64_prefixes,
                                         ),
                                     }),
                                     ingress: IngressContext::from_parts(
@@ -4763,6 +4765,7 @@ async fn process_message_inner(
                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                         &config.memory,
                         config.effective_memory_recall_limit(agent_alias),
+                        &config.security.nat64_prefixes,
                     ),
                 }),
                 Some(agent_alias),
@@ -12489,7 +12492,9 @@ mod tests {
             chat_calls: Arc::clone(&chat_calls),
         };
         let tools_registry =
-            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                EmptySuccessTool,
+            )]);
         let mut history = vec![
             ChatMessage::system("test-system"),
             ChatMessage::user("stream an answer"),
@@ -12577,6 +12582,13 @@ mod tests {
             other => panic!("expected visible Chunk event, got {other:?}"),
         }
 
+        // The provider has no native tool interface. Its prompt-based
+        // tools still require verification before the user continues.
+        let projected = super::project_cli_terminal_completion_error(error, &Default::default());
+        assert_eq!(
+            projected.to_string(),
+            crate::i18n::get_required_cli_string("turn-interrupted-verify-work")
+        );
         assert_eq!(history.len(), 3);
         assert_eq!(history[2].role, "assistant");
         assert_eq!(history[2].content, expected_content);
@@ -14429,6 +14441,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14518,6 +14531,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14557,6 +14571,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14600,6 +14615,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14643,6 +14659,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14729,6 +14746,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14813,6 +14831,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14900,6 +14919,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14991,6 +15011,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -15076,6 +15097,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -15164,6 +15186,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -15673,6 +15696,7 @@ This is an example, not an invocation."#;
             &model_provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -17627,6 +17651,7 @@ This is an example, not an invocation."#;
             &model_provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "deepseek-v4-pro",
             Some(0.2),
             None,
@@ -17723,6 +17748,7 @@ This is an example, not an invocation."#;
             &model_provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "deepseek-v4-flash",
             Some(0.2),
             None,

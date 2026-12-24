@@ -37237,7 +37237,7 @@ mod tests {
     #[tokio::test]
     async fn cron_trigger_rpc_reports_degraded_status_and_broadcasts() {
         crate::cron::scheduler::register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread_id, _unfurl, _output| {
+            |_config, channel, _target, _thread_id, _unfurl, _output, _addressing| {
                 Box::pin(async move {
                     if channel == "fail-delivery" {
                         anyhow::bail!("synthetic delivery failure");
@@ -65748,8 +65748,12 @@ mod tests {
             assert_eq!(idp.token_calls(), 0);
         }
 
-        #[tokio::test]
-        async fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+        #[test]
+        fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+            run_on_a_large_stack(oidc_refresh_in_flight_races);
+        }
+
+        async fn oidc_refresh_in_flight_races() {
             // Race 1: Sign-out during in-flight IdP token exchange.
             {
                 let idp = MockRefreshIdp::start(true).await;
