@@ -3933,7 +3933,9 @@ impl RpcDispatcher {
                 return;
             }
             if method == Method::OidcRefresh {
-                self.commit_oidc_refresh(req_id, params).await;
+                // Heap-pin so this refresh future does not enlarge
+                // `dispatch_method`'s stack.
+                Box::pin(self.commit_oidc_refresh(req_id, params)).await;
                 return;
             }
         }
