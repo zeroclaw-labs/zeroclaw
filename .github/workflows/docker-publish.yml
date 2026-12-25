@@ -16,6 +16,10 @@ name: Docker Publish
 # tag and `stems` naming the variant; other pinned tags are left untouched.
 # A manual push requires an existing stable release tag. Only the current
 # GitHub Latest release can also update floating tags during a manual repair.
+#
+# Every run that pushes a stable release ends by copying its images to Docker Hub
+# (docker-hub-mirror.yml). The copy is by digest, so Docker Hub gets the same
+# signed images; GHCR stays the source.
 
 on:
   push:
@@ -37,6 +41,9 @@ on:
         required: false
         type: boolean
         default: true
+    secrets:
+      DOCKERHUB_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
       release_ref:
@@ -533,3 +540,20 @@ jobs:
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: trivy-results.sarif
+
+  # Copies what this run published (and the rest of the release already on
+  # GHCR) to Docker Hub. It waits for both image jobs and runs even when one
+  # matrix leg failed, so the images that did publish still reach Docker Hub.
+  # Only stable release tags are copied: a dispatch that builds a branch and a
+  # prerelease tag such as v1.2.0-beta.1 are skipped.
+  docker-hub:
+    name: Copy to Docker Hub
+    needs: [publish, publish-relay]
+    if: ${{ !cancelled() && github.repository == 'zeroclaw-labs/zeroclaw' && (inputs.push || github.event_name == 'push') && startsWith(inputs.release_ref || github.ref_name, 'v') && !contains(inputs.release_ref || github.ref_name, '-') }}
+    uses: ./.github/workflows/docker-hub-mirror.yml
+    with:
+      release_ref: ${{ inputs.release_ref || github.ref_name }}
+    permissions:
+      contents: read
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
