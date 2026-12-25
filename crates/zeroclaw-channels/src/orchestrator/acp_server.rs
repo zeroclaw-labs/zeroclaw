@@ -122,10 +122,6 @@ pub struct AcpLifecycleDomain {
     /// follows this holder so a second disconnect can still find the session
     /// after the original turn server has released its map entry.
     live_holders: std::sync::Mutex<HashMap<String, Weak<AcpServer>>>,
-    /// Agent alias published when a session becomes live. Adoption reads this
-    /// while a prompt holds the session mutex, so authorization does not wait
-    /// on the running turn. `Session.agent_alias` remains the canonical value.
-    live_agent_aliases: std::sync::Mutex<HashMap<String, String>>,
     next_owner: AtomicU64,
     /// Test-only pause immediately before a connection releases a live-session
     /// claim. Lets a regression park close/stop in the claim-release window.
@@ -139,7 +135,6 @@ impl Default for AcpLifecycleDomain {
             session_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             live_owners: std::sync::Mutex::new(HashMap::new()),
             live_holders: std::sync::Mutex::new(HashMap::new()),
-            live_agent_aliases: std::sync::Mutex::new(HashMap::new()),
             next_owner: AtomicU64::new(1),
             #[cfg(test)]
             claim_release_barrier: std::sync::Mutex::new(None),
@@ -248,14 +243,30 @@ struct Session {
     /// Lifecycle alias generation reserved when `agent` was constructed.
     alias_generation: u64,
     last_active: Instant,
-    /// Agent alias (e.g. `"clamps"`) for attributable span logs.
-    agent_alias: String,
     /// Model-provider ref (e.g. `"anthropic.default"`) for attributable span logs.
     model_provider: String,
     /// Model identifier (e.g. `"claude-sonnet-4-6"`) for attributable span logs.
     model: String,
     /// Session cwd / workspace jail root (absolute), used for embedded blob materialization.
     workspace_dir: String,
+}
+
+/// Live session handle. `agent_alias` is the canonical immutable alias for
+/// this session and is readable without taking `session`'s mutex, including
+/// while a prompt holds that lock.
+#[derive(Clone)]
+struct LiveSession {
+    agent_alias: Arc<str>,
+    session: Arc<Mutex<Session>>,
+}
+
+impl LiveSession {
+    fn new(agent_alias: impl Into<Arc<str>>, session: Session) -> Arc<Self> {
+        Arc::new(Self {
+            agent_alias: agent_alias.into(),
+            session: Arc::new(Mutex::new(session)),
+        })
+    }
 }
 
 // ── ACP Server ───────────────────────────────────────────────────
@@ -271,7 +282,7 @@ pub struct AcpServer {
     config_source: ConfigSource,
     agent_lifecycle: zeroclaw_runtime::live_config_authority::AgentLifecycleCoordinator,
     acp_config: AcpServerConfig,
-    sessions: Arc<Mutex<HashMap<String, Arc<Mutex<Session>>>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<LiveSession>>>>,
     rpc: Arc<RpcOutbound>,
     /// Receiver for the writer task. Pulled out (replaced with `None`) the
     /// first time `run()` starts the writer loop.
@@ -1520,27 +1531,28 @@ impl AcpServer {
             loading.remove(&session_id);
             sessions.insert(
                 session_id.clone(),
-                Arc::new(Mutex::new(Session {
-                    agent,
-                    consolidation_memory,
-                    _lifecycle_lease: lifecycle_lease,
-                    config_revision,
-                    alias_generation,
-                    last_active: now,
-                    agent_alias: agent_alias.clone(),
-                    model_provider: config
-                        .agent(&agent_alias)
-                        .map(|a| a.model_provider.to_string())
-                        .unwrap_or_default(),
-                    model: config
-                        .model_provider_for_agent(&agent_alias)
-                        .and_then(|mp| mp.model.clone())
-                        .unwrap_or_default(),
-                    workspace_dir: workspace_dir.clone(),
-                })),
+                LiveSession::new(
+                    agent_alias.clone(),
+                    Session {
+                        agent,
+                        consolidation_memory,
+                        _lifecycle_lease: lifecycle_lease,
+                        config_revision,
+                        alias_generation,
+                        last_active: now,
+                        model_provider: config
+                            .agent(&agent_alias)
+                            .map(|a| a.model_provider.to_string())
+                            .unwrap_or_default(),
+                        model: config
+                            .model_provider_for_agent(&agent_alias)
+                            .and_then(|mp| mp.model.clone())
+                            .unwrap_or_default(),
+                        workspace_dir: workspace_dir.clone(),
+                    },
+                ),
             );
         }
-        self.remember_session_alias(&session_id, &agent_alias);
 
         let mp = config
             .agent(&agent_alias)
@@ -1972,27 +1984,28 @@ impl AcpServer {
             loading.remove(&session_id);
             sessions.insert(
                 session_id.clone(),
-                Arc::new(Mutex::new(Session {
-                    agent,
-                    consolidation_memory,
-                    _lifecycle_lease: lifecycle_lease,
-                    config_revision,
-                    alias_generation,
-                    last_active: now,
-                    agent_alias: restore_alias.clone(),
-                    model_provider: config
-                        .agent(&restore_alias)
-                        .map(|a| a.model_provider.to_string())
-                        .unwrap_or_default(),
-                    model: config
-                        .model_provider_for_agent(&restore_alias)
-                        .and_then(|mp| mp.model.clone())
-                        .unwrap_or_default(),
-                    workspace_dir: workspace_dir.to_string_lossy().into_owned(),
-                })),
+                LiveSession::new(
+                    restore_alias.clone(),
+                    Session {
+                        agent,
+                        consolidation_memory,
+                        _lifecycle_lease: lifecycle_lease,
+                        config_revision,
+                        alias_generation,
+                        last_active: now,
+                        model_provider: config
+                            .agent(&restore_alias)
+                            .map(|a| a.model_provider.to_string())
+                            .unwrap_or_default(),
+                        model: config
+                            .model_provider_for_agent(&restore_alias)
+                            .and_then(|mp| mp.model.clone())
+                            .unwrap_or_default(),
+                        workspace_dir: workspace_dir.to_string_lossy().into_owned(),
+                    },
+                ),
             );
         }
-        self.remember_session_alias(&session_id, &restore_alias);
 
         if let Some(event) = restore_trim_event
             && let Some(notification) = notification_for_turn_event(&session_id, &event)
@@ -2284,27 +2297,28 @@ impl AcpServer {
             loading.remove(&session_id);
             sessions.insert(
                 session_id.clone(),
-                Arc::new(Mutex::new(Session {
-                    agent,
-                    consolidation_memory,
-                    _lifecycle_lease: lifecycle_lease,
-                    config_revision,
-                    alias_generation,
-                    last_active: now,
-                    agent_alias: restore_alias.clone(),
-                    model_provider: config
-                        .agent(&restore_alias)
-                        .map(|a| a.model_provider.to_string())
-                        .unwrap_or_default(),
-                    model: config
-                        .model_provider_for_agent(&restore_alias)
-                        .and_then(|mp| mp.model.clone())
-                        .unwrap_or_default(),
-                    workspace_dir: workspace_dir.to_string_lossy().into_owned(),
-                })),
+                LiveSession::new(
+                    restore_alias.clone(),
+                    Session {
+                        agent,
+                        consolidation_memory,
+                        _lifecycle_lease: lifecycle_lease,
+                        config_revision,
+                        alias_generation,
+                        last_active: now,
+                        model_provider: config
+                            .agent(&restore_alias)
+                            .map(|a| a.model_provider.to_string())
+                            .unwrap_or_default(),
+                        model: config
+                            .model_provider_for_agent(&restore_alias)
+                            .and_then(|mp| mp.model.clone())
+                            .unwrap_or_default(),
+                        workspace_dir: workspace_dir.to_string_lossy().into_owned(),
+                    },
+                ),
             );
         }
-        self.remember_session_alias(&session_id, &restore_alias);
 
         if let Some(event) = restore_trim_event
             && let Some(notification) = notification_for_turn_event(&session_id, &event)
@@ -2418,8 +2432,8 @@ impl AcpServer {
         };
 
         // Wait for any in-flight turn to finish (the cancel token may have already stopped it).
-        let session = session_arc.lock().await;
-        let agent_alias = session.agent_alias.clone();
+        let session = session_arc.session.lock().await;
+        let agent_alias = session_arc.agent_alias.to_string();
         let model_provider = session.model_provider.clone();
         let model = session.model.clone();
         session.agent.channel_handles().unregister_channel("acp");
@@ -2531,7 +2545,7 @@ impl AcpServer {
         origin: &Arc<AcpServer>,
         session_id: &str,
     ) -> Option<Value> {
-        if !self.adopted_session_is_authorized(session_id).await {
+        if !self.adopted_session_is_authorized(origin, session_id).await {
             return None;
         }
         if self.sessions.lock().await.contains_key(session_id) {
@@ -2599,7 +2613,11 @@ impl AcpServer {
         }
     }
 
-    async fn adopted_session_is_authorized(&self, session_id: &str) -> bool {
+    async fn adopted_session_is_authorized(
+        &self,
+        origin: &Arc<AcpServer>,
+        session_id: &str,
+    ) -> bool {
         if let Some(store) = self.store.as_ref() {
             return match self.load_session_for_restore(store, session_id) {
                 Ok(data) => self.scoped_grants.as_ref().is_none_or(|resolve| {
@@ -2611,10 +2629,10 @@ impl AcpServer {
         if self.scoped_grants.is_none() {
             return true;
         }
-        let Some(agent_alias) = self.live_session_agent_alias(session_id) else {
+        let Some(agent_alias) = self.live_session_agent_alias(origin, session_id).await else {
             return false;
         };
-        self.connection_default_agent.as_deref() == Some(agent_alias.as_str())
+        self.connection_default_agent.as_deref() == Some(agent_alias.as_ref())
             && self.scoped_grants.as_ref().is_none_or(|resolve| {
                 resolve().is_some_and(|grants| grants.may_use_agent(&agent_alias))
             })
@@ -2636,35 +2654,20 @@ impl AcpServer {
         holders.get(session_id).and_then(Weak::upgrade)
     }
 
-    fn remember_session_alias(&self, session_id: &str, agent_alias: &str) {
-        self.lifecycle
-            .live_agent_aliases
+    async fn live_session_agent_alias(
+        &self,
+        origin: &Arc<AcpServer>,
+        session_id: &str,
+    ) -> Option<Arc<str>> {
+        let holder = self
+            .disconnected_session_holder(origin, session_id)
+            .unwrap_or_else(|| Arc::clone(origin));
+        holder
+            .sessions
             .lock()
-            .expect(
-                "live_agent_aliases lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
-            )
-            .insert(session_id.to_string(), agent_alias.to_string());
-    }
-
-    fn live_session_agent_alias(&self, session_id: &str) -> Option<String> {
-        self.lifecycle
-            .live_agent_aliases
-            .lock()
-            .expect(
-                "live_agent_aliases lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
-            )
+            .await
             .get(session_id)
-            .cloned()
-    }
-
-    fn forget_session_alias(&self, session_id: &str) {
-        self.lifecycle
-            .live_agent_aliases
-            .lock()
-            .expect(
-                "live_agent_aliases lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
-            )
-            .remove(session_id);
+            .map(|live| Arc::clone(&live.agent_alias))
     }
 
     fn remember_live_holder(&self, session_id: &str) {
@@ -2688,8 +2691,6 @@ impl AcpServer {
             Some(holder) if holder.owner_id != self.owner_id => {}
             Some(_) | None => {
                 holders.remove(session_id);
-                drop(holders);
-                self.forget_session_alias(session_id);
             }
         }
     }
@@ -2714,11 +2715,11 @@ impl AcpServer {
         id: &str,
         f: impl FnOnce(&Agent, &str, Option<zeroclaw_config::live::ConfigRevision>, u64) -> R,
     ) -> Option<R> {
-        let session_arc = self.sessions.lock().await.get(id).cloned()?;
-        let session = session_arc.try_lock().ok()?;
+        let live = self.sessions.lock().await.get(id).cloned()?;
+        let session = live.session.try_lock().ok()?;
         Some(f(
             &session.agent,
-            &session.agent_alias,
+            live.agent_alias.as_ref(),
             session.config_revision,
             session.alias_generation,
         ))
@@ -2798,15 +2799,20 @@ impl AcpServer {
             // Try-lock: if the inner lock is held by an active turn, we'll
             // reject below via register_cancel_token anyway. Use a brief
             // non-blocking peek so we can log the alias even on the error path.
-            if let Ok(s) = session_arc.try_lock() {
+            if let Ok(s) = session_arc.session.try_lock() {
                 (
-                    s.agent_alias.clone(),
+                    session_arc.agent_alias.to_string(),
                     s.model_provider.clone(),
                     s.model.clone(),
                     s.workspace_dir.clone(),
                 )
             } else {
-                (String::new(), String::new(), String::new(), String::new())
+                (
+                    session_arc.agent_alias.to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )
             }
         };
 
@@ -2856,8 +2862,11 @@ impl AcpServer {
         }
 
         let (turn_lifecycle_alias, turn_lifecycle_generation) = {
-            let session = session_arc.lock().await;
-            (session.agent_alias.clone(), session.alias_generation)
+            let session = session_arc.session.lock().await;
+            (
+                session_arc.agent_alias.to_string(),
+                session.alias_generation,
+            )
         };
         let lifecycle_turn = match self
             .agent_lifecycle
@@ -2935,7 +2944,7 @@ impl AcpServer {
         let user_prompt_for_consolidation = prompt.clone();
         let turn_handle = zeroclaw_spawn::spawn!(async move {
             let _lifecycle_turn = lifecycle_turn;
-            let mut session = session_arc.lock().await;
+            let mut session = session_arc.session.lock().await;
             let (turn_alias, turn_provider, turn_model) = session.agent.attribution_fields();
             let history_trim_generation_before_turn = session.agent.history_trim_generation();
             // Stamp the resolved per-turn alias so `/api/cost?agent=<alias>`
@@ -3609,10 +3618,10 @@ impl AcpServer {
             let mut sessions = self.sessions.lock().await;
             let before = sessions.len();
             let mut reaped_ids = Vec::new();
-            sessions.retain(|id, session_arc| {
+            sessions.retain(|id, live| {
                 // Never reap a session whose inner lock is held — it has an
                 // active prompt turn in flight and is by definition not idle.
-                match session_arc.try_lock() {
+                match live.session.try_lock() {
                     Ok(session) => {
                         let expired = session.last_active.elapsed() > timeout;
                         if expired {
@@ -3625,7 +3634,7 @@ impl AcpServer {
                                 .with_category(::zeroclaw_log::EventCategory::Channel)
                                 .with_attrs(::serde_json::json!({
                                     "id": id,
-                                    "agent_alias": session.agent_alias,
+                                    "agent_alias": live.agent_alias.as_ref(),
                                     "model_provider": session.model_provider,
                                     "model": session.model,
                                 })),
@@ -3696,16 +3705,16 @@ impl AcpServer {
     async fn bind_adopted_session_channel(
         self: &Arc<Self>,
         session_id: &str,
-        session_arc: Arc<Mutex<Session>>,
+        live: Arc<LiveSession>,
     ) {
-        if let Ok(mut session) = session_arc.try_lock() {
+        if let Ok(mut session) = live.session.try_lock() {
             self.register_session_channel(session_id, &mut session.agent);
             return;
         }
         let server = Arc::clone(self);
         let session_id = session_id.to_string();
         zeroclaw_spawn::spawn!(async move {
-            let mut session = session_arc.lock().await;
+            let mut session = live.session.lock().await;
             if server.sessions.lock().await.contains_key(&session_id) {
                 server.register_session_channel(&session_id, &mut session.agent);
             }
@@ -3742,7 +3751,7 @@ impl AcpServer {
             if let Some(session_arc) = session_arc
                 && !adopted
             {
-                let session = session_arc.lock().await;
+                let session = session_arc.session.lock().await;
                 session.agent.channel_handles().unregister_channel("acp");
                 drop(session);
             }
@@ -4484,8 +4493,8 @@ impl AcpServer {
 
         // Wait for any in-flight prompt turn to finish before cleaning up.
         // The inner lock is held by the turn task; this blocks until it drops.
-        let session = session_arc.lock().await;
-        let agent_alias = session.agent_alias.clone();
+        let session = session_arc.session.lock().await;
+        let agent_alias = session_arc.agent_alias.to_string();
         let model_provider = session.model_provider.clone();
         let model = session.model.clone();
         // Drop the ACP back-channel from each tool's channel map so the
@@ -4592,7 +4601,7 @@ impl AcpServer {
         if let Some(session_arc) = session_arc {
             // Best-effort last_active update. If the inner lock is held by an
             // active turn, skip it — the turn itself updates last_active on completion.
-            if let Ok(mut session) = session_arc.try_lock() {
+            if let Ok(mut session) = session_arc.session.try_lock() {
                 session.last_active = Instant::now();
             }
             Ok(serde_json::json!({
@@ -5813,7 +5822,7 @@ mod tests {
             .get(&session_id)
             .cloned()
             .expect("session must be registered");
-        session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
+        session.session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
 
         let error = server
             .handle_session_prompt(
@@ -5861,7 +5870,7 @@ mod tests {
             .get(&session_id)
             .cloned()
             .expect("session must be registered");
-        session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
+        session.session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
 
         server
             .process_line(
@@ -6825,9 +6834,11 @@ mod tests {
 
     async fn session_agent_alias(server: &AcpServer, session_id: &str) -> String {
         let sessions = server.sessions.lock().await;
-        let session = sessions.get(session_id).expect("session must exist");
-        let session = session.lock().await;
-        session.agent_alias.clone()
+        sessions
+            .get(session_id)
+            .expect("session must exist")
+            .agent_alias
+            .to_string()
     }
 
     #[tokio::test]
@@ -7393,7 +7404,7 @@ mod tests {
             .cloned()
             .expect("session/new must register the session");
         {
-            let mut session = session.lock().await;
+            let mut session = session.session.lock().await;
             session
                 .agent
                 .set_model_provider(Box::new(ScriptedDeliverFileProvider {
@@ -8435,7 +8446,7 @@ mod tests {
             let sessions = server.sessions.lock().await;
             sessions.get(&session_id).cloned().unwrap()
         };
-        let _guard = session_arc.lock().await;
+        let _guard = session_arc.session.lock().await;
 
         // session/stop should find the session in the outer map.  With the
         // inner lock held it blocks — confirm it does NOT immediately return
@@ -9362,6 +9373,7 @@ mod tests {
             .cloned()
             .expect("loaded session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -9469,6 +9481,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -9597,6 +9610,7 @@ mod tests {
             .unwrap();
         let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
         session
+            .session
             .lock()
             .await
             .agent
@@ -9608,7 +9622,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let session = session.lock().await;
+        let session = session.session.lock().await;
         assert_eq!(session.agent.history().len(), before.len() + 1);
         assert!(!session.agent.history().iter().any(|message| matches!(
             message, ConversationMessage::Chat(chat) if chat.content == "old request"
@@ -10036,6 +10050,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -10079,6 +10094,7 @@ mod tests {
                 .cloned()
                 .expect("session must still be active after cancel");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -10188,6 +10204,7 @@ mod tests {
             .cloned()
             .expect("resumed session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -10287,6 +10304,7 @@ mod tests {
             .cloned()
             .expect("loaded session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -10376,6 +10394,7 @@ mod tests {
             .cloned()
             .expect("loaded session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -10514,6 +10533,7 @@ mod tests {
             .cloned()
             .expect("loaded session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -10656,6 +10676,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -10809,6 +10830,7 @@ mod tests {
                 .cloned()
                 .expect("loaded session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -10954,6 +10976,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -11151,6 +11174,7 @@ mod tests {
             .cloned()
             .expect("loaded session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -11246,7 +11270,7 @@ mod tests {
             .get(&session_id)
             .cloned()
             .expect("session must be registered");
-        session.lock().await.agent = acp_test_agent(cwd.to_path_buf());
+        session.session.lock().await.agent = acp_test_agent(cwd.to_path_buf());
         let _ = server
             .handle_session_prompt(
                 &serde_json::json!({ "sessionId": session_id, "prompt": "hello" }),
@@ -11343,7 +11367,7 @@ mod tests {
             .get(&session_id)
             .cloned()
             .expect("session must be active");
-        let _session_guard = session_arc.lock().await;
+        let _session_guard = session_arc.session.lock().await;
         server.reap_expired_sessions().await;
 
         assert!(
@@ -11536,7 +11560,7 @@ mod tests {
                 .get(&session_id)
                 .cloned()
                 .expect("session must be active");
-            session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
+            session.session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
         }
 
         let before = store
@@ -11553,7 +11577,7 @@ mod tests {
             .get(&session_id)
             .cloned()
             .expect("session must be active");
-        let session_guard = session_arc.lock().await;
+        let session_guard = session_arc.session.lock().await;
 
         let prompt_server = Arc::clone(&owner);
         let prompt_sid = session_id.clone();
@@ -11696,7 +11720,7 @@ mod tests {
                 .get(&session_id)
                 .cloned()
                 .expect("session must be active");
-            session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
+            session.session.lock().await.agent = acp_test_agent(cwd.path().to_path_buf());
         }
 
         let (input_tx, input_rx) = tokio::sync::mpsc::channel::<String>(4);
@@ -12012,9 +12036,14 @@ mod tests {
             .get(&session_id)
             .cloned()
             .expect("session must be active");
-        let _session_guard = session_arc.lock().await;
+        let _session_guard = session_arc.session.lock().await;
         owner.mark_disconnected();
 
+        assert_eq!(
+            session_arc.agent_alias.as_ref(),
+            "test-agent",
+            "the canonical alias must stay readable while the turn holds the session lock"
+        );
         assert!(
             other_agent
                 .try_adopt_disconnected_session(&owner, &session_id)
@@ -12029,6 +12058,17 @@ mod tests {
         assert!(
             replacement.has_gateway_session(&session_id).await,
             "adopted no-store reconnect must expose the live session"
+        );
+        assert_eq!(
+            replacement
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .expect("adopted session must be live")
+                .agent_alias
+                .as_ref(),
+            "test-agent"
         );
     }
 
@@ -12482,6 +12522,7 @@ mod tests {
             .cloned()
             .expect("loaded session must be active");
         session
+            .session
             .lock()
             .await
             .agent
@@ -12601,6 +12642,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -12742,6 +12784,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -12868,6 +12911,7 @@ mod tests {
                 .cloned()
                 .expect("new session must be active");
             session
+                .session
                 .lock()
                 .await
                 .agent
@@ -12892,7 +12936,7 @@ mod tests {
             .get(&session_id)
             .cloned()
             .expect("session must be active");
-        let session_guard = session_arc.lock().await;
+        let session_guard = session_arc.session.lock().await;
 
         let prompt_server = StdArc::clone(&server);
         let prompt_sid = session_id.clone();
@@ -13011,7 +13055,7 @@ mod tests {
             .get(&session_id)
             .cloned()
             .expect("session must be active");
-        let session_guard = session_arc.lock().await;
+        let session_guard = session_arc.session.lock().await;
 
         let prompt_server = StdArc::clone(&server);
         let prompt_sid = session_id.clone();
@@ -13874,6 +13918,7 @@ mod tests {
             let session = sessions
                 .get(created["sessionId"].as_str().unwrap())
                 .unwrap()
+                .session
                 .lock()
                 .await;
             let channels = session.agent.channel_handles();
@@ -13915,7 +13960,7 @@ mod tests {
         let ide_sid = ide_res["sessionId"].as_str().unwrap().to_string();
         {
             let sessions = server.sessions.lock().await;
-            let session = sessions.get(&ide_sid).unwrap().lock().await;
+            let session = sessions.get(&ide_sid).unwrap().session.lock().await;
             assert_eq!(
                 session
                     .consolidation_memory
@@ -13946,7 +13991,7 @@ mod tests {
         let web_sid = web_res["sessionId"].as_str().unwrap().to_string();
         {
             let sessions = server.sessions.lock().await;
-            let session = sessions.get(&web_sid).unwrap().lock().await;
+            let session = sessions.get(&web_sid).unwrap().session.lock().await;
             assert_ne!(
                 session
                     .consolidation_memory
@@ -13977,7 +14022,7 @@ mod tests {
             .unwrap();
         {
             let sessions = server.sessions.lock().await;
-            let session = sessions.get(&web_sid).unwrap().lock().await;
+            let session = sessions.get(&web_sid).unwrap().session.lock().await;
             assert_ne!(
                 session
                     .consolidation_memory
