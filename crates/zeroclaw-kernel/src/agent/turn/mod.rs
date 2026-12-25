@@ -2196,6 +2196,7 @@ async fn run_tool_call_loop_scoped<'a>(
         tools_registry,
         observer,
         silent,
+        live_sop_interactive,
         approval,
         security,
         multimodal_config,
@@ -4150,6 +4151,7 @@ async fn run_tool_call_loop_scoped<'a>(
                 excluded_tools,
                 model_switch_callback: model_switch_callback.as_ref(),
                 approval: ctx.approval,
+                interactive_authorization: false,
             };
             let mut retained_indices = Vec::new();
             let mut retained_calls = Vec::new();
@@ -4242,6 +4244,9 @@ async fn run_tool_call_loop_scoped<'a>(
                     excluded_tools,
                     model_switch_callback: model_switch_callback.as_ref(),
                     approval: ctx.approval,
+                    interactive_authorization: crate::tools::scoped::sign_in_interactive(
+                        live_sop_interactive,
+                    ),
                 };
                 execute_tools_parallel(
                     &executable_calls,
@@ -4262,6 +4267,9 @@ async fn run_tool_call_loop_scoped<'a>(
                     excluded_tools,
                     model_switch_callback: model_switch_callback.as_ref(),
                     approval: ctx.approval,
+                    interactive_authorization: crate::tools::scoped::sign_in_interactive(
+                        live_sop_interactive,
+                    ),
                 };
                 execute_tools_sequential(
                     &executable_calls,
@@ -4563,6 +4571,11 @@ async fn run_tool_call_loop_scoped<'a>(
                 tools_registry,
                 observer,
                 silent,
+                // The entry posture of the enclosing turn is carried by the
+                // driver input (`live_sop_interactive`), declared so a
+                // cross-agent SOP step's fresh MCP connections inherit the
+                // human-ownership decision rather than probing the TTY.
+                live_sop_interactive,
                 approval,
                 security,
                 multimodal_config,
@@ -4929,13 +4942,19 @@ pub(crate) async fn assemble_owned_execution(
         parent_approval,
         memory_owner,
         None,
+        false,
     )
     .await
 }
 
 /// [`assemble_owned_execution`] with the step agent's memory, provider and any
 /// source-supplied tools obtained from `capabilities`, and its provider
-/// resolved for `principal`, the enclosing turn's.
+/// resolved for `principal`, the enclosing turn's. The extra `interactive`
+/// parameter is an explicit entry-declared posture (see
+/// `ScopedAssembly::interactive`); the `too_many_arguments` allow matches the
+/// sibling `run*` entries this mirrors rather than folding the flag into an
+/// unrelated bool.
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub async fn assemble_owned_execution_with_capabilities(
     config: &zeroclaw_config::schema::Config,
@@ -4948,6 +4967,9 @@ pub async fn assemble_owned_execution_with_capabilities(
     parent_approval: Option<&crate::approval::ApprovalManager>,
     memory_owner: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
     execution_admission: Option<AgentExecutionAdmission>,
+    // Entry-declared interactivity (see `ScopedAssembly::interactive`): only
+    // the foreground run paths pass true; unattended surfaces pass false.
+    interactive: bool,
 ) -> Result<OwnedAgentExecution> {
     if let Some(admission) = execution_admission.as_ref() {
         admission.revalidate().map_err(|error| {
@@ -5047,6 +5069,7 @@ pub async fn assemble_owned_execution_with_capabilities(
     // live daemon holds exclusively.
     let assembled = crate::tools::scoped::ScopedToolRegistry::assemble_prepared(
         crate::tools::scoped::ScopedAssembly {
+            interactive,
             config,
             agent_alias: alias,
             security: &security,
@@ -5226,6 +5249,10 @@ pub async fn drive_live_sop_actions(
     tools_registry: &crate::tools::scoped::ScopedToolRegistry,
     observer: &dyn crate::observability::Observer,
     silent: bool,
+    // Entry-declared interactivity for any MCP registry a cross-agent SOP
+    // step re-assembles here, carried from the enclosing turn's input (see
+    // `ResolvedIo::live_sop_interactive`); unattended surfaces carry false.
+    live_sop_interactive: bool,
     approval: Option<&crate::approval::ApprovalManager>,
     // The enclosing agent's filesystem policy, threaded from the turn loop's
     // execution context. Same-agent nested SOP steps run under it; a
@@ -5392,6 +5419,7 @@ pub async fn drive_live_sop_actions(
                                             approval,
                                             step_owner,
                                             execution_admission.clone(),
+                                            live_sop_interactive,
                                         )
                                         .await
                                     }
@@ -5407,6 +5435,7 @@ pub async fn drive_live_sop_actions(
                                             approval,
                                             step_owner,
                                             execution_admission.clone(),
+                                            live_sop_interactive,
                                         )
                                         .await
                                     }
@@ -5695,6 +5724,7 @@ pub async fn drive_live_sop_actions(
                                             tools_registry: eff_registry,
                                             observer,
                                             silent,
+                                            live_sop_interactive,
                                             approval: eff_approval,
                                             // Same-agent steps run under the
                                             // enclosing agent's policy; a
@@ -8256,6 +8286,7 @@ vision_model_provider = "custom.vision"
                     temperature: None,
                 },
                 ResolvedIo {
+                    live_sop_interactive: false,
                     tools_registry: &tools_registry,
                     observer: &observer,
                     silent: true,
@@ -9248,6 +9279,7 @@ mod sop_step_reassembly_tests {
                             temperature: None,
                         },
                         ResolvedIo {
+                            live_sop_interactive: false,
                             tools_registry: &tools,
                             observer: &crate::observability::NoopObserver,
                             silent: true,
@@ -9879,6 +9911,7 @@ mod sop_step_reassembly_tests {
                     temperature: None,
                 },
                 ResolvedIo {
+                    live_sop_interactive: false,
                     tools_registry: tools,
                     observer: &observer,
                     silent: true,
@@ -10959,6 +10992,7 @@ mod tool_lifecycle_abandonment_tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: provider,
                     provider_name: "scripted",
@@ -11113,6 +11147,7 @@ mod tool_lifecycle_abandonment_tests {
             parent_agent_alias: None,
             sop_reassembly: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: provider,
                     provider_name: "scripted",
@@ -12033,6 +12068,7 @@ mod tool_lifecycle_abandonment_tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "scripted",
