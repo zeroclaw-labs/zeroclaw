@@ -430,6 +430,7 @@ tool-http-credential-missing = Scoped HTTP credential unavailable
 tool-http-credential-invalid = Invalid stored HTTP credential
 tool-http-credential-origin = Scoped HTTP credential does not allow this HTTPS origin
 tool-http-credential-argument = 'credential' must be a string
+tool-http-body-argument = 'body' must be a string; serialize JSON payloads to a string first
 tool-http-credential-host = A custom Host header is forbidden when using a scoped credential.
 tool-http-credential-alias = Credential alias must contain 1 to 64 ASCII letters, numbers, underscores, or hyphens.
 tool-http-credential-not-granted = HTTP Request is not authorized to use this credential

@@ -843,10 +843,9 @@ impl Tool for HttpRequestTool {
                     return Ok(ToolResult {
                         success: false,
                         output: ToolOutput::default(),
-                        error: Some(
-                            "'body' must be a string; serialize JSON payloads to a string first"
-                                .into(),
-                        ),
+                        error: Some(crate::i18n::get_required_tool_string(
+                            "tool-http-body-argument",
+                        )),
                     });
                 }
             },
@@ -2105,14 +2104,8 @@ api_token = "Bearer from-secret"
             .expect("execute resolves");
 
         assert!(!result.success, "output={}", result.output.as_str());
-        assert!(
-            result
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("'body' must be a string")),
-            "error={:?}",
-            result.error
-        );
+        let expected = crate::i18n::get_required_tool_string("tool-http-body-argument");
+        assert_eq!(result.error.as_deref(), Some(expected.as_str()));
         let received = server.received_requests().await.unwrap_or_default();
         assert!(received.is_empty(), "nothing may be sent: {received:?}");
 
