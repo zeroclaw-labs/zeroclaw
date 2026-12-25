@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::{ToolArtifact, TurnEvent};
 use zeroclaw_api::attribution::ToolProvenance;
 pub use zeroclaw_api::channel::ProgressEvent;
+use zeroclaw_config::schema::ToolStatusMode;
 use zeroclaw_tool_call_parser::ParsedToolCall;
 
 /// Minimum characters per chunk when relaying live model text to draft surfaces.
@@ -147,6 +148,17 @@ impl StreamDelta {
             | Self::Lifecycle(_)
             | Self::NarrationBoundary
             | Self::FlushBarrier(_) => None,
+        }
+    }
+
+    /// Render structured tool events under the turn's configured progress mode.
+    /// `Off` suppresses the per-tool start/completion line while leaving the
+    /// event available to consumers for internal phase-boundary side effects.
+    #[must_use]
+    pub fn legacy_status_for_mode(&self, mode: ToolStatusMode) -> Option<String> {
+        match mode {
+            ToolStatusMode::Off => None,
+            ToolStatusMode::Detailed | ToolStatusMode::Thinking => self.legacy_status(),
         }
     }
 }
@@ -402,6 +414,28 @@ mod tests {
         assert_eq!(
             pending_id, result_id,
             "pending card and its result must share the id"
+        );
+    }
+
+    #[test]
+    fn legacy_status_for_mode_suppresses_per_tool_progress_only_when_off() {
+        let start = StreamDelta::ToolStart {
+            tool: "shell".to_string(),
+            arguments: std::sync::Arc::new(serde_json::json!({"command": "pwd"})),
+            tool_provenance: None,
+        };
+        assert_eq!(
+            start.legacy_status_for_mode(ToolStatusMode::Thinking),
+            start.legacy_status()
+        );
+        assert_eq!(
+            start.legacy_status_for_mode(ToolStatusMode::Detailed),
+            start.legacy_status()
+        );
+        assert_eq!(start.legacy_status_for_mode(ToolStatusMode::Off), None);
+        assert_eq!(
+            StreamDelta::Text("answer".to_string()).legacy_status_for_mode(ToolStatusMode::Off),
+            None
         );
     }
 

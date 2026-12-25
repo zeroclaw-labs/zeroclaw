@@ -18954,9 +18954,10 @@ pub struct ChannelsConfig {
     /// not forwarded as individual channel messages. Default: `false`.
     #[serde(default = "default_false")]
     pub show_tool_calls: bool,
-    /// Controls the tool-round progress status emitted into streaming channel
-    /// drafts. Applies globally to orchestrated channels and CLI streaming,
-    /// and is read from live config at turn start.
+    /// Controls the tool-round progress status and per-tool start/completion
+    /// progress emitted into streaming channel drafts and CLI streaming.
+    /// Applies globally to orchestrated channels and CLI streaming, and is
+    /// read from live config at turn start.
     #[serde(default)]
     pub tool_status_mode: ToolStatusMode,
     /// Periodic plain-text liveness notices during channel turns. Zero disables
@@ -19699,7 +19700,7 @@ pub enum ToolStatusMode {
     /// Emit the liveness-only thinking status line (default).
     #[default]
     Thinking,
-    /// Emit nothing for the tool-round status.
+    /// Emit nothing for the tool-round status or per-tool progress lines.
     Off,
 }
 
