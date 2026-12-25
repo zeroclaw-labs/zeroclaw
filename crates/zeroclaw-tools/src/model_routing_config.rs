@@ -4550,13 +4550,23 @@ mod tests {
         const ALIAS: &str = "rollback_concurrent_write_case";
         let server = wiremock::MockServer::start().await;
         mount_slow_model_not_found(&server, std::time::Duration::from_millis(1000)).await;
-        let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
+        let saved = Box::pin(seed_probed_alias(
+            &*Box::pin(test_config(&tmp)).await,
+            &server,
+            ALIAS,
+        ))
+        .await;
         let tool = ModelRoutingConfigTool::new(saved, test_security());
 
         // Keep the config-loading writer out of join!'s inline future state.
         let other_writer = Box::pin(async {
             wait_for_probe_request(&server).await;
-            set_prop_as_another_writer(&tmp, "runtime.docker.cpu_limit", "2.5").await;
+            Box::pin(set_prop_as_another_writer(
+                &tmp,
+                "runtime.docker.cpu_limit",
+                "2.5",
+            ))
+            .await;
             let written = std::fs::read_to_string(&cfg_path).unwrap();
             assert!(
                 written.contains("cpu_limit") && written.contains("gpt-missing"),
@@ -4605,17 +4615,22 @@ mod tests {
         const ALIAS: &str = "rollback_same_key_case";
         let server = wiremock::MockServer::start().await;
         mount_slow_model_not_found(&server, std::time::Duration::from_millis(1000)).await;
-        let saved = seed_probed_alias(&*test_config(&tmp).await, &server, ALIAS).await;
+        let saved = Box::pin(seed_probed_alias(
+            &*Box::pin(test_config(&tmp)).await,
+            &server,
+            ALIAS,
+        ))
+        .await;
         let tool = ModelRoutingConfigTool::new(saved, test_security());
 
         // Keep the config-loading writer out of join!'s inline future state.
         let other_writer = Box::pin(async {
             wait_for_probe_request(&server).await;
-            set_prop_as_another_writer(
+            Box::pin(set_prop_as_another_writer(
                 &tmp,
                 &format!("providers.models.openai.{ALIAS}.model"),
                 "gpt-operator",
-            )
+            ))
             .await;
         });
         let (result, ()) = tokio::join!(
