@@ -456,7 +456,7 @@ fn ensure_canonical_session_id(session_id: &str) -> Result<(), JsonRpcError> {
 /// prompts and steering. A wildcard tool or agent selector does not grant
 /// ownership of other sessions, or authority for work that runs later, on
 /// another agent or as SOP steps without the caller's principal.
-fn principal_tool_posture(
+pub fn principal_tool_posture(
     grants: &zeroclaw_api::grants::ResolvedGrants,
 ) -> crate::agent::SteeringPosture {
     crate::agent::SteeringPosture {
@@ -36608,6 +36608,7 @@ mod tests {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+                ..zeroclaw_config::builtin_tools::BuiltinToolsConfig::default()
             },
             data_dir: workspace_dir,
             config_path: tmp.path().join("config.toml"),
@@ -64303,26 +64304,10 @@ mod tests {
 
         #[test]
         fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
-            // The debug test body plus nested RPC dispatch needs more than the
-            // default 2 MiB test-thread stack.
-            std::thread::Builder::new()
-                .name("oidc-refresh-in-flight-races".into())
-                .stack_size(8 * 1024 * 1024)
-                .spawn(|| {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("test runtime should build")
-                        .block_on(
-                            oidc_refresh_in_flight_races_never_release_losing_access_token_body(),
-                        );
-                })
-                .expect("stack regression thread should spawn")
-                .join()
-                .expect("oidc refresh race test should not exhaust the test-thread stack");
+            run_on_a_large_stack(oidc_refresh_in_flight_races);
         }
 
-        async fn oidc_refresh_in_flight_races_never_release_losing_access_token_body() {
+        async fn oidc_refresh_in_flight_races() {
             // Race 1: Sign-out during in-flight IdP token exchange.
             {
                 let idp = MockRefreshIdp::start(true).await;
