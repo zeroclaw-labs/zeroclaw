@@ -9,7 +9,7 @@ homepage.workspace = true
 publish = true
 
 [dependencies]
-zeroize = { workspace = true, optional = true }
+zeroize.workspace = true
 zeroclaw-log.workspace = true
 zeroclaw-api.workspace = true
 zeroclaw-a2a.workspace = true
@@ -23,13 +23,14 @@ async-trait = "0.1"
 base64 = "0.22"
 cap-std = "4"
 cap-fs-ext = "4"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 directories = "6.0"
 futures-util = { version = "0.3", default-features = false }
 fluent = "0.16"
 glob = "0.3"
 hex = "0.4"
+hpke = { version = "0.14.1", default-features = false, features = ["alloc", "getrandom", "x25519", "hkdfsha2", "chacha"] }
 # direct-image decode plus tiff encode/decode. Vision providers accept png,
 # jpeg, webp, and gif only, so read_image transcodes tiff to png before
 # attaching.
@@ -40,6 +41,9 @@ nanohtml2text = "0.2"
 parking_lot = "0.12"
 probe-rs = { version = "0.32", optional = true }
 regex = "1.10"
+# `mcp_oauth/pkce.rs` flow secrets only (CSPRNG verifier/state); the crate's
+# other randomness consumers keep their existing sources.
+rand = "0.10"
 ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "__rustls-ring", "multipart", "stream"] }
 # Response-body decompression is done in `http_decode` for `web_fetch` and
@@ -60,6 +64,7 @@ tokio-stream = { version = "0.1.18", default-features = false, features = ["fs",
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", default-features = false }
 toml = "1.0"
+url = "2.5"
 urlencoding = "2.1"
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 which = "8.0"
@@ -79,7 +84,7 @@ windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_F
 libc = "0.2"
 
 [features]
-task-ssh-broker = ["tokio/signal", "dep:zeroize"]
+task-ssh-broker = ["tokio/signal"]
 default = []
 browser-native = ["tools-external", "dep:fantoccini"]
 tools-external = ["zeroclaw-config/tools-external"]
@@ -110,7 +115,7 @@ test-helpers = []
 [dev-dependencies]
 zeroclaw-infra.workspace = true
 zeroclaw-providers = { workspace = true, features = ["test-helpers"] }
-rcgen = "0.13"
+rcgen = "0.14"
 tempfile = "3.26"
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 wiremock = "0.6"

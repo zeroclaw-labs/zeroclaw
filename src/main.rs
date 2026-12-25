@@ -1091,6 +1091,8 @@ mod i18n;
 #[cfg(feature = "agent-runtime")]
 mod identity;
 #[cfg(feature = "agent-runtime")]
+mod identity_history;
+#[cfg(feature = "agent-runtime")]
 mod integrations;
 #[cfg(feature = "agent-runtime")]
 mod memory;
@@ -1107,6 +1109,8 @@ mod plugin_registry;
 #[cfg(feature = "plugins-wasm")]
 mod plugins;
 mod providers;
+#[cfg(feature = "agent-runtime")]
+mod quickstart_editor;
 #[cfg(all(feature = "agent-runtime", feature = "plugins-wasm"))]
 mod quickstart_plugins;
 #[cfg(feature = "agent-runtime")]
@@ -1673,6 +1677,16 @@ Examples:
         peripheral_command: zeroclaw::PeripheralCommands,
     },
 
+    /// Manage private history for workspace-root SOUL.md and AGENTS.md
+    #[cfg(feature = "agent-runtime")]
+    IdentityHistory {
+        /// Configured agent whose workspace to use
+        #[arg(long)]
+        agent: String,
+        #[command(subcommand)]
+        action: identity_history::Action,
+    },
+
     /// Manage agent memory (list, get, stats, clear)
     // i18n-exempt: clap derive help — framework requires a compile-time literal
     #[command(long_about = "\
@@ -1951,7 +1965,7 @@ async fn run_quickstart_cli(
     api_key: Option<String>,
     agent: Option<String>,
 ) -> anyhow::Result<()> {
-    use dialoguer::{Confirm, Editor, FuzzySelect, Input};
+    use dialoguer::{Confirm, FuzzySelect, Input};
     use zeroclaw_config::presets::{
         AgentIdentity, BuilderSubmission, ChannelQuickStart, MemoryChoice, ModelProviderChoice,
         RISK_PRESETS, SelectorChoice,
@@ -2888,12 +2902,12 @@ async fn run_quickstart_cli(
                 let edit = Confirm::new()
                     .with_prompt(t(
                         "cli-quickstart-edit-system-prompt",
-                        "Edit system prompt in $EDITOR? (blank if you skip)",
+                        "Edit system prompt in a text editor? (blank if you skip)",
                     ))
                     .default(false)
                     .interact_opt()?;
                 if let Some(true) = edit
-                    && let Some(edited) = Editor::new().edit(&system_prompt)?
+                    && let Some(edited) = quickstart_editor::edit_text(&system_prompt)
                 {
                     system_prompt = edited;
                 }
@@ -2941,18 +2955,18 @@ async fn run_quickstart_cli(
                         match self {
                             Self::StartWithTemplate => t(
                                 "cli-quickstart-personality-start-template",
-                                "Start with template (open in $EDITOR)",
+                                "Start with template (open in editor)",
                             ),
                             Self::StartFromScratch => {
                                 if has_staged {
                                     t(
                                         "cli-quickstart-personality-start-current",
-                                        "Start from current content (open in $EDITOR)",
+                                        "Start from current content (open in editor)",
                                     )
                                 } else {
                                     t(
                                         "cli-quickstart-personality-start-scratch",
-                                        "Start from scratch (open in $EDITOR)",
+                                        "Start from scratch (open in editor)",
                                     )
                                 }
                             }
@@ -3022,33 +3036,25 @@ async fn run_quickstart_cli(
                         idx -= 1;
                         continue;
                     };
-                    match actions[pick] {
+                    let edited = match actions[pick] {
                         PersonalityAction::StartWithTemplate => {
                             let seed = templates
                                 .get(filename)
                                 .cloned()
                                 .unwrap_or_else(|| staged.clone());
-                            if let Some(edited) = Editor::new().edit(&seed)?
-                                && !edited.trim().is_empty()
-                            {
-                                personality_results.insert(filename.to_string(), edited);
-                            }
+                            quickstart_editor::edit_text(&seed)
                         }
                         PersonalityAction::StartFromScratch => {
-                            if let Some(edited) = Editor::new().edit(&staged)?
-                                && !edited.trim().is_empty()
-                            {
-                                personality_results.insert(filename.to_string(), edited);
-                            }
+                            quickstart_editor::edit_text(&staged)
                         }
-                        PersonalityAction::Skip => {
-                            // Keep any previously-staged content rather than
-                            // dropping it silently.
-                            if has_staged {
-                                personality_results.insert(filename.to_string(), staged);
-                            }
-                        }
-                    }
+                        PersonalityAction::Skip => None,
+                    };
+                    quickstart_editor::stage_personality(
+                        &mut personality_results,
+                        filename,
+                        staged,
+                        edited,
+                    );
                     idx += 1;
                 }
                 if back_to_checklist {
@@ -3059,12 +3065,15 @@ async fn run_quickstart_cli(
                     files
                         .iter()
                         .filter_map(|filename| {
-                            personality_results.get(*filename).map(|content| {
-                                zeroclaw_config::presets::QuickstartPersonalityFile {
-                                    filename: (*filename).to_string(),
-                                    content: content.clone(),
-                                }
-                            })
+                            personality_results
+                                .get(*filename)
+                                .filter(|content| !content.trim().is_empty())
+                                .map(|content| {
+                                    zeroclaw_config::presets::QuickstartPersonalityFile {
+                                        filename: (*filename).to_string(),
+                                        content: content.clone(),
+                                    }
+                                })
                         })
                         .collect();
                 form.agent = Some(AgentChoice {
@@ -9227,6 +9236,9 @@ enum AuthCommands {
         /// Supports `openai-codex` (`~/.codex/auth.json`), `gemini` (`~/.gemini/oauth_creds.json`), and `xai` (`~/.grok/auth.json`).
         #[arg(long, value_name = "PATH", conflicts_with = "device_code")]
         import: Option<PathBuf>,
+        /// Skip interactive confirmation prompt when importing a personal/pilot OAuth token
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Complete OAuth by pasting redirect URL or auth code
     PasteRedirect {
@@ -10798,6 +10810,14 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     } else {
         None
     };
+    #[cfg(feature = "agent-runtime")]
+    if matches!(
+        cli.command,
+        Commands::Daemon { .. } | Commands::Agent { .. }
+    ) {
+        let data = config.data_dir.clone();
+        ::zeroclaw_spawn::spawn!(async move { identity_history::maintain(data).await });
+    }
     // Enrollment's contract is that stdout carries exactly the token and
     // nothing else, so the `oidc` commands are dispatched before any
     // startup prelude that may print: the OTP prelude below discloses a
@@ -10976,10 +10996,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
     #[cfg(feature = "agent-runtime")]
     {
         zeroclaw_runtime::announcement::register_delivery_fn(Box::new(
-            |config, channel, target, thread_id, unfurl, output| {
+            |config, channel, target, thread_id, unfurl, output, addressing| {
                 Box::pin(async move {
-                    zeroclaw_channels::orchestrator::deliver_announcement(
-                        &config, &channel, &target, thread_id, unfurl, &output,
+                    zeroclaw_channels::orchestrator::deliver_announcement_addressed(
+                        &config, &channel, &target, thread_id, unfurl, &output, addressing,
                     )
                     .await
                 })
@@ -11478,7 +11498,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 zeroclaw_channels::orchestrator::live_channel_map()
             }));
 
-            let canvas_store = zeroclaw_runtime::tools::CanvasStore::new();
+            let canvas_store = zeroclaw_runtime::tools::CanvasStore::for_data_dir(&config.data_dir);
             let canvas_store_for_gateway = canvas_store.clone();
             let canvas_store_for_channels = canvas_store.clone();
 
@@ -13180,15 +13200,20 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // Standalone channel mode owns the live-pricing refresher.
                 zeroclaw_runtime::daemon::spawn_pricing_refresher(&config);
 
-                let result = Box::pin(channels::start_channels_with_authority(
+                let channels = Box::pin(channels::start_channels_with_authority(
                     authority,
                     None,
                     cancel,
                     sop_engine,
                     sop_audit,
                     sop_driver_sink,
-                ))
-                .await;
+                ));
+                // Only standalone channel start owns this loop. The daemon
+                // already maintains history across channel generations.
+                let result = tokio::select! {
+                    result = channels => result,
+                    never = identity_history::maintain(config.data_dir.clone()) => never,
+                };
 
                 // `channel start` runs one configuration generation and exits,
                 // but drivers still hold the engine; drain them before the
@@ -13243,6 +13268,9 @@ Add pricing to the active provider profile or supply a catalog entry."
             migration::handle_command(migrate_command, &config).await
         }
 
+        Commands::IdentityHistory { agent, action } => {
+            Box::pin(identity_history::run(&config, &agent, action)).await
+        }
         Commands::Memory { memory_command } => {
             memory::cli::handle_command(memory_command, &config).await
         }
@@ -16184,6 +16212,7 @@ async fn run_inline_provider_auth(auth: InlineProviderAuth, config: &mut Config)
                 profile: "default".to_string(),
                 device_code: false,
                 import: codex_import,
+                yes: false,
             };
             handle_auth_command(cmd, config).await
         }
@@ -16502,6 +16531,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
             profile,
             device_code,
             import,
+            yes,
         } => {
             let provider: auth::AuthProvider = model_provider.parse()?;
             let client = reqwest::Client::new();
@@ -16510,6 +16540,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: yes,
             };
             provider
                 .flow()
@@ -16529,6 +16560,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: false,
             };
             let input_str: Option<String> = match input {
                 Some(value) => Some(value),
@@ -16626,6 +16658,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 auth_service: &auth_service,
                 client: &client,
                 format_cli: &auth_cli_formatter,
+                assume_yes: false,
             };
             let status = provider
                 .flow()
