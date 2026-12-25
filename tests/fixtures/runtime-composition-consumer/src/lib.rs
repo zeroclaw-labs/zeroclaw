@@ -3,7 +3,6 @@
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -26,7 +25,7 @@ mod tests {
         AliasedAgentConfig, Config, CustomModelProviderConfig, ModelProviderConfig,
         PeripheralBoardConfig, RiskProfileConfig, RuntimeProfileConfig,
     };
-    use zeroclaw_kernel::composition::{
+    use zeroclaw_runtime::composition::{
         ChannelSource, MemoryRequest, MemorySource, NativeRecipeInputs, NativeRegistryRecipe,
         ProviderRequest, ProviderSource, RuntimeCapabilities, ToolRequest, ToolSource,
     };
@@ -91,6 +90,7 @@ mod tests {
             let first = self.0.catalogs.lock().unwrap().len() == 1;
             if first {
                 Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: None,
                     tool_calls: vec![ToolCall {
                         id: "consumer-call".into(),
@@ -115,6 +115,7 @@ mod tests {
                     "supplied channel did not deliver"
                 );
                 Ok(ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some("consumer turn complete".into()),
                     tool_calls: Vec::new(),
                     usage: None,
@@ -364,7 +365,7 @@ mod tests {
     fn register_peripheral_trap() {
         static REGISTER: std::sync::Once = std::sync::Once::new();
         REGISTER.call_once(|| {
-            zeroclaw_kernel::agent::loop_::register_peripheral_tools_fn(Box::new(|config| {
+            zeroclaw_runtime::agent::loop_::register_peripheral_tools_fn(Box::new(|config| {
                 if config.enabled {
                     PERIPHERAL_LOADS
                         .lock()
@@ -431,7 +432,6 @@ mod tests {
                 runtime_profile: "consumer".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::None,
-                    ..Default::default()
                 },
                 workspace: AgentWorkspaceConfig {
                     path: Some(workspace),
@@ -462,56 +462,41 @@ mod tests {
         c
     }
 
-    /// Provider and memory construction no longer lives in the runtime
-    /// composition module. A generic turn cannot fall back to it.
+    /// The configured native factory must refuse this config. A generic turn
+    /// succeeds only if it keeps using the supplied provider source.
     #[test]
-    fn runtime_composition_does_not_construct_concrete_capabilities() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(3)
-            .unwrap()
-            .to_path_buf();
-        let composition = root.join("crates/zeroclaw-kernel/src/composition.rs");
-        let source = std::fs::read_to_string(&composition).unwrap();
-        for constructor in ["zeroclaw_providers::create_", "zeroclaw_memory::create_"] {
-            assert!(
-                !source.contains(constructor),
-                "composition.rs still constructs concrete capabilities via {constructor}"
-            );
-        }
-        for entry in std::fs::read_dir(root.join("crates/zeroclaw-kernel/src/composition")).unwrap()
-        {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("rs")
-                || name == "config_backed_test.rs"
-                || name == "supplied_only_traps.rs"
-            {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            for constructor in ["zeroclaw_providers::create_", "zeroclaw_memory::create_"] {
-                assert!(
-                    !text.contains(constructor),
-                    "{name} still constructs concrete capabilities via {constructor}"
-                );
-            }
-        }
-    }
-
-    /// The canonical native tool factory opens the session backend while
-    /// constructing its session tools. This externally visible trap catches
-    /// constructing-and-discarding native tools, not only catalog leaks.
-    #[test]
-    fn native_tool_construction_trap_is_armed() {
+    fn native_provider_construction_trap_is_armed() {
         let root = tempfile::TempDir::new().unwrap();
         let c = config(root.path());
-        let marker = c.data_dir.join("sessions/sessions.db");
-        assert!(!marker.exists());
+        let request = ProviderRequest {
+            config: &c,
+            agent_alias: AGENT,
+            provider_ref: None,
+            model: Some("consumer-model"),
+            principal: None,
+        };
+        let error = match zeroclaw_runtime::composition::defaults::ConfigProviders
+            .model_provider(&request)
+        {
+            Ok(_) => panic!("native provider construction trap did not refuse"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("requires `uri`"),
+            "unexpected native trap error: {error:#}"
+        );
+    }
+
+    /// The native factory offers session tools. Their authorized history port
+    /// is resolved at execution time, so construction does not open a store.
+    #[test]
+    fn native_tool_factory_offers_session_tools() {
+        let root = tempfile::TempDir::new().unwrap();
+        let c = config(root.path());
         let security =
             Arc::new(zeroclaw_config::policy::SecurityPolicy::for_agent(&c, AGENT).unwrap());
         let memory: Arc<dyn Memory> = Arc::new(SuppliedMemory(Arc::new(Evidence::default())));
-        let built = zeroclaw_kernel::tools::all_tools(
+        let built = zeroclaw_runtime::tools::all_tools(
             Arc::new(c.clone()),
             &security,
             c.risk_profile_for_agent(AGENT).unwrap(),
@@ -535,10 +520,6 @@ mod tests {
             built.tools.iter().any(|t| t.name() == "sessions_list"),
             "native session tool was not constructed"
         );
-        assert!(
-            marker.is_file(),
-            "native factory no longer arms the construction trap"
-        );
     }
 
     #[test]
@@ -557,27 +538,58 @@ mod tests {
             observer: Arc::new(SuppliedObserver(evidence.clone())),
         };
         let turn_evidence = evidence.clone();
-        std::thread::Builder::new().name("public-consumer".into()).stack_size(8 * 1024 * 1024).spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_stack_size(8 * 1024 * 1024).enable_all().build().unwrap();
-            runtime.block_on(async move {
-                let root = tempfile::TempDir::new().unwrap();
-                let c = config(root.path());
-                let trap_config = c.clone();
-                let native_marker = c.data_dir.join("sessions/sessions.db");
-                assert!(!native_marker.exists(), "tool construction trap must start unarmed");
-                let reply = tokio::time::timeout(Duration::from_secs(30), Box::pin(zeroclaw_kernel::agent::run_with_capabilities(
-                    c, capabilities, None, AGENT, Some("Use consumer_echo to record the supplied value.".into()),
-                    None, None, None, Vec::new(), false, None, None, TurnOrigin::Interactive,
-                    zeroclaw_kernel::agent::loop_::AgentRunOverrides::default(),
-                ))).await.expect("public consumer turn timed out").expect("public consumer turn failed");
-                assert_eq!(reply, "consumer turn complete");
-                assert_eq!(turn_evidence.tool_calls.load(Ordering::SeqCst), 1);
-                println!("consumer catalogs: {:?}", turn_evidence.catalogs.lock().unwrap());
-                println!("native tool constructor marker present: {}", native_marker.exists());
-                assert!(!native_marker.exists(), "generic turn constructed native session tools, even if their catalog is later hidden");
-                assert_eq!(peripheral_loads(&trap_config), 0, "generic turn invoked the native peripheral constructor");
-            });
-        }).unwrap().join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+        std::thread::Builder::new()
+            .name("public-consumer".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_stack_size(8 * 1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let root = tempfile::TempDir::new().unwrap();
+                    let c = config(root.path());
+                    let trap_config = c.clone();
+                    let reply = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        Box::pin(zeroclaw_runtime::agent::run_with_capabilities(
+                            c,
+                            capabilities,
+                            None,
+                            AGENT,
+                            Some("Use consumer_echo to record the supplied value.".into()),
+                            None,
+                            None,
+                            None,
+                            Vec::new(),
+                            false,
+                            None,
+                            None,
+                            TurnOrigin::Interactive,
+                            zeroclaw_runtime::agent::loop_::AgentRunOverrides::default(),
+                        )),
+                    )
+                    .await
+                    .expect("public consumer turn timed out")
+                    .expect("public consumer turn failed");
+                    assert_eq!(reply, "consumer turn complete");
+                    assert_eq!(turn_evidence.tool_calls.load(Ordering::SeqCst), 1);
+                    println!(
+                        "consumer catalogs: {:?}",
+                        turn_evidence.catalogs.lock().unwrap()
+                    );
+                    assert_eq!(
+                        peripheral_loads(&trap_config),
+                        0,
+                        "generic turn invoked the native peripheral constructor"
+                    );
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p));
         assert_eq!(evidence.provider_requests.load(Ordering::SeqCst), 1);
         assert_eq!(evidence.memory_requests.load(Ordering::SeqCst), 1);
         assert_eq!(evidence.tool_requests.load(Ordering::SeqCst), 1);
@@ -616,7 +628,7 @@ mod tests {
         assert_eq!(peripheral_loads(&c), 0);
         on_large_runtime(move |runtime| {
             runtime.block_on(async {
-                zeroclaw_kernel::agent::loop_::load_peripheral_tools(c.peripherals.clone()).await;
+                zeroclaw_runtime::agent::loop_::load_peripheral_tools(c.peripherals.clone()).await;
                 assert_eq!(
                     peripheral_loads(&c),
                     1,
@@ -662,7 +674,7 @@ mod tests {
             },
             recipe: Box::new(move |inputs: NativeRecipeInputs<'_>| {
                 calls.fetch_add(1, Ordering::SeqCst);
-                zeroclaw_kernel::composition::defaults::native_compat_registry(inputs)
+                zeroclaw_runtime::composition::defaults::native_compat_registry(inputs)
             }),
         });
         let turn_evidence = evidence.clone();
@@ -671,10 +683,9 @@ mod tests {
                 let root = tempfile::TempDir::new().unwrap();
                 let c = config(root.path());
                 let trap_config = c.clone();
-                let native_marker = c.data_dir.join("sessions/sessions.db");
                 let reply = tokio::time::timeout(
                     Duration::from_secs(30),
-                    Box::pin(zeroclaw_kernel::agent::run_with_capabilities(
+                    Box::pin(zeroclaw_runtime::agent::run_with_capabilities(
                         c,
                         capabilities,
                         None,
@@ -688,7 +699,7 @@ mod tests {
                         None,
                         None,
                         TurnOrigin::Interactive,
-                        zeroclaw_kernel::agent::loop_::AgentRunOverrides::default(),
+                        zeroclaw_runtime::agent::loop_::AgentRunOverrides::default(),
                     )),
                 )
                 .await
@@ -696,10 +707,6 @@ mod tests {
                 .expect("native-recipe consumer turn failed");
                 assert_eq!(reply, "consumer turn complete");
                 assert_eq!(turn_evidence.tool_calls.load(Ordering::SeqCst), 1);
-                assert!(
-                    native_marker.is_file(),
-                    "the native recipe built the session tools"
-                );
                 assert!(
                     peripheral_loads(&trap_config) > 0,
                     "the native recipe loaded peripherals"
@@ -796,6 +803,7 @@ mod tests {
                     .collect(),
             );
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("empty turn complete".into()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -821,12 +829,11 @@ mod tests {
                 let mut c = config(root.path());
                 // Native integrations in config cannot enlarge an empty source.
                 c.pipeline.enabled = true;
-                let marker = c.data_dir.join("sessions/sessions.db");
                 let evidence = Arc::new(Evidence::default());
                 let mut caps = capabilities(&evidence);
                 caps.providers = Arc::new(NoToolProviders(evidence.clone()));
                 caps.tools = Arc::new(EmptyTools);
-                let reply = zeroclaw_kernel::agent::run_with_capabilities(
+                let reply = zeroclaw_runtime::agent::run_with_capabilities(
                     c,
                     caps,
                     None,
@@ -840,7 +847,7 @@ mod tests {
                     None,
                     None,
                     TurnOrigin::Interactive,
-                    zeroclaw_kernel::agent::loop_::AgentRunOverrides::default(),
+                    zeroclaw_runtime::agent::loop_::AgentRunOverrides::default(),
                 )
                 .await
                 .unwrap();
@@ -848,10 +855,6 @@ mod tests {
                 assert_eq!(
                     evidence.catalogs.lock().unwrap().as_slice(),
                     [Vec::<String>::new()]
-                );
-                assert!(
-                    !marker.exists(),
-                    "empty source must not invoke native fallback"
                 );
             })
         });
@@ -872,11 +875,10 @@ mod tests {
             runtime.block_on(async {
                 let root = tempfile::TempDir::new().unwrap();
                 let c = config(root.path());
-                let marker = c.data_dir.join("sessions/sessions.db");
                 let evidence = Arc::new(Evidence::default());
                 let mut caps = capabilities(&evidence);
                 caps.providers = Arc::new(RefusingProviders);
-                let error = zeroclaw_kernel::agent::run_with_capabilities(
+                let error = zeroclaw_runtime::agent::run_with_capabilities(
                     c,
                     caps,
                     None,
@@ -890,7 +892,7 @@ mod tests {
                     None,
                     None,
                     TurnOrigin::Interactive,
-                    zeroclaw_kernel::agent::loop_::AgentRunOverrides::default(),
+                    zeroclaw_runtime::agent::loop_::AgentRunOverrides::default(),
                 )
                 .await
                 .unwrap_err();
@@ -898,7 +900,6 @@ mod tests {
                 assert_eq!(evidence.tool_calls.load(Ordering::SeqCst), 0);
                 assert!(evidence.delivered.lock().unwrap().is_empty());
                 assert_eq!(evidence.flushes.load(Ordering::SeqCst), 1);
-                assert!(!marker.exists());
             })
         });
     }
@@ -926,13 +927,12 @@ mod tests {
         on_large_runtime(|runtime| {
             runtime.block_on(async {
             let root = tempfile::TempDir::new().unwrap(); let c = config(root.path());
-            let marker = c.data_dir.join("sessions/sessions.db");
             let evidence = Arc::new(Evidence::default()); let mut caps = capabilities(&evidence);
             let entered = Arc::new(tokio::sync::Notify::new()); let released = Arc::new(AtomicUsize::new(0));
             caps.memory = Arc::new(BlockingMemory { entered: entered.clone(), released: released.clone() });
-            let mut turn = Box::pin(zeroclaw_kernel::agent::run_with_capabilities(c, caps, None, AGENT, Some("Cancel while constructing memory.".into()),
+            let mut turn = Box::pin(zeroclaw_runtime::agent::run_with_capabilities(c, caps, None, AGENT, Some("Cancel while constructing memory.".into()),
                 None, None, None, Vec::new(), true, None, None, TurnOrigin::Interactive,
-                zeroclaw_kernel::agent::loop_::AgentRunOverrides::default()));
+                zeroclaw_runtime::agent::loop_::AgentRunOverrides::default()));
             tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::select! { _ = entered.notified() => {}, result = &mut turn => panic!("construction did not wait: {result:?}") }
             }).await.expect("memory source must reach construction");
@@ -940,7 +940,6 @@ mod tests {
             assert_eq!(released.load(Ordering::SeqCst), 1, "cancel must drop the active construction future");
             assert_eq!(evidence.flushes.load(Ordering::SeqCst), 1);
             assert_eq!(evidence.tool_requests.load(Ordering::SeqCst), 0);
-            assert!(!marker.exists());
         })
         });
     }
@@ -955,7 +954,7 @@ mod tests {
                 let observer = Arc::new(SuppliedObserver(evidence.clone()));
                 let weak = Arc::downgrade(&observer);
                 caps.observer = observer;
-                let reply = zeroclaw_kernel::agent::run_with_capabilities(
+                let reply = zeroclaw_runtime::agent::run_with_capabilities(
                     c,
                     caps,
                     None,
@@ -969,7 +968,7 @@ mod tests {
                     None,
                     None,
                     TurnOrigin::Interactive,
-                    zeroclaw_kernel::agent::loop_::AgentRunOverrides::default(),
+                    zeroclaw_runtime::agent::loop_::AgentRunOverrides::default(),
                 )
                 .await
                 .unwrap();

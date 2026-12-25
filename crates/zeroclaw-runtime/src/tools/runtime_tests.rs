@@ -667,11 +667,6 @@ fn maximal_config(tmp: &TempDir) -> Config {
     let mut cfg = test_config(tmp);
     cfg.tools.optional = vec!["*".into()];
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
-    // Include the opt-in Chat attachment tools in inventory parity. This
-    // fixture does not execute them or admit a session-prompt capability.
-    cfg.channels.session_persistence = true;
-    cfg.channels.session_backend = "sqlite".into();
-    cfg.channels.session_prompts_enabled = true;
     // Plugin tools are outside the inventory, so plugins stay off, and the
     // plugin directory points under `tmp` as well.
     cfg.plugins.enabled = false;
@@ -946,19 +941,6 @@ async fn every_registered_builtin_is_inventoried() {
         registered.contains("shell"),
         "positive control: the maximal registry must be populated; got {registered:?}"
     );
-    // A disabled attachment gate must not make the parity test silently
-    // miss this optional family when the inventory changes.
-    for name in [
-        "session_prompt_list",
-        "session_prompt_set",
-        "session_prompt_delete",
-    ] {
-        assert!(
-            registered.contains(name),
-            "maximal Chat config must register {name}"
-        );
-    }
-
     let uninventoried: Vec<&String> = registered
         .iter()
         .filter(|name| !zeroclaw_tools::inventory::is_builtin_tool_name(name))

@@ -4,10 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use zeroclaw_api::model_provider::{ChatRequest, ChatResponse, SemanticEmptyTerminalCompletion};
 use zeroclaw_config::schema::{MultimodalConfig, PacingConfig, ResolvedContextLimits};
-use zeroclaw_providers::dispatch::{
-    AccountedAttempt, AccountedCallReport, AccountedChatScope, with_exact_dispatch_route,
-};
-use zeroclaw_providers::{ModelProvider, ProviderDispatch, multimodal};
+use zeroclaw_providers::dispatch::{AccountedAttempt, with_exact_dispatch_route};
+use zeroclaw_providers::{ModelProvider, ProviderDispatch};
 
 use super::{ContextLimitsResolver, LoopKnobs, ModelSwitchCallback};
 use crate::agent::tool_receipts::ReceiptGenerator;
@@ -17,67 +15,6 @@ use crate::observability::Observer;
 use crate::security::SecurityPolicy;
 use crate::tools::ActivatedToolSet;
 use crate::tools::scoped::ScopedToolRegistry;
-
-/// Normal exits hand all attempts to the settlement owner. If an outer
-/// timeout drops this call, settle finished attempts and observed usage
-/// with the cost context captured before polling the provider.
-pub(crate) struct ProviderCallHandoff<'a> {
-    scope: &'a AccountedChatScope,
-    cost_context: Option<crate::agent::cost::ToolLoopCostTrackingContext>,
-    session_key: Option<String>,
-}
-
-impl<'a> ProviderCallHandoff<'a> {
-    pub(crate) fn new(scope: &'a AccountedChatScope) -> Self {
-        use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE};
-        let cost_context = TOOL_LOOP_COST_TRACKING_CONTEXT
-            .try_with(Clone::clone)
-            .ok()
-            .flatten()
-            .map(|mut context| {
-                if let Some(usage) = TOOL_LOOP_TURN_USAGE.try_with(Clone::clone).ok().flatten() {
-                    context.turn_usage = usage;
-                }
-                context
-            });
-        Self {
-            scope,
-            cost_context,
-            session_key: zeroclaw_api::TOOL_LOOP_SESSION_KEY
-                .try_with(Clone::clone)
-                .ok()
-                .flatten(),
-        }
-    }
-
-    pub(crate) fn take(mut self) -> AccountedCallReport {
-        self.cost_context = None;
-        self.scope.take()
-    }
-}
-
-impl Drop for ProviderCallHandoff<'_> {
-    fn drop(&mut self) {
-        use crate::agent::cost::{
-            TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE, settle_provider_attempts,
-        };
-        let Some(context) = self.cost_context.take() else {
-            return;
-        };
-        let report = self.scope.take();
-        let attempts = report.attempts();
-        if attempts.is_empty() {
-            return;
-        }
-        TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(context), || {
-            TOOL_LOOP_TURN_USAGE.sync_scope(None, || {
-                zeroclaw_api::TOOL_LOOP_SESSION_KEY.sync_scope(self.session_key.take(), || {
-                    settle_provider_attempts(attempts, None);
-                });
-            });
-        });
-    }
-}
 
 /// The resolved model binding: which provider, model, and temperature a turn
 /// uses. The base layer any LLM call needs; [`ResolvedAgentExecution`] composes
@@ -145,33 +82,10 @@ impl ResolvedModelAccess<'_> {
         // Fail closed before spending a provider call when the enclosing turn's
         // cost budget is already exhausted. No-op when unscoped.
         crate::agent::turn::provider_call::enforce_tool_loop_budget()?;
-        // This one-shot seam does not run the full multimodal preparation
-        // (`prepare_messages_for_provider`): callers that want images in the
-        // request normalize before calling, and the max-iteration graceful
-        // summary does. As a fail-closed backstop for every other caller,
-        // loadable audio markers are replaced with a placeholder here, and
-        // image references that are not inline `data:` URIs are dropped the
-        // same way: a path or URL marker in a legacy body becomes a
-        // placeholder, while a declared carrier keeps its body verbatim and
-        // loses only the undeliverable attachments from its declared list.
-        // Both helpers borrow the input untouched when clean.
-        let ChatRequest {
-            messages,
-            tools,
-            thinking_level,
-            thinking,
-        } = request;
-        let sanitized = multimodal::sanitize_audio_markers(messages);
-        let sanitized = multimodal::sanitize_image_markers(&sanitized);
-        let request = ChatRequest {
-            messages: &sanitized,
-            tools,
-            thinking_level,
-            thinking,
-        };
+        // Media fields remain intact through dispatch. Each provider adapter
+        // owns its native wire projection; runtime never recovers media from text.
         let dispatcher = ProviderDispatch::from_ref(self.model_provider);
-        let scope = AccountedChatScope::new();
-        let mut unsettled = crate::agent::cost::SettleIfDropped::new(&scope);
+        let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
         let result = scope
             // The route identity records the model that actually serves this
             // request, while the dispatch call keeps the provider-facing
@@ -183,7 +97,6 @@ impl ResolvedModelAccess<'_> {
                 dispatcher.chat(request, self.dispatch_model, self.temperature),
             ))
             .await;
-        unsettled.disarm();
         if result.is_ok() {
             scope.mark_logical_success();
         }
@@ -270,9 +183,6 @@ pub struct ResolvedAgentExecution<'a> {
     pub observer: &'a dyn Observer,
     /// Suppress stderr output (subagents/reviews run silent).
     pub silent: bool,
-    /// Entry-declared interactivity for live-SOP step re-assembly (see
-    /// [`ResolvedIo::live_sop_interactive`]).
-    pub live_sop_interactive: bool,
     /// Approval policy + back-channel; `None` for paths that never prompt.
     pub approval: Option<&'a ApprovalManager>,
     /// The agent's filesystem policy, applied by the no-vision image-marker
@@ -332,14 +242,6 @@ pub struct ResolvedIo<'a> {
     pub tools_registry: &'a ScopedToolRegistry,
     pub observer: &'a dyn Observer,
     pub silent: bool,
-    /// Entry-declared interactivity carried so a live-SOP step's nested
-    /// driver re-assembles MCP registries with the enclosing turn's posture
-    /// (see `ScopedAssembly::interactive`). Set from the entry's declared
-    /// interactive flag by the foreground `run` paths; every unattended
-    /// surface (daemon, channel, streamed Agent turns, tests) sets false.
-    /// Carried explicitly rather than derived from `silent`, which is about
-    /// output, not about who owns the terminal.
-    pub live_sop_interactive: bool,
     pub approval: Option<&'a ApprovalManager>,
     /// Filesystem policy for the no-vision image-marker gate; `None` on
     /// configless (test) paths. See [`ResolvedAgentExecution::security`].
@@ -383,7 +285,6 @@ impl<'a> ResolvedAgentExecution<'a> {
             tools_registry: io.tools_registry,
             observer: io.observer,
             silent: io.silent,
-            live_sop_interactive: io.live_sop_interactive,
             approval: io.approval,
             security: io.security,
             multimodal_config: io.multimodal_config,
@@ -449,6 +350,7 @@ mod run_model_query_tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("ok".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
@@ -456,7 +358,6 @@ mod run_model_query_tests {
                     output_tokens: Some(20),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
-                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -498,6 +399,7 @@ mod run_model_query_tests {
             let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
             let rejected = self.persist_empty || attempt == 0;
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: (!rejected).then(|| "recovered".to_string()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
@@ -505,7 +407,6 @@ mod run_model_query_tests {
                     output_tokens: Some(if rejected { 5 } else { 7 }),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
-                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -519,58 +420,6 @@ mod run_model_query_tests {
 
         fn alias(&self) -> &str {
             "semantic-empty-test"
-        }
-    }
-
-    /// Answers empty once (billed, then retried by Reliable), and never
-    /// answers the retry.
-    struct EmptyThenHangProvider {
-        calls: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl ModelProvider for EmptyThenHangProvider {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            anyhow::bail!("unused")
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<ChatResponse> {
-            if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
-                std::future::pending::<()>().await;
-            }
-            Ok(ChatResponse {
-                text: None,
-                tool_calls: Vec::new(),
-                usage: Some(TokenUsage {
-                    input_tokens: Some(80),
-                    output_tokens: Some(5),
-                    cached_input_tokens: None,
-                    cache_creation_input_tokens: None,
-                    ..TokenUsage::default()
-                }),
-                reasoning_content: None,
-            })
-        }
-    }
-
-    impl Attributable for EmptyThenHangProvider {
-        fn role(&self) -> Role {
-            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
-        }
-
-        fn alias(&self) -> &str {
-            "empty-then-hang-test"
         }
     }
 
@@ -630,76 +479,6 @@ mod run_model_query_tests {
         }
     }
 
-    #[tokio::test]
-    async fn run_model_query_preserves_native_thinking_while_sanitizing_messages() {
-        use zeroclaw_api::model_provider::{NativeThinkingParams, ThinkingLevel};
-        struct NativeQueryProbe;
-        impl Attributable for NativeQueryProbe {
-            fn role(&self) -> Role {
-                Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
-            }
-            fn alias(&self) -> &str {
-                "native-query-probe"
-            }
-        }
-        #[async_trait]
-        impl ModelProvider for NativeQueryProbe {
-            async fn chat_with_system(
-                &self,
-                _system: Option<&str>,
-                _message: &str,
-                _model: &str,
-                _temperature: Option<f64>,
-            ) -> anyhow::Result<String> {
-                anyhow::bail!("query must use ChatRequest")
-            }
-            async fn chat(
-                &self,
-                request: ChatRequest<'_>,
-                _model: &str,
-                _temperature: Option<f64>,
-            ) -> anyhow::Result<ChatResponse> {
-                assert_eq!(request.thinking_level, Some(ThinkingLevel::Low));
-                assert_eq!(
-                    request.thinking.map(|thinking| thinking.budget_tokens),
-                    Some(2_048)
-                );
-                assert!(!request.messages[0].content.contains("[IMAGE:"));
-                Ok(ChatResponse {
-                    text: Some("native query complete".into()),
-                    tool_calls: Vec::new(),
-                    usage: None,
-                    reasoning_content: None,
-                })
-            }
-        }
-        let messages = [ChatMessage::user(
-            "inspect [IMAGE:https://example.test/frame.png]",
-        )];
-        let result = ResolvedModelAccess {
-            model_provider: &NativeQueryProbe,
-            provider_name: "custom",
-            model: "test-model",
-            dispatch_model: "test-model",
-            temperature: None,
-        }
-        .run_model_query(
-            ChatRequest {
-                messages: &messages,
-                tools: None,
-                thinking: Some(NativeThinkingParams {
-                    budget_tokens: 2_048,
-                    display: None,
-                }),
-                thinking_level: Some(ThinkingLevel::Low),
-            },
-            &mut Vec::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.text.as_deref(), Some("native query complete"));
-    }
-
     // Unscoped: no cost-tracking context on the task. Budget-gate allows (no-op),
     // usage recording is skipped, and the call still returns the provider's
     // response. This is the tests / CLI-without-cost shape.
@@ -712,7 +491,6 @@ mod run_model_query_tests {
                 ChatRequest {
                     messages: &messages,
                     tools: None,
-                    thinking_level: None,
                     thinking: None,
                 },
                 &mut Vec::new(),
@@ -739,7 +517,6 @@ mod run_model_query_tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
-                            thinking_level: None,
                             thinking: None,
                         },
                         &mut Vec::new(),
@@ -788,7 +565,6 @@ mod run_model_query_tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
-                        thinking_level: None,
                         thinking: None,
                     },
                     &mut summaries,
@@ -816,61 +592,6 @@ mod run_model_query_tests {
         assert!(summaries[1].accepted);
         assert_eq!(summaries[1].input_tokens, Some(80));
         assert_eq!(summaries[1].output_tokens, Some(7));
-    }
-
-    #[tokio::test]
-    async fn a_dropped_run_model_query_still_bills_its_finished_attempts() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let reliable = ReliableModelProvider::new(
-            "reliable",
-            vec![(
-                "primary".to_string(),
-                Box::new(EmptyThenHangProvider {
-                    calls: Arc::clone(&calls),
-                }) as Box<dyn ModelProvider>,
-            )],
-            1,
-            1,
-        );
-        let messages = [ChatMessage::user("hi")];
-        let ctx = ToolLoopCostTrackingContext::usage_only();
-        let turn_usage = Arc::clone(&ctx.turn_usage);
-
-        let mut summaries = Vec::new();
-        // The timeout sits outside the cost scope, as a caller's own timeout does.
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(ctx), async {
-                ResolvedModelAccess {
-                    model_provider: &reliable,
-                    provider_name: "reliable",
-                    model: "test-model",
-                    dispatch_model: "test-model",
-                    temperature: None,
-                }
-                .run_model_query(
-                    ChatRequest {
-                        messages: &messages,
-                        tools: None,
-                        thinking_level: None,
-                        thinking: None,
-                    },
-                    &mut summaries,
-                )
-                .await
-            }),
-        )
-        .await;
-
-        assert!(
-            outcome.is_err(),
-            "the retry never answers, so the call times out"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        let recorded = *turn_usage.lock();
-        assert_eq!(recorded.input_tokens, 80);
-        assert_eq!(recorded.output_tokens, 5);
-        assert_eq!(recorded.last_input_tokens, 0);
     }
 
     #[tokio::test]
@@ -905,7 +626,6 @@ mod run_model_query_tests {
                     ChatRequest {
                         messages: &messages,
                         tools: None,
-                        thinking_level: None,
                         thinking: None,
                     },
                     &mut summaries,
@@ -939,6 +659,7 @@ mod run_model_query_tests {
             crate::cost::CostTracker::new(
                 zeroclaw_config::schema::CostConfig::default(),
                 workspace.path(),
+                "jsonl",
             )
             .unwrap(),
         );
@@ -956,6 +677,7 @@ mod run_model_query_tests {
         // accepted: exactly the rejected-attempt shape under test.
         let provider = DirectResponseProvider {
             response: ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some(String::new()),
                 tool_calls: Vec::new(),
                 usage: Some(TokenUsage {
@@ -963,7 +685,6 @@ mod run_model_query_tests {
                     output_tokens: Some(200),
                     cached_input_tokens: Some(4_000),
                     cache_creation_input_tokens: Some(1_000),
-                    ..Default::default()
                 }),
                 reasoning_content: None,
             },
@@ -977,7 +698,6 @@ mod run_model_query_tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
-                            thinking_level: None,
                             thinking: None,
                         },
                         &mut summaries,
@@ -1000,8 +720,11 @@ mod run_model_query_tests {
         assert_eq!(summaries[0].cached_input_tokens, Some(4_000));
         assert_eq!(summaries[0].output_tokens, Some(200));
         let projected = summaries[0].cost_usd.expect("rejected cost is priced");
-        let stored = std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl"))
-            .expect("costs.jsonl should be written");
+        let stored = std::fs::read_to_string(
+            zeroclaw_infra::cost_ledger::resolve_path(workspace.path(), "jsonl")
+                .expect("cost ledger path"),
+        )
+        .expect("cost ledger should be written");
         let record: zeroclaw_config::cost::types::CostRecord =
             serde_json::from_str(stored.lines().next().expect("one record")).unwrap();
         assert_eq!(record.usage.cache_creation_input_tokens, 1_000);
@@ -1024,6 +747,7 @@ mod run_model_query_tests {
         for text in ["", " \n\t", "<think>internal reasoning</think>"] {
             let provider = DirectResponseProvider {
                 response: ChatResponse {
+                    output_blocks: Vec::new(),
                     text: Some(text.to_string()),
                     tool_calls: Vec::new(),
                     usage: Some(TokenUsage {
@@ -1031,7 +755,6 @@ mod run_model_query_tests {
                         output_tokens: Some(5),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
-                        ..Default::default()
                     }),
                     reasoning_content: None,
                 },
@@ -1045,7 +768,6 @@ mod run_model_query_tests {
                             ChatRequest {
                                 messages: &messages,
                                 tools: None,
-                                thinking_level: None,
                                 thinking: None,
                             },
                             &mut Vec::new(),
@@ -1071,6 +793,7 @@ mod run_model_query_tests {
     async fn run_model_query_keeps_direct_tool_only_response_valid() {
         let provider = DirectResponseProvider {
             response: ChatResponse {
+                output_blocks: Vec::new(),
                 text: None,
                 tool_calls: vec![ToolCall {
                     id: "call_1".to_string(),
@@ -1083,7 +806,6 @@ mod run_model_query_tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
-                    ..Default::default()
                 }),
                 reasoning_content: None,
             },
@@ -1099,7 +821,6 @@ mod run_model_query_tests {
                         ChatRequest {
                             messages: &messages,
                             tools: None,
-                            thinking_level: None,
                             thinking: None,
                         },
                         &mut Vec::new(),

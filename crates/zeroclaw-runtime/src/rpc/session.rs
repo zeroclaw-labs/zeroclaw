@@ -100,7 +100,7 @@ pub use zeroclaw_rpc_proto::types::SessionOverrides;
 #[derive(Clone, Debug)]
 pub struct UploadEntry {
     pub ref_id: String,
-    pub marker: String,
+    pub kind: zeroclaw_api::media::AttachmentKind,
     pub workspace_path: String,
     pub size_bytes: u64,
 }
@@ -174,9 +174,9 @@ pub struct RpcSession {
     /// check.
     pending_generation: Option<Arc<tokio::sync::Notify>>,
 
-    /// Owning principal for session isolation. `None` for sessions created
-    /// by unscoped connections (shared operator, admin): such sessions are
-    /// visible to unscoped connections and invisible to scoped principals.
+    /// Durable owning principal, including an authenticated administrator.
+    /// Legacy and unscoped-creator sessions retain `None`; they are invisible
+    /// to scoped principals. Current grants determine the caller's access.
     pub owner_principal_id: Option<String>,
 }
 
@@ -185,10 +185,9 @@ pub struct RpcSession {
 /// never search again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DurableSession {
-    /// A chat-backend row under this exact storage key (`rpc_<id>`,
-    /// `gw_<id>`, or the raw id for channel sessions).
+    /// A standard session under its exact ID, independent of protocol source.
     Chat { key: String },
-    /// A row in the dedicated ACP session store, keyed by the session UUID.
+    /// A session using ACP metadata in the standard session repository.
     Acp,
 }
 
@@ -206,6 +205,20 @@ pub struct SessionRecord {
     pub durable: Option<DurableSession>,
     /// The owning principal; `None` for legacy / unscoped-creator records.
     pub owner: Option<String>,
+}
+
+/// Holds the canonical incarnation stable across an asynchronous native
+/// history commit. Acquire an Agent guard first; do not recursively call the
+/// live session store while this guard is held.
+pub(crate) struct SessionEffectGuard<'a> {
+    sessions: tokio::sync::MutexGuard<'a, HashMap<String, RpcSession>>,
+    id: &'a str,
+}
+
+impl SessionEffectGuard<'_> {
+    pub(crate) fn current(&self) -> Option<&RpcSession> {
+        self.sessions.get(self.id)
+    }
 }
 
 /// Canonical live-session data returned when `session/new` reattaches to an
@@ -327,29 +340,13 @@ type GatedOpPause = (
 #[cfg(test)]
 type PromptRegistrationPause = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
-/// A cancellation token is owned by one admitted prompt and, when it comes
-/// from a real prompt path, one concrete session incarnation.
-type CancelTokenEntry = (u64, Option<u64>, tokio_util::sync::CancellationToken);
 #[cfg(test)]
 type RetirementCommitHook = Box<dyn FnMut(bool) + Send>;
 
-#[cfg(test)]
-type PromptRehydrationPause = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
-
-#[cfg(test)]
-type RemovalSignalPause = (
-    Arc<tokio::sync::Notify>,
-    Arc<tokio::sync::Notify>,
-    Arc<tokio::sync::Notify>,
-);
+type CancelTokenEntry = (u64, Option<u64>, tokio_util::sync::CancellationToken);
 
 #[cfg(test)]
 type RehydrateSeedPause = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
-
-struct AdminKillFence {
-    session_generation: u64,
-    outstanding_guards: usize,
-}
 
 /// A live session owned by a TUI identity: what deciding whether to retire it
 /// as orphaned needs.
@@ -366,23 +363,10 @@ pub struct SessionStore {
     #[cfg(test)]
     model_provider_update_waiting: Arc<tokio::sync::Notify>,
     #[cfg(test)]
-    agent_lock_waiting: Arc<tokio::sync::Notify>,
-    #[cfg(test)]
     pending_generation_waiting: Arc<tokio::sync::Notify>,
-    // (registration generation, owning session generation, token). The
-    // session generation is absent only for legacy/test registrations;
-    // lifecycle requests must not use an unbound token to affect a concrete
-    // session incarnation.
     cancel_tokens: std::sync::Mutex<HashMap<String, CancelTokenEntry>>,
     cancel_generation: std::sync::atomic::AtomicU64,
     cancel_causes: std::sync::Mutex<HashMap<String, CancelCause>>,
-    /// An administrative kill is terminal for the observed session
-    /// incarnation. Unlike a pre-registration cancellation latch, this fence
-    /// also covers prompts still waiting for the actor permit, so they cannot
-    /// start provider work between interrupting the active turn and durable
-    /// kill finalization. This map owns the count of outstanding Kill guards
-    /// for the current incarnation; each guard releases only its own share.
-    admin_kill_fences: std::sync::Mutex<HashMap<String, AdminKillFence>>,
     /// Steering sender of each session's running turn, keyed by the same
     /// generation as its cancel token so the turn's exit removes exactly its
     /// own entry.
@@ -405,14 +389,6 @@ pub struct SessionStore {
     #[cfg(test)]
     test_gated_op_pause: std::sync::Mutex<Option<GatedOpPause>>,
     #[cfg(test)]
-    test_prompt_registration_pause: std::sync::Mutex<Option<PromptRegistrationPause>>,
-    #[cfg(test)]
-    test_prompt_execution_pause: std::sync::Mutex<Option<PromptRegistrationPause>>,
-    /// Test-only pause right after `session/steer` or `session/abort` has
-    /// taken its identity snapshot and before it acts. Fires once.
-    #[cfg(test)]
-    test_control_pause: std::sync::Mutex<Option<PromptRegistrationPause>>,
-    #[cfg(test)]
     pub(crate) rehydration_publication_waiting: tokio::sync::Notify,
     #[cfg(test)]
     pub(crate) test_rehydration_published_pause: std::sync::Mutex<Option<PromptRegistrationPause>>,
@@ -423,12 +399,6 @@ pub struct SessionStore {
     #[cfg(test)]
     pub(crate) test_construction_publication_pause:
         std::sync::Mutex<Option<PromptRegistrationPause>>,
-    #[cfg(test)]
-    test_prompt_rehydration_pause: std::sync::Mutex<Option<PromptRehydrationPause>>,
-    /// Test-only pause after a removal handler captures the target generation
-    /// but before it signals an in-flight turn.
-    #[cfg(test)]
-    test_removal_signal_pause: std::sync::Mutex<Option<RemovalSignalPause>>,
     #[cfg(test)]
     test_prompt_admission_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Test-only pause before a rehydrated candidate is seeded and published.
@@ -475,37 +445,6 @@ pub(crate) struct CancelTokenRegistration<'a> {
     generation: Option<u64>,
 }
 
-/// Releases one share of the generation-bound administrative Kill fence on
-/// every handler exit. The last guard clears it, including when durable
-/// termination fails and the session survives.
-pub(crate) struct LifecycleCancellation<'a> {
-    store: &'a SessionStore,
-    session_id: String,
-    session_generation: u64,
-    admin_kill_fence: bool,
-}
-
-impl Drop for LifecycleCancellation<'_> {
-    fn drop(&mut self) {
-        if self.admin_kill_fence {
-            let mut fences = self
-                .store
-                .admin_kill_fences
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(fence) = fences.get_mut(&self.session_id)
-                && fence.session_generation == self.session_generation
-            {
-                if fence.outstanding_guards > 1 {
-                    fence.outstanding_guards -= 1;
-                } else {
-                    fences.remove(&self.session_id);
-                }
-            }
-        }
-    }
-}
-
 impl CancelTokenRegistration<'_> {
     /// Drain the turn's cancellation attribution before unregistering the
     /// token. `remove_cancel_token` intentionally clears any leftover cause.
@@ -538,13 +477,10 @@ impl SessionStore {
             #[cfg(test)]
             model_provider_update_waiting: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
-            agent_lock_waiting: Arc::new(tokio::sync::Notify::new()),
-            #[cfg(test)]
             pending_generation_waiting: Arc::new(tokio::sync::Notify::new()),
             cancel_tokens: std::sync::Mutex::new(HashMap::new()),
             cancel_generation: std::sync::atomic::AtomicU64::new(0),
             cancel_causes: std::sync::Mutex::new(HashMap::new()),
-            admin_kill_fences: std::sync::Mutex::new(HashMap::new()),
             steering: std::sync::Mutex::new(HashMap::new()),
             cancel_tokens_changed: Arc::new(tokio::sync::Notify::new()),
             max_sessions,
@@ -555,12 +491,6 @@ impl SessionStore {
             #[cfg(test)]
             test_gated_op_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
-            test_prompt_registration_pause: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            test_prompt_execution_pause: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            test_control_pause: std::sync::Mutex::new(None),
-            #[cfg(test)]
             rehydration_publication_waiting: tokio::sync::Notify::new(),
             #[cfg(test)]
             test_rehydration_published_pause: std::sync::Mutex::new(None),
@@ -568,10 +498,6 @@ impl SessionStore {
             test_configure_live_lookup_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_construction_publication_pause: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            test_prompt_rehydration_pause: std::sync::Mutex::new(None),
-            #[cfg(test)]
-            test_removal_signal_pause: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_prompt_admission_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -604,7 +530,7 @@ impl SessionStore {
     }
 
     /// Publish a session while the caller already owns the session's
-    /// admission permit. `handle_session_new` and rehydration drive the whole incarnation —
+    /// admission permit. `handle_session_new` drives the whole incarnation —
     /// predecessor wait, transcript load, build, publish, history restore —
     /// under ONE permit acquisition: the transcript is only read after the
     /// predecessor turn has fully finalized, and no prompt can be admitted
@@ -613,7 +539,33 @@ impl SessionStore {
     /// [`SessionStore::insert`](Self::insert) does) would deadlock against
     /// the caller's guard.
     ///
-    /// This absence-safe variant combines the admission permit contract with
+    /// This REPLACES any live incarnation already present under `id`:
+    /// rehydration legitimately swaps a same-ID successor for the published
+    /// session while holding the permit, so absence is not required here.
+    /// The `session/new` external boundary, which must never overwrite a
+    /// concurrent incarnation, uses
+    /// [`SessionStore::insert_admitted_if_absent`](Self::insert_admitted_if_absent)
+    /// instead.
+    ///
+    /// The caller must hold `admission` for exactly `id` (debug-asserted)
+    /// and must keep it alive until the published session is fully restored.
+    pub async fn insert_admitted(
+        &self,
+        admission: &zeroclaw_infra::session_queue::SessionGuard,
+        id: String,
+        session: RpcSession,
+    ) -> Result<u64, &'static str> {
+        debug_assert_eq!(
+            admission.session_id(),
+            id,
+            "insert_admitted requires the admission permit for the session being published"
+        );
+        self.publish_session(&id, session).await
+    }
+
+    /// Absence-safe variant of [`SessionStore::insert_admitted`](Self::insert_admitted)
+    /// for the `session/new` external boundary, combining the admission
+    /// permit contract with
     /// [`SessionStore::insert_if_absent`](Self::insert_if_absent)'s refusal
     /// to overwrite a live incarnation: under the caller's permit the slot
     /// was cleared (or never occupied) before the rebuild began, so a live
@@ -640,7 +592,7 @@ impl SessionStore {
     }
 
     /// Map-write half shared by [`SessionStore::insert`](Self::insert) and
-    /// [`insert_admitted_if_absent`](Self::insert_admitted_if_absent): stamp the
+    /// [`insert_admitted`](Self::insert_admitted): stamp the
     /// incarnation generation and publish. Callers own the admission
     /// boundary.
     async fn publish_session(
@@ -744,6 +696,22 @@ impl SessionStore {
 
     /// Publish a rehydrated session and bind the admitted prompt's cancel
     /// token to the new incarnation before the session becomes observable.
+    pub async fn insert_for_prompt(
+        &self,
+        id: String,
+        session: RpcSession,
+        cancel_generation: u64,
+    ) -> Result<(), &'static str> {
+        self.insert_for_prompt_authorized(
+            id,
+            session,
+            cancel_generation,
+            |_| Ok(()),
+            |message| message,
+        )
+        .await
+    }
+
     pub async fn insert_for_prompt_authorized<G, E>(
         &self,
         id: String,
@@ -993,7 +961,6 @@ impl SessionStore {
     }
 
     /// Lock a session's Agent for a prompt's final authorization.
-    #[cfg(not(test))]
     pub(crate) async fn lock_agent_for_prompt<'a>(
         &self,
         agent: &'a Mutex<Agent>,
@@ -1001,45 +968,14 @@ impl SessionStore {
         agent.lock().await
     }
 
-    /// Lock a session's Agent for a prompt's final authorization. The first
-    /// time the lock is contended it notifies [`Self::agent_lock_waiting`],
-    /// so a test can change policy while the prompt waits here.
-    #[cfg(test)]
-    pub(crate) async fn lock_agent_for_prompt<'a>(
-        &self,
-        agent: &'a Mutex<Agent>,
-    ) -> tokio::sync::MutexGuard<'a, Agent> {
-        let waiting = Arc::clone(&self.agent_lock_waiting);
-        let mut lock = std::pin::pin!(agent.lock());
-        let mut notified = false;
-        std::future::poll_fn(
-            move |cx| match std::future::Future::poll(lock.as_mut(), cx) {
-                std::task::Poll::Pending => {
-                    if !notified {
-                        waiting.notify_one();
-                        notified = true;
-                    }
-                    std::task::Poll::Pending
-                }
-                ready => ready,
-            },
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    pub(crate) fn agent_lock_waiting(&self) -> Arc<tokio::sync::Notify> {
-        Arc::clone(&self.agent_lock_waiting)
-    }
-
+    /// Await confirmation of a session's provisional binding, waiting at most
+    /// `timeout`.
+    ///
     #[cfg(test)]
     pub(crate) fn pending_generation_waiting(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.pending_generation_waiting)
     }
 
-    /// Await confirmation of a session's provisional binding, waiting at most
-    /// `timeout`.
-    ///
     /// Returns immediately for the steady state — a session with no pending
     /// generation, which is every session except one being reconciled after a
     /// contended ACP rehydration. Otherwise it parks on the notifier the
@@ -1195,8 +1131,15 @@ impl SessionStore {
         id: &str,
         effect: impl FnOnce(Option<&mut RpcSession>) -> R,
     ) -> R {
-        let mut sessions = self.sessions.lock().await;
-        effect(sessions.get_mut(id))
+        let mut guard = self.hold_session_effect(id).await;
+        effect(guard.sessions.get_mut(id))
+    }
+
+    pub(crate) async fn hold_session_effect<'a>(&'a self, id: &'a str) -> SessionEffectGuard<'a> {
+        SessionEffectGuard {
+            sessions: self.sessions.lock().await,
+            id,
+        }
     }
 
     pub async fn get_generation(&self, id: &str) -> Option<u64> {
@@ -1805,6 +1748,19 @@ impl SessionStore {
             .await
     }
 
+    pub async fn history_slice_from(
+        &self,
+        id: &str,
+        from: usize,
+    ) -> Option<Vec<zeroclaw_api::model_provider::ConversationMessage>> {
+        self.with_current_agent(id, |agent| {
+            // Saturate: trimming may shift indices past `from` between polls.
+            let history = agent.history();
+            history[from.min(history.len())..].to_vec()
+        })
+        .await
+    }
+
     pub async fn remove(&self, id: &str) -> bool {
         if let Some((_, _, token)) = self
             .cancel_tokens
@@ -1831,12 +1787,6 @@ impl SessionStore {
     /// with `generation`. A successor installed under the same id after the
     /// caller authorized its predecessor is left untouched, and the caller
     /// learns the removal did not happen.
-    ///
-    /// Cancels the live turn owned by the removed incarnation. Callers that
-    /// only want to roll back a freshly installed session that has never
-    /// started a turn can rely on the generation guard alone: a successor is
-    /// only removed when its generation matches, and an in-flight turn token
-    /// for a never-started session does not exist.
     pub async fn remove_generation(&self, id: &str, generation: u64) -> bool {
         match self
             .remove_generation_authorized(id, generation, |_| Ok::<_, std::convert::Infallible>(()))
@@ -1853,33 +1803,13 @@ impl SessionStore {
         generation: u64,
         authorize: impl FnOnce(Option<&str>) -> Result<G, E>,
     ) -> Result<bool, E> {
-        self.remove_generation_bound_authorized(id, generation, None, |_| {}, authorize)
-            .await
-    }
-
-    /// Settle only the prepared agent and owner, with its channel effect and
-    /// token/session removal under the same incarnation lock.
-    pub(crate) async fn remove_generation_bound_authorized<G, E>(
-        &self,
-        id: &str,
-        generation: u64,
-        expected: Option<(&Arc<Mutex<Agent>>, Option<&str>)>,
-        before_remove: impl FnOnce(&RpcSession),
-        authorize: impl FnOnce(Option<&str>) -> Result<G, E>,
-    ) -> Result<bool, E> {
         let mut sessions = self.sessions.lock().await;
-        let Some(session) = sessions.get(id).filter(|s| {
-            s.generation == generation
-                && expected.is_none_or(|(agent, owner)| {
-                    Arc::ptr_eq(&s.agent, agent) && s.owner_principal_id.as_deref() == owner
-                })
-        }) else {
+        let Some(session) = sessions.get(id).filter(|s| s.generation == generation) else {
             return Ok(false);
         };
         let mut tokens = self.cancel_tokens.lock().unwrap_or_else(|e| e.into_inner());
         let mut causes = self.cancel_causes.lock().unwrap_or_else(|e| e.into_inner());
         let _authority = authorize(session.owner_principal_id.as_deref())?;
-        before_remove(session);
         if tokens
             .get(id)
             .is_some_and(|(_, bound, _)| *bound == Some(generation))
@@ -1892,54 +1822,6 @@ impl SessionStore {
             .remove(id)
             .and_then(|session| session.pending_generation);
         if let Some(notify) = pending {
-            notify.notify_waiters();
-        }
-        Ok(true)
-    }
-
-    /// Remove a live-only predecessor while the caller holds the durable
-    /// absence reservation. A contended live lock leaves every map untouched.
-    pub(crate) fn try_remove_generation_bound(
-        &self,
-        id: &str,
-        generation: u64,
-        agent: &Arc<Mutex<Agent>>,
-        expected_owner: Option<&str>,
-    ) -> std::io::Result<bool> {
-        let busy = || std::io::Error::from(std::io::ErrorKind::WouldBlock);
-        let mut sessions = self.sessions.try_lock().map_err(|_| busy())?;
-        if !sessions.get(id).is_some_and(|session| {
-            session.generation == generation
-                && Arc::ptr_eq(&session.agent, agent)
-                && session.owner_principal_id.as_deref() == expected_owner
-        }) {
-            return Ok(false);
-        }
-        let mut tokens = match self.cancel_tokens.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
-        };
-        let mut causes = match self.cancel_causes.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
-        };
-        if tokens
-            .get(id)
-            .is_some_and(|(_, bound, _)| *bound == Some(generation))
-            && let Some((_, _, token)) = tokens.remove(id)
-        {
-            causes.insert(id.to_string(), CancelCause::SessionRemoved);
-            token.cancel();
-        }
-        let removed = sessions
-            .remove(id)
-            .expect("validated under the session lock");
-        drop(causes);
-        drop(tokens);
-        drop(sessions);
-        if let Some(notify) = removed.pending_generation {
             notify.notify_waiters();
         }
         Ok(true)
@@ -2117,8 +1999,7 @@ impl SessionStore {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn register_cancel_token(
+    pub fn register_cancel_token(
         &self,
         id: &str,
         token: tokio_util::sync::CancellationToken,
@@ -2195,25 +2076,6 @@ impl SessionStore {
                 session_generation,
                 token.clone(),
             );
-            // Administrative kill is signalled before it waits for this same
-            // queue permit.  A queued prompt therefore has no token for the
-            // signal to cancel yet; consume the generation-scoped fence as
-            // soon as admission publishes the token.  Without this check a
-            // killed ACP prompt could start provider execution after the kill
-            // handler had already decided to terminate its session.
-            let admin_kill_fenced = session_generation.is_some_and(|session_generation| {
-                self.admin_kill_fences
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(id)
-                    .is_some_and(|fence| fence.session_generation == session_generation)
-            });
-            let token_for_cancel = token.clone();
-            drop(tokens);
-            if admin_kill_fenced {
-                self.record_cancel_cause(id, CancelCause::AdminKill);
-                token_for_cancel.cancel();
-            }
             Poll::Ready(Ok((
                 guard,
                 CancelTokenRegistration {
@@ -2225,124 +2087,6 @@ impl SessionStore {
         })
         .await
     }
-
-    #[cfg(test)]
-    pub(crate) async fn wait_test_prompt_registration_pause(&self) {
-        let (entered, release) = {
-            let guard = self.test_prompt_registration_pause.lock().unwrap();
-            match &*guard {
-                Some((entered, release)) => (Arc::clone(entered), Arc::clone(release)),
-                None => return,
-            }
-        };
-        entered.notify_one();
-        release.notified().await;
-    }
-
-    #[cfg(not(test))]
-    #[inline(always)]
-    pub(crate) async fn wait_test_prompt_registration_pause(&self) {}
-
-    /// Park a prompt once, right after its final authorization under the
-    /// Agent lock and before any effect it gates: the running state, an ACP
-    /// turn checkpoint, and the hand-off to the execution task.
-    #[cfg(test)]
-    pub(crate) async fn wait_test_prompt_execution_pause(&self) {
-        let pause = self.test_prompt_execution_pause.lock().unwrap().take();
-        if let Some((entered, release)) = pause {
-            entered.notify_one();
-            release.notified().await;
-        }
-    }
-
-    #[cfg(not(test))]
-    #[inline(always)]
-    pub(crate) async fn wait_test_prompt_execution_pause(&self) {}
-
-    #[cfg(test)]
-    pub(crate) fn set_test_prompt_execution_pause(&self) -> PromptRegistrationPause {
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        *self.test_prompt_execution_pause.lock().unwrap() =
-            Some((Arc::clone(&entered), Arc::clone(&release)));
-        (entered, release)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_prompt_registration_pause(&self) -> PromptRegistrationPause {
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        *self.test_prompt_registration_pause.lock().unwrap() =
-            Some((Arc::clone(&entered), Arc::clone(&release)));
-        (entered, release)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn wait_test_prompt_rehydration_pause(&self) {
-        let (entered, release) = {
-            let guard = self.test_prompt_rehydration_pause.lock().unwrap();
-            match &*guard {
-                Some((entered, release)) => (Arc::clone(entered), Arc::clone(release)),
-                None => return,
-            }
-        };
-        entered.notify_one();
-        release.notified().await;
-    }
-
-    #[cfg(not(test))]
-    #[inline(always)]
-    pub(crate) async fn wait_test_prompt_rehydration_pause(&self) {}
-
-    #[cfg(test)]
-    pub(crate) fn set_test_prompt_rehydration_pause(&self) -> PromptRehydrationPause {
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        *self.test_prompt_rehydration_pause.lock().unwrap() =
-            Some((Arc::clone(&entered), Arc::clone(&release)));
-        (entered, release)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn wait_test_removal_signal_pause(&self) {
-        let (entered, release) = {
-            let guard = self.test_removal_signal_pause.lock().unwrap();
-            match &*guard {
-                Some((entered, release, _)) => (Arc::clone(entered), Arc::clone(release)),
-                None => return,
-            }
-        };
-        entered.notify_one();
-        release.notified().await;
-    }
-
-    #[cfg(not(test))]
-    #[inline(always)]
-    pub(crate) async fn wait_test_removal_signal_pause(&self) {}
-
-    #[cfg(test)]
-    pub(crate) fn set_test_removal_signal_pause(&self) -> RemovalSignalPause {
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let attempted = Arc::new(tokio::sync::Notify::new());
-        *self.test_removal_signal_pause.lock().unwrap() = Some((
-            Arc::clone(&entered),
-            Arc::clone(&release),
-            Arc::clone(&attempted),
-        ));
-        (entered, release, attempted)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn notify_test_removal_signal_attempted(&self) {
-        if let Some((_, _, attempted)) = self.test_removal_signal_pause.lock().unwrap().as_ref() {
-            attempted.notify_one();
-        }
-    }
-
-    #[cfg(not(test))]
-    #[inline(always)]
-    pub(crate) fn notify_test_removal_signal_attempted(&self) {}
 
     #[cfg(test)]
     pub(crate) async fn wait_test_retirement_pause(&self) {
@@ -2390,28 +2134,6 @@ impl SessionStore {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         *self.test_retirement_pause.lock().unwrap() =
-            Some((Arc::clone(&entered), Arc::clone(&release)));
-        (entered, release)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn wait_test_control_pause(&self) {
-        let Some((entered, release)) = self.test_control_pause.lock().unwrap().take() else {
-            return;
-        };
-        entered.notify_one();
-        release.notified().await;
-    }
-
-    #[cfg(not(test))]
-    #[inline(always)]
-    pub(crate) async fn wait_test_control_pause(&self) {}
-
-    #[cfg(test)]
-    pub(crate) fn set_test_control_pause(&self) -> PromptRegistrationPause {
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        *self.test_control_pause.lock().unwrap() =
             Some((Arc::clone(&entered), Arc::clone(&release)));
         (entered, release)
     }
@@ -2610,137 +2332,6 @@ impl SessionStore {
                 true
             })
             .unwrap_or(false)
-    }
-
-    /// Signal an administrative kill only for the observed live incarnation.
-    /// The returned guard releases its queued-turn Kill fence share on exit;
-    /// the last guard clears the fence. An already registered turn
-    /// remains interrupted because that provider cancellation is irreversible.
-    #[cfg(test)]
-    pub(crate) async fn signal_session_kill_at_generation(
-        &self,
-        id: &str,
-        expected_generation: u64,
-    ) -> Option<LifecycleCancellation<'_>> {
-        match self
-            .signal_session_lifecycle_authorized(
-                id,
-                expected_generation,
-                None,
-                CancelCause::AdminKill,
-                |_| Ok::<_, std::convert::Infallible>(()),
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(never) => match never {},
-        }
-    }
-
-    /// Combine the incarnation-owned Kill fence with current authority at the
-    /// cancellation effect. Acquire state locks before the short authority hold;
-    /// no revoked caller may cancel a token or leave a queued-turn fence behind.
-    pub(crate) async fn signal_session_lifecycle_authorized<G, E>(
-        &self,
-        id: &str,
-        expected_generation: u64,
-        expected_access: Option<(u64, Option<&str>)>,
-        cause: CancelCause,
-        authorize: impl FnOnce(Option<&str>) -> Result<G, E>,
-    ) -> Result<Option<LifecycleCancellation<'_>>, E> {
-        let sessions = self.sessions.lock().await;
-        let Some(session) = sessions
-            .get(id)
-            .filter(|s| s.generation == expected_generation)
-        else {
-            return Ok(None);
-        };
-        if expected_access.is_some_and(|(generation, owner)| {
-            generation != session.generation || owner != session.owner_tui_id()
-        }) {
-            return Ok(None);
-        }
-        let tokens = self.cancel_tokens.lock().unwrap_or_else(|e| e.into_inner());
-        let mut causes = self.cancel_causes.lock().unwrap_or_else(|e| e.into_inner());
-        let mut fences = self
-            .admin_kill_fences
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _authority = authorize(session.owner_principal_id.as_deref())?;
-        let admin_kill_fence = matches!(cause, CancelCause::AdminKill);
-        if admin_kill_fence {
-            // Each overlapping Kill owns one share; a denied or failed handler
-            // must not release another admitted handler's queued-turn fence.
-            match fences.get_mut(id) {
-                Some(fence) if fence.session_generation == expected_generation => {
-                    fence.outstanding_guards += 1;
-                }
-                _ => {
-                    fences.insert(
-                        id.to_string(),
-                        AdminKillFence {
-                            session_generation: expected_generation,
-                            outstanding_guards: 1,
-                        },
-                    );
-                }
-            }
-        }
-        if let Some((_, _, token)) = tokens
-            .get(id)
-            .filter(|(_, generation, _)| *generation == Some(expected_generation))
-        {
-            causes.insert(id.to_string(), cause);
-            token.cancel();
-        }
-        Ok(Some(LifecycleCancellation {
-            store: self,
-            session_id: id.to_string(),
-            session_generation: expected_generation,
-            admin_kill_fence,
-        }))
-    }
-
-    /// Called from a durable reservation. Never wait for a live lock here:
-    /// other RPC operations can already hold it while entering storage.
-    pub(crate) fn try_signal_session_deletion(
-        &self,
-        id: &str,
-        expected_generation: u64,
-        expected_access: Option<(u64, Option<&str>)>,
-        expected_owner: Option<&str>,
-    ) -> std::io::Result<bool> {
-        let busy = || std::io::Error::from(std::io::ErrorKind::WouldBlock);
-        let sessions = self.sessions.try_lock().map_err(|_| busy())?;
-        let Some(session) = sessions.get(id).filter(|session| {
-            session.generation == expected_generation
-                && session.owner_principal_id.as_deref() == expected_owner
-        }) else {
-            return Ok(false);
-        };
-        if expected_access.is_some_and(|(generation, owner)| {
-            generation != session.generation || owner != session.owner_tui_id()
-        }) {
-            return Ok(false);
-        }
-        let tokens = match self.cancel_tokens.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
-        };
-        let mut causes = match self.cancel_causes.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
-        };
-        if let Some((_, _, token)) = tokens
-            .get(id)
-            .filter(|(_, generation, _)| *generation == Some(expected_generation))
-        {
-            causes.insert(id.to_string(), CancelCause::SessionRemoved);
-            token.cancel();
-        }
-        Ok(true)
     }
 
     /// Accept steering for the turn registered under `generation`. Removed
@@ -3391,6 +2982,7 @@ mod tests {
             _: Option<f64>,
         ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("stub".into()),
                 tool_calls: vec![],
                 usage: None,
@@ -3472,44 +3064,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletion_try_effect_preserves_session_when_cause_lock_is_held() {
-        let store = make_store(1);
-        store
-            .insert_if_absent(
-                "s".into(),
-                RpcSession::new(make_agent(), "a", ".", crate::rpc::types::ChatMode::Chat),
-            )
-            .await
-            .unwrap();
-        let agent = store.get_agent("s").await.unwrap();
-        let generation = store.get_generation("s").await.unwrap();
-        {
-            let _causes = store.cancel_causes.lock().unwrap();
-            assert_eq!(
-                store
-                    .try_signal_session_deletion("s", generation, None, None)
-                    .unwrap_err()
-                    .kind(),
-                std::io::ErrorKind::WouldBlock
-            );
-            assert_eq!(
-                store
-                    .try_remove_generation_bound("s", generation, &agent, None)
-                    .unwrap_err()
-                    .kind(),
-                std::io::ErrorKind::WouldBlock
-            );
-        }
-        assert_eq!(store.get_generation("s").await, Some(generation));
-        assert!(
-            store
-                .try_remove_generation_bound("s", generation, &agent, None)
-                .unwrap()
-        );
-        assert!(store.get_generation("s").await.is_none());
-    }
-
-    #[tokio::test]
     async fn session_mode_replacement_publication_is_capacity_neutral_and_fenced() {
         let store = make_store(1);
         let candidate =
@@ -3563,121 +3117,6 @@ mod tests {
             0,
             "removed session must not be resurrected"
         );
-    }
-
-    #[tokio::test]
-    async fn remove_generation_only_kills_matching_session() {
-        // A re-insert under the same id bumps the generation, so cleanup
-        // must use the generation captured at insert time to spare a
-        // concurrent successor.
-        let store = make_store(4);
-        let g1 = store
-            .insert(
-                "s1".into(),
-                RpcSession::new(make_agent(), "a", ".", crate::rpc::types::ChatMode::Chat),
-            )
-            .await
-            .unwrap();
-        // Concurrent caller replaces the entry with a successor.
-        let g2 = store
-            .insert(
-                "s1".into(),
-                RpcSession::new(make_agent(), "b", ".", crate::rpc::types::ChatMode::Chat),
-            )
-            .await
-            .unwrap();
-        assert!(g2 > g1, "second insert must have a higher generation");
-        // The original caller's cleanup uses the stale generation
-        // and must be a no-op.
-        let removed = store.remove_generation("s1", g1).await;
-        assert!(!removed, "stale generation must NOT remove the successor");
-        // The successor is still in the store.
-        assert!(store.get_agent("s1").await.is_some());
-        // The original caller can't free the slot either; only
-        // a matching generation succeeds.
-        let removed = store.remove_generation("s1", g2).await;
-        assert!(removed, "matching generation must remove the entry");
-        assert!(store.get_agent("s1").await.is_none());
-    }
-
-    #[tokio::test]
-    async fn remove_generation_is_noop_when_session_absent() {
-        let store = make_store(4);
-        let removed = store.remove_generation("never_inserted", 1).await;
-        assert!(!removed);
-    }
-
-    #[tokio::test]
-    async fn remove_generation_skips_unrelated_session() {
-        // Removing a session with a stale generation must not
-        // affect an unrelated session under a different id.
-        let store = make_store(4);
-        store
-            .insert(
-                "s1".into(),
-                RpcSession::new(make_agent(), "a", ".", crate::rpc::types::ChatMode::Chat),
-            )
-            .await
-            .unwrap();
-        // Pass s1's id but a generation no session ever had.
-        let removed = store.remove_generation("s1", 999).await;
-        assert!(!removed);
-        assert!(store.get_agent("s1").await.is_some());
-    }
-
-    /// Concurrent-replacement race: a second caller installs a replacement
-    /// session under the same id while the original caller's lazy-install
-    /// fails and runs cleanup. The stale-generation cleanup must neither
-    /// remove the successor nor clear (cancel) the successor's in-flight turn
-    /// token.
-    #[tokio::test]
-    async fn remove_generation_stale_does_not_cancel_live_replacements_turn() {
-        use tokio_util::sync::CancellationToken;
-
-        let store = make_store(4);
-        let g1 = store
-            .insert(
-                "s1".into(),
-                RpcSession::new(make_agent(), "a", ".", crate::rpc::types::ChatMode::Chat),
-            )
-            .await
-            .unwrap();
-        // The live session has a turn in flight.
-        let live = CancellationToken::new();
-        let live_cancel_gen = store.register_cancel_token("s1", live.clone());
-        assert!(store.has_inflight_turn("s1"));
-
-        // A concurrent caller replaces the entry with a successor.
-        let g2 = store
-            .insert(
-                "s1".into(),
-                RpcSession::new(make_agent(), "b", ".", crate::rpc::types::ChatMode::Chat),
-            )
-            .await
-            .unwrap();
-        assert!(g2 > g1, "replacement must have a higher generation");
-
-        // The original caller's cleanup uses the stale generation; it must be
-        // a no-op that keeps the successor AND its in-flight turn alive.
-        let removed = store.remove_generation("s1", g1).await;
-        assert!(
-            !removed,
-            "stale-generation cleanup must not remove the successor"
-        );
-        assert!(
-            store.has_inflight_turn("s1"),
-            "stale-generation cleanup must not clear the replacement's turn token"
-        );
-        assert!(
-            !live.is_cancelled(),
-            "the replacement's in-flight turn token must not be cancelled"
-        );
-
-        // Clean up the successor and its turn.
-        store.remove_cancel_token("s1", live_cancel_gen);
-        let removed = store.remove_generation("s1", g2).await;
-        assert!(removed);
-        assert!(!store.has_inflight_turn("s1"));
     }
 
     #[tokio::test]
@@ -4023,225 +3462,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admin_kill_fence_survives_overlapping_full_queue_rejection() {
-        use std::future::{Future, poll_fn};
-        use std::task::Poll;
-
-        for mode in [
-            crate::rpc::types::ChatMode::Chat,
-            crate::rpc::types::ChatMode::Acp,
-        ] {
-            let queue = Arc::new(SessionActorQueue::new(3, 10, 60));
-            let store = SessionStore::new(4, queue.clone());
-            store
-                .insert("s".into(), RpcSession::new(make_agent(), "a", ".", mode))
-                .await
-                .unwrap();
-            let generation = store.get_generation("s").await.unwrap();
-            let active = queue.acquire("s").await.unwrap();
-            let token = tokio_util::sync::CancellationToken::new();
-            let mut prompt =
-                std::pin::pin!(store.acquire_prompt("s", Some(generation), token.clone()));
-            poll_fn(|cx| {
-                assert!(prompt.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
-            })
-            .await;
-
-            let first = store
-                .signal_session_kill_at_generation("s", generation)
-                .await
-                .unwrap();
-            let mut waiting_kill = std::pin::pin!(queue.acquire("s"));
-            poll_fn(|cx| {
-                assert!(waiting_kill.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
-            })
-            .await;
-            let rejected = store
-                .signal_session_kill_at_generation("s", generation)
-                .await
-                .unwrap();
-            assert!(matches!(
-                queue.acquire("s").await,
-                Err(zeroclaw_infra::session_queue::SessionQueueError::QueueFull { .. })
-            ));
-            // The rejected handler exits while the first Kill still waits
-            // behind this prompt. It must release only its own fence share.
-            drop(rejected);
-            drop(active);
-
-            let (prompt_permit, registration) = prompt.as_mut().await.unwrap();
-            assert!(
-                token.is_cancelled(),
-                "the outstanding Kill must fence the queued prompt"
-            );
-            assert_eq!(registration.finish(), Some(CancelCause::AdminKill));
-            drop(prompt_permit);
-            let kill_permit = waiting_kill.as_mut().await.unwrap();
-            // Model a failed durable Kill: the surviving incarnation becomes
-            // usable only after its last Kill guard exits under admission.
-            drop(first);
-            drop(kill_permit);
-            let next = tokio_util::sync::CancellationToken::new();
-            let (_permit, registration) = store
-                .acquire_prompt("s", Some(generation), next.clone())
-                .await
-                .unwrap();
-            assert!(
-                !next.is_cancelled(),
-                "a completed failed Kill must not poison later work"
-            );
-            assert_eq!(registration.finish(), None);
-        }
-    }
-
-    #[tokio::test]
-    async fn admin_kill_fence_stays_until_last_guard_in_either_drop_order() {
-        for drop_first in [false, true] {
-            let store = make_store(4);
-            store
-                .insert(
-                    "s".into(),
-                    RpcSession::new(make_agent(), "a", ".", crate::rpc::types::ChatMode::Chat),
-                )
-                .await
-                .unwrap();
-            let generation = store.get_generation("s").await.unwrap();
-            let first = store
-                .signal_session_kill_at_generation("s", generation)
-                .await
-                .unwrap();
-            let second = store
-                .signal_session_kill_at_generation("s", generation)
-                .await
-                .unwrap();
-            let remaining = if drop_first {
-                drop(first);
-                second
-            } else {
-                drop(second);
-                first
-            };
-            let token = tokio_util::sync::CancellationToken::new();
-            let (permit, registration) = store
-                .acquire_prompt("s", Some(generation), token.clone())
-                .await
-                .unwrap();
-            assert!(
-                token.is_cancelled(),
-                "either remaining guard must retain the fence"
-            );
-            assert_eq!(registration.finish(), Some(CancelCause::AdminKill));
-            drop(permit);
-            drop(remaining);
-            let next = tokio_util::sync::CancellationToken::new();
-            let (_permit, registration) = store
-                .acquire_prompt("s", Some(generation), next.clone())
-                .await
-                .unwrap();
-            assert!(!next.is_cancelled());
-            assert_eq!(registration.finish(), None);
-        }
-    }
-
-    #[tokio::test]
-    async fn refused_lifecycle_authority_neither_cancels_nor_fences_a_turn() {
-        let store = make_store(4);
-        store
-            .insert(
-                "guarded".into(),
-                RpcSession::new(make_agent(), "a", ".", crate::rpc::types::ChatMode::Chat),
-            )
-            .await
-            .unwrap();
-        let generation = store.get_generation("guarded").await.unwrap();
-        let token = tokio_util::sync::CancellationToken::new();
-        let (permit, registration) = store
-            .acquire_prompt("guarded", Some(generation), token.clone())
-            .await
-            .unwrap();
-        let result = store
-            .signal_session_lifecycle_authorized(
-                "guarded",
-                generation,
-                None,
-                CancelCause::AdminKill,
-                |_| Err::<(), _>("revoked"),
-            )
-            .await;
-        assert!(matches!(result, Err("revoked")));
-        assert!(!token.is_cancelled());
-        assert_eq!(registration.finish(), None);
-        drop(permit);
-        let next = tokio_util::sync::CancellationToken::new();
-        let (_permit, registration) = store
-            .acquire_prompt("guarded", Some(generation), next.clone())
-            .await
-            .unwrap();
-        assert!(
-            !next.is_cancelled(),
-            "refused Kill must not poison queued work"
-        );
-        assert_eq!(registration.finish(), None);
-    }
-
-    #[tokio::test]
-    async fn admin_kill_fence_old_guard_cannot_clear_successor() {
-        let store = make_store(4);
-        store
-            .insert(
-                "s".into(),
-                RpcSession::new(make_agent(), "old", ".", crate::rpc::types::ChatMode::Chat),
-            )
-            .await
-            .unwrap();
-        let predecessor = store.get_generation("s").await.unwrap();
-        let old = store
-            .signal_session_kill_at_generation("s", predecessor)
-            .await
-            .unwrap();
-        store
-            .insert(
-                "s".into(),
-                RpcSession::new(
-                    make_agent(),
-                    "successor",
-                    ".",
-                    crate::rpc::types::ChatMode::Chat,
-                ),
-            )
-            .await
-            .unwrap();
-        let successor = store.get_generation("s").await.unwrap();
-        assert_ne!(predecessor, successor);
-        let current = store
-            .signal_session_kill_at_generation("s", successor)
-            .await
-            .unwrap();
-        drop(old);
-        let token = tokio_util::sync::CancellationToken::new();
-        let (permit, registration) = store
-            .acquire_prompt("s", Some(successor), token.clone())
-            .await
-            .unwrap();
-        assert!(
-            token.is_cancelled(),
-            "the successor retains its own Kill fence"
-        );
-        assert_eq!(registration.finish(), Some(CancelCause::AdminKill));
-        drop(permit);
-        drop(current);
-        let next = tokio_util::sync::CancellationToken::new();
-        let (_permit, registration) = store
-            .acquire_prompt("s", Some(successor), next.clone())
-            .await
-            .unwrap();
-        assert!(!next.is_cancelled());
-        assert_eq!(registration.finish(), None);
-    }
-
-    #[tokio::test]
     async fn cancel_all_inflight_waits_for_every_registration_to_leave() {
         let store = Arc::new(make_store(4));
         let first = tokio_util::sync::CancellationToken::new();
@@ -4307,67 +3527,6 @@ mod tests {
             store.cancel_session("s"),
             "a remove with a non-matching generation must leave the token intact"
         );
-    }
-
-    #[tokio::test]
-    async fn stale_lifecycle_signal_cannot_cancel_or_remove_same_id_successor() {
-        use crate::rpc::types::ChatMode;
-
-        let store = make_store(4);
-        store
-            .insert(
-                "reused".to_string(),
-                RpcSession::new(make_agent(), "a", ".", ChatMode::Chat),
-            )
-            .await
-            .unwrap();
-        let predecessor_generation = store.get_generation("reused").await.unwrap();
-
-        store
-            .insert(
-                "reused".to_string(),
-                RpcSession::new(make_agent(), "b", ".", ChatMode::Chat),
-            )
-            .await
-            .unwrap();
-        let successor_generation = store.get_generation("reused").await.unwrap();
-        assert_ne!(predecessor_generation, successor_generation);
-
-        let token = tokio_util::sync::CancellationToken::new();
-        let (_permit, registration) = store
-            .acquire_prompt("reused", Some(successor_generation), token.clone())
-            .await
-            .expect("the successor prompt must enter production admission");
-        assert!(
-            !store.signal_cancellation_for_generation(
-                "reused",
-                Some(predecessor_generation),
-                CancelCause::SessionRemoved,
-            ),
-            "a stale close/delete signal must not target a successor token"
-        );
-        assert!(
-            !token.is_cancelled(),
-            "a stale close/delete signal must leave the successor turn live"
-        );
-        assert!(
-            !store
-                .remove_generation("reused", predecessor_generation)
-                .await,
-            "a stale close/delete must not remove the successor"
-        );
-        assert!(
-            !store
-                .kill_session_generation("reused", predecessor_generation)
-                .await,
-            "a stale kill must not remove the successor"
-        );
-        assert_eq!(
-            store.get_generation("reused").await,
-            Some(successor_generation),
-            "the successor must remain the live incarnation"
-        );
-        drop(registration);
     }
 
     #[tokio::test]

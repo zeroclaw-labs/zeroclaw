@@ -64,6 +64,7 @@
         "provider": "custom.fixture",
         "provider_ref": "custom.fixture",
         "tokens_used": 15,
+        "turn_id": "<uuid:1>",
         "type": "done",
         "usage_by_provider": [
           {

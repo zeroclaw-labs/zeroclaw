@@ -670,13 +670,12 @@ mod tests {
     fn listed(id: &str, alias: Option<&str>) -> SessionEntry {
         SessionEntry {
             session_id: id.to_string(),
-            session_key: id.to_string(),
             created_at: String::new(),
             last_activity: String::new(),
             message_count: 0,
             agent_alias: alias.map(str::to_string),
             channel_id: None,
-            name: None,
+            title: None,
         }
     }
 

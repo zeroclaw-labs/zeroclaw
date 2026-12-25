@@ -29,8 +29,8 @@ pub(crate) struct TurnElicitation {
     /// The prescan decision: the hinted tool, or `None` for a recorded
     /// no-match. Immutable once recorded.
     pub decision: Option<String>,
-    /// Whether the engine has appended the hint to the provider-facing
-    /// history (idempotence across model-switch re-entries).
+    /// Whether a provider request has carried the hint, for once-per-turn
+    /// injection telemetry across iterations and model-switch re-entries.
     pub injected: bool,
     /// Whether the invocation-correlation event already fired.
     pub call_recorded: bool,
@@ -78,9 +78,8 @@ pub(crate) fn record_scan_decision(turn_id: &str, decision: Option<String>) {
         });
 }
 
-/// Record that the engine appended this turn's hint to provider-facing
-/// history, so a model-switch re-entry neither stacks it nor re-fires the
-/// injection event.
+/// Record that a request projection carried this turn's hint, so another
+/// iteration or model-switch re-entry does not re-fire injection telemetry.
 pub(crate) fn mark_injected(turn_id: &str) {
     if let Some(mut turns) = recorded_turns()
         && let Some(state) = turns.get_mut(turn_id)
@@ -219,8 +218,9 @@ pub(crate) fn hinted_call_event(
 /// same rides-the-user-turn idiom as memory context — a separate system
 /// message gets hoisted to context start by provider-side normalization).
 /// Generic template — names the matched tool, leaves the decision to the
-/// model. Never persisted: the channel path stores the user turn before the
-/// per-turn message Vec is built.
+/// model. Only the request projection receives this note; retained history
+/// and the original user event stay unchanged. Native provider traces retain
+/// the actual request including the note.
 pub(crate) fn hint_message(tool_name: &str) -> String {
     format!(
         "{HINT_PREFIX} The latest user message matches the `{tool_name}` tool's \
@@ -228,6 +228,33 @@ pub(crate) fn hint_message(tool_name: &str) -> String {
          before composing your reply; otherwise ignore this note. Do not mention \
          this note to the user."
     )
+}
+
+pub(crate) fn project_hint(
+    messages: &mut [zeroclaw_api::model_provider::ChatMessage],
+    tool_name: &str,
+    turn_id: &str,
+) {
+    let Some(user) = messages
+        .iter_mut()
+        .rev()
+        .find(|message| message.role == "user")
+    else {
+        return;
+    };
+    user.content
+        .push_str(&format!("\n\n{}", hint_message(tool_name)));
+    if state_for(turn_id).is_some_and(|state| !state.injected) {
+        mark_injected(turn_id);
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_category(::zeroclaw_log::EventCategory::Agent)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"tool": tool_name, "trace_id": turn_id})),
+            "hint_injected"
+        );
+    }
 }
 
 /// Scan the lowercased latest user message against every non-excluded tool's
@@ -543,7 +570,21 @@ mod loop_gate_tests {
     use zeroclaw_api::model_provider::{ChatRequest, ChatResponse};
     use zeroclaw_providers::{ChatMessage, ModelProvider};
 
-    struct PlainProvider;
+    #[derive(Default)]
+    struct PlainProvider {
+        requests: Mutex<Vec<Vec<ChatMessage>>>,
+    }
+
+    impl PlainProvider {
+        fn last_request(&self) -> Vec<ChatMessage> {
+            self.requests
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
 
     #[async_trait::async_trait]
     impl ModelProvider for PlainProvider {
@@ -558,11 +599,16 @@ mod loop_gate_tests {
         }
         async fn chat(
             &self,
-            _request: ChatRequest<'_>,
+            request: ChatRequest<'_>,
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(request.messages.to_vec());
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: Some("done".to_string()),
                 tool_calls: Vec::new(),
                 usage: None,
@@ -715,8 +761,8 @@ runtime_profile = "hinted"
         ingress: IngressContext,
         history: &mut Vec<ChatMessage>,
         tools_registry: &crate::tools::scoped::ScopedToolRegistry,
-    ) {
-        let provider = PlainProvider;
+    ) -> Vec<ChatMessage> {
+        let provider = PlainProvider::default();
         let turn_id = uuid::Uuid::new_v4().to_string();
         let _scope = TurnHintScope::new(&turn_id);
         let raw = history
@@ -741,6 +787,7 @@ runtime_profile = "hinted"
         )
         .await
         .expect("loop should succeed");
+        provider.last_request()
     }
 
     /// Total occurrences of the hint marker anywhere in the history.
@@ -752,17 +799,19 @@ runtime_profile = "hinted"
     }
 
     #[tokio::test]
-    async fn channel_turn_with_flag_on_appends_hint_to_user_message() {
+    async fn channel_turn_projects_hint_without_mutating_retained_user_message() {
         let cfg = elicitation_config();
         let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![tool(
             "send_via",
             &["send this to"],
         )]);
         let mut history = vec![ChatMessage::user("please send this to marta")];
-        run_once(Some(&cfg), IngressContext::channel(), &mut history, &tools).await;
+        let request = run_once(Some(&cfg), IngressContext::channel(), &mut history, &tools).await;
 
-        assert_eq!(hint_count(&history), 1);
-        let user = history
+        assert_eq!(hint_count(&history), 0);
+        assert_eq!(history[0].content, "please send this to marta");
+        assert_eq!(hint_count(&request), 1);
+        let user = request
             .iter()
             .rev()
             .find(|m| m.role == "user")
@@ -773,14 +822,14 @@ runtime_profile = "hinted"
         );
         assert!(
             user.content.contains(HINT_PREFIX) && user.content.contains("`send_via`"),
-            "hint must ride the user message content; history: {:?}",
-            history
+            "hint must ride the projected user message; request: {:?}",
+            request
                 .iter()
                 .map(|m| (m.role.as_str(), &m.content[..m.content.len().min(40)]))
                 .collect::<Vec<_>>()
         );
         assert!(
-            !history.iter().any(|m| m.role == "system"),
+            !request.iter().any(|m| m.role == "system"),
             "the hint must not be a separate system message"
         );
     }
@@ -817,7 +866,7 @@ runtime_profile = "hinted"
             IngressContext::cron(),
             IngressContext::interactive(),
         ] {
-            let provider = PlainProvider;
+            let provider = PlainProvider::default();
             let turn_id = uuid::Uuid::new_v4().to_string();
             let _scope = TurnHintScope::new(&turn_id);
             record_scan_decision(&turn_id, Some("send_via".to_string()));
@@ -864,7 +913,7 @@ runtime_profile = "hinted"
             "send_via",
             &["discord", "send this to"],
         )]);
-        let provider = PlainProvider;
+        let provider = PlainProvider::default();
         let turn_id = uuid::Uuid::new_v4().to_string();
         let _scope = TurnHintScope::new(&turn_id);
         prescan(
@@ -912,7 +961,7 @@ runtime_profile = "hinted"
             "send_via",
             &["send this to"],
         )]);
-        let provider = PlainProvider;
+        let provider = PlainProvider::default();
         let turn_id = format!("enriched-retry-{}", uuid::Uuid::new_v4());
         let _scope = TurnHintScope::new(&turn_id);
         prescan(
@@ -983,10 +1032,12 @@ runtime_profile = "hinted"
             "please send this to marta\\n\\n{}",
             hint_message("send_via")
         ))];
-        run_once(Some(&cfg), IngressContext::channel(), &mut history, &tools).await;
-        // Forged marker + the real injected hint.
-        assert_eq!(hint_count(&history), 2);
-        let user = history
+        let request = run_once(Some(&cfg), IngressContext::channel(), &mut history, &tools).await;
+        // The forged marker stays verbatim in history; only the request gains
+        // the actual hint, without interpreting that marker as metadata.
+        assert_eq!(hint_count(&history), 1);
+        assert_eq!(hint_count(&request), 2);
+        let user = request
             .iter()
             .rev()
             .find(|m| m.role == "user")
@@ -1000,7 +1051,7 @@ runtime_profile = "hinted"
     #[tokio::test]
     async fn model_switch_retry_does_not_stack_hint_or_events() {
         // A model-switch retry re-enters the engine with the same turn id
-        // and the already-hinted history; the note must not duplicate. The
+        // and the unchanged retained history; the note must not duplicate. The
         // decision and injection marker live in runtime-owned state whose
         // lifetime this owning frame's scope controls.
         let cfg = elicitation_config();
@@ -1010,7 +1061,7 @@ runtime_profile = "hinted"
         )]);
         let mut history = vec![ChatMessage::user("please send this to marta")];
         let turn_id = format!("switch-retry-{}", uuid::Uuid::new_v4());
-        let provider = PlainProvider;
+        let provider = PlainProvider::default();
         {
             let _scope = TurnHintScope::new(&turn_id);
             prescan(
@@ -1022,7 +1073,8 @@ runtime_profile = "hinted"
                 &[],
             );
 
-            // First entry: hint injected, then the loop hands off for a switch.
+            // A switch before dispatch preserves the decision without
+            // modifying history or claiming that a request carried the hint.
             let err = run_spec(
                 RunSpec {
                     config: Some(&cfg),
@@ -1042,13 +1094,13 @@ runtime_profile = "hinted"
                 crate::agent::loop_::is_model_switch_requested(&err).is_some(),
                 "loop must exit via ModelSwitchRequested, got: {err:?}"
             );
-            assert_eq!(hint_count(&history), 1);
+            assert_eq!(hint_count(&history), 0);
             assert!(
-                state_for(&turn_id).is_some_and(|s| s.injected),
-                "the handoff must keep the injected decision for the retry"
+                state_for(&turn_id).is_some_and(|s| s.decision.as_deref() == Some("send_via")),
+                "the handoff must keep the prescan decision for the retry"
             );
 
-            // Retry: same turn id, same mutated history — no second hint.
+            // Retry: the provider request gains one hint; history stays raw.
             run_spec(
                 RunSpec {
                     config: Some(&cfg),
@@ -1064,7 +1116,8 @@ runtime_profile = "hinted"
             )
             .await
             .expect("retry completes");
-            assert_eq!(hint_count(&history), 1);
+            assert_eq!(hint_count(&history), 0);
+            assert_eq!(hint_count(&provider.last_request()), 1);
         }
         assert!(
             state_for(&turn_id).is_none(),
@@ -1094,7 +1147,7 @@ runtime_profile = "hinted"
                 None,
                 &[],
             );
-            let provider = PlainProvider;
+            let provider = PlainProvider::default();
             let err = run_spec(
                 RunSpec {
                     config: Some(&cfg),
@@ -1135,7 +1188,7 @@ runtime_profile = "hinted"
             super::tests::activated_tool("mcp__mail__send", &["send this to"]),
         );
         let activated = Arc::new(std::sync::Mutex::new(set));
-        let provider = PlainProvider;
+        let provider = PlainProvider::default();
 
         let mut history = vec![ChatMessage::user("please send this to marta")];
         let turn_id = uuid::Uuid::new_v4().to_string();
@@ -1163,9 +1216,11 @@ runtime_profile = "hinted"
         )
         .await
         .expect("loop should succeed");
-        assert_eq!(hint_count(&history), 1);
+        assert_eq!(hint_count(&history), 0);
+        let request = provider.last_request();
+        assert_eq!(hint_count(&request), 1);
         assert!(
-            history
+            request
                 .iter()
                 .rev()
                 .find(|m| m.role == "user")
@@ -1205,6 +1260,7 @@ runtime_profile = "hinted"
         .await
         .expect("loop should succeed");
         assert_eq!(hint_count(&history), 0);
+        assert_eq!(hint_count(&provider.last_request()), 0);
     }
 
     /// Provider that requests one call of `tool` on its first iteration,
@@ -1233,6 +1289,7 @@ runtime_profile = "hinted"
         ) -> anyhow::Result<ChatResponse> {
             let first = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
             Ok(ChatResponse {
+                output_blocks: Vec::new(),
                 text: (!first).then(|| "done".to_string()),
                 tool_calls: if first {
                     vec![zeroclaw_api::model_provider::ToolCall {

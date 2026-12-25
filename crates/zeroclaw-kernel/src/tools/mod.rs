@@ -130,9 +130,8 @@ pub use zeroclaw_tools::send_via::{
     AgentPeerGroupResolver, SendViaLimitsResolver, SendViaTool, TURN_ROUTING, TurnRoutingHandle,
 };
 pub use zeroclaw_tools::sessions::{
-    AcpSessionReadView, SessionDeleteTool, SessionPromptDeleteTool, SessionPromptListTool,
-    SessionPromptSetTool, SessionResetTool, SessionsCurrentTool, SessionsHistoryTool,
-    SessionsListTool, SessionsSendTool,
+    SessionDeleteTool, SessionPromptDeleteTool, SessionPromptListTool, SessionPromptSetTool,
+    SessionResetTool, SessionsCurrentTool, SessionsHistoryTool, SessionsListTool, SessionsSendTool,
 };
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::text_browser::TextBrowserTool;
@@ -1923,7 +1922,7 @@ pub fn all_tools_with_runtime(
     sop_audit: Option<SopAuditHandle>,
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
 ) -> anyhow::Result<AllToolsResult> {
-    all_tools_with_runtime_and_acp_sessions(
+    all_tools_with_runtime_context(
         config,
         security,
         risk_profile,
@@ -1949,7 +1948,7 @@ pub fn all_tools_with_runtime(
     )
 }
 
-/// Build the registry on its dedicated stack with lifecycle and ACP context.
+/// Build the registry on its dedicated stack with lifecycle context.
 #[allow(
     clippy::implicit_hasher,
     clippy::too_many_arguments,
@@ -1982,7 +1981,6 @@ pub fn all_tools_with_runtime_context(
     // callers, which fall back to a snapshot of `root_config`.
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
-    acp_sessions: Option<AcpSessionReadView>,
 ) -> anyhow::Result<AllToolsResult> {
     let owner = memory.principal_scope();
     #[cfg(all(any(test, feature = "test-util"), feature = "plugins-wasm-cranelift"))]
@@ -2021,7 +2019,6 @@ pub fn all_tools_with_runtime_context(
             sop_audit,
             live_config,
             execution_capability,
-            acp_sessions,
         )
     };
     std::thread::scope(|scope| -> anyhow::Result<AllToolsResult> {
@@ -2049,66 +2046,6 @@ pub fn all_tools_with_runtime_context(
         }
         Ok(result)
     })
-}
-
-/// Create the full tool registry with an optional ACP session read view.
-#[allow(
-    clippy::implicit_hasher,
-    clippy::too_many_arguments,
-    clippy::type_complexity
-)]
-pub fn all_tools_with_runtime_and_acp_sessions(
-    config: Arc<Config>,
-    security: &Arc<SecurityPolicy>,
-    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
-    agent_alias: &str,
-    runtime: Arc<dyn RuntimeAdapter>,
-    memory: Arc<dyn Memory>,
-    composio_key: Option<&str>,
-    composio_entity_id: Option<&str>,
-    browser_config: &zeroclaw_config::schema::BrowserConfig,
-    http_config: &zeroclaw_config::schema::HttpRequestConfig,
-    web_fetch_config: &zeroclaw_config::schema::WebFetchConfig,
-    workspace_dir: &std::path::Path,
-    agents: &HashMap<String, AliasedAgentConfig>,
-    fallback_api_key: Option<&str>,
-    root_config: &zeroclaw_config::schema::Config,
-    canvas_store: Option<CanvasStore>,
-    is_subagent_caller: bool,
-    tui_env: Option<ForwardedEnvironment>,
-    sop_engine: Option<SopEngineHandle>,
-    sop_audit: Option<SopAuditHandle>,
-    // Live config handle for `send_via` peer-group authority. `Some` from the
-    // channel daemon (so reloads take effect); `None` for one-shot / non-channel
-    // callers, which fall back to a snapshot of `root_config`.
-    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
-    acp_sessions: Option<AcpSessionReadView>,
-) -> anyhow::Result<AllToolsResult> {
-    all_tools_with_runtime_context(
-        config,
-        security,
-        risk_profile,
-        agent_alias,
-        runtime,
-        memory,
-        composio_key,
-        composio_entity_id,
-        browser_config,
-        http_config,
-        web_fetch_config,
-        workspace_dir,
-        agents,
-        fallback_api_key,
-        root_config,
-        canvas_store,
-        is_subagent_caller,
-        tui_env,
-        sop_engine,
-        sop_audit,
-        live_config,
-        None,
-        acp_sessions,
-    )
 }
 
 /// Create the managed registry while carrying the authority-backed execution
@@ -2165,7 +2102,6 @@ pub fn all_tools_with_runtime_and_execution_capability(
         sop_audit,
         live_config,
         execution_capability,
-        None,
     )
 }
 
@@ -2198,7 +2134,6 @@ fn all_tools_with_runtime_on_thread(
     sop_audit: Option<SopAuditHandle>,
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
-    acp_sessions: Option<AcpSessionReadView>,
 ) -> anyhow::Result<AllToolsResult> {
     #[cfg(feature = "tools-external")]
     let browser_config = _browser_config;
@@ -3126,87 +3061,53 @@ fn all_tools_with_runtime_on_thread(
         ))
     );
 
-    let session_tools_selected = [
-        "sessions_current",
-        "sessions_list",
-        "sessions_history",
-        "sessions_send",
-    ]
-    .iter()
-    .map(|name| select_tool!(name))
-    .fold(false, |selected, enabled| selected | enabled);
-    let prompt_tools_selected = SESSION_PROMPT_TOOL_NAMES
-        .iter()
-        .map(|name| select_tool!(name))
-        .fold(false, |selected, enabled| selected | enabled);
-    let prompt_tools_available = acp_sessions.is_none()
-        && config.channels.session_prompts_enabled
-        && config.channels.session_persistence
-        && config.channels.session_backend == "sqlite";
-    if (session_tools_selected || (prompt_tools_selected && prompt_tools_available))
-        && let Ok(backend) =
-            zeroclaw_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
-    {
-        if let Some(acp_sessions) = acp_sessions.as_ref() {
-            register_tool!(
-                "sessions_current",
-                Arc::new(SessionsCurrentTool::with_acp_sessions(
-                    backend.clone(),
-                    acp_sessions.clone(),
-                ))
-            );
-            register_tool!(
-                "sessions_list",
-                Arc::new(SessionsListTool::with_acp_sessions(
-                    backend.clone(),
-                    acp_sessions.clone(),
-                ))
-            );
-            register_tool!(
-                "sessions_history",
-                Arc::new(SessionsHistoryTool::with_acp_sessions(
-                    backend.clone(),
-                    security.clone(),
-                    acp_sessions.clone(),
-                ))
-            );
-            register_tool!(
-                "sessions_send",
-                Arc::new(SessionsSendTool::with_acp_sessions(
-                    backend,
-                    security.clone(),
-                    acp_sessions.clone(),
-                ))
-            );
-        } else {
-            register_tool!(
-                "sessions_current",
-                Arc::new(SessionsCurrentTool::new(backend.clone()))
-            );
-            register_tool!(
-                "sessions_list",
-                Arc::new(SessionsListTool::new(backend.clone()))
-            );
-            register_tool!(
-                "sessions_history",
-                Arc::new(SessionsHistoryTool::new(backend.clone(), security.clone(),))
-            );
-            register_tool!(
-                "sessions_send",
-                Arc::new(SessionsSendTool::new(backend, security.clone()))
-            );
-        }
-        // Prompt-only selection shares backend validation, not ordinary-tool
-        // selection. ACP still lacks the Chat-owned attachment capability.
-        if prompt_tools_available {
+    // Session inspection tools resolve the already-authorized execution port at
+    // call time. They never open a storage backend or retain a second session
+    // catalog in the tool registry.
+    if select_tool!("sessions_current") {
+        register_tool!("sessions_current", Arc::new(SessionsCurrentTool::new()));
+    }
+    if select_tool!("sessions_list") {
+        register_tool!("sessions_list", Arc::new(SessionsListTool::new()));
+    }
+    if select_tool!("sessions_history") {
+        register_tool!(
+            "sessions_history",
+            Arc::new(SessionsHistoryTool::new(security.clone()))
+        );
+    }
+    if select_tool!("sessions_send") {
+        register_tool!(
+            "sessions_send",
+            Arc::new(SessionsSendTool::new(security.clone()))
+        );
+    }
+    if select_tool!("sessions_reset") {
+        register_tool!(
+            "sessions_reset",
+            Arc::new(SessionResetTool::new(security.clone()))
+        );
+    }
+    if select_tool!("sessions_delete") {
+        register_tool!(
+            "sessions_delete",
+            Arc::new(SessionDeleteTool::new(security.clone()))
+        );
+    }
+    if config.channels.session_prompts_enabled && config.channels.session_persistence {
+        if select_tool!("session_prompt_list") {
             register_tool!(
                 "session_prompt_list",
                 Arc::new(SessionPromptListTool::new(security.clone()))
             );
+        }
+        if select_tool!("session_prompt_set") {
             register_tool!(
                 "session_prompt_set",
                 Arc::new(SessionPromptSetTool::new(security.clone()))
             );
+        }
+        if select_tool!("session_prompt_delete") {
             register_tool!(
                 "session_prompt_delete",
                 Arc::new(SessionPromptDeleteTool::new(security.clone()))

@@ -473,6 +473,10 @@ pub(crate) fn parse_interactions_response(body: &Value) -> Result<ProviderChatRe
         tool_calls,
         usage,
         reasoning_content,
+        output_blocks: items
+            .iter()
+            .flat_map(crate::output::content_blocks)
+            .collect(),
     })
 }
 

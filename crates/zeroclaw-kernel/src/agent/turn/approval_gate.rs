@@ -802,6 +802,8 @@ mod tests {
         let approval = ApprovalManager::from_risk_profile(&profile);
         assert!(approval.needs_approval("shell"));
         let ctx = TurnCtx {
+            session_prompt_approval_required: false,
+            channel_thread_ts: None,
             channel_name: "cli",
             ..test_ctx(&observer, &pacing, Some(&approval), None)
         };
@@ -1043,6 +1045,7 @@ mod tests {
         };
         for thread in [Some("$root:server"), None] {
             let ctx = TurnCtx {
+                session_prompt_approval_required: false,
                 channel_thread_ts: thread,
                 ..test_ctx(&observer, &pacing, Some(&approval), Some(&channel))
             };
@@ -1642,7 +1645,6 @@ mod tests {
                 zeroclaw_infra::session_prompts::SessionPrompt {
                     id: "task".into(),
                     content: stored,
-                    updated_at: String::new(),
                 },
             ]);
             assert!(

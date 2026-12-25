@@ -8,6 +8,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod observed;
+pub use observed::observe_elicitation;
+
 /// Capability block parsed from `initialize.clientCapabilities.elicitation`.
 ///
 /// Per the RFD's backward-compat rule, an empty object (`{}`) is

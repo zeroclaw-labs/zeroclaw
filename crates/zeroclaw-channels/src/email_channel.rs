@@ -290,7 +290,7 @@ impl EmailChannel {
                 file_name,
                 data,
                 mime_type: mime_str,
-                marker: None,
+                reference: None,
             });
         }
         attachments
@@ -1423,7 +1423,7 @@ async fn save_inbound_documents(
     msg_id: &str,
     attachments: &mut Vec<zeroclaw_api::media::MediaAttachment>,
 ) -> Vec<String> {
-    use zeroclaw_api::media::{MarkerKind, MediaKind, RenderedMarker};
+    use zeroclaw_api::media::{AttachmentKind, AttachmentReference, MediaKind};
 
     let is_document = |a: &zeroclaw_api::media::MediaAttachment| {
         !matches!(a.kind(), MediaKind::Image | MediaKind::Audio)
@@ -1454,9 +1454,9 @@ async fn save_inbound_documents(
                     };
                     let target = path.display().to_string();
                     lines.push(format!("[Document: {name}] {target}"));
-                    attachment.marker = Some(RenderedMarker {
+                    attachment.marker = Some(AttachmentReference {
                         target,
-                        kind: MarkerKind::Document,
+                        kind: AttachmentKind::Document,
                     });
                 }
             }
@@ -2165,7 +2165,7 @@ mod tests {
             file_name: file_name.into(),
             data,
             mime_type: None,
-            marker: None,
+            reference: None,
         }
     }
 
@@ -4513,6 +4513,7 @@ mod tests {
             in_reply_to: None,
             merged_in_reply_to: Vec::new(),
             references: Vec::new(),
+            locations: Vec::new(),
             suppress_voice: false,
             force_voice: false,
             inline_attachments: true,
