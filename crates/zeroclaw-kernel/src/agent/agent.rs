@@ -1462,6 +1462,7 @@ impl AgentBuilder {
                 crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                     &zeroclaw_config::schema::MemoryConfig::default(),
                     crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                    &[],
                 )
             }),
             config,
@@ -1901,6 +1902,32 @@ impl Agent {
         }
     }
 
+    /// Memory injection settings for the turn about to start.
+    ///
+    /// The external rerank endpoint and its guard (`allow_private_endpoint`,
+    /// `security.nat64_prefixes`) decide where recalled memory text is sent,
+    /// so they are security policy: they follow the live config the tools
+    /// read, even for direct ACP/WS agents whose model state stays on the
+    /// construction generation until reconnect. An agent with no live config
+    /// keeps the settings it was built with.
+    fn memory_inject_cfg_for_turn(&self) -> crate::agent::memory_inject::MemoryInjectConfig {
+        let live = self
+            .provider_switch_config
+            .as_ref()
+            .and_then(|cfg| cfg.live_config.as_ref().or(cfg.live.as_ref()));
+        match live {
+            Some(live) => {
+                let config = live.read();
+                crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
+                    &config.memory,
+                    config.effective_memory_recall_limit(&self.agent_alias),
+                    &config.security.nat64_prefixes,
+                )
+            }
+            None => self.memory_inject_cfg.clone(),
+        }
+    }
+
     /// Republish the agent's config generation from its acknowledged live model
     /// config source, when one exists.
     ///
@@ -1908,10 +1935,12 @@ impl Agent {
     /// rebuilding (`try_apply_model_switch`, via `provider_switch_config`) and
     /// limit resolution (`context_limits_for_route`, via `config_generation`)
     /// then read one identical `Arc<Config>`, so dispatch, route identity, and
-    /// reported limits cannot straddle a mid-session `config/set`. Within a turn
-    /// the generation is stable. Direct ACP/WS agents intentionally have no
-    /// live model source here: they remain wholly on their construction
+    /// reported limits cannot straddle a mid-session `config/set`. Within a
+    /// turn the generation is stable. Direct ACP/WS agents intentionally have
+    /// no live model source here: they remain wholly on their construction
     /// generation until reconnect instead of partially adopting a reload.
+    /// Memory injection settings are not part of the generation; see
+    /// `memory_inject_cfg_for_turn`, which reads them per turn.
     pub fn sync_config_generation(&mut self) {
         let Some(live) = self
             .provider_switch_config
@@ -2654,6 +2683,7 @@ impl Agent {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &super::turn::TurnMeta {
                 agent_alias: Some(&self.agent_alias),
@@ -3267,6 +3297,7 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         capabilities: &crate::composition::RuntimeCapabilities,
+        principal_allowed_tools: Option<Vec<String>>,
         sop_engine: Option<SopEngineHandle>,
         sop_audit: Option<SopAuditHandle>,
         canvas: Option<tools::CanvasStore>,
@@ -3292,7 +3323,7 @@ impl Agent {
             store,
             live_config,
             None,
-            None,
+            principal_allowed_tools,
             execution,
         )
         .await
@@ -3719,6 +3750,9 @@ impl Agent {
                 // admits only the named ones.
                 caller_allowed: principal_allowed_tools.as_deref(),
                 connect_mcp: initialize_mcp,
+                // Streamed Agent sessions serve remote clients (dashboard /
+                // RPC), never a human at this process's terminal.
+                interactive: false,
                 connect_peripherals: false,
                 exclude_memory,
                 acp_delivery,
@@ -3887,6 +3921,7 @@ impl Agent {
                 crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                     &config.memory,
                     config.effective_memory_recall_limit(agent_alias),
+                    &config.security.nat64_prefixes,
                 ),
             )
             .prompt_builder(SystemPromptBuilder::with_defaults())
@@ -5019,6 +5054,7 @@ impl Agent {
             &self.config.resolved.tool_receipts,
         );
         let agent_alias_for_loop = self.observer_agent_alias();
+        let turn_memory_inject_cfg = self.memory_inject_cfg_for_turn();
         let sop_memory_owner = self.sop_step_memory_owner();
         let execution_tree_budget =
             ExecutionTreeBudget::from_limit(self.config.resolved.max_execution_tree_iterations);
@@ -5044,6 +5080,11 @@ impl Agent {
                                 tools_registry: &self.tools,
                                 observer: self.observer.as_ref(),
                                 silent: false,
+                                // Streamed Agent turns serve remote clients
+                                // (dashboard/RPC), never a human at this
+                                // process's terminal: unattended posture even
+                                // though output streams.
+                                live_sop_interactive: false,
                                 approval: self.approval_manager.as_deref(),
                                 multimodal_config: &self.multimodal_config,
                                 // Inlined `full_config()` (per-field borrow) so it coexists with
@@ -5103,7 +5144,7 @@ impl Agent {
                             query: user_message.to_string(),
                             sessions: vec![self.memory_session_id.clone()],
                             suppress: !memory_auto_recall,
-                            cfg: self.memory_inject_cfg,
+                            cfg: turn_memory_inject_cfg,
                         }),
                         ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
                         agent_alias: agent_alias_for_loop.as_deref(),
@@ -5735,6 +5776,8 @@ impl Agent {
 
         let cost_context = self.tool_loop_cost_tracking_context();
         let agent_alias_for_loop = self.observer_agent_alias();
+        // Resolved once for the turn; every steering round uses the same settings.
+        let turn_memory_inject_cfg = self.memory_inject_cfg_for_turn();
 
         // Built once per turn so the HMAC key is stable across steering rounds
         // and the same collector accumulates every round's receipts. `None`
@@ -5835,6 +5878,7 @@ impl Agent {
                                     tools_registry: &self.tools,
                                     observer: self.observer.as_ref(),
                                     silent: true,
+                                    live_sop_interactive: false,
                                     approval: self.approval_manager.as_deref(),
                                     multimodal_config: &self.multimodal_config,
                                     // Inlined `full_config()` (per-field borrow) so it coexists with
@@ -5909,7 +5953,7 @@ impl Agent {
                                 query: user_message.to_string(),
                                 sessions: vec![self.memory_session_id.clone()],
                                 suppress: !memory_auto_recall,
-                                cfg: self.memory_inject_cfg,
+                                cfg: turn_memory_inject_cfg.clone(),
                             }),
                             ingress: ingress.clone(),
                             agent_alias: agent_alias_for_loop.as_deref(),
@@ -7390,6 +7434,7 @@ mod tests {
         )
         .unwrap();
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,
@@ -7718,6 +7763,7 @@ mod tests {
         .unwrap();
         let registry = crate::tools::scoped::ScopedToolRegistry::assemble(
             crate::tools::scoped::ScopedAssembly {
+                interactive: false,
                 config: &config,
                 agent_alias: "default",
                 security: &security,
@@ -7903,6 +7949,7 @@ mod tests {
         )
         .expect("the tool factory builds");
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+            interactive: false,
             config,
             agent_alias: "alpha",
             security,
@@ -12690,6 +12737,7 @@ mod tests {
             );
             let security = Arc::new(crate::security::SecurityPolicy::default());
             let assembled = ScopedToolRegistry::assemble(ScopedAssembly {
+                interactive: false,
                 config: &config,
                 agent_alias: "default",
                 security: &security,
@@ -23310,6 +23358,91 @@ model_provider = "custom.only"
             ),
             (8_000, 4_000)
         );
+    }
+
+    fn external_rerank_startup_config() -> zeroclaw_config::schema::Config {
+        let mut startup = generation_config(200_000, "large-v1");
+        startup.memory.rerank_enabled = true;
+        startup.memory.rerank_strategy = "external".into();
+        startup.memory.external_rerank.endpoint = "https://rerank.example.test/v1/rerank".into();
+        startup.memory.external_rerank.allow_private_endpoint = true;
+        startup
+    }
+
+    /// A `config/set` that removes the external rerank endpoint or revokes
+    /// `allow_private_endpoint` reaches the session's next turn, whether or
+    /// not the session follows model reloads: a direct ACP/WS session keeps
+    /// its model generation until reconnect, but not where memory text goes.
+    #[test]
+    fn a_rerank_reload_reaches_the_next_turn_of_every_live_session() {
+        for follows_model_reloads in [true, false] {
+            for revoke_private in [false, true] {
+                let case = format!(
+                    "follows_model_reloads={follows_model_reloads} revoke_private={revoke_private}"
+                );
+                let startup = external_rerank_startup_config();
+                let live = zeroclaw_config::live::LiveConfig::new(startup.clone());
+                let mut agent = build_test_agent(
+                    "custom.large",
+                    "large-v1",
+                    Some(ProviderSwitchConfig {
+                        config: Some(Arc::new(live.snapshot())),
+                        live_config: Some(live.handle()),
+                        live: follows_model_reloads.then(|| live.handle()),
+                    }),
+                );
+                let in_flight = agent.memory_inject_cfg_for_turn();
+                let settings = in_flight
+                    .external_rerank
+                    .clone()
+                    .expect("the startup config sets an endpoint");
+                assert!(settings.allow_private_endpoint, "{case}");
+
+                let mut reloaded = startup;
+                if revoke_private {
+                    reloaded.memory.external_rerank.allow_private_endpoint = false;
+                } else {
+                    reloaded.memory.external_rerank.endpoint = String::new();
+                }
+                live.publish(live.next_revision().unwrap(), reloaded)
+                    .unwrap();
+                agent.sync_config_generation();
+
+                assert!(
+                    in_flight.external_rerank.is_some(),
+                    "{case}: a turn already in flight keeps its settings"
+                );
+                let next = agent.memory_inject_cfg_for_turn().external_rerank;
+                if revoke_private {
+                    assert!(
+                        !next
+                            .expect("the endpoint is still configured")
+                            .allow_private_endpoint,
+                        "{case}: the next turn must not keep the revoked permission"
+                    );
+                } else {
+                    assert!(
+                        next.is_none(),
+                        "{case}: the next turn must not call the removed endpoint"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An agent built without a live config keeps the memory settings it was
+    /// built with.
+    #[test]
+    fn an_agent_without_live_config_keeps_its_built_memory_settings() {
+        let startup = external_rerank_startup_config();
+        let mut agent = build_test_agent("custom.large", "large-v1", None);
+        agent.memory_inject_cfg =
+            crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
+                &startup.memory,
+                startup.effective_memory_recall_limit(""),
+                &startup.security.nat64_prefixes,
+            );
+        assert!(agent.memory_inject_cfg_for_turn().external_rerank.is_some());
     }
 
     /// `auto_recall` follows the live config from the next turn boundary, like

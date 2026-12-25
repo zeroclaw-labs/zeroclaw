@@ -409,6 +409,8 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   en: {
+    'agent.avatar_upload': 'Or upload a square thumbnail to this workspace now (PNG, JPEG or WebP). Save to use it.',
+    'agent.avatar_failed': 'Could not upload the avatar. Choose a PNG, JPEG or WebP image up to 8 MiB.',
     'xmpp.allowed_users': 'Allowed users',
     'xmpp.create_policy': 'Create authorization policy for this channel',
     'xmpp.allowed_users_help': 'Authorization uses peer groups for this channel. Add bare account JIDs to external_peers; ignore rules override grants. An empty list denies everyone. Bind the channel to an enabled agent separately.',
@@ -1617,6 +1619,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'agent.session_delete': 'Delete conversation',
     'agent.session_delete_confirm': 'Delete “{name}”?',
     'agent.session_delete_failed': "Couldn't delete this conversation.",
+    'agent.session_close_failed': "Couldn't close this conversation.",
     'agent.session_loading': 'Loading conversation…',
     'agent.session_open_elsewhere': 'Open in another tab',
     'agent.sessions_not_stored': 'This gateway does not store conversations.',
@@ -4567,6 +4570,8 @@ const translations: Record<Locale, Record<string, string>> = {
   },
 
   fi: {
+    'agent.avatar_upload': 'Voit myös lähettää työtilaan pienoiskuvan (PNG, JPEG tai WebP). Ota kuva käyttöön tallentamalla asetukset.',
+    'agent.avatar_failed': 'Profiilikuvan lataus epäonnistui. Valitse enintään 8 MiB:n PNG-, JPEG- tai WebP-kuva.',
     "voice.sample_text": "Hei. Tämä on näyte valitusta äänestä.",
     'sidebar.update_available': "Päivitys saatavilla",
     'upgrade.title': "Päivitä",
