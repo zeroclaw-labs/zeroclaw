@@ -5933,6 +5933,88 @@ mod supervisor_error_contract {
     }
 
     #[tokio::test]
+    async fn supervisor_failed_pause_ack_allows_cancel_before_parent_settles() {
+        let mut fixture = Fixture::new(
+            HeldTurn::Parent,
+            ScriptedFault::ParentError,
+            Some(GoalAccountingState::OutcomeUnknown),
+        )
+        .await;
+        fixture.start().await;
+        let mut pause = fixture.pause().await;
+        let failed_delivery = fixture
+            .supervisor
+            .pause_before_launch(&mut pause, GoalPauseReason::ExternalDependency);
+        tokio::pin!(failed_delivery);
+        // Start the failed acknowledgement handoff without releasing the model call.
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(failed_delivery.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        let settings = host_settings(&fixture.config);
+        let cancel = timeout(
+            Duration::from_secs(1),
+            fixture.supervisor.submit(
+                &settings,
+                matrix_ingress(),
+                fixture.driver.clone(),
+                GoalCommand::Cancel,
+            ),
+        )
+        .await;
+        let mut cancel = match cancel {
+            Ok(result) => result.unwrap(),
+            Err(_) => {
+                fixture.driver.release.add_permits(1);
+                let _ = timeout(Duration::from_secs(1), failed_delivery.as_mut()).await;
+                panic!("immediate Cancel waited for the worker after acknowledgement failure");
+            }
+        };
+        assert!(matches!(
+            cancel.response(),
+            GoalResponse::TransitionPending(zeroclaw_goal::GoalPendingAction::Cancel)
+        ));
+        let cancelled = fixture.task().await;
+        assert_eq!(cancelled.id, fixture.scope.task_id());
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+        assert_eq!(
+            cancelled.execution_epoch,
+            fixture.scope.execution_epoch() + 2
+        );
+        assert_eq!(
+            fixture.goal().await.pending_call_epoch,
+            Some(fixture.scope.execution_epoch())
+        );
+
+        fixture.driver.release.add_permits(1);
+        let (pause_result, cancel_result) = timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                failed_delivery,
+                fixture
+                    .supervisor
+                    .launch_after_response(&fixture.source, &mut cancel),
+            )
+        })
+        .await
+        .expect("both handoffs settle after the parent is released");
+        pause_result.unwrap();
+        let Some(GoalResponse::Cancelled(projection)) = cancel_result.unwrap() else {
+            panic!("the winning command must return the final Cancelled receipt");
+        };
+        assert_eq!(projection.task_id, cancelled.id);
+        assert_eq!(projection.execution_epoch, cancelled.execution_epoch);
+        assert_eq!(
+            projection.accounting_state,
+            GoalAccountingState::OutcomeUnknown
+        );
+        assert_eq!(fixture.task().await.status, TaskStatus::Cancelled);
+        assert!(fixture.goal().await.pending_call_id.is_none());
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+    }
+
+    #[tokio::test]
     async fn supervisor_pause_then_cancel_settles_old_pending_operation_before_replacement() {
         let mut fixture = Fixture::new(
             HeldTurn::Parent,

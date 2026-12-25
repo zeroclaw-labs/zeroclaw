@@ -122,8 +122,8 @@ impl fmt::Debug for GoalDeferredCommit {
     }
 }
 
-/// A wait ended before it could obtain live command authority. `response` is
-/// the current durable outcome, not an inferred lifecycle transition.
+/// A wait ended before it could obtain live command authority. `response`
+/// returns [`GoalResponse::Stale`] without projecting durable Goal state.
 #[derive(Debug)]
 pub struct GoalDeferredClosed {
     response: GoalResponse,

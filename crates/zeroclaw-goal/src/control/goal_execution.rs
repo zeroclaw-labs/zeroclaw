@@ -825,6 +825,10 @@ impl GoalExecutionSupervisor {
                     }
                 }
             }
+            // The transition is durable. Keep immediate controls available
+            // while the predecessor settles even though delivery failed.
+            drop(submission._lease.take());
+            drop(submission.boundary.take());
             if let Some(predecessor) = submission.predecessor.take() {
                 let _ = self
                     .drain_lifecycle_fence(&predecessor)
