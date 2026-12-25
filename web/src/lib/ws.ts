@@ -66,6 +66,17 @@ export function routeSessionClose(code: number): boolean {
   return isReauthPending();
 }
 
+export function bindSocketCodexCredential(token: string | null = getToken()): () => boolean {
+  const session = getOidcSession();
+  return () => {
+    if (isReauthPending()) return false;
+    const current = getOidcSession();
+    if (!session) return current === null && getToken() === token;
+    return session.admin && current?.admin === true &&
+      current.principal_id === session.principal_id && current.csrf_token === session.csrf_token;
+  };
+}
+
 export class WebSocketClient {
   private ws: WebSocket | null = null;
   private codexUsageId = 0;
@@ -128,17 +139,10 @@ export class WebSocketClient {
     const protocols: string[] = ['zeroclaw.v1'];
     if (token) protocols.push(`bearer.${token}`);
     this.codexUsage?.finish(null);
-    const session = getOidcSession();
     const socket = new WebSocket(url, protocols);
     // Keep account checks bound to the credentials of this socket, even if the
     // page learned of an account change before the socket closed.
-    this.codexCredentialCurrent = () => {
-      if (isReauthPending()) return false;
-      const current = getOidcSession();
-      if (!session) return current === null && getToken() === token;
-      return session.admin && current?.admin === true &&
-        current.principal_id === session.principal_id && current.csrf_token === session.csrf_token;
-    };
+    this.codexCredentialCurrent = bindSocketCodexCredential(token);
     this.ws = socket;
 
     this.ws.onopen = () => {
