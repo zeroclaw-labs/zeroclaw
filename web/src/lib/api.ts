@@ -650,17 +650,20 @@ export function getProp(path: string): Promise<PropResponse> {
   );
 }
 
-async function withConfigWarningAuthority<T extends { warnings?: ValidationWarning[] }>(
+async function withConfigWarningAuthority<T extends { saved?: boolean; warnings?: ValidationWarning[] }>(
   operation: () => Promise<T>,
-  announce = true,
+  onWarnings?: (warnings: ValidationWarning[]) => void,
 ): Promise<T> {
   const authority = captureConfigWarningAuthority();
   try {
     const result = await operation();
-    const current = authority.isCurrent();
-    const safeResult = current ? result : { ...result, warnings: [] };
-    if (current) announceConfigWarnings(safeResult.warnings, announce);
-    return safeResult;
+    if (!authority.isCurrent()) return { ...result, warnings: [] };
+    if (result.saved !== false && authority.claimReport()) {
+      const warnings = result.warnings ?? [];
+      announceConfigWarnings(warnings, onWarnings === undefined);
+      onWarnings?.(warnings);
+    }
+    return result;
   } finally {
     authority.dispose();
   }
@@ -701,8 +704,8 @@ export async function patchConfig(
      *  path (otherwise that returns 409 `config_changed_externally`). Use only
      *  after the operator has chosen to overwrite a known drift. */
     overrideDrift?: boolean;
-    /** The caller renders the returned warnings itself. */
-    warningsHandledLocally?: boolean;
+    /** Render locally, unless the sign-in changed or a newer save has reported. */
+    onWarnings?: (warnings: ValidationWarning[]) => void;
   },
 ): Promise<PatchResponse> {
   const result = await withConfigWarningAuthority(() => apiFetch<PatchResponse>("/api/config", {
@@ -711,7 +714,7 @@ export async function patchConfig(
     ...(opts?.overrideDrift
       ? { headers: { "X-ZeroClaw-Override-Drift": "true" } }
       : {}),
-  }), !opts?.warningsHandledLocally);
+  }), opts?.onWarnings);
   // A post-save property list must not join a GET that started before commit.
   if (result.saved) invalidateInFlightGet("/api/config/list", true);
   // Config structure changed: notify listeners (e.g. the ⌘K search index)

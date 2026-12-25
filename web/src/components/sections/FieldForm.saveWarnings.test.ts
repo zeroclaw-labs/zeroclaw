@@ -8,7 +8,7 @@ import type { PatchOp, ValidationWarning } from "../../lib/api.ts";
 
 const flushEffects = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-test("config saves and toggles retain warnings only for the relevant result", async () => {
+test("config saves and toggles retain warnings only for the relevant result", async (t) => {
   const domWindow = new Window();
   const container = domWindow.document.createElement("div");
   domWindow.document.body.appendChild(container);
@@ -61,7 +61,13 @@ test("config saves and toggles retain warnings only for the relevant result", as
     "browser.timeout_ms": "5000",
     [ratePath]: "1",
   };
-  let mode: "warning" | "other" | "none" | "error" = "warning";
+  let mode: "warning" | "other" | "none" | "error" | "notSaved" = "warning";
+  let holdNextReply: ((response: Response) => Promise<Response>) | undefined;
+  const sendWriteReply = (response: Response) => {
+    const hold = holdNextReply;
+    holdNextReply = undefined;
+    return hold ? hold(response) : response;
+  };
   let failNextReload = false;
   const previousFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
@@ -102,16 +108,23 @@ test("config saves and toggles retain warnings only for the relevant result", as
       if (mode === "error") {
         return Response.json({ code: "invalid_format", message: "fixture save failed" }, { status: 400 });
       }
-      return Response.json({ path: "fixture.path", initialized: ["fixture"], warnings: mode === "warning" ? [warning] : mode === "other" ? [otherWarning] : [] });
+      return sendWriteReply(Response.json({
+        path: "fixture.path", initialized: ["fixture"],
+        warnings: mode === "warning" ? [warning] : mode === "other" ? [otherWarning] : [],
+      }));
     }
     assert.equal(url, "/api/config");
     assert.equal(init?.method, "PATCH");
     if (mode === "error") {
       return Response.json({ code: "invalid_format", message: "fixture save failed" }, { status: 400 });
     }
+    if (mode === "notSaved") return sendWriteReply(Response.json({ saved: false, results: [] }));
     const ops = JSON.parse(String(init.body)) as PatchOp[];
     for (const op of ops) values[op.path] = String(op.value);
-    return Response.json({ saved: true, results: ops, warnings: mode === "warning" ? [warning] : mode === "other" ? [otherWarning] : [] });
+    return sendWriteReply(Response.json({
+      saved: true, results: ops,
+      warnings: mode === "warning" ? [warning] : mode === "other" ? [otherWarning] : [],
+    }));
   };
 
   let root: { render: (children: React.ReactNode) => void; unmount: () => void } | undefined;
@@ -389,6 +402,149 @@ test("config saves and toggles retain warnings only for the relevant result", as
     assert.match(form.querySelector('[role="status"]')?.textContent ?? "", /fixture retained diagnostic/);
     await click(form, "Dismiss warnings");
     assert.equal(form.querySelector('[role="status"]'), null);
+
+    // Apply the first write before pausing only its reply, then let another
+    // control commit and report without using a timer to order responses.
+    const withDelayedReply = async (
+      start: () => Promise<void>,
+      whileHeld: () => Promise<void>,
+    ) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let captured = false;
+      holdNextReply = async (response) => {
+        captured = true;
+        await gate;
+        return response;
+      };
+      try {
+        await start();
+        assert.ok(captured, "the older save must have committed before the next action");
+        await whileHeld();
+      } finally {
+        holdNextReply = undefined;
+        await act(async () => { release(); await flushEffects(); });
+      }
+    };
+    const clearNotices = async () => {
+      mode = "none";
+      await act(async () => { await api.putProp("fixture.path", true); await flushEffects(); });
+    };
+    const expectNoNotices = () => {
+      assert.doesNotMatch(form.textContent ?? "", /fixture retained diagnostic/);
+      assert.doesNotMatch(banner.textContent ?? "", /fixture retained diagnostic/);
+    };
+    const submitForm = async () => {
+      const element = domWindow.document.querySelector("#form-host form");
+      assert.ok(element);
+      await act(async () => {
+        element.dispatchEvent(new domWindow.Event("submit", { bubbles: true, cancelable: true }));
+        await flushEffects();
+      });
+    };
+    const readTimeout = () => (domWindow.document.getElementById("browser.timeout_ms") as HappyInput).value;
+
+    await t.test("a clean Save all keeps a delayed Section Save warning cleared", async () => {
+      await clearNotices();
+      mode = "warning";
+      await edit("14000");
+      await withDelayedReply(async () => click(form, "Save"), async () => {
+        mode = "none";
+        await edit("14100");
+        await click(banner, "Save all");
+        mode = "error";
+        await act(async () => { await assert.rejects(api.putProp("fixture.path", true)); });
+      });
+      assert.match(form.textContent ?? "", /Saved 1 field/);
+      assert.equal(readTimeout(), "14100", "warning ordering must not change the saved readback");
+      expectNoNotices();
+    });
+
+    await t.test("a clean Section Save keeps a delayed toggle warning cleared", async () => {
+      await clearNotices();
+      mode = "warning";
+      await withDelayedReply(async () => click(form, "disabled"), async () => {
+        mode = "none";
+        await edit("14200");
+        await click(form, "Save");
+      });
+      assert.equal(button(form, "enabled").getAttribute("aria-pressed"), "true");
+      expectNoNotices();
+    });
+
+    await t.test("a delayed clean Section Save does not clear the newer toggle warning", async () => {
+      await clearNotices();
+      await edit("14300");
+      await withDelayedReply(async () => click(form, "Save"), async () => {
+        mode = "warning";
+        await click(form, "enabled");
+        assert.match(form.textContent ?? "", /fixture retained diagnostic/);
+      });
+      assert.match(form.textContent ?? "", /fixture retained diagnostic/);
+    });
+
+    for (const newerOutcome of ["error", "notSaved"] as const) {
+      await t.test(`a newer ${newerOutcome} Save all does not hide a delayed valid warning`, async () => {
+        await clearNotices();
+        mode = "warning";
+        await edit(newerOutcome === "error" ? "14400" : "14410");
+        await withDelayedReply(async () => click(form, "Save"), async () => {
+          mode = newerOutcome;
+          await edit(newerOutcome === "error" ? "14401" : "14411");
+          await click(banner, "Save all");
+        });
+        if (newerOutcome === "error") assert.match(banner.textContent ?? "", /fixture save failed/);
+        assert.match(form.textContent ?? "", /fixture retained diagnostic/);
+        await click(banner, "Discard all");
+      });
+    }
+
+    await t.test("a delayed clean submit cannot clear a newer warning on the same form", async () => {
+      await clearNotices();
+      await edit("14500");
+      await withDelayedReply(async () => click(form, "Save"), async () => {
+        mode = "warning";
+        await edit("14501");
+        await submitForm();
+        assert.match(form.textContent ?? "", /fixture retained diagnostic/);
+      });
+      assert.match(form.textContent ?? "", /fixture retained diagnostic/);
+    });
+
+    const apiWriters = {
+      putProp: () => api.putProp("fixture.path", true),
+      deleteProp: () => api.deleteProp("fixture.path"),
+      initSection: () => api.initSection("fixture"),
+      patchConfig: () => api.patchConfig([{ op: "replace", path: "browser.timeout_ms", value: 14550 }]),
+    };
+    for (const [name, write] of Object.entries(apiWriters)) {
+      await t.test(`${name} preserves the older save response without replacing the newer banner`, async () => {
+        await clearNotices();
+        mode = "warning";
+        let pending!: ReturnType<typeof write>;
+        await withDelayedReply(async () => {
+          await act(async () => { pending = write(); await flushEffects(); });
+        }, clearNotices);
+        assert.deepEqual((await pending).warnings, [warning]);
+        expectNoNotices();
+      });
+    }
+
+    await t.test("dismissing a newer warning does not revive an older warning", async () => {
+      await clearNotices();
+      mode = "warning";
+      let older!: ReturnType<typeof api.putProp>;
+      await withDelayedReply(async () => {
+        await act(async () => { older = api.putProp("fixture.path", true); await flushEffects(); });
+      }, async () => {
+        mode = "other";
+        await act(async () => { await api.putProp("fixture.path", true); await flushEffects(); });
+        assert.match(banner.textContent ?? "", /different retained diagnostic/);
+        await click(banner, "Dismiss warnings");
+      });
+      assert.deepEqual((await older).warnings, [warning]);
+      expectNoNotices();
+    });
 
     let savedRates = 0;
     await act(async () => {

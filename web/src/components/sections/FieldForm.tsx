@@ -88,7 +88,7 @@ import { isOptionTypeHint, parseNumberDraft } from "./numberInput.logic";
 import { isLocalModelProviderName, primeModelProviderCatalog } from "../../lib/modelProviders";
 import EntityEnabledToggle from "../EntityEnabledToggle";
 import ConfigSaveWarnings from "../ConfigSaveWarnings";
-import { captureConfigWarningAuthority, subscribeConfigWarningAuthority, subscribeConfigWarnings } from "../../lib/configWarningEvents";
+import { subscribeConfigWarningAuthority, subscribeConfigWarnings } from "../../lib/configWarningEvents";
 import AgentAvatarField from "./AgentAvatarField";
 
 function entryValue(entry: ListResponseEntry): unknown {
@@ -1140,14 +1140,11 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         return true;
       }
 
-      const authority = captureConfigWarningAuthority();
       const submittedAt = configDraft.nextSaveSequence();
       const refreshedPaths = new Set<string>();
       pendingSectionReadbacks.current.set(submittedAt, refreshedPaths);
       try {
-        const resp = await configDraft.saveOps(ops, (committed) => {
-          setSaveWarnings(authority.isCurrent() ? (committed.warnings ?? []) : []);
-        }, submittedAt);
+        const resp = await configDraft.saveOps(ops, setSaveWarnings, submittedAt);
         if (!resp.saved) return false;
         setSavedAt(`${t("fieldform.saved_prefix")}${resp.results.length}${t("fieldform.saved_suffix")}`);
         onSaved?.();
@@ -1176,7 +1173,6 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         return false;
       } finally {
         pendingSectionReadbacks.current.delete(submittedAt);
-        authority.dispose();
         setSaving(false);
       }
     };

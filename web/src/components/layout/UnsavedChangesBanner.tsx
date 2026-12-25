@@ -11,7 +11,7 @@ import { Save, X } from 'lucide-react';
 import { Button } from '@/components/ui';
 import { t } from '@/lib/i18n';
 import { ApiError, getSections, type ValidationWarning } from '@/lib/api';
-import { captureConfigWarningAuthority, subscribeConfigWarningAuthority, subscribeConfigWarnings } from '@/lib/configWarningEvents';
+import { subscribeConfigWarningAuthority, subscribeConfigWarnings } from '@/lib/configWarningEvents';
 import ConfigSaveWarnings from '@/components/ConfigSaveWarnings';
 import {
   invalidNumberDraftMessage,
@@ -108,11 +108,8 @@ export default function UnsavedChangesBanner() {
     setSaving(true);
     setError(null);
     setWarnings([]);
-    const authority = captureConfigWarningAuthority();
     try {
-      await saveAll((response) => {
-        setWarnings(authority.isCurrent() ? (response.warnings ?? []) : []);
-      });
+      await saveAll(setWarnings);
     } catch (e) {
       if (e instanceof ApiError) {
         const env = e.envelope as { code?: string; message?: string; path?: string };
@@ -122,7 +119,6 @@ export default function UnsavedChangesBanner() {
         setError(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      authority.dispose();
       setSaving(false);
     }
   };

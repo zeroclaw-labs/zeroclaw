@@ -3,7 +3,7 @@ import { Power } from 'lucide-react';
 import { ApiError, ConfigApiCodes, patchConfig, type ValidationWarning } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import ConfigSaveWarnings from '@/components/ConfigSaveWarnings';
-import { captureConfigWarningAuthority, subscribeConfigWarningAuthority, subscribeConfigWarnings } from '@/lib/configWarningEvents';
+import { subscribeConfigWarningAuthority, subscribeConfigWarnings } from '@/lib/configWarningEvents';
 
 export interface EntityEnabledToggleProps {
   /** Dotted prefix of the entity (`agents.clamps`, `channels.discord.clamps`, …).
@@ -48,13 +48,11 @@ export default function EntityEnabledToggle({
     setError(null);
     setWarnings([]);
     setDriftConflict(false);
-    const authority = captureConfigWarningAuthority();
     try {
-      const response = await patchConfig(
+      await patchConfig(
         [{ op: 'replace', path: `${prefix}.enabled`, value: next }],
-        { overrideDrift, warningsHandledLocally: true },
+        { overrideDrift, onWarnings: setWarnings },
       );
-      setWarnings(authority.isCurrent() ? (response.warnings ?? []) : []);
       onChange(next);
     } catch (e) {
       if (
@@ -66,7 +64,6 @@ export default function EntityEnabledToggle({
         setError(e instanceof Error ? e.message : String(e));
       }
     } finally {
-      authority.dispose();
       setBusy(false);
     }
   };
