@@ -27,6 +27,13 @@ tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI fo
 
 tool-browser-open = Open an approved HTTPS URL in the system browser. Security constraints: allowlist-only domains, no local/private hosts, no scraping.
 
+tool-canvas-rendered = Rendered { $content_type } content to canvas '{ $canvas_id }' (frame: { $frame_id })
+tool-canvas-cleared = Canvas '{ $canvas_id }' cleared
+tool-canvas-already-empty = Canvas '{ $canvas_id }' was already empty
+tool-canvas-eval-sent = Eval request sent to canvas '{ $canvas_id }' (frame: { $frame_id }). Result will be available to connected viewers.
+tool-canvas-snapshot-empty = Canvas '{ $canvas_id }' has no content: it was never rendered or has been cleared, so nothing is displayed. Render it again to show something.
+tool-canvas-render-not-saved = Canvas '{ $canvas_id }' shows content that could not be saved, so after a restart it may be empty or show older content.
+tool-canvas-clear-not-saved = Canvas '{ $canvas_id }' is empty now, but its saved copy could not be removed, so the old content may come back after a restart.
 tool-capability-status = Report whether a named capability can satisfy an intent now. V1 accepts only capability=browser. Read-only point-in-time guidance: it does not enable backends, change policy, or grant browser access. Destination and action policy still apply to each request. computer_use stays unknown until the desktop-control contract is implemented.
 tool-capability-status-guidance-disabled = Browser automation is disabled. Set browser.automation_enabled to true for an agent that needs it. This query does not enable the backend.
 tool-capability-status-guidance-unsupported-build = The selected rust-native browser backend is not present in this build. Rebuild with the browser-native feature, or choose a compiled backend.
