@@ -50,6 +50,20 @@ fn resolve_message_content(rowid: i64, text: Option<String>, body: Option<Vec<u8
         .unwrap_or_default()
 }
 
+/// Inbound messages newer than `?1`. Tapbacks ("Loved ...", "Liked ...") and
+/// their removals are stored as rows of their own with a text fallback and a
+/// non-zero `associated_message_type`; they are reactions, not messages, so
+/// they are skipped here.
+const NEW_MESSAGES_QUERY: &str = "SELECT m.ROWID, h.id, m.text, m.attributedBody \
+     FROM message m \
+     JOIN handle h ON m.handle_id = h.ROWID \
+     WHERE m.ROWID > ?1 \
+     AND m.is_from_me = 0 \
+     AND COALESCE(m.associated_message_type, 0) = 0 \
+     AND (m.text IS NOT NULL OR m.attributedBody IS NOT NULL) \
+     ORDER BY m.ROWID ASC \
+     LIMIT 20";
+
 /// iMessage channel using macOS `AppleScript` bridge.
 /// Polls the Messages database for new messages and sends replies via `osascript`.
 #[derive(Clone)]
@@ -240,16 +254,7 @@ end tell"#
             let (returned_conn, poll_result) = tokio::task::spawn_blocking(
                 move || -> (Connection, anyhow::Result<Vec<(i64, String, String)>>) {
                     let result = (|| -> anyhow::Result<Vec<(i64, String, String)>> {
-                        let mut stmt = conn.prepare(
-                            "SELECT m.ROWID, h.id, m.text, m.attributedBody \
-                     FROM message m \
-                     JOIN handle h ON m.handle_id = h.ROWID \
-                     WHERE m.ROWID > ?1 \
-                     AND m.is_from_me = 0 \
-                     AND (m.text IS NOT NULL OR m.attributedBody IS NOT NULL) \
-                     ORDER BY m.ROWID ASC \
-                     LIMIT 20",
-                        )?;
+                        let mut stmt = conn.prepare(NEW_MESSAGES_QUERY)?;
                         let rows = stmt.query_map([since], |row| {
                             let rowid = row.get::<_, i64>(0)?;
                             let sender = row.get::<_, String>(1)?;
@@ -379,16 +384,7 @@ async fn fetch_new_messages(
                 &path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
-            let mut stmt = conn.prepare(
-                "SELECT m.ROWID, h.id, m.text, m.attributedBody \
-             FROM message m \
-             JOIN handle h ON m.handle_id = h.ROWID \
-             WHERE m.ROWID > ?1 \
-             AND m.is_from_me = 0 \
-             AND (m.text IS NOT NULL OR m.attributedBody IS NOT NULL) \
-             ORDER BY m.ROWID ASC \
-             LIMIT 20",
-            )?;
+            let mut stmt = conn.prepare(NEW_MESSAGES_QUERY)?;
             let rows = stmt.query_map([since_rowid], |row| {
                 let rowid = row.get::<_, i64>(0)?;
                 let sender = row.get::<_, String>(1)?;
@@ -726,6 +722,7 @@ mod tests {
                 text TEXT,
                 attributedBody BLOB,
                 is_from_me INTEGER DEFAULT 0,
+                associated_message_type INTEGER DEFAULT 0,
                 FOREIGN KEY (handle_id) REFERENCES handle(ROWID)
             );",
         )
@@ -887,6 +884,45 @@ mod tests {
         let result = fetch_new_messages(&db_path, 0).await.unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].2, "Received");
+    }
+
+    #[tokio::test]
+    async fn fetch_new_messages_excludes_tapback_reactions() {
+        let (_dir, db_path) = create_test_db();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO handle (ROWID, id) VALUES (1, '+1234567890')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message (ROWID, handle_id, text, is_from_me) VALUES (10, 1, 'Hello', 0)",
+                [],
+            )
+            .unwrap();
+            // Tapbacks are stored as their own rows, with a text fallback
+            // and a non-zero associated_message_type (2000 = loved,
+            // 3000 = removed love).
+            conn.execute(
+                "INSERT INTO message (ROWID, handle_id, text, is_from_me, associated_message_type) \
+                 VALUES (11, 1, 'Loved \u{201c}Sure thing\u{201d}', 0, 2000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message (ROWID, handle_id, text, is_from_me, associated_message_type) \
+                 VALUES (12, 1, 'Removed a heart from \u{201c}Sure thing\u{201d}', 0, 3000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let result = fetch_new_messages(&db_path, 0).await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, 10);
+        assert_eq!(result[0].2, "Hello");
     }
 
     #[tokio::test]
