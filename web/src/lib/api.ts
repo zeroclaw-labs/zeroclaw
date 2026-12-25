@@ -6,6 +6,7 @@ import type {
   Integration,
   DiagResult,
   MemoryEntry,
+  ConversationCostStats,
   CostBudget,
   CostSummary,
   OpenRouterCredits,
@@ -2272,6 +2273,26 @@ export function getCostOverview(
   return apiFetch<{ cost: CostSummary; budget?: CostBudget }>(costUrl(from, to)).then(
     (data) => ({ cost: data.cost, budget: data.budget ?? null }),
   );
+}
+
+/** {@link getCostOverview} plus one chat's ledger totals. */
+export function getCostForConversation(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<{
+  cost: CostSummary;
+  budget: CostBudget | null;
+  conversation: ConversationCostStats | null;
+}> {
+  return apiFetch<{
+    cost: CostSummary;
+    budget?: CostBudget;
+    conversation?: ConversationCostStats;
+  }>(`/api/cost?conversation=${encodeURIComponent(sessionId)}`, { signal }).then((data) => ({
+    cost: data.cost,
+    budget: data.budget ?? null,
+    conversation: data.conversation ?? null,
+  }));
 }
 
 /** Cost summary filtered to a single agent alias. Backed by the same

@@ -27,10 +27,24 @@ Object.assign(globalThis, {
   cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
 });
 let modelPickerProperty: Promise<unknown> | undefined;
+const costRequests: string[] = [];
+const costReply = {
+  cost: { daily_cost_usd: 1.42, monthly_cost_usd: 12.5 },
+  budget: { tracking: true, daily_limit_usd: 10, monthly_limit_usd: 100, warn_at_percent: 80 },
+  conversation: {
+    cost_usd: 0.0042, input_tokens: 2_000, output_tokens: 300, cached_input_tokens: 500,
+    cache_creation_input_tokens: 0, total_tokens: 2_300, unpriced_tokens: 0,
+    request_count: 2, by_model: {},
+  },
+};
 globalThis.fetch = async (input) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
   let body: unknown;
-  if (url.includes('/api/config/catalog')) body = { providers: [] };
+  if (url.includes('/api/cost?')) {
+    costRequests.push(url.slice(url.indexOf('/api/cost?')));
+    body = costReply;
+  }
+  else if (url.includes('/api/config/catalog')) body = { providers: [] };
   else if (url.includes('/api/status')) body = { model: 'fixture-model' };
   else if (url.includes('/api/config/prop')) body = await (modelPickerProperty ?? { path: '', value: '<unset>' });
   else if (url.includes('/api/config/list')) body = { entries: [] };
@@ -111,6 +125,8 @@ async function mountMeter(options: { conversationPerSocket?: boolean } = {}) {
     context: () => current,
     button,
     text: () => container.textContent ?? '',
+    routeMode: () => container.querySelector('button[data-route-mode]')
+      ?.getAttribute('data-route-mode') ?? 'hidden',
     async click(label: string) {
       await act(async () => { button(label).click(); });
     },
@@ -301,7 +317,7 @@ test('Codex usage displays the server-selected route before the first message', 
       type: 'session_start', session_id: 'meter-session', message_count: 0,
       codex_usage_available: true,
     });
-    await chat.click('Codex usage');
+    await chat.click('Usage');
     assert.equal(checks, 0, 'opening the panel must not poll');
     await chat.click('Check Codex usage');
     assert.match(chat.text(), /Chat route: openai\.fixture/);
@@ -316,49 +332,49 @@ test('Codex usage displays the server-selected route before the first message', 
 test('Codex usage hides unless the active route supports native Codex checks', async () => {
   const chat = await mountMeter();
   try {
-    assert.doesNotMatch(chat.text(), /Codex usage/, 'hidden before session_start');
+    assert.doesNotMatch(chat.routeMode(), /codex/, 'hidden before session_start');
     await chat.receive({
       type: 'session_start', session_id: 'meter-session', message_count: 0,
     });
-    assert.doesNotMatch(chat.text(), /Codex usage/, 'hidden when flag is absent');
+    assert.doesNotMatch(chat.routeMode(), /codex/, 'hidden when flag is absent');
     await chat.receive({
       type: 'session_start', session_id: 'meter-session', message_count: 0,
       codex_usage_available: false,
     });
-    assert.doesNotMatch(chat.text(), /Codex usage/, 'hidden on non-Codex route');
+    assert.doesNotMatch(chat.routeMode(), /codex/, 'hidden on non-Codex route');
     await chat.refreshModels();
-    assert.doesNotMatch(chat.text(), /Codex usage/, 'stays hidden after model refresh');
+    assert.doesNotMatch(chat.routeMode(), /codex/, 'stays hidden after model refresh');
 
     await chat.receive({
       type: 'session_start', session_id: 'meter-session', message_count: 0,
       codex_usage_available: true,
     });
-    assert.match(chat.text(), /Codex usage/, 'shown on native Codex route');
+    assert.match(chat.routeMode(), /codex/, 'shown on native Codex route');
 
     await chat.receive({ ...done(), codex_usage_available: false });
-    assert.doesNotMatch(chat.text(), /Codex usage/, 'hides after in-turn switch off Codex');
+    assert.doesNotMatch(chat.routeMode(), /codex/, 'hides after in-turn switch off Codex');
 
     await chat.receive({ ...done(), codex_usage_available: true });
-    assert.match(chat.text(), /Codex usage/, 'shows after in-turn switch onto Codex');
+    assert.match(chat.routeMode(), /codex/, 'shows after in-turn switch onto Codex');
 
     await chat.receive(done());
-    assert.match(chat.text(), /Codex usage/, 'done omitting flag preserves current state');
+    assert.match(chat.routeMode(), /codex/, 'done omitting flag preserves current state');
 
     const staleClose = chat.socket.onClose;
     await chat.switchSession();
-    assert.doesNotMatch(chat.text(), /Codex usage/, 'hides until the new session reports availability');
+    assert.doesNotMatch(chat.routeMode(), /codex/, 'hides until the new session reports availability');
 
     await chat.receive({
       type: 'session_start', session_id: 'next-meter-session', message_count: 0,
       codex_usage_available: true,
     });
-    assert.match(chat.text(), /Codex usage/, 'shows after new session confirms Codex route');
+    assert.match(chat.routeMode(), /codex/, 'shows after new session confirms Codex route');
 
     await act(async () => { staleClose?.(new CloseEvent('close')); });
-    assert.match(chat.text(), /Codex usage/, 'stale socket close must not clobber active socket');
+    assert.match(chat.routeMode(), /codex/, 'stale socket close must not clobber active socket');
 
     await act(async () => { chat.socket.onClose?.(new CloseEvent('close')); });
-    assert.doesNotMatch(chat.text(), /Codex usage/, 'active socket close resets availability');
+    assert.doesNotMatch(chat.routeMode(), /codex/, 'active socket close resets availability');
   } finally {
     await chat.unmount();
   }
@@ -372,11 +388,11 @@ test('Codex usage resets on direct socket replacement in switchModel and clearAl
       type: 'session_start', session_id: 'meter-session', message_count: 0,
       codex_usage_available: true,
     });
-    assert.match(chat.text(), /Codex usage/, 'shown on initial Codex socket');
+    assert.match(chat.routeMode(), /codex/, 'shown on initial Codex socket');
 
     await chat.switchModel('anthropic.other');
     assert.notEqual(chat.socket, initialSocket, 'switchModel replaces the socket directly');
-    assert.doesNotMatch(chat.text(), /Codex usage/, 'switchModel hides stale availability immediately');
+    assert.doesNotMatch(chat.routeMode(), /codex/, 'switchModel hides stale availability immediately');
     assert.equal(chat.context()?.codexUsageAvailable, false);
 
     // Confirm on the replacement socket so the model-switch watchdog is cleared.
@@ -384,12 +400,12 @@ test('Codex usage resets on direct socket replacement in switchModel and clearAl
       type: 'session_start', session_id: 'meter-session', message_count: 0,
       codex_usage_available: true,
     });
-    assert.match(chat.text(), /Codex usage/, 'shown again after replacement session_start');
+    assert.match(chat.routeMode(), /codex/, 'shown again after replacement session_start');
 
     const switchedSocket = chat.socket;
     await chat.clearAllMessages();
     assert.notEqual(chat.socket, switchedSocket, 'clearAllMessages replaces the socket directly');
-    assert.doesNotMatch(chat.text(), /Codex usage/, 'clearAllMessages hides stale availability immediately');
+    assert.doesNotMatch(chat.routeMode(), /codex/, 'clearAllMessages hides stale availability immediately');
     assert.equal(chat.context()?.codexUsageAvailable, false);
   } finally {
     await chat.unmount();
@@ -405,11 +421,11 @@ test('Codex usage follows aborted, error, and idle status frames', async () => {
     });
     for (const type of ['aborted', 'error', 'codex_usage_status'] as const) {
       await chat.receive({ type, codex_usage_available: true });
-      assert.match(chat.text(), /Codex usage/, `${type} shows the button`);
+      assert.match(chat.routeMode(), /codex/, `${type} selects Codex`);
       await chat.receive({ type });
-      assert.match(chat.text(), /Codex usage/, `${type} without the flag keeps state`);
+      assert.match(chat.routeMode(), /codex/, `${type} without the flag keeps state`);
       await chat.receive({ type, codex_usage_available: false });
-      assert.doesNotMatch(chat.text(), /Codex usage/, `${type} hides the button`);
+      assert.doesNotMatch(chat.routeMode(), /codex/, `${type} drops Codex`);
     }
   } finally {
     await chat.unmount();
@@ -434,11 +450,11 @@ test('perSocket chat ignores codex_usage_available on done frames', async () => 
       codex_usage_available: true,
     });
     assert.equal(chat.context()?.codexUsageAvailable, false);
-    assert.doesNotMatch(chat.text(), /Codex usage/);
+    assert.equal(chat.routeMode(), 'hidden', 'per-socket chats have no usage trigger');
 
     await chat.receive({ ...done(), codex_usage_available: true });
     assert.equal(chat.context()?.codexUsageAvailable, false, 'perSocket ignores done flag');
-    assert.doesNotMatch(chat.text(), /Codex usage/);
+    assert.doesNotMatch(chat.routeMode(), /codex/);
   } finally {
     await chat?.unmount();
     setOidcSession(null);
@@ -454,7 +470,7 @@ test('Codex usage displays only reported windows, without hiding real zero or un
       type: 'session_start', session_id: 'meter-session', message_count: 0,
       codex_usage_available: true,
     });
-    await chat.click('Codex usage');
+    await chat.click('Usage');
     await chat.click('Check Codex usage');
     assert.match(chat.text(), /Weekly window2% usedResets /);
     assert.doesNotMatch(chat.text(), /5-hour window|Not reported/);
@@ -480,7 +496,7 @@ test('Codex usage waits for a running turn without reporting a route error or au
       codex_usage_available: true,
     });
     await chat.receive({ type: 'chunk', content: 'working' });
-    await chat.click('Codex usage');
+    await chat.click('Usage');
     assert.equal(chat.button('Check Codex usage').disabled, true);
     await chat.click('Check Codex usage');
     assert.match(chat.text(), /Available when this turn finishes\./);
@@ -508,7 +524,7 @@ test('Loading the model picker label does not clear usage for the same socket', 
     });
     assert.doesNotMatch(chat.text(), /openai\.picker-label/);
     chat.socket.usage = async () => usageFrame(37);
-    await chat.click('Codex usage');
+    await chat.click('Usage');
     await chat.click('Check Codex usage');
     assert.match(chat.text(), /37% used/);
     await act(async () => { loaded({ path: '', value: 'openai.picker-label' }); });
@@ -528,7 +544,7 @@ test('Codex usage clears on session change and an ambiguous model refresh; late 
       type: 'session_start', session_id: 'meter-session', message_count: 0,
       codex_usage_available: true,
     });
-    await chat.click('Codex usage');
+    await chat.click('Usage');
     assert.doesNotMatch(chat.text(), /% used/);
     chat.socket.usage = async (sessionId) => {
       assert.equal(sessionId, 'meter-session');
@@ -558,7 +574,7 @@ test('Codex usage clears on session change and an ambiguous model refresh; late 
       assert.equal(sessionId, 'next-meter-session');
       return usageFrame(3);
     };
-    await chat.click('Codex usage');
+    await chat.click('Usage');
     await chat.click('Check Codex usage');
     assert.match(chat.text(), /3% used/);
   } finally {
@@ -575,7 +591,7 @@ test('Codex usage clears on same-tab credential changes and hides on loss of ope
       codex_usage_available: true,
     });
     await act(async () => { setToken('synthetic-pairing-one'); });
-    await chat.click('Codex usage');
+    await chat.click('Usage');
     chat.socket.usage = async () => usageFrame(29);
     await chat.click('Check Codex usage');
     assert.match(chat.text(), /29% used/);
@@ -593,9 +609,226 @@ test('Codex usage clears on same-tab credential changes and hides on loss of ope
       });
       deliver(usageFrame(73));
     });
-    assert.doesNotMatch(chat.text(), /Codex usage|73% used/);
+    assert.equal(chat.routeMode(), 'hidden', 'non-operators have no usage trigger');
+    assert.doesNotMatch(chat.text(), /Codex|73% used/);
   } finally {
     await chat.unmount();
     setOidcSession(null);
+  }
+});
+
+/** Lets a mocked fetch and its JSON body resolve and render. */
+async function settle() {
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+}
+
+test('metered route fetches this conversation once on open and shows the estimate', async () => {
+  const chat = await mountMeter();
+  try {
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: false,
+    });
+    costRequests.length = 0;
+    assert.equal(chat.routeMode(), 'metered', 'operators get the trigger on metered routes');
+    assert.equal(costRequests.length, 0, 'nothing is fetched while closed');
+    await chat.click('Usage');
+    await settle();
+    assert.deepEqual(costRequests, ['/api/cost?conversation=meter-session']);
+    assert.match(chat.text(), /Today, all chats\$1\.42 of \$10\.00/);
+    assert.match(chat.text(), /This month, all chats\$12\.50 of \$100\.00/);
+    assert.equal(document.querySelectorAll('[role="progressbar"][aria-label$="all chats"]').length, 2);
+    assert.match(chat.text(), /Input tokens2,000Output tokens300Cache hit25%Est\. spend\$0\.0042/);
+    assert.match(chat.text(), /Estimated local spend — not provider billing balance\./);
+    await chat.click('Refresh');
+    await settle();
+    assert.equal(costRequests.length, 2);
+  } finally {
+    await chat.unmount();
+  }
+});
+
+test('a fallback turn shows both routes and the metered block until a switch', async () => {
+  const chat = await mountMeter();
+  try {
+    let checks = 0;
+    chat.socket.usage = async () => { checks += 1; return usageFrame(12); };
+    const start = (sessionId: string): WsMessage => ({
+      type: 'session_start', session_id: sessionId, message_count: 0,
+      codex_usage_available: true,
+      active_route: { primary_provider_ref: 'openai.astra', primary_model: null, prompt_routed: false },
+    });
+    const fallback: WsMessage = {
+      ...done(), provider: 'openai.astra',
+      last_serving_provider_ref: 'gemini.helium', last_serving_model: 'gemini-helium',
+    };
+    await chat.receive(start('meter-session'));
+    await chat.receive(fallback);
+    costRequests.length = 0;
+    await chat.click('Usage');
+    assert.equal(checks, 0, 'opening must not check Codex usage');
+    assert.match(chat.text(), /Primary route: openai\.astra/);
+    assert.match(chat.text(), /served by gemini\.helium · gemini-helium/);
+    assert.match(chat.text(), /Metered fallback usage/);
+    await settle();
+    assert.equal(costRequests.length, 1);
+    await chat.click('Check Codex usage');
+    assert.equal(checks, 1);
+
+    await chat.switchModel('anthropic.other');
+    assert.equal(chat.context()?.activeRoute.lastServingProviderRef, null);
+    assert.doesNotMatch(chat.text(), /gemini\.helium|Metered fallback usage/);
+
+    await chat.receive(start('meter-session'));
+    await chat.receive(fallback);
+    assert.equal(chat.context()?.activeRoute.lastServingProviderRef, 'gemini.helium');
+    await chat.switchSession();
+    assert.equal(chat.context()?.activeRoute.lastServingProviderRef, null);
+    assert.doesNotMatch(chat.text(), /gemini\.helium|Metered fallback usage/);
+  } finally {
+    await chat.unmount();
+  }
+});
+
+test('a prompt-routed turn on the same provider shows the serving model neutrally', async () => {
+  const chat = await mountMeter();
+  try {
+    await chat.receive({
+      type: 'session_start', session_id: 'meter-session', message_count: 0,
+      codex_usage_available: false,
+      active_route: { primary_provider_ref: 'openai.astra', primary_model: null, prompt_routed: true },
+    });
+    await chat.receive({
+      ...done(), provider: 'openai.astra',
+      last_serving_provider_ref: 'openai.astra', last_serving_model: 'astra-mini',
+    });
+    await chat.click('Usage');
+    await settle();
+    const served = [...document.querySelectorAll('p')]
+      .find((p) => p.textContent?.includes('served by openai.astra · astra-mini'));
+    assert.ok(served, 'the concrete serving model is shown');
+    assert.doesNotMatch(served.getAttribute('class') ?? '', /text-status-warning/);
+    assert.doesNotMatch(chat.text(), /Metered fallback usage/);
+  } finally {
+    await chat.unmount();
+  }
+});
+
+test('an open usage popover does not fetch spend during a model switch or socket drop', async () => {
+  const chat = await mountMeter();
+  const start = (codex: boolean): WsMessage => ({
+    type: 'session_start', session_id: 'meter-session', message_count: 0,
+    codex_usage_available: codex,
+    active_route: { primary_provider_ref: 'openai.astra', primary_model: null, prompt_routed: false },
+  });
+  // Holds the config write so the switch stays in flight.
+  async function switchHeld(check: () => void) {
+    let commit!: (property: unknown) => void;
+    modelPickerProperty = new Promise((resolve) => { commit = resolve; });
+    let pending: Promise<void> | undefined;
+    await act(async () => { pending = chat.context()?.switchModel('openai.other'); });
+    assert.equal(chat.context()?.modelLoading, true);
+    await settle();
+    check();
+    await act(async () => { commit({ path: '', value: '<unset>' }); await pending; });
+    modelPickerProperty = undefined;
+    assert.equal(chat.context()?.modelLoading, false);
+    await settle();
+    // The replacement socket is open but has not reported its route yet.
+    check();
+  }
+  function assertNoMetered() {
+    assert.deepEqual(costRequests, []);
+    assert.doesNotMatch(chat.text(), /Metered usage/);
+  }
+  try {
+    await chat.receive(start(true));
+    await chat.click('Usage');
+    costRequests.length = 0;
+
+    await switchHeld(assertNoMetered);
+    await chat.receive(start(true));
+    assert.match(chat.text(), /Check Codex usage/);
+    assertNoMetered();
+
+    await act(async () => { chat.socket.onClose?.(new CloseEvent('close')); });
+    await settle();
+    assertNoMetered();
+    await act(async () => { chat.socket.onOpen?.(); });
+    await settle();
+    assertNoMetered();
+    await chat.receive(start(true));
+    assert.match(chat.text(), /Check Codex usage/);
+    assertNoMetered();
+
+    // A metered route fetches again only once the new route is reported.
+    await chat.receive(start(false));
+    await settle();
+    assert.equal(costRequests.length, 1);
+    costRequests.length = 0;
+    await switchHeld(() => assert.deepEqual(costRequests, []));
+    await chat.receive(start(false));
+    await settle();
+    assert.equal(costRequests.length, 1);
+  } finally {
+    modelPickerProperty = undefined;
+    await chat.unmount();
+  }
+});
+
+test('routeReady recovers after failed switches, older daemons, and closed-during-switch reopens', async () => {
+  const chat = await mountMeter();
+  const legacyStart = (codex: boolean): WsMessage => ({
+    type: 'session_start', session_id: 'meter-session', message_count: 0,
+    codex_usage_available: codex,
+  });
+  try {
+    // 1. Older daemon omitting active_route recovers cleanly after reconnect.
+    await chat.receive(legacyStart(false));
+    await chat.click('Usage');
+    await settle();
+    assert.match(chat.text(), /Metered usage/);
+    await act(async () => { chat.socket.onClose?.(new CloseEvent('close')); });
+    await settle();
+    assert.doesNotMatch(chat.text(), /Metered usage/);
+    await act(async () => { chat.socket.onOpen?.(); });
+    await settle();
+    assert.doesNotMatch(chat.text(), /Metered usage/);
+    await chat.receive(legacyStart(false));
+    await settle();
+    assert.match(chat.text(), /Metered usage/);
+
+    // 2. Failed switchModel without replacing the socket does not wedge on Loading.
+    let failSwitch!: (reason?: unknown) => void;
+    modelPickerProperty = new Promise((_resolve, reject) => { failSwitch = reject; });
+    let pending: Promise<void> | undefined;
+    await act(async () => { pending = chat.context()?.switchModel('openai.broken'); });
+    assert.equal(chat.context()?.modelLoading, true);
+    await act(async () => {
+      failSwitch(new Error('switch failed'));
+      await pending?.catch(() => {});
+    });
+    modelPickerProperty = undefined;
+    await settle();
+    assert.equal(chat.context()?.modelLoading, false);
+    assert.match(chat.text(), /Metered usage/);
+
+    // 3. Reopening after socket replacement before session_start does not fetch /api/cost on a Codex route.
+    await chat.click('Usage'); // close
+    costRequests.length = 0;
+    await act(async () => { await chat.context()?.switchModel('openai.next'); });
+    await act(async () => { chat.socket.onOpen?.(); });
+    await settle();
+    await chat.click('Usage'); // reopen while connected: true, switching: false, routeReady: false
+    await settle();
+    assert.deepEqual(costRequests, []);
+    assert.doesNotMatch(chat.text(), /Metered usage/);
+    await chat.receive(legacyStart(true));
+    await settle();
+    assert.match(chat.text(), /Check Codex usage/);
+    assert.deepEqual(costRequests, []);
+  } finally {
+    modelPickerProperty = undefined;
+    await chat.unmount();
   }
 });

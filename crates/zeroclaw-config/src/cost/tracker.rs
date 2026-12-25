@@ -1,5 +1,6 @@
 use super::types::{
-    AgentCostStats, BudgetCheck, CostRecord, CostSummary, ModelStats, TokenUsage, UsagePeriod,
+    AgentCostStats, BudgetCheck, ConversationCostStats, CostRecord, CostSummary, ModelStats,
+    TokenUsage, UsagePeriod,
 };
 use crate::schema::CostConfig;
 use anyhow::{Context, Result};
@@ -809,6 +810,40 @@ impl CostTracker {
     ) -> Result<(u64, f64, bool)> {
         let mut storage = self.lock_storage();
         storage.usage_totals_for_task_with_pricing(task_id)
+    }
+
+    /// Totals for the records attributed to any of `conversation_ids`, read
+    /// from the persisted ledger. Several ids let one conversation be found
+    /// under each key form its transports record.
+    pub fn get_conversation_stats(
+        &self,
+        conversation_ids: &[&str],
+    ) -> Result<ConversationCostStats> {
+        let storage = self.lock_storage();
+        let mut stats = ConversationCostStats::default();
+        storage.for_each_record(|record| {
+            if !record
+                .conversation_id
+                .as_deref()
+                .is_some_and(|id| conversation_ids.contains(&id))
+            {
+                return;
+            }
+            let usage = &record.usage;
+            stats.cost_usd += usage.cost_usd;
+            stats.input_tokens += usage.input_tokens;
+            stats.output_tokens += usage.output_tokens;
+            stats.cached_input_tokens += usage.cached_input_tokens;
+            stats.cache_creation_input_tokens += usage.cache_creation_input_tokens;
+            stats.total_tokens += usage.total_tokens;
+            stats.request_count += 1;
+            add_model_stats(&mut stats.by_model, &record);
+        })?;
+        // The per-model rollup owns the unpriced-token rule; total what it says.
+        stats.unpriced_tokens = stats.by_model.values().fold(0, |total, model| {
+            total.saturating_add(model.unpriced_tokens)
+        });
+        Ok(stats)
     }
 
     fn get_summary_filtered(&self, agent_filter: Option<&str>) -> Result<CostSummary> {
@@ -1631,6 +1666,54 @@ mod tests {
             writeln!(file, "{}", serde_json::to_string(record).unwrap()).unwrap();
         }
         file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn conversation_stats_total_only_the_requested_conversation() {
+        let tmp = TempDir::new().unwrap();
+        let now = Utc::now();
+        let attributed = |model: &str, conversation: Option<&str>| {
+            let mut record = record_at(model, 0.5, now, None)
+                .with_conversation_id(conversation.map(str::to_string));
+            record.usage.cached_input_tokens = 4;
+            record.usage.cache_creation_input_tokens = 2;
+            record
+        };
+        let mut unpriced = unpriced_record_at("local/model", 30, now);
+        unpriced.conversation_id = Some("chat-1".into());
+        write_records(
+            &resolve_storage_path(tmp.path()).unwrap(),
+            &[
+                attributed("model/a", Some("gw_chat-1")),
+                attributed("model/b", Some("chat-1")),
+                attributed("model/a", Some("gw_chat-2")),
+                attributed("model/a", None),
+                unpriced,
+            ],
+        );
+
+        let tracker = CostTracker::new(enabled_config(), tmp.path()).unwrap();
+        let stats = tracker
+            .get_conversation_stats(&["gw_chat-1", "chat-1"])
+            .unwrap();
+
+        assert!((stats.cost_usd - 1.0).abs() < 1e-9);
+        assert_eq!(stats.input_tokens, 50);
+        assert_eq!(stats.output_tokens, 20);
+        assert_eq!(stats.cached_input_tokens, 8);
+        assert_eq!(stats.cache_creation_input_tokens, 4);
+        assert_eq!(stats.total_tokens, 70);
+        assert_eq!(stats.unpriced_tokens, 30);
+        assert_eq!(stats.request_count, 3);
+        assert_eq!(stats.by_model.len(), 3);
+        assert_eq!(stats.by_model["model/a"].request_count, 1);
+        assert_eq!(
+            tracker
+                .get_conversation_stats(&["absent"])
+                .unwrap()
+                .request_count,
+            0
+        );
     }
 
     #[test]
