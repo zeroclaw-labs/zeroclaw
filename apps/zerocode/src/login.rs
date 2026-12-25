@@ -362,16 +362,13 @@ async fn authenticate(
     verify_peer(uri, true, section).await?;
     let tls = tls_from(section);
     let provider = format!("oidc.{alias}");
+    let validation_auth = std::sync::Arc::new(crate::auth_token::AuthTokenSource::static_only(
+        Some(token.access_token.clone()),
+        Some(provider.clone()),
+    ));
     let rpc = tokio::time::timeout(
         Duration::from_secs(30),
-        client::RpcClient::connect_wss_direct(
-            uri,
-            None,
-            None,
-            &tls,
-            Some(&token.access_token),
-            Some(&provider),
-        ),
+        client::RpcClient::connect_wss_direct(uri, None, None, &tls, validation_auth),
     )
     .await
     .context(i18n::t("zc-login-connect-timeout"))?
@@ -485,9 +482,12 @@ pub(crate) async fn run(args: &LoginArgs, cli: &Cli, config_dir: &Path) -> Resul
     Ok(())
 }
 
-/// Persisted token expiry comes from the gateway, not unverified JWT claims.
-/// Re-enroll before entering raw terminal mode, without asking users to copy a
-/// token. A structured authentication refusal can force one fresh sign-in.
+/// Ensure a saved OIDC login has a usable mTLS device certificate before
+/// entering raw terminal mode, or run one fresh interactive sign-in when
+/// `force` is set (after the daemon refuses authentication or device refresh
+/// with `-32010`). When the device certificate is still valid and `force` is
+/// false, an expired access token is deferred to the pre-`initialize` mTLS
+/// `auth/refresh` exchange so daemon-held refresh grants renew silently.
 pub(crate) async fn renew_expired(
     config_dir: &Path,
     loaded: &mut config::ZerocodeConfig,
@@ -507,12 +507,7 @@ pub(crate) async fn renew_expired(
     let mut section = login.tls.clone();
     apply_tls_overrides(&mut section, cli)?;
     let credentials = active_credential_dir(config_dir, &uri, &login.tls)?;
-    if !force
-        && login
-            .expires_at
-            .is_none_or(|expiry| expiry > chrono::Utc::now().timestamp().saturating_add(30))
-        && !prepare_generation_for_login(&credentials, &section, false)?
-    {
+    if !force && !prepare_generation_for_login(&credentials, &section, false)? {
         loaded.connection.wss.tls = section;
         return Ok(());
     }

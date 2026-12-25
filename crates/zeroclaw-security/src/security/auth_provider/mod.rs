@@ -43,8 +43,8 @@ pub use password::PasswordAuthProvider;
 pub use peercred::{PeercredAuthProvider, UidRoster};
 pub use refresh_grant::{
     GrantBinding, GrantRefresher, MAX_PENDING_GRANT_LIFETIME, MAX_PENDING_GRANTS, PendingGrant,
-    PendingGrants, RefreshAttempt, RefreshExchange, RefreshGrantError, RefreshedAccess,
-    RefreshedAccessCheck, SealedRefreshGrant, pending_lifetime,
+    PendingGrants, RefreshAttempt, RefreshExchange, RefreshGrantError, RefreshVerification,
+    RefreshedAccess, RefreshedAccessCheck, SealedRefreshGrant, pending_lifetime,
 };
 
 use std::collections::HashMap;
