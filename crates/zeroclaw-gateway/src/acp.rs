@@ -1114,14 +1114,7 @@ async fn handle_socket(
                             server.replay_loaded_session_history(sid).await;
                         }
                         if let Some(id) = parsed.get("id") {
-                            let _ = wire_tx
-                                .send(
-                                    serde_json::json!({
-                                        "jsonrpc":"2.0","id":id,"result":result
-                                    })
-                                    .to_string(),
-                                )
-                                .await;
+                            server.write_rpc_result(id.clone(), result).await;
                         }
                         continue;
                     }
