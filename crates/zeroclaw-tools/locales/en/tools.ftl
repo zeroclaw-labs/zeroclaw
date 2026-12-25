@@ -195,6 +195,7 @@ tool-jira = Interact with Jira: read tickets, search with JQL, add comments, lis
 
 tool-knowledge = Manage a knowledge graph of architecture decisions, solution patterns, lessons learned, experts, and relationship links.
 tool-knowledge-desc-filters = Filter by node type, source project and all listed tags. Text search returns the 20 highest-ranked matches across the filtered nodes.
+tool-knowledge-capture-tags-argument = 'tags' for capture must be an array of strings
 
 tool-linkedin = Manage LinkedIn: create posts, list your posts, comment, react, delete posts, view engagement, get profile info, and read the configured content strategy. Requires LINKEDIN_* credentials in .env file.
 

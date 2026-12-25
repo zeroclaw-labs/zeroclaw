@@ -229,7 +229,9 @@ impl KnowledgeTool {
                         .collect::<Option<Vec<String>>>()
                 })
                 .ok_or_else(|| {
-                    anyhow::Error::msg("'tags' for capture must be an array of strings")
+                    anyhow::Error::msg(crate::i18n::get_required_tool_string(
+                        "tool-knowledge-capture-tags-argument",
+                    ))
                 })?,
         };
 
@@ -859,6 +861,8 @@ mod tests {
     #[tokio::test]
     async fn capture_rejects_malformed_tags_without_storing() {
         let (_tmp, tool) = test_tool();
+        let expected =
+            crate::i18n::get_required_tool_string("tool-knowledge-capture-tags-argument");
         for tags in [
             json!("resilience"),
             json!(["resilience", 7]),
@@ -877,7 +881,7 @@ mod tests {
                 Ok(r) => panic!("tags {tags} should be rejected, got success={}", r.success),
                 Err(e) => e.to_string(),
             };
-            assert!(err.contains("tags"), "unexpected error for {tags}: {err}");
+            assert_eq!(err, expected, "unexpected error for {tags}");
         }
         assert_eq!(tool.graph.stats().unwrap().total_nodes, 0);
 
