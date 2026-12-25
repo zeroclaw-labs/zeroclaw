@@ -174,18 +174,23 @@ impl Tool for PushoverTool {
 
         let title = args.get("title").and_then(|v| v.as_str()).map(String::from);
 
-        let priority = match args.get("priority").and_then(|v| v.as_i64()) {
-            Some(value) if (-2..=2).contains(&value) => Some(value),
-            Some(value) => {
-                return Ok(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!(
-                        "Invalid 'priority': {value}. Expected integer in range -2..=2"
-                    )),
-                });
-            }
-            None => None,
+        // Only omit the priority when the argument is absent. A value like "1"
+        // or 1.5 must not be dropped, or the notification goes out at normal
+        // priority while the tool still reports success.
+        let priority = match args.get("priority") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(raw) => match raw.as_i64() {
+                Some(value) if (-2..=2).contains(&value) => Some(value),
+                _ => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(format!(
+                            "Invalid 'priority': {raw}. Expected integer in range -2..=2"
+                        )),
+                    });
+                }
+            },
         };
 
         let sound = args.get("sound").and_then(|v| v.as_str()).map(String::from);
@@ -490,5 +495,26 @@ mod tests {
 
         assert!(!result.success);
         assert!(result.error.unwrap().contains("-2..=2"));
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_non_integer_priority() {
+        let tool = PushoverTool::new(
+            test_security(AutonomyLevel::Full, 100),
+            PathBuf::from("/tmp"),
+        );
+
+        for priority in [json!("1"), json!(1.5), json!(true)] {
+            let result = tool
+                .execute(json!({"message": "hello", "priority": priority}))
+                .await;
+
+            let result = match result {
+                Ok(result) => result,
+                Err(e) => panic!("priority {priority} should be rejected before sending, got: {e}"),
+            };
+            assert!(!result.success);
+            assert!(result.error.unwrap().contains("-2..=2"));
+        }
     }
 }
