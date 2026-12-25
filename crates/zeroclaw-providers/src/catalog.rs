@@ -81,6 +81,10 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // Obscurify.ai also serves a no-auth OpenAI-compatible `/models`
         // endpoint, handled in `list_models_for_family` like Atlas Cloud.
         "obscurify" => (None, None),
+        // TrustedRouter exposes a no-auth OpenAI-compatible `/v1/models` endpoint
+        // (`PUBLIC_MODEL_LISTING`); live listing and pricing come directly from it,
+        // never from models.dev or OpenRouter.
+        "trustedrouter" => (None, None),
         // Inference.net serves a no-auth OpenAI-compatible `/models`
         // endpoint, handled in `list_models_for_family`.
         "inference_net" => (None, None),
@@ -113,7 +117,7 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
         | "llamacpp" | "ollama" | "hailo_ollama" | "manifest" | "morph" | "github_models"
         | "upstage" | "featherless" | "arcee" | "lambda_ai" | "inception" | "cheaperinference"
-        | "bf16" | "hopscotch" | "custom" => (None, None),
+        | "bf16" | "hopscotch" | "gmicloud" | "custom" => (None, None),
         _ => return None,
     };
     Some(pair)
@@ -676,6 +680,13 @@ mod tests {
     }
 
     #[test]
+    fn trustedrouter_family_uses_public_provider_listing() {
+        let (md, or) = catalog_source_for("trustedrouter").expect("trustedrouter is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
     fn llmtr_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("llmtr").expect("llmtr is canonical");
         assert_eq!(md, None);
@@ -693,6 +704,13 @@ mod tests {
             md,
             <OpperModelProviderConfig as CompatFamilySpec>::MODELS_DEV_KEY
         );
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn gmicloud_family_has_no_keyless_catalog_source() {
+        let (md, or) = catalog_source_for("gmicloud").expect("gmicloud is canonical");
+        assert_eq!(md, None);
         assert_eq!(or, None);
     }
 
