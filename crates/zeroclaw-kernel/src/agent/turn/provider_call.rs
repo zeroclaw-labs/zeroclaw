@@ -3176,6 +3176,66 @@ mod streaming_fallback_tests {
         assert!(rows.is_empty(), "unexpected rejected cost rows: {rows:?}");
     }
 
+    #[tokio::test]
+    async fn goal_rejected_stream_fallback_keeps_both_attempts_and_fences_successor() {
+        use zeroclaw_config::cost::types::CostRecord;
+        use zeroclaw_goal::{accounting::GoalOperationAccountingFactory, task::GoalTaskRegistry};
+
+        for (output, expected_state) in [
+            (None, GoalAccountingState::Invalid),
+            (Some(0), GoalAccountingState::OutcomeUnknown),
+        ] {
+            let (store, factory, tracker, scope, directory) =
+                crate::goal_accounting::tests::fixture().await;
+            let accountant = factory.for_scope(scope.clone());
+            let request = || GoalOperationRequest::new("primary", "requested-model");
+            accountant.admit(request()).await.unwrap();
+            GOAL_OPERATION_ACCOUNTING
+                .scope(Some(accountant.clone()), async {
+                    let outcome = stream_with_optional_output(false, output).await;
+                    crate::agent::cost::settle_provider_attempts(&outcome.attempts, Some(1))
+                        .await
+                        .unwrap();
+                })
+                .await;
+
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert_eq!(goal.accounting_state, expected_state, "output: {output:?}");
+            assert!(goal.pending_call_id.is_none());
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap()
+                    .0,
+                23,
+            );
+            let ledger =
+                std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+            let records: Vec<CostRecord> = ledger
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let [rejected, fallback] = records.as_slice() else {
+                panic!("expected one ledger row per physical attempt: {records:?}");
+            };
+            assert_eq!(
+                (rejected.usage.input_tokens, rejected.usage.output_tokens),
+                (8, 0),
+            );
+            assert_eq!(
+                (fallback.usage.input_tokens, fallback.usage.output_tokens),
+                (11, 4),
+            );
+            assert!(
+                records
+                    .iter()
+                    .all(|row| row.task_id.as_deref() == Some(scope.task_id()))
+            );
+            let err = accountant.admit(request()).await.unwrap_err();
+            assert!(err.to_string().contains("incomplete"), "{err:#}");
+        }
+    }
+
     async fn call_native_limit(
         ctx: &TurnCtx<'_>,
         provider: &dyn ModelProvider,

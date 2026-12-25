@@ -1645,6 +1645,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn semantic_rejection_preserves_wire_classified_native_incomplete_usage() {
+        use crate::dispatch::CallAccountingState;
+
+        for (final_usage, output, expected) in [
+            (true, Some(3), CallAccountingState::Complete),
+            (false, Some(3), CallAccountingState::OutcomeUnknown),
+            (true, None, CallAccountingState::Invalid),
+        ] {
+            for replacement in [
+                None,
+                Some(chain_usage(100, 12)),
+                Some(TokenUsage {
+                    input_tokens: Some(100),
+                    ..TokenUsage::default()
+                }),
+                Some(TokenUsage::default()),
+            ] {
+                let rejected = replacement.is_some();
+                let collector = CallAccountingCollector::default();
+                collector
+                    .scope(async {
+                        let lease = AttemptLease::begin("provider".into(), "model".into()).unwrap();
+                        let observer = lease.poll_scope(NativeIncompleteObserver::current).unwrap();
+                        let usage = Some(TokenUsage {
+                            input_tokens: Some(8),
+                            output_tokens: output,
+                            ..TokenUsage::default()
+                        });
+                        if final_usage {
+                            observer.record_final(usage);
+                        } else {
+                            observer.record(usage);
+                        }
+                        lease.finish_stream();
+                        collector.mark_logical_success();
+                        if let Some(replacement) = replacement {
+                            record_stream_semantic_rejection_usage(replacement);
+                        }
+                    })
+                    .await;
+                assert_eq!(collector.state.lock().logical_success, !rejected);
+                let (attempts, route) = collector.close();
+                if rejected {
+                    assert!(route.is_none());
+                }
+                let [attempt] = attempts.as_slice() else {
+                    panic!("expected exactly one native-incomplete attempt: {attempts:?}");
+                };
+                let (actual, usage) = match attempt.outcome() {
+                    AttemptUsageOutcome::Complete(usage) => (CallAccountingState::Complete, usage),
+                    AttemptUsageOutcome::OutcomeUnknown {
+                        observed: Some(usage),
+                    } => (CallAccountingState::OutcomeUnknown, usage),
+                    AttemptUsageOutcome::Invalid {
+                        observed,
+                        reason: InvalidUsageReason::MissingOutput,
+                    } => (CallAccountingState::Invalid, observed),
+                    other => panic!("unexpected native-incomplete outcome: {other:?}"),
+                };
+                assert_eq!(actual, expected, "rejected: {rejected}");
+                assert_eq!((usage.input_tokens, usage.output_tokens), (Some(8), output));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn chain_chargeability_survives_close_and_rejected_projection() {
         use crate::dispatch::AccountedCallReport;
 
