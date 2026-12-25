@@ -456,7 +456,7 @@ fn ensure_canonical_session_id(session_id: &str) -> Result<(), JsonRpcError> {
 /// prompts and steering. A wildcard tool or agent selector does not grant
 /// ownership of other sessions, or authority for work that runs later, on
 /// another agent or as SOP steps without the caller's principal.
-fn principal_tool_posture(
+pub fn principal_tool_posture(
     grants: &zeroclaw_api::grants::ResolvedGrants,
 ) -> crate::agent::SteeringPosture {
     crate::agent::SteeringPosture {
@@ -36608,6 +36608,7 @@ mod tests {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+                ..zeroclaw_config::builtin_tools::BuiltinToolsConfig::default()
             },
             data_dir: workspace_dir,
             config_path: tmp.path().join("config.toml"),
@@ -64301,8 +64302,12 @@ mod tests {
             assert_eq!(idp.token_calls(), 0);
         }
 
-        #[tokio::test]
-        async fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+        #[test]
+        fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+            run_on_a_large_stack(oidc_refresh_in_flight_races);
+        }
+
+        async fn oidc_refresh_in_flight_races() {
             // Race 1: Sign-out during in-flight IdP token exchange.
             {
                 let idp = MockRefreshIdp::start(true).await;

@@ -551,6 +551,23 @@ channel-telegram-unauthorized-allowlist =
 
     After the operator authorizes it, send your message again.
 
+# ── Matrix: owner notice for turned-away senders ──
+# Delivered as a DM to `channels.matrix.<alias>.owner_user_id` when the
+# sender allowlist turns an inbound message away. Unlike Telegram, Matrix
+# sends no public stub to the turned-away sender, so this notice is the only
+# signal about the attempt — there is deliberately no sender-echo guard.
+# The sender allowlist runs before room and mention filtering.
+# Limited to one notice per (sender, room) pair and one in total per alias
+# every five minutes. Owner changes apply after the listener is rebuilt.
+channel-matrix-unauthorized-owner-notice =
+    ⚠️ Unauthorized message turned away.
+
+    Sender: { $sender }
+    Room: { $room }
+    Preview: { $preview }
+
+    To authorize this sender, add their MXID to the channel's `peer_groups` `external_peers` (channel alias: { $alias }).
+
 # Onboarding — OpenAI auth picker
 onboard-openai-auth-note =
     OpenAI authentication:
@@ -2026,6 +2043,9 @@ channel-telegram-voice-drop-empty-transcript = ⚠️ Audio message skipped: not
 channel-telegram-voice-drop-transcription-rejected = ⚠️ Audio message skipped: the transcription service could not process this recording - it may be too long or in an unsupported format. Please try a shorter recording or a different format.
 channel-telegram-voice-drop-retries-exhausted = ⚠️ Audio message skipped: attempts to retrieve or transcribe this recording kept failing. Please try sending it again in a moment.
 channel-telegram-voice-transcript = Transcript: { $transcript }
+channel-slack-error-too-many-attachments = Slack accepts at most { $limit } attachments per message; got { $count }
+channel-slack-error-attachment-too-large = Slack outbound attachment exceeds { $limit } bytes: { $file }
+channel-slack-error-attachment-empty = Slack outbound attachment is empty: { $file }
 channel-discord-approval-btn-allow-once = Allow once
 channel-discord-approval-btn-allow-session = Allow this session
 channel-discord-approval-btn-allow-always = Always allow
