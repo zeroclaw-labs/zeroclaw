@@ -51,6 +51,26 @@ struct HttpRequestUrlPolicy {
     private_resolution_allowed: bool,
 }
 
+/// Render response headers as `name: "value"` pairs for the tool output.
+///
+/// Each value goes through `redact` before it is Debug-formatted. Escaping
+/// first would turn a credential like `abc"def` into `abc\"def`, which the
+/// raw-string replacement in `redact` no longer matches.
+fn format_response_headers(headers: &HeaderMap, redact: &impl Fn(&str) -> String) -> String {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            if k.as_str().to_lowercase().contains("set-cookie") {
+                format!("{}: ***REDACTED***", k.as_str())
+            } else {
+                let value = String::from_utf8_lossy(v.as_bytes());
+                format!("{}: {:?}", k.as_str(), redact(&value))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn redact_response_body(
     body: String,
     redact: &impl Fn(&str) -> String,
@@ -974,18 +994,7 @@ impl Tool for HttpRequestTool {
                 let status_code = status.as_u16();
 
                 // Get response headers (redact sensitive ones)
-                let response_headers = response.headers().iter();
-                let headers_text = response_headers
-                    .map(|(k, v)| {
-                        let is_sensitive = k.as_str().to_lowercase().contains("set-cookie");
-                        if is_sensitive {
-                            format!("{}: ***REDACTED***", k.as_str())
-                        } else {
-                            format!("{}: {:?}", k.as_str(), v)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let headers_text = format_response_headers(response.headers(), &redact);
 
                 // Get response body with a streamed size limit so transparent
                 // decompression cannot expand past the cap in memory. A body /
@@ -1205,6 +1214,8 @@ mod tests {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+
         // Non-sensitive response headers must be rendered as `name: value`.
         // Rendering the name twice hides values such as Location or
         // X-Request-Id from the agent.
@@ -1248,6 +1259,26 @@ mod tests {
             "got {output}"
         );
         assert!(!output.contains("secret-cookie"), "got {output}");
+    }
+
+    #[test]
+    fn format_response_headers_redacts_values_before_escaping() {
+        // A credential containing a quote must still be redacted when a
+        // server echoes it back in a response header.
+        let secret = "abc\"def";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-echo",
+            HeaderValue::from_str(&format!("key={secret}")).unwrap(),
+        );
+        headers.insert("set-cookie", HeaderValue::from_static("session=1"));
+        let redact = |text: &str| text.replace(secret, "[REDACTED]");
+
+        let text = format_response_headers(&headers, &redact);
+
+        assert!(text.contains("x-echo: \"key=[REDACTED]\""), "{text}");
+        assert!(!text.contains("abc"), "{text}");
+        assert!(text.contains("set-cookie: ***REDACTED***"), "{text}");
     }
 
     fn test_tool(allowed_domains: Vec<&str>) -> HttpRequestTool {
