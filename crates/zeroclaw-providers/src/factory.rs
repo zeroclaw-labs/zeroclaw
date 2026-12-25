@@ -614,27 +614,28 @@ use zeroclaw_config::schema::{
     DeepmystModelProviderConfig, DeepseekModelProviderConfig, DoubaoModelProviderConfig,
     FeatherlessModelProviderConfig, FireworksModelProviderConfig, FriendliModelProviderConfig,
     GeminiCliModelProviderConfig, GeminiModelProviderConfig, GithubModelsModelProviderConfig,
-    GlmModelProviderConfig, GrokCliModelProviderConfig, GroqModelProviderConfig,
-    HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint, HailoOllamaModelProviderConfig,
-    HopscotchModelProviderConfig, HuggingfaceModelProviderConfig, HunyuanModelProviderConfig,
-    HyperbolicModelProviderConfig, InceptionModelProviderConfig, InferenceNetModelProviderConfig,
-    KiloCliModelProviderConfig, KiloModelProviderConfig, LambdaAiModelProviderConfig,
-    LeptonModelProviderConfig, LitellmModelProviderConfig, LlamacppModelProviderConfig,
-    LlmtrModelProviderConfig, LmstudioModelProviderConfig, LowRefusalModelProviderConfig,
-    ManifestModelProviderConfig, MartllmModelProviderConfig, MinimaxModelProviderConfig,
-    MistralModelProviderConfig, MoonshotEndpoint, MoonshotModelProviderConfig,
-    MorphModelProviderConfig, NearaiModelProviderConfig, NebiusModelProviderConfig,
-    NovitaModelProviderConfig, NscaleModelProviderConfig, NvidiaModelProviderConfig,
-    ObscurifyModelProviderConfig, OllamaModelProviderConfig, OpenAIModelProviderConfig,
-    OpenRouterModelProviderConfig, OpencodeModelProviderConfig, OpperModelProviderConfig,
-    OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
-    QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
-    SambanovaModelProviderConfig, SglangModelProviderConfig, SiliconflowModelProviderConfig,
-    StandardComputeModelProviderConfig, StepfunModelProviderConfig, Synap402ModelProviderConfig,
-    SyntheticModelProviderConfig, TelnyxModelProviderConfig, TogetherModelProviderConfig,
-    TrustedRouterModelProviderConfig, UpstageModelProviderConfig, VeniceModelProviderConfig,
-    VercelModelProviderConfig, VllmModelProviderConfig, XaiModelProviderConfig,
-    YiModelProviderConfig, ZaiModelProviderConfig, ZerorouterModelProviderConfig,
+    GlmModelProviderConfig, GmiCloudModelProviderConfig, GrokCliModelProviderConfig,
+    GroqModelProviderConfig, HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint,
+    HailoOllamaModelProviderConfig, HopscotchModelProviderConfig, HuggingfaceModelProviderConfig,
+    HunyuanModelProviderConfig, HyperbolicModelProviderConfig, InceptionModelProviderConfig,
+    InferenceNetModelProviderConfig, KiloCliModelProviderConfig, KiloModelProviderConfig,
+    LambdaAiModelProviderConfig, LeptonModelProviderConfig, LitellmModelProviderConfig,
+    LlamacppModelProviderConfig, LlmtrModelProviderConfig, LmstudioModelProviderConfig,
+    LowRefusalModelProviderConfig, ManifestModelProviderConfig, MartllmModelProviderConfig,
+    MinimaxModelProviderConfig, MistralModelProviderConfig, MoonshotEndpoint,
+    MoonshotModelProviderConfig, MorphModelProviderConfig, NearaiModelProviderConfig,
+    NebiusModelProviderConfig, NovitaModelProviderConfig, NscaleModelProviderConfig,
+    NvidiaModelProviderConfig, ObscurifyModelProviderConfig, OllamaModelProviderConfig,
+    OpenAIModelProviderConfig, OpenRouterModelProviderConfig, OpencodeModelProviderConfig,
+    OpperModelProviderConfig, OsaurusModelProviderConfig, OvhModelProviderConfig,
+    PerplexityModelProviderConfig, QianfanModelProviderConfig, QwenModelProviderConfig,
+    RekaModelProviderConfig, SambanovaModelProviderConfig, SglangModelProviderConfig,
+    SiliconflowModelProviderConfig, StandardComputeModelProviderConfig, StepfunModelProviderConfig,
+    Synap402ModelProviderConfig, SyntheticModelProviderConfig, TelnyxModelProviderConfig,
+    TogetherModelProviderConfig, TrustedRouterModelProviderConfig, UpstageModelProviderConfig,
+    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
+    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    ZerorouterModelProviderConfig,
 };
 
 #[must_use]
@@ -794,6 +795,11 @@ impl CompatFamilySpec for Synap402ModelProviderConfig {
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for GmiCloudModelProviderConfig {
+    const DISPLAY: &'static str = "GMI Cloud";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::GmiCloudEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
 }
 impl CompatFamilySpec for ZerorouterModelProviderConfig {
     const DISPLAY: &'static str = "ZeroRouter";
@@ -3146,6 +3152,127 @@ mod tests {
             "schema Synap402Endpoint and factory DEFAULT_URL disagree"
         );
         assert_eq!(Synap402Endpoint::default().uri(), "https://synap402.com/v1");
+    }
+
+    #[test]
+    fn gmicloud_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{GmiCloudEndpoint, ModelEndpoint};
+        assert_eq!(
+            <GmiCloudModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            GmiCloudEndpoint::default().uri(),
+            "schema GmiCloudEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            GmiCloudEndpoint::default().uri(),
+            "https://api.gmi-serving.com/v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn gmicloud_factory_sends_bearer_to_chat_and_models_endpoints() {
+        use axum::http::{HeaderMap, Uri};
+        use axum::routing::{get, post};
+        use axum::{Json, Router, extract::State};
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        type Capture = Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+
+        fn record(capture: &Capture, uri: &Uri, headers: &HeaderMap, model: Option<String>) {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            capture.lock().expect("capture lock poisoned").push((
+                uri.path().to_string(),
+                auth,
+                model,
+            ));
+        }
+
+        async fn capture_chat(
+            State(capture): State<Capture>,
+            uri: Uri,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            record(
+                &capture,
+                &uri,
+                &headers,
+                body["model"].as_str().map(str::to_string),
+            );
+            Json(json!({
+                "choices": [{"message": {"content": "ok"}}]
+            }))
+        }
+
+        async fn capture_models(
+            State(capture): State<Capture>,
+            uri: Uri,
+            headers: HeaderMap,
+        ) -> Json<Value> {
+            record(&capture, &uri, &headers, None);
+            Json(json!({
+                "data": [
+                    {"id": "zai-org/GLM-5.2-FP8"},
+                    {"id": "deepseek-ai/DeepSeek-V4-Flash"}
+                ]
+            }))
+        }
+
+        let capture: Capture = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let app = Router::new()
+            .route("/v1/chat/completions", post(capture_chat))
+            .route("/v1/models", get(capture_models))
+            .with_state(capture.clone());
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+
+        let provider = GmiCloudModelProviderConfig::default()
+            .create_provider(
+                "default",
+                Some("gmicloud-test-key"),
+                Some(&format!("http://{addr}/v1")),
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("gmicloud provider should build");
+
+        // GMI model IDs carry an org prefix that must reach the wire unchanged.
+        assert_eq!(
+            provider
+                .chat_with_system(None, "hello", "deepseek-ai/DeepSeek-V4-Flash", Some(0.7))
+                .await
+                .expect("gmicloud chat should reach the compat endpoint"),
+            "ok"
+        );
+        assert_eq!(
+            provider.list_models().await.expect("list gmicloud models"),
+            vec![
+                "deepseek-ai/DeepSeek-V4-Flash".to_string(),
+                "zai-org/GLM-5.2-FP8".to_string(),
+            ]
+        );
+
+        let expected_auth = Some("Bearer gmicloud-test-key".to_string());
+        let seen = capture.lock().expect("capture lock poisoned").clone();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "/v1/chat/completions".to_string(),
+                    expected_auth.clone(),
+                    Some("deepseek-ai/DeepSeek-V4-Flash".to_string()),
+                ),
+                ("/v1/models".to_string(), expected_auth, None),
+            ]
+        );
+        server.abort();
     }
 
     #[test]
