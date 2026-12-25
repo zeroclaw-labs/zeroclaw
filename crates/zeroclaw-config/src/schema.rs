@@ -28439,6 +28439,42 @@ impl Config {
                 );
             }
         }
+        self.validate_agent_typed_memory_backend(alias, agent)?;
+        Self::validate_agent_precheck_timeout(alias, agent)?;
+        Ok(())
+    }
+
+    fn validate_agent_typed_memory_backend(
+        &self,
+        alias: &str,
+        agent: &AliasedAgentConfig,
+    ) -> Result<()> {
+        if (self.memory.types.enabled || self.memory.consolidation_extract_facts)
+            && agent.memory.backend != crate::multi_agent::MemoryBackendKind::Sqlite
+        {
+            let flag_path = if self.memory.types.enabled {
+                "memory.types.enabled"
+            } else {
+                "memory.consolidation_extract_facts"
+            };
+            let agent_backend = agent.memory.backend;
+            validation_bail!(
+                InvalidFormat,
+                format!("agents.{alias}.memory.backend") => flag_path,
+                "{flag_path} = true requires every agent on the sqlite memory backend (typed memory storage is SQLite-only), but agents.{alias}.memory.backend = {agent_backend:?}",
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_agent_precheck_timeout(alias: &str, agent: &AliasedAgentConfig) -> Result<()> {
+        if agent.precheck.timeout_secs == 0 {
+            validation_bail!(
+                InvalidNumericRange,
+                format!("agents.{alias}.precheck.timeout_secs"),
+                "agents.{alias}.precheck.timeout_secs must be greater than 0"
+            );
+        }
         Ok(())
     }
 
@@ -29090,14 +29126,7 @@ impl Config {
                 );
             }
             for (alias, agent) in &self.agents {
-                if agent.memory.backend != crate::multi_agent::MemoryBackendKind::Sqlite {
-                    let agent_backend = agent.memory.backend;
-                    validation_bail!(
-                        InvalidFormat,
-                        format!("agents.{alias}.memory.backend") => flag_path,
-                        "{flag_path} = true requires every agent on the sqlite memory backend (typed memory storage is SQLite-only), but agents.{alias}.memory.backend = {agent_backend:?}",
-                    );
-                }
+                self.validate_agent_typed_memory_backend(alias, agent)?;
             }
         }
         for (alias, agent) in &self.agents {
@@ -29117,13 +29146,7 @@ impl Config {
                     "agents.{alias}.avatar must be a workspace-relative PNG, JPEG or WebP path"
                 );
             }
-            if agent.precheck.timeout_secs == 0 {
-                validation_bail!(
-                    InvalidNumericRange,
-                    format!("agents.{alias}.precheck.timeout_secs"),
-                    "agents.{alias}.precheck.timeout_secs must be greater than 0"
-                );
-            }
+            Self::validate_agent_precheck_timeout(alias, agent)?;
         }
         // Heartbeat agent: when heartbeat is enabled, the agent field
         // must name a configured agent.
@@ -39118,6 +39141,50 @@ enabled = true
             .expect("the selected complete agent should validate independently");
         assert!(config.validate_agent("alpha").is_err());
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    async fn validate_agent_checks_selected_precheck_timeout() {
+        let mut config = staged_agent_repair_config();
+        let worker = config.agents.get_mut("worker").unwrap();
+        worker.model_provider = "openai.primary".into();
+        worker.risk_profile = "standard".into();
+        let mut sibling = worker.clone();
+        sibling.precheck.timeout_secs = 0;
+        config.agents.insert("alpha".into(), sibling);
+        config.validate_agent("worker").unwrap();
+        let error = config.validate_agent("alpha").unwrap_err().to_string();
+        assert!(
+            error.contains("agents.alpha.precheck.timeout_secs"),
+            "{error}"
+        );
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    async fn validate_agent_checks_selected_typed_memory_backend() {
+        let mut config = staged_agent_repair_config();
+        let worker = config.agents.get_mut("worker").unwrap();
+        worker.model_provider = "openai.primary".into();
+        worker.risk_profile = "standard".into();
+        let mut sibling = worker.clone();
+        sibling.memory.backend = crate::multi_agent::MemoryBackendKind::Markdown;
+        config.agents.insert("alpha".into(), sibling);
+        config.validate_agent("alpha").unwrap();
+        for (types, extract, flag) in [
+            (true, false, "memory.types.enabled"),
+            (false, true, "memory.consolidation_extract_facts"),
+        ] {
+            config.memory.types.enabled = types;
+            config.memory.consolidation_extract_facts = extract;
+            config.validate_agent("worker").unwrap();
+            let error = config.validate_agent("alpha").unwrap_err().to_string();
+            assert!(
+                error.contains("agents.alpha.memory.backend") && error.contains(flag),
+                "{error}"
+            );
+            assert!(config.validate().is_err());
+        }
     }
 
     #[test]

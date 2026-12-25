@@ -13891,46 +13891,62 @@ Add pricing to the active provider profile or supply a catalog entry."
                 };
 
                 #[cfg(feature = "agent-runtime")]
-                let offline_ownership =
-                    if zeroclaw_config::alias_refs::agent_alias_for_prop_path(&path).is_some() {
-                        match crate::alias_cli::route_agent_mutation(
-                            &mut config,
-                            "config/set",
-                            serde_json::json!({
-                                "prop": path,
-                                "value": selected_value,
-                                "comment": comment,
-                            }),
-                        )
-                        .await?
-                        {
-                            crate::alias_cli::AgentMutationRoute::Daemon(_) => {
-                                if json {
-                                    let envelope = if Config::prop_is_secret(&path) {
-                                        serde_json::json!({"path": path, "populated": true})
-                                    } else {
-                                        serde_json::json!({"path": path, "value": selected_value})
-                                    };
-                                    println!("{}", serde_json::to_string_pretty(&envelope)?);
+                let offline_ownership = if zeroclaw_config::alias_refs::agent_alias_for_prop_path(
+                    &path,
+                )
+                .is_some()
+                {
+                    match crate::alias_cli::route_agent_mutation(
+                        &mut config,
+                        "config/set",
+                        serde_json::json!({
+                            "prop": path,
+                            "value": selected_value,
+                            "comment": comment,
+                        }),
+                    )
+                    .await?
+                    {
+                        crate::alias_cli::AgentMutationRoute::Daemon(result) => {
+                            if let Some(warning) = result
+                                .get("pre_existing_validation_error")
+                                .and_then(serde_json::Value::as_str)
+                            {
+                                eprintln!(
+                                    "{}",
+                                    ta(
+                                        "cli-config-pre-existing-validation-warning",
+                                        &[("error", warning)],
+                                        "warning: config still has a pre-existing validation error: {$error}",
+                                    )
+                                );
+                            }
+                            if json {
+                                let envelope = if Config::prop_is_secret(&path) {
+                                    serde_json::json!({"path": path, "populated": true})
                                 } else {
-                                    println!(
-                                        "{}",
-                                        ta("cli-config-updated", &[("path", &path)], "updated")
-                                    );
-                                }
-                                return Ok(());
+                                    serde_json::json!({"path": path, "value": selected_value})
+                                };
+                                println!("{}", serde_json::to_string_pretty(&envelope)?);
+                            } else {
+                                println!(
+                                    "{}",
+                                    ta("cli-config-updated", &[("path", &path)], "updated")
+                                );
                             }
-                            crate::alias_cli::AgentMutationRoute::Offline(ownership) => {
-                                // The route reloaded `config` from disk once it
-                                // held ownership, so the snapshot is retaken from
-                                // that config before the edit is staged on it again.
-                                before = config_publication::AuthSnapshot::capture(&config)?;
-                                Some(ownership)
-                            }
+                            return Ok(());
                         }
-                    } else {
-                        None
-                    };
+                        crate::alias_cli::AgentMutationRoute::Offline(ownership) => {
+                            // The route reloaded `config` from disk once it
+                            // held ownership, so the snapshot is retaken from
+                            // that config before the edit is staged on it again.
+                            before = config_publication::AuthSnapshot::capture(&config)?;
+                            Some(ownership)
+                        }
+                    }
+                } else {
+                    None
+                };
 
                 crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
                 if ensure_map_key_for_prop_path(&mut config, &path)? {

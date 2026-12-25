@@ -3747,10 +3747,12 @@ impl App {
                 .map(str::to_owned),
             _ => None,
         };
-        if let Some(agent_alias) = agent_alias {
+        // Validation informs the editor, but must not trap the user inside
+        // an incomplete agent that depends on another configuration section.
+        let warning = if let Some(agent_alias) = agent_alias {
             let result = self.rpc.config_validate(Some(&agent_alias)).await?;
-            if !result.valid {
-                self.status_msg = Some(crate::i18n::t_args(
+            (!result.valid).then(|| {
+                crate::i18n::t_args(
                     "zc-config-status-validation-failed",
                     &[(
                         "err",
@@ -3759,10 +3761,11 @@ impl App {
                             .as_deref()
                             .unwrap_or("unknown validation error"),
                     )],
-                ));
-                return Ok(());
-            }
-        }
+                )
+            })
+        } else {
+            None
+        };
 
         let screen = std::mem::replace(&mut self.screen, Screen::SectionList);
         if let Screen::FieldList {
@@ -3779,7 +3782,7 @@ impl App {
                     .await?;
             }
         }
-        self.status_msg = None;
+        self.status_msg = warning;
         Ok(())
     }
 
@@ -11349,7 +11352,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_field_back_validates_and_stays_when_invalid() {
+    async fn agent_field_back_warns_and_returns_to_alias_list_when_invalid() {
         let validation_error =
             "agents.worker.risk_profile must reference a configured risk profile";
         let (mut mgr, responder, requests) =
@@ -11368,10 +11371,10 @@ mod tests {
 
         assert!(matches!(
             mgr.screen,
-            Screen::FieldList {
-                ref prefix,
+            Screen::AliasList {
+                ref map_path,
                 ..
-            } if prefix == "agents.worker"
+            } if map_path == "agents"
         ));
         assert!(
             mgr.status_msg
@@ -11382,6 +11385,12 @@ mod tests {
             requests.lock().unwrap().as_slice(),
             &[serde_json::json!({ "agent": "worker" })]
         );
+        // Back again reaches the section list where the missing dependency
+        // can be created. The fake RPC accepts no mutation methods.
+        mgr.handle_alias_list(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(matches!(mgr.screen, Screen::SectionList));
         responder.abort();
     }
 
@@ -11411,11 +11420,12 @@ mod tests {
             requests.lock().unwrap().as_slice(),
             &[serde_json::json!({ "agent": "worker" })]
         );
+        assert!(mgr.status_msg.is_none());
         responder.abort();
     }
 
     #[tokio::test]
-    async fn personality_tab_cannot_bypass_invalid_agent_completion() {
+    async fn personality_tab_back_warns_and_returns_to_alias_list() {
         let validation_error = "agents.worker.risk_profile is required";
         let (mut mgr, responder, _requests) =
             test_manager_with_config_validation(false, Some(validation_error));
@@ -11435,10 +11445,10 @@ mod tests {
 
         assert!(matches!(
             mgr.screen,
-            Screen::FieldList {
-                ref prefix,
+            Screen::AliasList {
+                ref map_path,
                 ..
-            } if prefix == "agents.worker"
+            } if map_path == "agents"
         ));
         assert!(
             mgr.status_msg
@@ -11449,7 +11459,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skills_tab_cannot_bypass_invalid_agent_completion() {
+    async fn skills_tab_back_warns_and_returns_to_alias_list() {
         let validation_error = "agents.worker.model_provider is required";
         let (mut mgr, responder, _requests) =
             test_manager_with_config_validation(false, Some(validation_error));
@@ -11469,10 +11479,10 @@ mod tests {
 
         assert!(matches!(
             mgr.screen,
-            Screen::FieldList {
-                ref prefix,
+            Screen::AliasList {
+                ref map_path,
                 ..
-            } if prefix == "agents.worker"
+            } if map_path == "agents"
         ));
         assert!(
             mgr.status_msg
