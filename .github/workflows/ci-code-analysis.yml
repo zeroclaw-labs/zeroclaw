@@ -5,7 +5,8 @@
 #   shell, HTML). On PRs it runs diff-aware (--baseline-commit) so only findings the
 #   branch introduces are reported; on master push it does a full scan. Results upload
 #   as SARIF to the GitHub Security tab. On same-repository pull requests the job
-#   also posts one advisory comment that updates in place. Report-only (no --error)
+#   also posts one advisory comment that updates in place. A failed or cancelled
+#   scan leaves any existing advisory comment unchanged. Report-only (no --error)
 #   — surfaced, never gating. Fork pull requests skip the comment because the
 #   token is read-only. .semgrepignore suppresses known false-positive surfaces
 #   (tests, examples, docs theme). Before upload, the SARIF drops findings
@@ -69,6 +70,7 @@ jobs:
           docker info --format '{{json .RegistryConfig.Mirrors}}' \
             | jq --exit-status 'any(.[]; . == "https://mirror.gcr.io/" or . == "https://mirror.gcr.io")'
       - name: Run Semgrep CE (diff-aware on PRs, full scan on push)
+        id: semgrep_scan
         run: |
           set -euo pipefail
           baseline=""
@@ -89,6 +91,7 @@ jobs:
             sh -c "git config --global --add safe.directory /src && \
                    semgrep scan --config auto ${baseline} --sarif --output semgrep.sarif"
       - name: Drop findings suppressed with nosemgrep
+        id: semgrep_filter
         if: always() && hashFiles('semgrep.sarif') != ''
         run: |
           set -euo pipefail
@@ -111,7 +114,9 @@ jobs:
         run: python3 scripts/ci/semgrep_advisory_comment_test.py
       - name: Post advisory Semgrep findings comment
         if: >-
-          always()
+          !cancelled()
+          && steps.semgrep_scan.outcome == 'success'
+          && steps.semgrep_filter.outcome == 'success'
           && github.event_name == 'pull_request'
           && hashFiles('semgrep.sarif') != ''
           && github.event.pull_request.head.repo.full_name == github.repository

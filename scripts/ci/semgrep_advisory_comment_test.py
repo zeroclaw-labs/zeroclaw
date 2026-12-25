@@ -331,6 +331,15 @@ class WorkflowContract(unittest.TestCase):
         self.assertNotIn("semgrep scan --config auto ${baseline} --error", self.workflow)
         self.assertIn("continue-on-error:", self.workflow)
 
+    def test_comment_step_requires_a_successful_scan(self) -> None:
+        self.assertIn("id: semgrep_scan", self.workflow)
+        self.assertIn("id: semgrep_filter", self.workflow)
+        comment_step = self.workflow.split("Post advisory Semgrep findings comment", 1)[1]
+        self.assertIn("!cancelled()", comment_step)
+        self.assertIn("steps.semgrep_scan.outcome == 'success'", comment_step)
+        self.assertIn("steps.semgrep_filter.outcome == 'success'", comment_step)
+        self.assertNotIn("always()", comment_step)
+
     def test_script_tests_run_in_the_workflow(self) -> None:
         self.assertIn("semgrep_advisory_comment_test.py", self.workflow)
 
