@@ -226,10 +226,9 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
             "the stopped turn must still deliver its summary: {stopped}"
         );
 
-        // 2. The follow-up is accepted as first sent. For exact-prefix KV
-        //    cache replay, the prior user turn replays its own saved
-        //    `[turn-context]` preamble (`message_id=m1`) and the current turn
-        //    carries its own (`message_id=m2`), with no stacking.
+        // 2. The follow-up is accepted as first sent, and only its own row
+        //    carries the runtime preamble (turn-only routing metadata is never
+        //    saved or replayed onto earlier turns).
         let calls_before_follow_up = provider.calls.load(Ordering::SeqCst);
         process_channel_message(
             ctx.clone(),
@@ -255,22 +254,13 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
             .collect();
         assert_eq!(
             with_preamble.len(),
-            2,
-            "each user turn must carry its own single runtime preamble: {follow_up_request:?}"
+            1,
+            "only the current turn may carry the runtime preamble: {follow_up_request:?}"
         );
         assert!(
-            with_preamble[0].content.contains("message_id=m1")
-                && with_preamble[0].content.contains("Please LOOKUP the price")
-                && with_preamble[0].content.matches("[turn-context]").count() == 1,
-            "the prior turn must replay only its own preamble: {:?}",
-            with_preamble[0]
-        );
-        assert!(
-            with_preamble[1].content.contains("message_id=m2")
-                && with_preamble[1].content.contains("what is 2+2?")
-                && with_preamble[1].content.matches("[turn-context]").count() == 1,
-            "the current turn must carry only its own preamble: {:?}",
-            with_preamble[1]
+            with_preamble[0].content.contains("message_id=m2")
+                && with_preamble[0].content.contains("what is 2+2?"),
+            "the preamble must sit on the current turn: {with_preamble:?}"
         );
 
         // 3. The stored transcript: no runtime preamble, no synthetic summary
@@ -280,6 +270,10 @@ fn a_turn_stopped_at_the_iteration_cap_persists_a_clean_transcript() {
         assert!(
             stored.iter().all(|m| !m.content.contains("[turn-context]")),
             "persisted history must never contain the runtime preamble: {stored:?}"
+        );
+        assert!(
+            backend.load_provider_prefixes(&key).is_empty(),
+            "turn-only routing prefixes must never be persisted"
         );
         assert!(
             stored.iter().all(|m| {

@@ -249,11 +249,10 @@ type ConversationHistoryMap = Arc<Mutex<lru::LruCache<String, Vec<ChatMessage>>>
 /// text on every restore. `true` means the stored history's first non-system
 /// message is the synthetic trim marker.
 type HistoryCrumbMap = Arc<Mutex<lru::LruCache<String, bool>>>;
-/// Per-sender provider-only message prefixes (e.g. recalled-memory block +
-/// `[turn-context]` preamble), keyed by row index inside the matching
-/// `conversation_histories` entry. Kept out of `ChatMessage.content` so the
-/// canonical/UI transcript remains clean while replay reconstructs the exact
-/// bytes sent to the provider on each turn.
+/// Per-sender provider-only message prefixes that are safe to replay across
+/// turns, keyed by row index inside the matching `conversation_histories`
+/// entry. Recalled memory and turn-only routing metadata/instructions are
+/// excluded so they are never persisted or replayed on later turns.
 type HistoryProviderPrefixMap =
     Arc<Mutex<lru::LruCache<String, std::collections::BTreeMap<usize, String>>>>;
 /// Senders that requested `/new` or `/clear` and must force a fresh prompt on their next message.
@@ -2912,6 +2911,30 @@ fn collapse_inline_image_payloads_at(
     }
 }
 
+/// Return `true` only when `prefix` contains neither recalled memory nor
+/// turn-only routing metadata/instructions. Recalled memory belongs only to
+/// the turn that selected it, and per-message routing metadata/instructions
+/// must never be stored in the replay cache, SQLite column, or JSONL sidecar,
+/// nor surfaced on later turns.
+fn is_replay_safe_provider_prefix(prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let lower = prefix.to_ascii_lowercase();
+    !lower.contains(&zeroclaw_memory::MEMORY_CONTEXT_OPEN.to_ascii_lowercase())
+        && !lower.contains(&zeroclaw_memory::MEMORY_CONTEXT_CLOSE.to_ascii_lowercase())
+        && !prefix.contains("reply_target=")
+        && !prefix.contains("sender=")
+        && !prefix.contains("message_id=")
+        && !prefix.contains("when calling the `reaction` tool")
+        && !prefix.contains("via cron_add for this conversation")
+        && !prefix.contains("delivery=")
+}
+
+fn retain_replay_safe_provider_prefixes(prefixes: &mut std::collections::BTreeMap<usize, String>) {
+    prefixes.retain(|_, prefix| is_replay_safe_provider_prefix(prefix));
+}
+
 /// Re-apply saved per-row provider prefixes only to standalone historical user
 /// turns (those in `eligible_indices`). Returns `(prefix, clean_content)` pairs
 /// for every row modified so a post-loop trim resync can strip and preserve
@@ -2932,7 +2955,7 @@ fn apply_provider_prefixes_at(
         let Some(prefix) = prefixes.get(&idx) else {
             continue;
         };
-        if prefix.is_empty() || turn.content.starts_with(prefix) {
+        if !is_replay_safe_provider_prefix(prefix) || turn.content.starts_with(prefix) {
             continue;
         }
         let clean = turn.content.clone();
@@ -2961,40 +2984,24 @@ fn apply_provider_prefixes(
     apply_provider_prefixes_at(turns, prefixes, &eligible)
 }
 
-/// Compute the exact prefix string (recalled-memory context + channel
-/// `[turn-context]` preamble) that sat in front of `raw_content` on the
-/// current turn's outbound user message.
+/// Return the replay-safe prefix for the current turn, or `None` when exact
+/// replay would require recalled memory or turn-only routing
+/// metadata/instructions. Accepting a cache miss on those turns keeps recalled
+/// memory scoped to the turn that selected it and keeps turn-only routing data
+/// out of the replay cache, SQLite column, and JSONL sidecar.
 fn extract_turn_provider_prefix(
-    history: &[ChatMessage],
-    channel_composed_content: &str,
     channel_prefix: &str,
     injected_memory: Option<&zeroclaw_runtime::agent::turn::MemoryPreamble>,
 ) -> Option<String> {
-    let row_idx = injected_memory
-        .map(|mem| mem.index)
-        .filter(|&idx| {
-            history
-                .get(idx)
-                .is_some_and(|m| m.role == "user" && m.content.ends_with(channel_composed_content))
-        })
-        .or_else(|| {
-            history
-                .iter()
-                .rposition(|m| m.role == "user" && m.content.ends_with(channel_composed_content))
-        });
-    let mem_prefix = row_idx
-        .and_then(|idx| history[idx].content.strip_suffix(channel_composed_content))
-        .filter(|prefix| {
-            prefix.is_empty() || injected_memory.is_some_and(|mem| mem.preamble == *prefix)
-        })
-        .unwrap_or("");
-    let full = format!("{mem_prefix}{channel_prefix}");
-    (!full.is_empty()).then_some(full)
+    if injected_memory.is_some() || !is_replay_safe_provider_prefix(channel_prefix) {
+        return None;
+    }
+    Some(channel_prefix.to_string())
 }
 
 /// Restore both the current turn and any previously replayed historical user
 /// turns to their clean canonical content before persisting a trimmed history,
-/// while preserving each surviving row's exact provider-only prefix.
+/// while preserving only replay-safe prefixes for surviving rows.
 fn strip_saved_prefixes_before_persist(
     retained_turns: &[ChatMessage],
     raw_current_turn_content: Option<&str>,
@@ -3016,7 +3023,8 @@ fn strip_saved_prefixes_before_persist(
             .or_else(|| cleaned.len().checked_sub(1));
         if let Some(index) = target {
             cleaned[index].content = raw.to_string();
-            if let Some(prefix) = current_turn_prefix.filter(|p| !p.is_empty()) {
+            if let Some(prefix) = current_turn_prefix.filter(|p| is_replay_safe_provider_prefix(p))
+            {
                 new_prefixes.insert(index, prefix.to_string());
             }
         }
@@ -3042,7 +3050,9 @@ fn strip_saved_prefixes_before_persist(
             {
                 let (ref prefix, ref clean) = applied_prior_prefixes[cursor + offset];
                 turn.content = clean.clone();
-                new_prefixes.insert(idx, prefix.clone());
+                if is_replay_safe_provider_prefix(prefix) {
+                    new_prefixes.insert(idx, prefix.clone());
+                }
                 cursor += offset + 1;
             }
         }
@@ -4769,8 +4779,9 @@ fn hydrate_sender_history_if_missing(ctx: &ChannelRuntimeContext, sender_key: &s
                                 &fallback,
                             ) {
                                 Ok(flag) => {
-                                    let fallback_prefixes =
+                                    let mut fallback_prefixes =
                                         store.load_provider_prefixes(sender_key);
+                                    retain_replay_safe_provider_prefixes(&mut fallback_prefixes);
                                     ctx.history_crumb_flags
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -5259,7 +5270,7 @@ impl zeroclaw_api::conversation_binding::ConversationBindingOwner for ChannelCon
                 (Some(turns), store) => {
                     let crumb_recorded = recorded
                         .unwrap_or_else(|| resolve_cold_crumb_provenance(store, key, &turns));
-                    let prefixes = self
+                    let mut prefixes = self
                         .ctx
                         .history_provider_prefixes
                         .lock()
@@ -5267,6 +5278,7 @@ impl zeroclaw_api::conversation_binding::ConversationBindingOwner for ChannelCon
                         .peek(key)
                         .cloned()
                         .unwrap_or_default();
+                    retain_replay_safe_provider_prefixes(&mut prefixes);
                     (turns, prefixes, crumb_recorded)
                 }
                 // Not in the cache: read the durable transcript as it stands.
@@ -5279,6 +5291,7 @@ impl zeroclaw_api::conversation_binding::ConversationBindingOwner for ChannelCon
                         anyhow::Error::msg("conversation history could not be read")
                     })?;
                     let mut prefixes = store.load_provider_prefixes(key);
+                    retain_replay_safe_provider_prefixes(&mut prefixes);
                     let crumb_recorded =
                         resolve_cold_crumb_provenance_result(Some(store), key, &turns).map_err(
                             |()| anyhow::Error::msg("conversation history could not be verified"),
@@ -5527,6 +5540,7 @@ fn resync_sender_history_after_trim_with_prefixes(
         &published_turns,
         ctx.prompt_config.channels.session_prompts_enabled,
     );
+    retain_replay_safe_provider_prefixes(&mut published_prefixes);
 
     if let Some(ref store) = ctx.session_store {
         // One call, not two independent best-effort writes: if the transcript
@@ -5556,7 +5570,8 @@ fn resync_sender_history_after_trim_with_prefixes(
             match store.get_session_trim_breadcrumb(sender_key) {
                 Ok(reloaded_breadcrumb) => {
                     let reloaded_turns = store.load(sender_key);
-                    let reloaded_prefixes = store.load_provider_prefixes(sender_key);
+                    let mut reloaded_prefixes = store.load_provider_prefixes(sender_key);
+                    retain_replay_safe_provider_prefixes(&mut reloaded_prefixes);
                     let reloaded_breadcrumb =
                         reloaded_breadcrumb.unwrap_or(crumb_present_before_loop);
                     let mut histories = ctx
@@ -5780,12 +5795,12 @@ fn resync_history_after_trim_or_evict_cache_with_prefixes(
         flags.put(sender_key.to_string(), history_has_trim_breadcrumb);
         drop(flags);
 
-        // Save the exact provider-only prefix (recalled memory + [turn-context])
-        // for this turn's clean durable user row so the next turn replays the
-        // exact bytes sent on this turn without polluting canonical content.
+        // Save only a replay-safe prefix (never recalled memory or turn-only
+        // routing metadata/instructions) for this turn's clean durable user
+        // row so later turns never inherit stale memory or routing hints.
         if let (Some(raw), Some(prefix)) = (
             outgoing_user_turn_raw_content,
-            current_turn_provider_prefix.filter(|p| !p.is_empty()),
+            current_turn_provider_prefix.filter(|p| is_replay_safe_provider_prefix(p)),
         ) {
             let target_idx = {
                 let histories = ctx
@@ -13159,16 +13174,10 @@ async fn process_channel_message_body(
     let current_turn_provider_prefix = if turn_left_unclosed_cancellation {
         None
     } else {
-        outgoing_user_turn_composed_content
-            .as_deref()
-            .and_then(|composed| {
-                extract_turn_provider_prefix(
-                    &history,
-                    composed,
-                    &outgoing_channel_prefix,
-                    channel_injected_memory_preamble.as_ref(),
-                )
-            })
+        extract_turn_provider_prefix(
+            &outgoing_channel_prefix,
+            channel_injected_memory_preamble.as_ref(),
+        )
     };
 
     // Attribute the closing event to the final route and attach aggregate
@@ -20019,6 +20028,9 @@ fn hydrate_session_transcript(
             && zeroclaw_runtime::agent::history::is_history_trim_breadcrumb_text(&first.content)
     });
     let mut provider_prefixes = store.load_provider_prefixes(session_key);
+    let loaded_prefix_count = provider_prefixes.len();
+    retain_replay_safe_provider_prefixes(&mut provider_prefixes);
+    let dropped_unsafe_prefixes = provider_prefixes.len() != loaded_prefix_count;
     let truncated = msgs.len() > MAX_CHANNEL_HISTORY;
     if truncated {
         let drop_count = msgs.len() - MAX_CHANNEL_HISTORY;
@@ -20076,8 +20088,8 @@ fn hydrate_session_transcript(
     // matches the durable one, and skipping the write here means a later
     // restart reloads the untruncated transcript and repeats this
     // reconciliation instead of converging.
-    if truncated || durable_crumb != Some(crumb_present) {
-        let persist_result = if truncated {
+    if truncated || durable_crumb != Some(crumb_present) || dropped_unsafe_prefixes {
+        let persist_result = if truncated || dropped_unsafe_prefixes {
             store.replace_conversation_state_with_prefixes(
                 session_key,
                 &msgs,
@@ -60016,40 +60028,70 @@ api_key = "other-key"
             .1
             .clone();
 
-        // Turn 1 had both recalled memory and [turn-context].
+        // Turn 1 and turn 2 each saw their own recalled memory and [turn-context]
+        // on the turn that generated them.
         assert!(sent_user_1.contains("[turn-context]"));
         assert!(sent_user_1.contains("recalled-fact-alpha-for-turn one"));
         assert!(sent_user_2.contains("[turn-context]"));
         assert!(sent_user_2.contains("recalled-fact-beta-for-turn two"));
 
-        // On turn 2, replayed turn 1 must be byte-identical to what was sent on turn 1.
+        // Neither recalled memory nor turn-only routing metadata/instructions
+        // may replay on turn 2 or on turn 3 (where recall is empty); clean
+        // timestamped history still replays verbatim.
         let replayed_user_1_on_turn_2 = &calls[1]
             .iter()
             .find(|(role, _)| role == "user")
             .expect("replayed turn 1 on turn 2")
             .1;
-        assert_eq!(
-            replayed_user_1_on_turn_2, &sent_user_1,
-            "turn 1 replayed on turn 2 diverged from turn 1 sent bytes"
-        );
+        assert!(!replayed_user_1_on_turn_2.contains(MEMORY_CONTEXT_OPEN));
+        assert!(!replayed_user_1_on_turn_2.contains("recalled-fact-alpha"));
+        assert!(!replayed_user_1_on_turn_2.contains("[turn-context]"));
+        assert!(!replayed_user_1_on_turn_2.contains("reply_target="));
+        assert!(!replayed_user_1_on_turn_2.contains("sender="));
+        assert!(!replayed_user_1_on_turn_2.contains("message_id="));
+        assert!(!replayed_user_1_on_turn_2.contains("when calling the `reaction` tool"));
+        assert!(!replayed_user_1_on_turn_2.contains("via cron_add for this conversation"));
+        assert!(replayed_user_1_on_turn_2.ends_with("] turn one"));
 
-        // On turn 3, replayed turns 1 and 2 must both be byte-identical to their sent bytes.
         let turn_3_users: Vec<_> = calls[2]
             .iter()
             .filter(|(role, _)| role == "user")
             .map(|(_, content)| content.as_str())
             .collect();
         assert_eq!(turn_3_users.len(), 3, "turn 3 should carry 3 user messages");
-        assert_eq!(
-            turn_3_users[0], sent_user_1,
-            "turn 1 replayed on turn 3 diverged from turn 1 sent bytes"
-        );
-        assert_eq!(
-            turn_3_users[1], sent_user_2,
-            "turn 2 replayed on turn 3 diverged from turn 2 sent bytes"
-        );
+        for (idx, expected_tail) in [(0usize, "] turn one"), (1usize, "] turn two")] {
+            assert!(
+                !turn_3_users[idx].contains(MEMORY_CONTEXT_OPEN),
+                "replayed turn {idx} must not carry recalled memory: {}",
+                turn_3_users[idx]
+            );
+            assert!(
+                !turn_3_users[idx].contains("recalled-fact-"),
+                "replayed turn {idx} must not leak recalled text: {}",
+                turn_3_users[idx]
+            );
+            assert!(
+                !turn_3_users[idx].contains("[turn-context]"),
+                "replayed turn {idx} must not carry turn-only routing preamble: {}",
+                turn_3_users[idx]
+            );
+            assert!(
+                !turn_3_users[idx].contains("message_id=")
+                    && !turn_3_users[idx].contains("reply_target=")
+                    && !turn_3_users[idx].contains("sender=")
+                    && !turn_3_users[idx].contains("delivery="),
+                "replayed turn {idx} must not carry turn-only routing metadata: {}",
+                turn_3_users[idx]
+            );
+            assert!(turn_3_users[idx].ends_with(expected_tail));
+        }
+        // Empty recall on turn 3 must not receive any earlier memory block.
+        assert!(!turn_3_users[2].contains(MEMORY_CONTEXT_OPEN));
+        assert!(!turn_3_users[2].contains("recalled-fact-"));
+        assert!(turn_3_users[2].contains("[turn-context]"));
+        assert!(turn_3_users[2].ends_with("] turn three"));
 
-        // Cached canonical/UI history must remain clean (no volatile preamble or memory context).
+        // Cached canonical/UI history and replay prefix cache must remain clean.
         let histories = runtime_ctx
             .conversation_histories
             .lock()
@@ -60074,6 +60116,17 @@ api_key = "other-key"
                 turn.content
             );
         }
+        drop(histories);
+        let saved_prefixes = runtime_ctx
+            .history_provider_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            saved_prefixes
+                .peek(key.as_str())
+                .is_none_or(|m| m.is_empty()),
+            "recalled memory and turn-only routing prefixes must not be cached"
+        );
     }
 
     #[tokio::test]
@@ -60088,6 +60141,21 @@ api_key = "other-key"
             session_store: Some(Arc::clone(&store)),
             ..(*base_ctx).clone()
         });
+
+        // Pre-seed a replay-safe prefix (no recalled memory, no turn-only
+        // routing metadata/instructions) on an earlier turn.
+        let seeded_key = "telegram_chat_42_alice";
+        let stable_prefix = "[stable-context] epoch=1\n\n";
+        let stable_raw = "[2026-01-01 00:00:00 UTC] stable q";
+        store
+            .append(seeded_key, &ChatMessage::user(stable_raw))
+            .unwrap();
+        store
+            .set_provider_prefix_for_message(seeded_key, "user", stable_raw, stable_prefix)
+            .unwrap();
+        store
+            .append(seeded_key, &ChatMessage::assistant("stable a"))
+            .unwrap();
 
         drive_one_message(
             runtime_ctx.clone(),
@@ -60111,7 +60179,8 @@ api_key = "other-key"
         assert!(sent_user_1.contains("[turn-context]"));
         assert!(sent_user_1.contains("message_id=msg-p1"));
 
-        // Verify durable SQLite transcript stays clean.
+        // Verify durable SQLite transcript stays clean and turn-only routing
+        // metadata was NOT written into `sessions.provider_prefix`.
         let key = runtime_ctx
             .conversation_histories
             .lock()
@@ -60126,10 +60195,21 @@ api_key = "other-key"
             .into_iter()
             .filter(|m| m.role == "user")
             .collect();
-        assert_eq!(durable_users.len(), 1);
-        assert!(!durable_users[0].content.contains("[turn-context]"));
+        assert_eq!(durable_users.len(), 2);
+        assert!(!durable_users[0].content.contains("[stable-context]"));
+        assert!(!durable_users[1].content.contains("[turn-context]"));
+        let stored_prefixes = store.load_provider_prefixes(&key);
+        assert_eq!(
+            stored_prefixes.len(),
+            1,
+            "only the replay-safe prefix may remain stored: {stored_prefixes:?}"
+        );
+        assert_eq!(
+            stored_prefixes.get(&0).map(String::as_str),
+            Some(stable_prefix)
+        );
 
-        // Simulate daemon restart by clearing both in-memory caches.
+        // Simulate daemon restart by clearing all in-memory caches.
         clear_sender_history(&runtime_ctx, &key);
 
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
@@ -60148,15 +60228,18 @@ api_key = "other-key"
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         assert_eq!(calls.len(), 2);
-        let replayed_user_1 = &calls[1]
+        let turn_2_users: Vec<_> = calls[1]
             .iter()
-            .find(|(role, _)| role == "user")
-            .expect("replayed turn 1 after restart")
-            .1;
-        assert_eq!(
-            replayed_user_1, &sent_user_1,
-            "turn 1 replayed after SQLite restart diverged from sent bytes"
-        );
+            .filter(|(role, _)| role == "user")
+            .map(|(_, content)| content.as_str())
+            .collect();
+        assert_eq!(turn_2_users.len(), 3);
+        // Replay-safe prefix survived SQLite reload byte-identically.
+        assert_eq!(turn_2_users[0], format!("{stable_prefix}{stable_raw}"));
+        // Prior channel turn with turn-only routing metadata replays clean.
+        assert!(!turn_2_users[1].contains("[turn-context]"));
+        assert!(!turn_2_users[1].contains("message_id=msg-p1"));
+        assert!(turn_2_users[1].ends_with("] turn one persisted"));
     }
 
     #[tokio::test]
@@ -60216,30 +60299,35 @@ api_key = "other-key"
             .map(|(_, c)| c.as_str())
             .collect();
         assert_eq!(users_call_1[0], "[2026-01-01 00:00:00 UTC] legacy q");
-        let sent_fresh_1 = users_call_1[1].to_string();
+        assert!(users_call_1[1].contains("[turn-context]"));
+        assert!(users_call_1[1].contains("message_id=msg-l1"));
 
-        // Next turn still replays legacy cleanly AND replays fresh turn 1 byte-identically.
+        // Next turn still replays legacy cleanly, and fresh turn 1 replays
+        // clean without leaking its turn-only routing metadata.
         let users_call_2: Vec<_> = calls[1]
             .iter()
             .filter(|(role, _)| role == "user")
             .map(|(_, c)| c.as_str())
             .collect();
         assert_eq!(users_call_2[0], "[2026-01-01 00:00:00 UTC] legacy q");
-        assert_eq!(users_call_2[1], sent_fresh_1);
+        assert!(!users_call_2[1].contains("[turn-context]"));
+        assert!(!users_call_2[1].contains("message_id=msg-l1"));
+        assert!(users_call_2[1].ends_with("] fresh turn one"));
     }
 
     #[test]
     fn strip_saved_prefixes_before_persist_keeps_history_and_current_clean() {
-        let prior_prefix = "[Memory context] old [/Memory context]\n\n[turn-context] id=1\n\n\n\n";
+        let prior_prefix = "[stable-context] epoch=1\n\n";
         let prior_clean = "[2026-12-24 10:00:00 UTC] first";
-        let cur_prefix = "[Memory context] new [/Memory context]\n\n[turn-context] id=2\n\n\n\n";
+        let cur_unsafe_prefix =
+            "[Memory context] new [/Memory context]\n\n[turn-context] message_id=2\n\n\n\n";
         let cur_clean = "[2026-12-24 10:01:00 UTC] second";
-        let cur_composed = format!("[turn-context] id=2\n\n\n\n{cur_clean}");
+        let cur_composed = format!("[turn-context] message_id=2\n\n\n\n{cur_clean}");
 
         let retained = vec![
             ChatMessage::user(format!("{prior_prefix}{prior_clean}")),
             ChatMessage::assistant("reply 1"),
-            ChatMessage::user(format!("{cur_prefix}{cur_clean}")),
+            ChatMessage::user(format!("{cur_unsafe_prefix}{cur_clean}")),
         ];
         let applied = vec![(prior_prefix.to_string(), prior_clean.to_string())];
 
@@ -60247,7 +60335,7 @@ api_key = "other-key"
             &retained,
             Some(cur_clean),
             Some(&cur_composed),
-            Some(cur_prefix),
+            Some(cur_unsafe_prefix),
             &applied,
         );
 
@@ -60256,15 +60344,18 @@ api_key = "other-key"
         assert_eq!(cleaned[2].content, cur_clean);
         assert_eq!(prefixes.get(&0).map(String::as_str), Some(prior_prefix));
         assert_eq!(prefixes.get(&1), None);
-        assert_eq!(prefixes.get(&2).map(String::as_str), Some(cur_prefix));
+        assert_eq!(
+            prefixes.get(&2),
+            None,
+            "unsafe recalled-memory / routing prefix must never be retained"
+        );
     }
 
     #[test]
     fn historical_image_turn_strips_saved_prefix_after_inline_collapse_on_trim() {
-        let img_prefix =
-            "[Memory context] recalled [/Memory context]\n\n[turn-context] id=img-1\n\n\n\n";
+        let img_prefix = "[stable-context] epoch=1\n\n";
         let img_raw = "[2026-12-24 10:00:00 UTC] look [IMAGE:data:image/png;base64,AAAA]";
-        let cur_prefix = "[turn-context] id=cur-2\n\n\n\n";
+        let cur_unsafe_prefix = "[Memory context] recalled [/Memory context]\n\n[turn-context] message_id=cur-2\n\n\n\n";
         let cur_raw = "[2026-12-24 10:01:00 UTC] follow-up";
 
         let mut replay_turns = vec![
@@ -60285,7 +60376,7 @@ api_key = "other-key"
 
         // Simulate a trim that dropped the oldest exchange (indices 0..2) and
         // kept the image turn plus the current turn (already composed).
-        let cur_composed = format!("{cur_prefix}{cur_raw}");
+        let cur_composed = format!("{cur_unsafe_prefix}{cur_raw}");
         let mut retained = prior_turns[2..].to_vec();
         retained.last_mut().unwrap().content = cur_composed.clone();
 
@@ -60293,10 +60384,11 @@ api_key = "other-key"
             &retained,
             Some(cur_raw),
             Some(&cur_composed),
-            Some(cur_prefix),
+            Some(cur_unsafe_prefix),
             &applied,
         );
 
+        assert!(!cleaned[0].content.contains("[stable-context]"));
         assert!(!cleaned[0].content.contains("[turn-context]"));
         assert!(!cleaned[0].content.contains("[Memory context]"));
         assert!(
@@ -60307,7 +60399,7 @@ api_key = "other-key"
         assert!(!cleaned[0].content.contains("data:image/png"));
         assert_eq!(prefixes.get(&0).map(String::as_str), Some(img_prefix));
         assert_eq!(cleaned[2].content, cur_raw);
-        assert_eq!(prefixes.get(&2).map(String::as_str), Some(cur_prefix));
+        assert_eq!(prefixes.get(&2), None);
     }
 
     #[test]
@@ -60315,7 +60407,7 @@ api_key = "other-key"
         // Case 1: unclosed cancelled turn directly before current user turn.
         let mut trailing = vec![ChatMessage::user("m1"), ChatMessage::user("m2")];
         let mut prefixes = std::collections::BTreeMap::new();
-        prefixes.insert(0, "[turn-context] message_id=m1\n\n".to_string());
+        prefixes.insert(0, "[stable-context] epoch=1\n\n".to_string());
         let applied = apply_provider_prefixes(&mut trailing, &prefixes, true);
         assert!(applied.is_empty());
         assert_eq!(trailing[0].content, "m1");
@@ -60341,7 +60433,7 @@ api_key = "other-key"
         let key = "jsonl_trunc_stale_prefix";
 
         // Seed more than MAX_CHANNEL_HISTORY messages where only the earliest
-        // (soon-to-be-dropped) user row has a saved provider prefix.
+        // (soon-to-be-dropped) user row has a saved replay-safe prefix.
         backend
             .append(key, &ChatMessage::user("dropped-0"))
             .unwrap();
@@ -60350,7 +60442,7 @@ api_key = "other-key"
                 key,
                 "user",
                 "dropped-0",
-                "[turn-context] stale-dropped\n\n",
+                "[stable-context] epoch=1\n\n",
             )
             .unwrap();
         for i in 1..(MAX_CHANNEL_HISTORY + 4) {
@@ -60376,6 +60468,68 @@ api_key = "other-key"
             .expect("reload must succeed")
             .expect("session must be non-empty");
         assert!(reloaded.provider_prefixes.is_empty());
+    }
+
+    #[test]
+    fn hydrate_session_transcript_drops_and_purges_unsafe_legacy_prefixes() {
+        let sqlite_tmp = tempfile::TempDir::new().unwrap();
+        let sqlite =
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(sqlite_tmp.path()).unwrap();
+        let jsonl_tmp = tempfile::TempDir::new().unwrap();
+        let jsonl = zeroclaw_infra::session_store::SessionStore::new(jsonl_tmp.path()).unwrap();
+
+        let unsafe_memory = "[Memory context]\n- secret\n[/Memory context]\n\n";
+        let unsafe_routing = "[turn-context] reply_target=r1 sender=alice message_id=m1. When scheduling delayed messages or reminders via cron_add for this conversation, use delivery={\"mode\":\"announce\"}\n\n";
+        let safe_prefix = "[stable-context] epoch=3\n\n";
+
+        for (label, backend) in [
+            (
+                "sqlite",
+                &sqlite as &dyn zeroclaw_infra::session_backend::SessionBackend,
+            ),
+            (
+                "jsonl",
+                &jsonl as &dyn zeroclaw_infra::session_backend::SessionBackend,
+            ),
+        ] {
+            let key = format!("{label}_purge_unsafe");
+            backend.append(&key, &ChatMessage::user("u0")).unwrap();
+            backend
+                .set_provider_prefix_for_message(&key, "user", "u0", unsafe_memory)
+                .unwrap();
+            backend.append(&key, &ChatMessage::assistant("a0")).unwrap();
+            backend.append(&key, &ChatMessage::user("u1")).unwrap();
+            backend
+                .set_provider_prefix_for_message(&key, "user", "u1", unsafe_routing)
+                .unwrap();
+            backend.append(&key, &ChatMessage::assistant("a1")).unwrap();
+            backend.append(&key, &ChatMessage::user("u2")).unwrap();
+            backend
+                .set_provider_prefix_for_message(&key, "user", "u2", safe_prefix)
+                .unwrap();
+            backend.append(&key, &ChatMessage::assistant("a2")).unwrap();
+
+            assert_eq!(backend.load_provider_prefixes(&key).len(), 3);
+
+            let hydrated = hydrate_session_transcript(backend, &key)
+                .expect("hydration must succeed")
+                .expect("session must be non-empty");
+            assert_eq!(hydrated.provider_prefixes.len(), 1, "{label}");
+            assert_eq!(
+                hydrated.provider_prefixes.get(&4).map(String::as_str),
+                Some(safe_prefix),
+                "{label}"
+            );
+
+            // Unsafe entries must also be purged from durable storage itself.
+            let persisted = backend.load_provider_prefixes(&key);
+            assert_eq!(persisted.len(), 1, "{label}: {persisted:?}");
+            assert_eq!(
+                persisted.get(&4).map(String::as_str),
+                Some(safe_prefix),
+                "{label}"
+            );
+        }
     }
 
     #[tokio::test]

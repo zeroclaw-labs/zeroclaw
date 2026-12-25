@@ -8731,7 +8731,8 @@ mod tests {
         assert_eq!(legacy_msgs[0].content, "old clean message");
         assert!(store.load_provider_prefixes("legacy_s").is_empty());
 
-        // Append a new user turn and persist its provider-only prefix.
+        // Append a new user turn and persist a replay-safe prefix (no recalled
+        // memory or turn-only routing metadata).
         store
             .append("legacy_s", &ChatMessage::user("new clean turn"))
             .unwrap();
@@ -8740,23 +8741,23 @@ mod tests {
                 "legacy_s",
                 "user",
                 "new clean turn",
-                "[Memory context] m [/Memory context]\n\n[turn-context] id=2\n\n\n\n",
+                "[stable-context] epoch=1\n\n",
             )
             .unwrap();
         let loaded = store.load("legacy_s");
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[1].content, "new clean turn");
-        assert!(!loaded[1].content.contains("[turn-context]"));
+        assert!(!loaded[1].content.contains("[stable-context]"));
         let prefixes = store.load_provider_prefixes("legacy_s");
         assert_eq!(prefixes.len(), 1);
         assert_eq!(
             prefixes.get(&1).map(String::as_str),
-            Some("[Memory context] m [/Memory context]\n\n[turn-context] id=2\n\n\n\n")
+            Some("[stable-context] epoch=1\n\n")
         );
 
         // Atomic replace preserves clean content and updates prefix indices.
         let mut updated_prefixes = std::collections::BTreeMap::new();
-        updated_prefixes.insert(0, "[turn-context] id=2\n\n\n\n".to_string());
+        updated_prefixes.insert(0, "[stable-context] epoch=2\n\n".to_string());
         store
             .replace_conversation_state_with_prefixes(
                 "legacy_s",

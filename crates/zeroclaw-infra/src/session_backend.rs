@@ -950,12 +950,11 @@ pub trait SessionBackend: Send + Sync {
         self.set_session_trim_breadcrumb(session_key, breadcrumb_present)
     }
 
-    /// Load per-row provider-only prefixes (indexed identically to
-    /// `load(session_key)`). Each entry holds the exact prefix string (e.g.
-    /// recalled-memory block + `[turn-context]` preamble) that was prepended
-    /// to that row on the turn it was sent to the provider, while the stored
-    /// `ChatMessage.content` remains clean. Legacy rows without saved prefix
-    /// metadata are omitted.
+    /// Load per-row replay-safe provider-only prefixes (indexed identically to
+    /// `load(session_key)`). Callers must exclude recalled memory and
+    /// turn-only routing metadata/instructions so stored prefixes never
+    /// resurface turn-scoped context on later turns, while `ChatMessage.content`
+    /// remains clean. Legacy rows without saved prefix metadata are omitted.
     fn load_provider_prefixes(
         &self,
         _session_key: &str,

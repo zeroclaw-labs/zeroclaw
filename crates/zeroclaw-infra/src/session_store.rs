@@ -413,9 +413,10 @@ impl SessionStore {
         ))
     }
 
-    /// Sidecar file storing per-row provider-only prefixes (recalled memory +
-    /// `[turn-context]` preamble) keyed by message index in the clean JSONL
-    /// transcript. Absent for legacy sessions and unprefixed conversations.
+    /// Sidecar file storing per-row replay-safe provider-only prefixes keyed by
+    /// message index in the clean JSONL transcript. Recalled memory and
+    /// turn-only routing metadata/instructions are excluded by callers. Absent
+    /// for legacy sessions and unprefixed conversations.
     fn provider_prefixes_path(&self, session_key: &str) -> PathBuf {
         self.sessions_dir.join(format!(
             "{}.provider_prefixes.json",
