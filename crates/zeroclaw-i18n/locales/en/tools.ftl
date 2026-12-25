@@ -193,6 +193,7 @@ tool-knowledge = Manage a knowledge graph of architecture decisions, solution pa
 tool-knowledge-desc-filters = Filter by node type, source project and all listed tags. Text search returns the 20 highest-ranked matches across the filtered nodes.
 
 tool-linkedin = Manage LinkedIn: create posts, list your posts, comment, react, delete posts, view engagement, get profile info, and read the configured content strategy. Requires LINKEDIN_* credentials in .env file.
+tool-linkedin-scheduled-at-argument = 'scheduled_at' must be an RFC 3339 timestamp with a UTC offset, e.g. '2026-03-17T08:00:00Z'
 
 tool-discord-search = Search Discord message history stored in discord.db. Use to find past messages, summarize channel activity, or look up what users said. Supports keyword search and optional filters: channel_id, since, until.
 
