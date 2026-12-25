@@ -546,6 +546,61 @@ test("config saves and toggles retain warnings only for the relevant result", as
       expectNoNotices();
     });
 
+    const showBrowser = async (shown: boolean) => {
+      await act(async () => {
+        root?.render(React.createElement(ConfigDraftProvider, null,
+          React.createElement("div", { id: "banner-host" }, React.createElement(Banner)),
+          React.createElement("div", { id: "form-host" }, shown
+            ? React.createElement(FieldForm, { prefix: "browser", title: "Browser" })
+            : null),
+        ));
+        await flushEffects();
+      });
+    };
+    for (const source of ["Section Save", "enable toggle"] as const) {
+      await t.test(`${source} shows a successful save warning after the editor unmounts`, async () => {
+        await showBrowser(true);
+        await clearNotices();
+        mode = "warning";
+        let start: () => Promise<void>;
+        if (source === "Section Save") {
+          await edit("14600");
+          start = () => click(form, "Save");
+        } else {
+          const label = values["browser.enabled"] === "true" ? "enabled" : "disabled";
+          start = () => click(form, label);
+        }
+        await withDelayedReply(start, () => showBrowser(false));
+        assert.equal(form.textContent, "");
+        assert.equal((banner.textContent?.match(/fixture retained diagnostic/g) ?? []).length, 1);
+      });
+    }
+
+    await t.test("the banner fallback cannot restore a warning after a newer clean save", async () => {
+      await showBrowser(true);
+      await clearNotices();
+      mode = "warning";
+      await edit("14700");
+      await withDelayedReply(() => click(form, "Save"), async () => {
+        await showBrowser(false);
+        await clearNotices();
+      });
+      expectNoNotices();
+    });
+
+    await t.test("the banner fallback cannot display warnings after sign-in changes", async () => {
+      await showBrowser(true);
+      await clearNotices();
+      mode = "warning";
+      await edit("14800");
+      await withDelayedReply(() => click(form, "Save"), async () => {
+        await showBrowser(false);
+        await act(async () => { auth.setOidcSession(session); await flushEffects(); });
+      });
+      expectNoNotices();
+      await act(async () => { auth.setOidcSession(null); await flushEffects(); });
+    });
+
     let savedRates = 0;
     await act(async () => {
       root?.render(React.createElement(ConfigDraftProvider, null,

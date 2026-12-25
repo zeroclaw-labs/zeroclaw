@@ -5,6 +5,9 @@ import {
 
 const CONFIG_WARNINGS_EVENT = 'zeroclaw-config-warnings';
 
+/** Resolve the original editor's warning receiver, or fall back to the banner. */
+export type ConfigWarningTarget = () => ((warnings: ValidationWarning[]) => void) | undefined;
+
 // Submission order is shared by every warning-bearing write in this tab.
 // Write replies carry no revision, so this does not prove server commit order.
 let lastSubmitted = 0;

@@ -37,7 +37,7 @@ import {
   type AuthFailureReason,
 } from "./authSession";
 import { apiOrigin, basePath } from "./basePath";
-import { announceConfigWarnings, captureConfigWarningAuthority } from "./configWarningEvents";
+import { announceConfigWarnings, captureConfigWarningAuthority, type ConfigWarningTarget } from "./configWarningEvents";
 
 // ---------------------------------------------------------------------------
 // Base fetch wrapper
@@ -652,7 +652,7 @@ export function getProp(path: string): Promise<PropResponse> {
 
 async function withConfigWarningAuthority<T extends { saved?: boolean; warnings?: ValidationWarning[] }>(
   operation: () => Promise<T>,
-  onWarnings?: (warnings: ValidationWarning[]) => void,
+  warningTarget?: ConfigWarningTarget,
 ): Promise<T> {
   const authority = captureConfigWarningAuthority();
   try {
@@ -660,6 +660,7 @@ async function withConfigWarningAuthority<T extends { saved?: boolean; warnings?
     if (!authority.isCurrent()) return { ...result, warnings: [] };
     if (result.saved !== false && authority.claimReport()) {
       const warnings = result.warnings ?? [];
+      const onWarnings = warningTarget?.();
       announceConfigWarnings(warnings, onWarnings === undefined);
       onWarnings?.(warnings);
     }
@@ -704,8 +705,8 @@ export async function patchConfig(
      *  path (otherwise that returns 409 `config_changed_externally`). Use only
      *  after the operator has chosen to overwrite a known drift. */
     overrideDrift?: boolean;
-    /** Render locally, unless the sign-in changed or a newer save has reported. */
-    onWarnings?: (warnings: ValidationWarning[]) => void;
+    /** Prefer the original editor if it is still mounted when this save reports. */
+    warningTarget?: ConfigWarningTarget;
   },
 ): Promise<PatchResponse> {
   const result = await withConfigWarningAuthority(() => apiFetch<PatchResponse>("/api/config", {
@@ -714,7 +715,7 @@ export async function patchConfig(
     ...(opts?.overrideDrift
       ? { headers: { "X-ZeroClaw-Override-Drift": "true" } }
       : {}),
-  }), opts?.onWarnings);
+  }), opts?.warningTarget);
   // A post-save property list must not join a GET that started before commit.
   if (result.saved) invalidateInFlightGet("/api/config/list", true);
   // Config structure changed: notify listeners (e.g. the ⌘K search index)

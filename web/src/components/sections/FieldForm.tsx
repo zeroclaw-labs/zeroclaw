@@ -88,6 +88,7 @@ import { isOptionTypeHint, parseNumberDraft } from "./numberInput.logic";
 import { isLocalModelProviderName, primeModelProviderCatalog } from "../../lib/modelProviders";
 import EntityEnabledToggle from "../EntityEnabledToggle";
 import ConfigSaveWarnings from "../ConfigSaveWarnings";
+import { useConfigWarningTarget } from "../../hooks/useConfigWarningTarget";
 import { subscribeConfigWarningAuthority, subscribeConfigWarnings } from "../../lib/configWarningEvents";
 import AgentAvatarField from "./AgentAvatarField";
 
@@ -891,6 +892,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     const [loadError, setLoadError] = useState<string | null>(null);
     const [savedAt, setSavedAt] = useState<string | null>(null);
     const [saveWarnings, setSaveWarnings] = useState<ValidationWarning[]>([]);
+    const warningTarget = useConfigWarningTarget(setSaveWarnings, prefix);
     useEffect(() => {
       const clear = () => setSaveWarnings([]);
       const unsubscribeAuthority = subscribeConfigWarningAuthority(clear);
@@ -1144,7 +1146,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       const refreshedPaths = new Set<string>();
       pendingSectionReadbacks.current.set(submittedAt, refreshedPaths);
       try {
-        const resp = await configDraft.saveOps(ops, setSaveWarnings, submittedAt);
+        const resp = await configDraft.saveOps(ops, warningTarget, submittedAt);
         if (!resp.saved) return false;
         setSavedAt(`${t("fieldform.saved_prefix")}${resp.results.length}${t("fieldform.saved_suffix")}`);
         onSaved?.();

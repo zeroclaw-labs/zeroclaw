@@ -13,6 +13,7 @@ import { t } from '@/lib/i18n';
 import { ApiError, getSections, type ValidationWarning } from '@/lib/api';
 import { subscribeConfigWarningAuthority, subscribeConfigWarnings } from '@/lib/configWarningEvents';
 import ConfigSaveWarnings from '@/components/ConfigSaveWarnings';
+import { useConfigWarningTarget } from '@/hooks/useConfigWarningTarget';
 import {
   invalidNumberDraftMessage,
   invalidNumberDraftPath,
@@ -37,6 +38,7 @@ export default function UnsavedChangesBanner() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<ValidationWarning[]>([]);
+  const warningTarget = useConfigWarningTarget(setWarnings);
   const [otherWarnings, setOtherWarnings] = useState<ValidationWarning[]>([]);
   const previousDirtyCount = useRef(dirtyCount);
 
@@ -109,7 +111,7 @@ export default function UnsavedChangesBanner() {
     setError(null);
     setWarnings([]);
     try {
-      await saveAll(setWarnings);
+      await saveAll(warningTarget);
     } catch (e) {
       if (e instanceof ApiError) {
         const env = e.envelope as { code?: string; message?: string; path?: string };

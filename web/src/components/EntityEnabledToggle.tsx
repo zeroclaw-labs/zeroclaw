@@ -3,6 +3,7 @@ import { Power } from 'lucide-react';
 import { ApiError, ConfigApiCodes, patchConfig, type ValidationWarning } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import ConfigSaveWarnings from '@/components/ConfigSaveWarnings';
+import { useConfigWarningTarget } from '@/hooks/useConfigWarningTarget';
 import { subscribeConfigWarningAuthority, subscribeConfigWarnings } from '@/lib/configWarningEvents';
 
 export interface EntityEnabledToggleProps {
@@ -27,6 +28,7 @@ export default function EntityEnabledToggle({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<ValidationWarning[]>([]);
+  const warningTarget = useConfigWarningTarget(setWarnings, prefix);
   useEffect(() => {
     const clear = () => setWarnings([]);
     const unsubscribeAuthority = subscribeConfigWarningAuthority(clear);
@@ -51,7 +53,7 @@ export default function EntityEnabledToggle({
     try {
       await patchConfig(
         [{ op: 'replace', path: `${prefix}.enabled`, value: next }],
-        { overrideDrift, onWarnings: setWarnings },
+        { overrideDrift, warningTarget },
       );
       onChange(next);
     } catch (e) {
