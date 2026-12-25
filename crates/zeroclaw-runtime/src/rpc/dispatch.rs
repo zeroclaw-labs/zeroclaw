@@ -3933,9 +3933,7 @@ impl RpcDispatcher {
                 return;
             }
             if method == Method::OidcRefresh {
-                // Heap-pin so this refresh future does not enlarge
-                // `dispatch_method`'s stack.
-                Box::pin(self.commit_oidc_refresh(req_id, params)).await;
+                self.commit_oidc_refresh(req_id, params).await;
                 return;
             }
         }
@@ -63431,7 +63429,11 @@ mod tests {
             rx: &mut tokio::sync::mpsc::Receiver<String>,
             payload: serde_json::Value,
         ) -> serde_json::Value {
-            disp.process_line(&payload.to_string()).await;
+            // Heap-pin so this helper does not keep `process_line` on the
+            // test-thread stack. After earlier dispatch tests install the
+            // process-global subscriber, the unpinned future overflows the
+            // default 2 MiB stack in the OIDC refresh race test.
+            Box::pin(disp.process_line(&payload.to_string())).await;
             let raw = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                 .await
                 .expect("response arrives")
