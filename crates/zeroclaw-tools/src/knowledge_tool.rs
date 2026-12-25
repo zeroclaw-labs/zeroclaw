@@ -217,15 +217,21 @@ impl KnowledgeTool {
             anyhow::Error::msg(format!("{e}"))
         })?;
 
-        let tags: Vec<String> = args
-            .get("tags")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // A bare string ("tags": "rust") or a non-string item used to be
+        // dropped silently, storing the node without the requested tags.
+        let tags: Vec<String> = match args.get("tags") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(v) => v
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .map(|t| t.as_str().map(String::from))
+                        .collect::<Option<Vec<String>>>()
+                })
+                .ok_or_else(|| {
+                    anyhow::Error::msg("'tags' for capture must be an array of strings")
+                })?,
+        };
 
         let source_project = args.get("source_project").and_then(|v| v.as_str());
 
@@ -848,6 +854,44 @@ mod tests {
         assert!(result.success);
         let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
         assert!(output["node_id"].is_string());
+    }
+
+    #[tokio::test]
+    async fn capture_rejects_malformed_tags_without_storing() {
+        let (_tmp, tool) = test_tool();
+        for tags in [
+            json!("resilience"),
+            json!(["resilience", 7]),
+            json!({"a": "b"}),
+        ] {
+            let result = tool
+                .execute(json!({
+                    "action": "capture",
+                    "node_type": "pattern",
+                    "title": "Circuit Breaker",
+                    "content": "Use circuit breaker for external calls",
+                    "tags": tags
+                }))
+                .await;
+            let err = match result {
+                Ok(r) => panic!("tags {tags} should be rejected, got success={}", r.success),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("tags"), "unexpected error for {tags}: {err}");
+        }
+        assert_eq!(tool.graph.stats().unwrap().total_nodes, 0);
+
+        let result = tool
+            .execute(json!({
+                "action": "capture",
+                "node_type": "pattern",
+                "title": "Circuit Breaker",
+                "content": "Use circuit breaker for external calls",
+                "tags": null
+            }))
+            .await
+            .unwrap();
+        assert!(result.success);
     }
 
     #[tokio::test]
