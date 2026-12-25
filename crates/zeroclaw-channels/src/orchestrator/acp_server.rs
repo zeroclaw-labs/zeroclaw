@@ -122,6 +122,10 @@ pub struct AcpLifecycleDomain {
     /// follows this holder so a second disconnect can still find the session
     /// after the original turn server has released its map entry.
     live_holders: std::sync::Mutex<HashMap<String, Weak<AcpServer>>>,
+    /// Agent alias published when a session becomes live. Adoption reads this
+    /// while a prompt holds the session mutex, so authorization does not wait
+    /// on the running turn. `Session.agent_alias` remains the canonical value.
+    live_agent_aliases: std::sync::Mutex<HashMap<String, String>>,
     next_owner: AtomicU64,
     /// Test-only pause immediately before a connection releases a live-session
     /// claim. Lets a regression park close/stop in the claim-release window.
@@ -135,6 +139,7 @@ impl Default for AcpLifecycleDomain {
             session_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             live_owners: std::sync::Mutex::new(HashMap::new()),
             live_holders: std::sync::Mutex::new(HashMap::new()),
+            live_agent_aliases: std::sync::Mutex::new(HashMap::new()),
             next_owner: AtomicU64::new(1),
             #[cfg(test)]
             claim_release_barrier: std::sync::Mutex::new(None),
@@ -1535,6 +1540,7 @@ impl AcpServer {
                 })),
             );
         }
+        self.remember_session_alias(&session_id, &agent_alias);
 
         let mp = config
             .agent(&agent_alias)
@@ -1986,6 +1992,7 @@ impl AcpServer {
                 })),
             );
         }
+        self.remember_session_alias(&session_id, &restore_alias);
 
         if let Some(event) = restore_trim_event
             && let Some(notification) = notification_for_turn_event(&session_id, &event)
@@ -2297,6 +2304,7 @@ impl AcpServer {
                 })),
             );
         }
+        self.remember_session_alias(&session_id, &restore_alias);
 
         if let Some(event) = restore_trim_event
             && let Some(notification) = notification_for_turn_event(&session_id, &event)
@@ -2559,6 +2567,13 @@ impl AcpServer {
         Some(serde_json::json!({}))
     }
 
+    /// Write a JSON-RPC result on this connection's ordered outbound queue.
+    /// Gateway adoption uses this so a `session/load` reply cannot overtake
+    /// history notifications already queued on the same writer.
+    pub async fn write_rpc_result(&self, id: Value, result: Value) {
+        self.write_result(id, result).await;
+    }
+
     /// Replay the saved conversation that a normal `session/load` would send.
     /// Adoption reuses the live agent, so this writes history without restoring
     /// a second one or waiting for the in-flight prompt gate.
@@ -2596,15 +2611,12 @@ impl AcpServer {
         if self.scoped_grants.is_none() {
             return true;
         }
-        let Some(session_arc) = self.disconnected_session_holder_session(session_id).await else {
+        let Some(agent_alias) = self.live_session_agent_alias(session_id) else {
             return false;
         };
-        let Ok(session) = session_arc.try_lock() else {
-            return false;
-        };
-        self.connection_default_agent.as_deref() == Some(session.agent_alias.as_str())
+        self.connection_default_agent.as_deref() == Some(agent_alias.as_str())
             && self.scoped_grants.as_ref().is_none_or(|resolve| {
-                resolve().is_some_and(|grants| grants.may_use_agent(&session.agent_alias))
+                resolve().is_some_and(|grants| grants.may_use_agent(&agent_alias))
             })
     }
 
@@ -2624,12 +2636,35 @@ impl AcpServer {
         holders.get(session_id).and_then(Weak::upgrade)
     }
 
-    async fn disconnected_session_holder_session(
-        &self,
-        session_id: &str,
-    ) -> Option<Arc<Mutex<Session>>> {
-        let holder = self.live_holder(session_id)?;
-        holder.sessions.lock().await.get(session_id).cloned()
+    fn remember_session_alias(&self, session_id: &str, agent_alias: &str) {
+        self.lifecycle
+            .live_agent_aliases
+            .lock()
+            .expect(
+                "live_agent_aliases lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+            )
+            .insert(session_id.to_string(), agent_alias.to_string());
+    }
+
+    fn live_session_agent_alias(&self, session_id: &str) -> Option<String> {
+        self.lifecycle
+            .live_agent_aliases
+            .lock()
+            .expect(
+                "live_agent_aliases lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+            )
+            .get(session_id)
+            .cloned()
+    }
+
+    fn forget_session_alias(&self, session_id: &str) {
+        self.lifecycle
+            .live_agent_aliases
+            .lock()
+            .expect(
+                "live_agent_aliases lock poisoned — invariant: all guarded critical sections are short, infallible HashMap ops",
+            )
+            .remove(session_id);
     }
 
     fn remember_live_holder(&self, session_id: &str) {
@@ -2653,6 +2688,8 @@ impl AcpServer {
             Some(holder) if holder.owner_id != self.owner_id => {}
             Some(_) | None => {
                 holders.remove(session_id);
+                drop(holders);
+                self.forget_session_alias(session_id);
             }
         }
     }
@@ -11903,6 +11940,96 @@ mod tests {
         assert_eq!(first["params"]["update"]["content"]["text"], "hello");
         let second: serde_json::Value = serde_json::from_str(&notifications[1]).unwrap();
         assert_eq!(second["params"]["update"]["content"]["text"], "hi there");
+        replacement
+            .write_rpc_result(serde_json::json!(7), serde_json::json!({}))
+            .await;
+        let reply = writer_rx
+            .try_recv()
+            .expect("adopted session/load reply must follow history on the same writer");
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert!(reply["result"].is_object(), "{reply}");
+        assert!(
+            writer_rx.try_recv().is_err(),
+            "history and the load reply must share one ordered writer"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_store_adopt_authorizes_while_the_session_lock_is_held() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let domain = Arc::new(AcpLifecycleDomain::default());
+        let owner = shared_lifecycle_server(
+            make_test_config(cwd.path()),
+            Arc::clone(&store),
+            Arc::clone(&domain),
+        );
+        let (writer_tx, _rx) = tokio::sync::mpsc::channel::<String>(8);
+        let replacement = Arc::new(
+            AcpServer::new_with_writer(
+                make_test_config(cwd.path()),
+                AcpServerConfig::default(),
+                writer_tx,
+            )
+            .with_lifecycle_domain(Arc::clone(&domain))
+            .with_connection_default_agent(Some("test-agent".to_string()))
+            .with_scoped_grants(Some(Arc::new(|| {
+                Some(zeroclaw_api::grants::ResolvedGrants::all())
+            }))),
+        );
+        replacement.arm_live_holder();
+        let (other_tx, _other_rx) = tokio::sync::mpsc::channel::<String>(8);
+        let other_agent = Arc::new(
+            AcpServer::new_with_writer(
+                make_test_config(cwd.path()),
+                AcpServerConfig::default(),
+                other_tx,
+            )
+            .with_lifecycle_domain(Arc::clone(&domain))
+            .with_connection_default_agent(Some("other-agent".to_string()))
+            .with_scoped_grants(Some(Arc::new(|| {
+                Some(zeroclaw_api::grants::ResolvedGrants::all())
+            }))),
+        );
+        other_agent.arm_live_holder();
+
+        let session_id = owner
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let session_arc = owner
+            .sessions
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .expect("session must be active");
+        let _session_guard = session_arc.lock().await;
+        owner.mark_disconnected();
+
+        assert!(
+            other_agent
+                .try_adopt_disconnected_session(&owner, &session_id)
+                .await
+                .is_none(),
+            "a no-store socket for another agent must not adopt this session"
+        );
+        replacement
+            .try_adopt_disconnected_session(&owner, &session_id)
+            .await
+            .expect("no-store reconnect must adopt while the turn holds the session lock");
+        assert!(
+            replacement.has_gateway_session(&session_id).await,
+            "adopted no-store reconnect must expose the live session"
+        );
     }
 
     #[tokio::test]
