@@ -395,6 +395,203 @@ The value is applied when the MCP session starts; restart the affected session
 after changing it. Remove the field and restart the session to return to the
 default trust store. Stdio servers ignore it.
 
+## Remote server sign-in: OAuth (`oauth = true`)
+
+Remote (`http`/`sse`) servers that require login can authenticate through OAuth
+instead of a hand-managed `Authorization` header (config validation rejects
+setting both). Set `oauth = true` on the
+server; the transport then runs the authorization-code flow with PKCE (S256,
+`state`-bound) against whatever the server itself advertises. Nothing is
+hardcoded per provider: the protected-resource URL comes from the server's
+RFC 9728 `WWW-Authenticate` / well-known metadata, the authorization server
+endpoints from RFC 8414 metadata, and scopes are requested verbatim from
+`oauth_scopes`. Setting `oauth` (or its sub-fields) on a stdio server is
+rejected by config validation. Discovery follows the MCP contract in order:
+the `resource_metadata` from a 401 challenge when present, then the RFC 9728
+well-known path form, then the root well-known form, and, if no document was
+found at all, one probe GET of the configured endpoint without an OAuth bearer to ask the
+server for its challenge, followed by one `initialize` POST when that endpoint answers
+405 (a streamable-HTTP endpoint may emit the challenge only over POST).
+
+Configured non-`Authorization` routing headers are sent only to that exact resource endpoint during both probes, with the MCP Accept set, JSON content type on initialize, and no inherited session ID or bearer. Those configured headers stay off protected-resource and authorization-server metadata, registration, and token requests.
+
+An advertised hint that fails the URL policy is reported, never fetched. Authorization-server documents are read from the
+RFC 8414 well-known form or the OpenID Connect `openid-configuration` forms,
+with issuer identity verified against the advertised identifier in every
+case. An endpoint such as a login service hosted on a different origin than
+the `issuer` its document declares is accepted (RFC 8414 permits it) after
+the same URL and pinned-destination checks, with a warning naming both
+origins. Only when the resource challenges but publishes no protected-resource
+document anywhere does ZeroClaw accept authorization-server metadata hosted
+by the resource's own origin, and only if that document declares exactly
+that origin as its `issuer` (logged with a warning). An error status that is
+not a challenge attests only that the origin spoke, so it does not unlock that
+fallback; the warning names both parties, and every candidate miss stays in the
+connect error when discovery ultimately fails. Each discovery pass
+runs under a 45-second budget with a bounded issuer candidate list, so a
+misconfigured metadata host cannot stall the rest of the connect queue.
+
+First sign-in: ZeroClaw registers itself as a public PKCE client through RFC
+7591 dynamic registration when `oauth_client_id` is unset; if the server has
+no registration endpoint, set `oauth_client_id` to a client id you registered
+there by hand as a **public** (no-secret, PKCE) client with token-endpoint
+auth `none` (ZeroClaw never manages client secrets; the id is then used as-is
+and dynamic registration is skipped). It prints the authorization URL and also
+tries to open your browser; a failed browser launch is advisory only, the
+printed URL is the fallback by design. The callback is awaited on an
+ephemeral loopback port (`http://127.0.0.1:<port>/callback`, never a
+non-loopback listener), waiting up to 5 minutes. The callback must carry
+`state`; when the authorization server advertises RFC 9207 support, the
+response must also carry a matching `iss`. The exchanged grant is bound to the
+canonical resource URL (RFC 8707 `resource` is sent on every token request),
+so a token minted for one MCP server is never replayed at another.
+
+Sign-in only runs from an **interactive** ZeroClaw. The entry point that
+owns the human must declare the posture: the foreground `zeroclaw` run does,
+while daemon workers, the gateway, the channel orchestrator, cron, eval, ACP,
+delegated children, and streamed dashboard/RPC sessions never do, even when
+their process owns a terminal. The declaration must also be true in fact:
+both stdin and stderr attached to a terminal. Any assembly that fails either
+test never prints a URL, never binds a callback port, and fails a first
+sign-in with an actionable "connect once from an interactive session" error
+instead. Note in particular that `zeroclaw daemon` started in the foreground
+of a terminal is not interactive by this rule: its turns answer channel and
+dashboard traffic, so a sign-in attempted from one of them fails fast
+instead of holding that turn up to the 5-minute wait. For the first sign-in or after a grant expires permanently, stop the daemon that owns the instance's configuration and data directory. Run `zeroclaw agent` interactively with the same configuration and an agent that uses the MCP server, complete sign-in, and exit the CLI before starting the daemon again. The daemon can use the stored grant when connecting; a foreground CLI cannot acquire the same data-directory ownership while the daemon is running.
+
+Token lifecycle: tokens are refreshed proactively before expiry and once per
+401; a 401 challenge that advertises a different metadata location triggers
+one metadata re-discovery per server and process (RFC 9728 §5.2), later ones
+are treated as token noise. On the `http` transport the request is then retried exactly once when
+the method is safe to replay (`initialize`, `tools/list`, resource/prompt
+reads); a `tools/call`, and every POST on the `sse` transport (the request is
+bound to stream bookkeeping there), is never replayed: the call fails as a
+plain HTTP 401 error while the refreshed grant applies to your next call, so
+a mutation cannot run twice. A refresh response that omits
+`refresh_token` keeps the stored one (RFC 6749 §6). A terminal `invalid_grant`
+clears the stored grant and asks for a new sign-in. If the authorization
+server behind a stored grant changes (discovered issuer no longer matches the
+issuer that minted it), ZeroClaw drops the grant rather than sending its
+tokens to the new server. A stored profile written by a different sign-in is preserved by that verdict. If the new server minted the stored grant, ZeroClaw adopts it and can connect without asking you to sign in again. ZeroClaw does not call the
+authorization server's revocation endpoint (RFC 7009) when it drops or replaces
+a grant, so server-side sessions live out their own expiry; revoking at the
+provider always wins on the next call, and client-initiated revocation is a
+tracked follow-up.
+
+Storage: grants (access token, optional ID token, refresh token, client id,
+issuer, returned scope) live in the encrypted auth-profile store beside your
+`config.toml`, keyed per MCP resource, and never appear in logs or errors. OAuth **refuses to run** without
+encrypted secret storage: with `secrets.encrypt = false` the manager fails
+closed with an actionable message instead of persisting plaintext refresh
+tokens. While that sign-in exists every OTHER write to the profile store keeps
+its tokens sealed even if `secrets.encrypt` is turned off afterwards: pasting a
+provider token or logging out a different sign-in re-saves the same file, and a
+signed-in MCP grant is written back encrypted rather than dropped into
+plaintext. The requested `oauth_scopes` are sent verbatim; the scope string the
+AS returns is stored but not subset-checked, so the AS is the authority on
+what the token can do. A rotation the running daemon performs after you signed
+the same resource in at a DIFFERENT authorization server or with a different
+client (the CLI, for example) does not overwrite that sign-in: the stored
+profile is left exactly as the newer one wrote it, and the daemon keeps its own
+rotated token in memory. A newer sign-in at the SAME authorization server under
+the same client id is a newer token set for the same party, and a rotation of
+the older grant still replaces it.
+
+Security posture (all enforced before any token leaves): MCP OAuth URLs must
+use `https` except on loopback; discovery and metadata documents are fetched
+with redirects disabled, and with `oauth = true` transport redirects must
+stay on the configured origin (a bearer never rides a redirect, including a
+same-host plaintext downgrade); DNS answers run through the crate-wide SSRF guard:
+every answer must be globally routable unless the target's host is the
+configured MCP host itself, cloud-metadata addresses (the whole IPv4
+link-local band, the documented provider endpoints, and anything embedded
+under the well-known `64:ff9b::/96` or a declared `security.nat64_prefixes`
+translator) are refused in every case; the validated answers are then
+pinned, closing the resolve-then-connect rebinding window; a private or
+loopback target is trusted only when its host equals the configured MCP
+host (the loopback spellings `localhost`, `127.0.0.1`, and `::1` count as
+one identity). The confined-destination rule in the transport notes above
+applies to OAuth servers too, and with `oauth = true` the configured SSE
+URL must itself be scheme-safe (https, or loopback plaintext), so a
+compromised server cannot move your session headers or bearer to another
+host and cannot downgrade an OAuth token in transit. The MCP bearer rides
+only to the configured origin; sign-in traffic itself goes to the
+discovered authorization server, which may legitimately be a different
+host. A runtime
+HTTP proxy that would capture MCP traffic fails the connection closed rather
+than routing it around the DNS pin. `oauth` is authentication only: it does
+not change
+`mcp_bundles`, tool risk profiles, `allowed_tools` / `excluded_tools`,
+`auto_approve`, or `always_ask`.
+
+### Example: Silpo (personal-account MCP server)
+
+```toml
+secrets.encrypt = true
+
+[[mcp.servers]]
+name = "silpo"
+transport = "http"
+url = "https://mcp.silpo.ua/mcp"
+oauth = true
+oauth_scopes = ["mcp:tools"]
+
+[mcp_bundles.groceries]
+servers = ["silpo"]
+
+[agents.assistant]
+mcp_bundles = ["groceries"]
+```
+
+**Warning:** this server fronts a personal grocery account. Its tools expose
+personal data (addresses, order history, bonuses) and can mutate real state
+(checkout, payment, cart). Those mutations remain fully subject to the normal
+MCP capability and approval policy above: OAuth authenticates the connection,
+it does not auto-approve anything. This exact shape was exercised against a
+live Silpo account during development (interactive sign-in, encrypted grant
+reuse on the next start, and tool reads through a headless daemon); CI still
+exercises the flow against local mock servers only, so your first connection
+is live on your machine through the interactive sign-in above.
+
+### Trying the flow without a real server
+
+Any local OAuth-capable MCP server works as a smoke test, e.g. one served at
+`http://127.0.0.1:8000/mcp` (loopback is the one place plain `http` is
+allowed):
+
+```toml
+[[mcp.servers]]
+name = "localmock"
+transport = "http"
+url = "http://127.0.0.1:8000/mcp"
+oauth = true
+```
+
+With the daemon stopped, run `zeroclaw agent` interactively: sign-in starts when the server's transport
+connects (the bearer is fetched before `initialize`), typically at session
+start; complete the browser step (or paste the printed URL) and confirm the
+tool list resolves. Expected failure shapes:
+no authorization URL printed and no browser opened → you are not in an
+interactive session (both stdin and stderr must be TTYs; piping stderr into
+a log disables sign-in); the callback
+never arrives → an AS configured with a different redirect URI, or a personal
+firewall blocking loopback listens (wait times out after 5 minutes);
+`invalid_client` → the AS rejects dynamic registration, register a public
+(no-secret) client by hand and set `oauth_client_id`; a later 401 loop or
+`invalid_grant` → the
+stored grant was revoked server-side; the grant is cleared and a fresh sign-in
+is requested automatically. Changing the AS URL behind a stored grant likewise
+signs the server out by design. To sign out manually, delete the server's
+`mcp:oauth@…` profile from `auth-profiles.json` in the config directory while
+ZeroClaw is stopped.
+
+Aliases of one URL share one grant: the stored grant is keyed by the
+canonical MCP resource URL, not by `name`, so running two `[[mcp.servers]]`
+entries with the same URL (different names, different bundles) does not
+create per-user isolation; the second sign-in replaces the first
+account's tokens. Use a separate ZeroClaw instance or config directory per
+person until explicit credential slots or per-principal credentials exist.
+
 ## Top-level fields
 
 {{#config-fields mcp}}
@@ -494,12 +691,62 @@ base64 into the model context. Instead it materializes the bytes under the
 session workspace `uploads/` directory (same shared helper and 10 MB limit as
 ACP inbound `resource.blob`) and redacts the blob from the model-facing tool output, replacing it
 with a `materialized` reference: a `[Document: …]` marker for
-non-image mimes, or the plain saved path for image mimes, with the
-image declared as an attachment on the tool result rather than
+other document mimes, or the plain saved path for images and supported MP4
+videos, with the visual media declared as an attachment on the tool result rather than
 written into the text as a marker. This is
 gated by content shape, not by tool name. Materialization does not auto-deliver
 the file to ACP clients; the agent still calls `deliver_file` when outbound
 delivery is needed. See [ACP `session/prompt` blob intake](../channels/acp.md#sessionprompt).
+
+An embedded resource explicitly declaring `mimeType: "video/mp4"` is saved
+with an `.mp4` extension and declared as a video attachment after its MP4
+container header is checked. MIME matching is case-insensitive and ignores
+parameters. The resource URI remains provenance; ZeroClaw does not fetch it.
+Missing or misleading filename extensions cannot change the saved media type.
+Other video formats keep document behavior. A malformed MP4 or Base64 payload
+is redacted with an unavailable notice, leaving sibling content intact. Videos
+share the existing 10 MiB per-file and aggregate budgets and 64-item result cap.
+
+The [Qwen provider](../providers/catalog.md) sends current-turn
+video attachments as `video_url` with a Base64 MP4 Data URL. It enforces its
+smaller service byte budget at dispatch. Native tool videos are relocated into
+a following user message with an external-output label tied to the originating
+tool-result ordinal. The `tool_result_image_policy` setting only affects images.
+For a native result with both an image and a video, `relocate` moves the image
+with the video, `image_url` leaves the image in the tool message, and `omit`
+drops the image with a notice. A video-only result keeps the tool content
+as a string under all three settings.
+
+Prompt-mode carriers use only their declared attachments. Marker examples
+in tool text remain literal. Videos remain available during
+later tool rounds of the same user turn and are omitted after the next user
+turn. Unsupported Qwen models receive an unavailable notice instead of a video
+part. Other providers continue their existing document/text behavior.
+
+The isolated tests capture provider HTTP requests for video-only and mixed
+image/video results under all three settings. They exercise MCP HTTP intake,
+the real tool wrapper, native and XML agent turns, and next-turn omission.
+
+```sh
+cargo test -p zeroclaw-runtime --features test-util --test mcp_video \
+  --config 'profile.test.package.zeroclaw-runtime.opt-level=1'
+```
+
+The command optimizes the runtime test code to reduce unwind table size.
+The macOS linker can still warn about the 16 MiB compact unwind limit.
+
+The opt-in ignored test `mcp_video_agent_to_real_qwen` uses the explicit
+`ZEROCLAW_TEST_QWEN_API_KEY`, `ZEROCLAW_TEST_QWEN_ENDPOINT`, and
+`ZEROCLAW_TEST_QWEN_VIDEO` environment variables. It runs an isolated MCP fixture
+and makes paid Qwen requests. Run it through the live test entry point:
+
+```sh
+cargo test -p zeroclaw-runtime --features test-util --test live \
+  --config 'profile.test.package.zeroclaw-runtime.opt-level=1' \
+  mcp_video_agent_to_real_qwen -- --ignored --nocapture
+```
+
+Ordinary tests do not contact a real model.
 
 The two other binary MCP content shapes are mapped as follows. A `type: "image"`
 item (base64 `data` + `mimeType`) is materialized the same way and its content

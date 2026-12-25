@@ -270,6 +270,9 @@ pub struct ResolvedAgentExecution<'a> {
     pub observer: &'a dyn Observer,
     /// Suppress stderr output (subagents/reviews run silent).
     pub silent: bool,
+    /// Entry-declared interactivity for live-SOP step re-assembly (see
+    /// [`ResolvedIo::live_sop_interactive`]).
+    pub live_sop_interactive: bool,
     /// Approval policy + back-channel; `None` for paths that never prompt.
     pub approval: Option<&'a ApprovalManager>,
     /// The agent's filesystem policy, applied by the no-vision image-marker
@@ -329,6 +332,14 @@ pub struct ResolvedIo<'a> {
     pub tools_registry: &'a ScopedToolRegistry,
     pub observer: &'a dyn Observer,
     pub silent: bool,
+    /// Entry-declared interactivity carried so a live-SOP step's nested
+    /// driver re-assembles MCP registries with the enclosing turn's posture
+    /// (see `ScopedAssembly::interactive`). Set from the entry's declared
+    /// interactive flag by the foreground `run` paths; every unattended
+    /// surface (daemon, channel, streamed Agent turns, tests) sets false.
+    /// Carried explicitly rather than derived from `silent`, which is about
+    /// output, not about who owns the terminal.
+    pub live_sop_interactive: bool,
     pub approval: Option<&'a ApprovalManager>,
     /// Filesystem policy for the no-vision image-marker gate; `None` on
     /// configless (test) paths. See [`ResolvedAgentExecution::security`].
@@ -372,6 +383,7 @@ impl<'a> ResolvedAgentExecution<'a> {
             tools_registry: io.tools_registry,
             observer: io.observer,
             silent: io.silent,
+            live_sop_interactive: io.live_sop_interactive,
             approval: io.approval,
             security: io.security,
             multimodal_config: io.multimodal_config,
@@ -444,6 +456,7 @@ mod run_model_query_tests {
                     output_tokens: Some(20),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -492,6 +505,7 @@ mod run_model_query_tests {
                     output_tokens: Some(if rejected { 5 } else { 7 }),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -543,6 +557,7 @@ mod run_model_query_tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..TokenUsage::default()
                 }),
                 reasoning_content: None,
             })
@@ -948,6 +963,7 @@ mod run_model_query_tests {
                     output_tokens: Some(200),
                     cached_input_tokens: Some(4_000),
                     cache_creation_input_tokens: Some(1_000),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             },
@@ -1015,6 +1031,7 @@ mod run_model_query_tests {
                         output_tokens: Some(5),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 },
@@ -1066,6 +1083,7 @@ mod run_model_query_tests {
                     output_tokens: Some(5),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             },

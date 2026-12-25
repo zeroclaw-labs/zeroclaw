@@ -6,6 +6,7 @@ pub mod acp;
 pub mod agent_owned_state;
 pub mod api;
 pub mod api_browse;
+mod api_codex_usage;
 pub mod api_config;
 pub mod api_logs;
 pub mod api_oidc;
@@ -31,6 +32,7 @@ pub mod api_webhook;
 pub mod auth_rate_limit;
 pub mod canvas;
 mod chat_core;
+mod codex_usage_route;
 pub mod core_rpc;
 pub mod dashboard_core;
 pub mod dashboard_session;
@@ -795,7 +797,7 @@ pub struct AppState {
     pub path_prefix: String,
     /// Filesystem path to `web/dist/` for serving the dashboard (None = API-only)
     pub web_dist_dir: Option<std::path::PathBuf>,
-    /// Session backend for persisting gateway WS chat sessions
+    /// Session backend for legacy WebChat and non-WebChat conversations.
     pub session_backend: Option<Arc<dyn SessionBackend>>,
     /// Per-session actor queue for serializing concurrent turns
     pub session_queue: Arc<session_queue::SessionActorQueue>,
@@ -948,6 +950,12 @@ fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<Ap
             get(api_config::list_plugin_tls_credentials)
                 .post(api_config::mutate_plugin_tls_credential)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/config/http-credentials",
+            get(api_config::list_http_credentials)
+                .post(api_config::mutate_http_credential)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/api/config/list", get(api_config::handle_list))
         .route("/api/config/drift", get(api_config::handle_drift))
@@ -1277,6 +1285,20 @@ enum AcceptErrorAction {
     Fail,
 }
 
+/// The URL scheme the gateway announces for itself.
+///
+/// Read from the TLS setting rather than hardcoded: with `[gateway.tls]`
+/// enabled the listener answers https only, so printing `http://` tells the
+/// operator the opposite of what happened — the first line they see suggests
+/// TLS failed to come up while it is working.
+fn banner_scheme(tls: Option<&zeroclaw_config::schema::GatewayTlsConfig>) -> &'static str {
+    if tls.is_some_and(|t| t.enabled) {
+        "https"
+    } else {
+        "http"
+    }
+}
+
 fn accept_error_action(error: &std::io::Error, tls: bool) -> AcceptErrorAction {
     if tls {
         return if is_recoverable_accept_error(error) {
@@ -1316,6 +1338,41 @@ async fn accept_backoff(
 async fn gateway_stop_requested(stopping: &mut tokio::sync::watch::Receiver<bool>) {
     if stopping.changed().await.is_err() {
         std::future::pending::<()>().await;
+    }
+}
+
+/// Choose the gateway's memory backend from config.
+///
+/// No agents configured means memory is intentionally off: a silent no-op
+/// (`NoneMemory`) is the correct behavior. A configured backend that fails to
+/// build is a different state: the gateway must still boot (config editor and
+/// repair endpoints), but every memory operation must fail loudly instead of
+/// acknowledging writes that were never stored — hence `FailedMemory`, never
+/// `NoneMemory`, for construction errors.
+fn select_gateway_memory(
+    config: &zeroclaw_config::schema::Config,
+    api_key: Option<&str>,
+) -> Arc<dyn Memory> {
+    if config.agents.is_empty() {
+        return Arc::new(zeroclaw_memory::NoneMemory::new("none"));
+    }
+    match zeroclaw_memory::create_memory_from_config(config, api_key) {
+        Ok(m) => Arc::from(m),
+        Err(e) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note,)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"error": format!("{e}")})),
+                "Gateway: memory backend failed to construct; memory operations will \
+                 return errors until the backend is fixed. Fix [memory] and \
+                 POST /admin/reload."
+            );
+            Arc::new(zeroclaw_memory::FailedMemory::new(
+                &config.memory.backend,
+                &e,
+            ))
+        }
     }
 }
 
@@ -1449,6 +1506,7 @@ pub async fn run_gateway_with_plugin_webhooks(
     supervision: GatewaySupervision,
 ) -> Result<()> {
     zeroclaw_runtime::install_default_ports();
+    let scheme = banner_scheme(config.gateway.tls.as_ref());
     let GatewaySupervision {
         session_coordination,
         readiness,
@@ -1570,10 +1628,10 @@ pub async fn run_gateway_with_plugin_webhooks(
     // dashboard seed and the per-agent `/api/tools` listings connect every
     // granted MCP server once. Health checks must not queue unanswered in
     // the listen backlog meanwhile, or a liveness probe restarts the process
-    // during an MCP server outage. Serve `/health` (same body) until the
+    // during an MCP server outage. Serve `/health` until the
     // router is ready and hold every other request for it; see
     // `startup_health`. The pairing guard and the TLS acceptor are built
-    // above so the responder serves the same body over the same transport.
+    // above so the responder reports the same pairing state over the same transport.
     let startup_health = {
         let pairing = Arc::clone(&pairing);
         let prefix = config
@@ -1667,7 +1725,7 @@ pub async fn run_gateway_with_plugin_webhooks(
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                     .with_attrs(::serde_json::json!({"display_addr": display_addr})),
                 &format!(
-                    "Gateway booting without a configured model. Visit http://{display_addr}/quickstart to complete browser quickstart. Chat endpoints will return 503 needs_quickstart until at least one [providers.models.<type>.<alias>] model = \"...\" is set."
+                    "Gateway booting without a configured model. Visit {scheme}://{display_addr}/quickstart to complete browser quickstart. Chat endpoints will return 503 needs_quickstart until at least one [providers.models.<type>.<alias>] model = \"...\" is set."
                 )
             );
         }
@@ -1677,28 +1735,8 @@ pub async fn run_gateway_with_plugin_webhooks(
     // here would clobber the "let the provider decide" intent for models
     // (e.g. claude-opus-4-7) that reject `temperature`.
     let temperature: Option<f64> = fallback.and_then(|e| e.temperature);
-    let mem: Arc<dyn Memory> = if config.agents.is_empty() {
-        Arc::new(zeroclaw_memory::NoneMemory::new("none"))
-    } else {
-        match zeroclaw_memory::create_memory_from_config(
-            &config,
-            fallback.and_then(|e| e.api_key.as_deref()),
-        ) {
-            Ok(m) => Arc::from(m),
-            Err(e) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note,)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": format!("{e}")})),
-                    "Gateway: memory backend failed to construct; falling back to \
-                     NoneMemory so the gateway can still boot. Fix [memory] and \
-                     POST /admin/reload."
-                );
-                Arc::new(zeroclaw_memory::NoneMemory::new("none"))
-            }
-        }
-    };
+    let mem: Arc<dyn Memory> =
+        select_gateway_memory(&config, fallback.and_then(|e| e.api_key.as_deref()));
     let runtime: Arc<dyn platform::RuntimeAdapter> = match platform::create_runtime(&config.runtime)
     {
         Ok(r) => Arc::from(r),
@@ -1723,7 +1761,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         config.memory.clone(),
         config.data_dir.clone(),
     ));
-    let canvas_store = canvas_store.unwrap_or_default();
+    let canvas_store = canvas_store.unwrap_or_else(|| CanvasStore::for_data_dir(&config.data_dir));
     let agent_alias_opt = default_agent_alias(&config);
 
     let (composio_key, composio_entity_id) = if config.composio.enabled {
@@ -1783,6 +1821,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             ) {
                 Ok(all_tools_result) => {
                     let assembled = scoped::ScopedToolRegistry::assemble(scoped::ScopedAssembly {
+                        interactive: false,
                         config: &config,
                         agent_alias,
                         security: &security,
@@ -1859,7 +1898,7 @@ pub async fn run_gateway_with_plugin_webhooks(
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({"display_addr": display_addr})),
                 &format!(
-                    "Gateway: no [agents.<alias>] configured — booting with empty tools registry. Visit http://{display_addr}/quickstart to add an agent."
+                    "Gateway: no [agents.<alias>] configured — booting with empty tools registry. Visit {scheme}://{display_addr}/quickstart to add an agent."
                 )
             );
             (Vec::new(), None)
@@ -1953,6 +1992,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         // enumerated for their specs, never invoked, so the returned channel
         // handles, deferred section, and activation handle are unused.
         let assembled = scoped::ScopedToolRegistry::assemble(scoped::ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: &alias,
             security: &security,
@@ -2229,6 +2269,29 @@ pub async fn run_gateway_with_plugin_webhooks(
         None
     };
 
+    let cutover_store = if config.gateway.acp_webchat_cutover {
+        let legacy = session_backend.as_deref().ok_or_else(|| {
+            anyhow::Error::msg("ACP WebChat cutover requires an available legacy session backend")
+        })?;
+        // Chat routes start after the import. With the previous gateway
+        // stopped, no legacy chat writes can race the copy.
+        let store = Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(
+            &config.data_dir,
+        )?);
+        store.import_legacy_gateway_sessions(legacy, |persisted| {
+            let alias =
+                zeroclaw_channels::orchestrator::acp_server::AcpServer::resolve_restore_agent_alias(
+                    &config,
+                    persisted.unwrap_or(""),
+                );
+            let workspace = config.agent_workspace_dir(&alias);
+            (alias, workspace)
+        })?;
+        Some(store)
+    } else {
+        None
+    };
+
     let rate_limit_max_keys = normalize_max_keys(
         config.gateway.rate_limit_max_keys,
         RATE_LIMIT_MAX_KEYS_DEFAULT,
@@ -2343,6 +2406,7 @@ pub async fn run_gateway_with_plugin_webhooks(
 
     // Embedded assets take serving priority when compiled in. Otherwise, use
     // the single resolved `web_dist_dir` snapshot stored in AppState.
+
     let availability: Option<WebDashboardAvailability> = {
         #[cfg(feature = "embedded-web")]
         {
@@ -2394,12 +2458,23 @@ pub async fn run_gateway_with_plugin_webhooks(
     }
 
     let pfx = path_prefix.unwrap_or("");
-    println!("🦀 ZeroClaw Gateway listening on http://{display_addr}{pfx}");
+    let gateway_url = format!("{scheme}://{display_addr}{pfx}");
+    println!(
+        "{}",
+        i18n::get_required_cli_string_with_args("cli-gateway-listening", &[("url", &gateway_url)])
+    );
     if let Some(ref url) = tunnel_url {
         println!("  🌐 Public URL: {url}");
     }
     if availability.is_some() {
-        println!("  🌐 Web Dashboard: http://{display_addr}{pfx}/");
+        let dashboard_url = format!("{gateway_url}/");
+        println!(
+            "{}",
+            i18n::get_required_cli_string_with_args(
+                "cli-gateway-dashboard",
+                &[("url", &dashboard_url)]
+            )
+        );
     } else {
         println!(
             "  ⚠️  Web Dashboard: not available — reinstall with the supported installer \
@@ -2889,13 +2964,13 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route("/api/health", get(api::handle_api_health))
         .route("/api/tuis", get(api::handle_api_tuis))
         .route("/api/sessions", get(dashboard_core::sessions_list))
-        .route("/api/sessions/running", get(api::handle_api_sessions_running))
+        .route("/api/sessions/running", get(dashboard_core::sessions_running))
         .route(
             "/api/sessions/{id}/messages",
-            get(dashboard_core::session_messages).post(api::handle_api_session_message_post),
+            get(dashboard_core::session_messages).post(dashboard_core::session_message_post),
         )
         .route("/api/sessions/{id}", delete(dashboard_core::session_delete).put(dashboard_core::session_rename))
-        .route("/api/sessions/{id}/state", get(api::handle_api_session_state))
+        .route("/api/sessions/{id}/state", get(dashboard_core::session_state))
         .route("/api/sessions/{id}/abort", post(dashboard_core::session_abort))
         .route("/api/agents/available", get(dashboard_core::agents_available))
         // ── Pairing + Device management API ──
@@ -2973,15 +3048,19 @@ pub async fn run_gateway_with_plugin_webhooks(
     // The read-only package catalog remains discoverable in every gateway
     // build; WASM-specific sources degrade explicitly when support is absent.
     let inner = inner.route("/api/plugins", get(api_plugins::list_plugins));
+    let inner = if config.gateway.acp_webchat_cutover {
+        inner.route("/ws/chat", get(|| async { StatusCode::GONE }))
+    } else {
+        inner.route("/ws/chat", get(ws::handle_ws_chat))
+    };
 
+    let acp_turns = Arc::new(acp::AcpTurnHub::new(Arc::clone(&state.session_queue)));
     let inner = inner
         // ── SSE event stream ──
         .route("/api/events", get(sse::handle_sse_events))
         .route("/api/events/history", get(sse::handle_events_history))
         // ── ACP client bridge ──
-        .route("/acp", get(acp::handle_ws_acp))
-        // ── WebSocket agent chat ──
-        .route("/ws/chat", get(ws::handle_ws_chat))
+        .route("/acp", get(acp::handle_ws_acp).layer(axum::Extension(Arc::clone(&acp_turns))))
         // ── WebSocket SOP runs feed ──
         .route("/ws/sops/runs", get(ws_sop_runs::handle_ws_sop_runs))
         // ── WebSocket canvas updates ──
@@ -2998,6 +3077,15 @@ pub async fn run_gateway_with_plugin_webhooks(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(gateway_request_timeout_secs(&config.gateway)),
         ));
+
+    let inner = if let Some(store) = cutover_store {
+        inner.layer(axum::Extension(dashboard_core::CutoverWebChat {
+            store,
+            turns: acp_turns,
+        }))
+    } else {
+        inner
+    };
 
     // The dashboard image upload lives on its own sub-router so it can opt out
     // of the 64 KB gateway-wide RequestBodyLimitLayer, which is sized for JSON
@@ -3417,12 +3505,16 @@ fn public_health_snapshot() -> serde_json::Value {
 }
 
 /// GET /health — always public (no secrets leaked)
-async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
-    Json(public_health_body(&state.pairing))
+async fn handle_health(
+    State(state): State<AppState>,
+    cutover: dashboard_core::Cutover,
+) -> impl IntoResponse {
+    let mut body = public_health_body(&state.pairing);
+    body["chat_transport"] = if cutover.is_some() { "acp" } else { "legacy" }.into();
+    Json(body)
 }
 
-/// The public `/health` body, shared by [`handle_health`] and the startup
-/// health responder that answers before the router is ready.
+/// The public `/health` fields available during startup and after the router is ready.
 fn public_health_body(pairing: &PairingGuard) -> serde_json::Value {
     serde_json::json!({
         "status": "ok",
@@ -6253,6 +6345,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// The banner is the first thing an operator reads on a new machine. With
+    /// TLS enabled the listener answers https only, so announcing `http://`
+    /// reads as "TLS did not come up" while it did — and the operator starts
+    /// debugging a working setup.
+    #[test]
+    fn banner_scheme_follows_the_tls_setting() {
+        let enabled = zeroclaw_config::schema::GatewayTlsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let disabled = zeroclaw_config::schema::GatewayTlsConfig {
+            enabled: false,
+            ..Default::default()
+        };
+
+        assert_eq!(banner_scheme(Some(&enabled)), "https");
+        assert_eq!(banner_scheme(Some(&disabled)), "http");
+        assert_eq!(banner_scheme(None), "http");
+    }
+
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::http::{HeaderValue, Request, Uri};
@@ -6611,7 +6724,7 @@ mod tests {
         zeroclaw_runtime::health::mark_component_error(&component, sensitive_error);
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let response = handle_health(State(admin_paircode_state(&tmp, false, false)))
+        let response = handle_health(State(admin_paircode_state(&tmp, false, false)), None)
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -6959,7 +7072,7 @@ path = "{trigger_path}"
         path: &'static str,
         state: AppState,
     ) -> axum::response::Response {
-        static_files::handle_spa_fallback(State(state), Uri::from_static(path)).await
+        static_files::handle_spa_fallback(State(state), None, Uri::from_static(path)).await
     }
 
     async fn static_route_response(
@@ -8071,6 +8184,7 @@ path = "{trigger_path}"
         let body = health_body(&get("/health").await);
         assert_eq!(body["status"], "ok");
         assert_eq!(body["require_pairing"], false);
+        assert!(body.get("chat_transport").is_none());
         assert_eq!(
             body["runtime"]["components"][component]["status"], "starting",
             "{body}"
@@ -8118,6 +8232,7 @@ path = "{trigger_path}"
         assert!(tools.starts_with("HTTP/1.1 200"), "{tools}");
         let body = health_body(&get("/health").await);
         assert_eq!(body["status"], "ok");
+        assert_eq!(body["chat_transport"], "legacy");
         assert_eq!(
             body["runtime"]["components"][component]["status"], "starting",
             "{body}"
@@ -16958,6 +17073,7 @@ backend = "markdown"
             explicitly_addressed: false,
             conversation_scope: Default::default(),
             references: Vec::new(),
+            merged_message_ids: Vec::new(),
             voice_origin: false,
         }
     }
@@ -18076,5 +18192,81 @@ mod gmail_bearer_tests {
     #[test]
     fn missing_bearer_never_matches_a_configured_secret() {
         assert!(!gmail_bearer_matches("", "s3cret-token"));
+    }
+}
+
+#[cfg(test)]
+mod select_gateway_memory_tests {
+    use super::select_gateway_memory;
+    use zeroclaw_config::schema::{AliasedAgentConfig, Config, MemoryConfig};
+
+    fn config_with_backend(backend: &str, data_dir: &std::path::Path) -> Config {
+        let mut config = Config {
+            memory: MemoryConfig {
+                backend: backend.into(),
+                ..MemoryConfig::default()
+            },
+            data_dir: data_dir.to_path_buf(),
+            ..Config::default()
+        };
+        config.agents.insert(
+            "main".to_string(),
+            AliasedAgentConfig {
+                ..AliasedAgentConfig::default()
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn unknown_backend_installs_failed_memory_not_none() {
+        // A construction failure used to install NoneMemory, so
+        // `POST /api/memory` answered 200 ok while nothing was stored.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = config_with_backend("sqilte", tmp.path());
+        let mem = select_gateway_memory(&config, None);
+        assert_eq!(mem.name(), "failed", "failed builds must fail loudly");
+    }
+
+    #[test]
+    fn malformed_dotted_reference_installs_failed_memory() {
+        // `.default` used to classify as the blank-disables input and
+        // silently disable persistence.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = config_with_backend(".default", tmp.path());
+        let mem = select_gateway_memory(&config, None);
+        assert_eq!(mem.name(), "failed");
+    }
+
+    #[test]
+    fn blank_backend_installs_failed_memory() {
+        // Blank is not an explicit `none`: it must fail loudly, never
+        // select NoneMemory that acknowledges writes it never stores.
+        let tmp = tempfile::TempDir::new().unwrap();
+        for raw in ["", "   "] {
+            let config = config_with_backend(raw, tmp.path());
+            let mem = select_gateway_memory(&config, None);
+            assert_eq!(mem.name(), "failed", "backend {raw:?}");
+        }
+    }
+
+    #[test]
+    fn no_agents_still_selects_none_memory() {
+        let mut config = Config {
+            data_dir: std::env::temp_dir(),
+            ..Config::default()
+        };
+        config.agents.clear();
+        let mem = select_gateway_memory(&config, None);
+        assert_eq!(mem.name(), "none");
+    }
+
+    #[test]
+    fn healthy_markdown_backend_still_constructs() {
+        // Control: a valid backend must not be affected by the failure path.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = config_with_backend("markdown", tmp.path());
+        let mem = select_gateway_memory(&config, None);
+        assert_eq!(mem.name(), "markdown");
     }
 }

@@ -185,16 +185,7 @@ impl Tool for CronAddTool {
     }
 
     fn description(&self) -> &str {
-        "Create a scheduled cron job (shell or agent) with cron/at/after/every schedules. \
-         Use job_type='agent' with a prompt to run the AI agent on schedule. \
-         For relative one-shot reminders such as 'in 10 minutes' or 'after 2 hours', \
-         use schedule={\"kind\":\"after\",\"after_seconds\":...}; the runtime resolves it \
-         with the live clock when the tool executes. \
-         To deliver output to a configured channel, set \
-         delivery={\"mode\":\"announce\",\"channel\":\"discord\",\"to\":\"<channel_id_or_chat_id>\"}. \
-         For webhook deliveries that must thread through the originating conversation, also set \
-         delivery.thread_id=\"<reply_target>\". \
-         This is the preferred tool for sending scheduled/delayed messages to users via channels."
+        crate::i18n::get_tool_description("cron_add").unwrap_or_default()
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -280,7 +271,7 @@ impl Tool for CronAddTool {
                 },
                 "delivery": {
                     "type": "object",
-                    "description": "Optional delivery config to send job output to a channel after each run. When created from a chat turn, omitted fields default to announcing back to that conversation.",
+                    "description": crate::i18n::get_required_tool_string("tool-cron-add-param-delivery"),
                     "properties": {
                         "mode": {
                             "type": "string",
@@ -442,6 +433,7 @@ impl Tool for CronAddTool {
                     &self.security,
                     command,
                     approved,
+                    &self.config.data_dir,
                 ) {
                     return Ok(ToolResult {
                         success: false,
@@ -644,6 +636,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn output_marks_missing_delivery_as_not_configured() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        let result = tool
+            .execute(json!({
+                "schedule": { "kind": "cron", "expr": "*/5 * * * *" },
+                "job_type": "agent",
+                "prompt": "remind me to take vitamin D"
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(output["delivery"]["mode"], "none");
+        assert_eq!(output["delivery_configured"], false);
+    }
+
+    #[tokio::test]
+    async fn model_facing_contract_explains_missing_delivery() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        assert!(
+            tool.description()
+                .contains("only in supported channel turns with a reply target"),
+            "cron_add description must preserve the supported-channel delivery default"
+        );
+        assert!(
+            tool.description()
+                .contains("no channel delivery is attempted"),
+            "cron_add description must say undelivered output attempts no channel delivery"
+        );
+        assert!(
+            tool.description().contains("delivery_configured=true"),
+            "cron_add description must name the created-job evidence required before delivery claims"
+        );
+        assert_eq!(
+            tool.description(),
+            crate::i18n::get_tool_description("cron_add").unwrap_or_default(),
+            "native cron_add specs must use the localized tool catalog"
+        );
+        let schema = tool.parameters_schema();
+        let delivery_description = schema["properties"]["delivery"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            delivery_description.contains("no channel delivery is attempted"),
+            "delivery schema must explain the no-destination fallback: {delivery_description}"
+        );
+        assert_eq!(
+            delivery_description,
+            crate::i18n::get_required_tool_string("tool-cron-add-param-delivery"),
+            "delivery schema text must come from the localized tool catalog"
+        );
+    }
+
+    #[tokio::test]
     async fn output_includes_timezone_confirmation_fields_for_explicit_cron_timezone() {
         let tmp = TempDir::new().unwrap();
         let cfg = test_config(&tmp).await;
@@ -715,6 +767,9 @@ mod tests {
             .unwrap();
 
         assert!(result.success, "{:?}", result.error);
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(output["delivery"]["mode"], "announce");
+        assert_eq!(output["delivery_configured"], true);
 
         let jobs = cron::list_jobs(&cfg).unwrap();
         assert_eq!(jobs.len(), 1);

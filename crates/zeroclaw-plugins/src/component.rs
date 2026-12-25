@@ -1618,11 +1618,11 @@ mod tests {
                 .distinguished_name
                 .push(rcgen::DnType::CommonName, name);
             ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-            let ca = ca_params.self_signed(&ca_key).expect("self-sign CA");
+            let ca = rcgen::CertifiedIssuer::self_signed(ca_params, &ca_key).expect("self-sign CA");
             let server_key = rcgen::KeyPair::generate().expect("server key");
             let server = rcgen::CertificateParams::new(vec!["service.example".to_string()])
                 .expect("server parameters")
-                .signed_by(&server_key, &ca, &ca_key)
+                .signed_by(&server_key, &ca)
                 .expect("sign server certificate");
             let server = rustls::ServerConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),

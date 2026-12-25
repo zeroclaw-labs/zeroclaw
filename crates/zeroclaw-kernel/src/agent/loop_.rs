@@ -356,6 +356,39 @@ fn interactive_context_recovery_budget(
     context_limits.model_context_window.saturating_mul(9) / 10
 }
 
+/// An install prompt replaces the entire turn. Only offer it to a caller
+/// who can act on it, never on the strength of the prompt text or CLI output mode.
+fn install_suggestion_for_turn<'a>(
+    config: &Config,
+    origin: TurnOrigin,
+    prompt: &str,
+    skills: &[crate::ports::skills::Skill],
+    effective_tools: impl Iterator<Item = &'a str>,
+    channels: &tools::PerToolChannelHandle,
+) -> Option<String> {
+    if !config.skills.install_suggestions.enabled
+        || !matches!(origin, TurnOrigin::Interactive | TurnOrigin::Channel)
+    {
+        return None;
+    }
+
+    // seed_channel_handles always populates the reaction handle, even without
+    // the tool. Multi-instance maps may have no bare key; never match aliases.
+    crate::ports::skills::skill_port().render_install_suggestion_with_channels(
+        prompt,
+        skills,
+        &effective_tools.collect::<Vec<_>>(),
+        &config.data_dir,
+        &config.skills.extra_registries,
+        &|name| {
+            channels
+                .read()
+                .values()
+                .any(|channel| channel.name().eq_ignore_ascii_case(name))
+        },
+    )
+}
+
 /// The single autosave decision for a turn's user-side text, shared by both
 /// store sites in this file so the gates cannot drift apart.
 ///
@@ -1320,6 +1353,11 @@ async fn agent_turn_with_sop_reassembly(
                 tools_registry,
                 observer,
                 silent,
+                // This wrapper serves channel/daemon turns only; the entry's
+                // declared posture never reaches here, so it stays explicit
+                // false rather than an accidental `!silent` (see
+                // `ResolvedIo::live_sop_interactive`).
+                live_sop_interactive: false,
                 approval,
                 multimodal_config,
                 config,
@@ -2136,6 +2174,11 @@ async fn run_inner(
                 runtime: runtime.clone(),
                 caller_allowed: allowed_tools.as_deref(),
                 connect_mcp: true,
+                // Foreground operator entry: `agent::run` receives the
+                // entry-declared interactive posture (the CLI passes true;
+                // daemon, cron and channel callers pass false through the
+                // same parameter).
+                interactive,
                 connect_peripherals: true,
                 // A memory-free run drops the persistent memory tools so the model
                 // cannot read or write memory even though the registry is otherwise
@@ -2376,12 +2419,12 @@ async fn run_inner(
             ));
         }
         tool_descs.push((
-        "cron_add",
-        "Create a cron job. Supports schedule kinds: cron, at, every; and job types: shell or agent.",
-    ));
+            "cron_add",
+            crate::i18n::get_tool_description("cron_add").unwrap_or_default(),
+        ));
         tool_descs.push((
             "cron_list",
-            "List all cron jobs with schedule, status, and metadata.",
+            crate::i18n::get_tool_description("cron_list").unwrap_or_default(),
         ));
         tool_descs.push(("cron_remove", "Remove a cron job by job_id."));
         tool_descs.push((
@@ -2390,7 +2433,7 @@ async fn run_inner(
     ));
         tool_descs.push((
             "cron_run",
-            "Force-run a cron job immediately and record a run history entry.",
+            crate::i18n::get_tool_description("cron_run").unwrap_or_default(),
         ));
         tool_descs.push(("cron_runs", "Show recent run history for a cron job."));
         tool_descs.push((
@@ -2623,21 +2666,17 @@ async fn run_inner(
 
             let excluded_tool_names: HashSet<&str> =
                 excluded_tools.iter().map(String::as_str).collect();
-            let runtime_capability_names = tools_registry
-                .iter()
-                .map(|tool| tool.name())
-                .filter(|name| !excluded_tool_names.contains(*name))
-                .collect::<Vec<_>>();
-            if let Some(suggestion) = crate::ports::skills::skill_port()
-                .render_missing_skill_install_suggestion(
-                    &effective_msg,
-                    &skills,
-                    &runtime_capability_names,
-                    &config.data_dir,
-                    &config.skills.extra_registries,
-                    config.skills.install_suggestions.enabled,
-                )
-            {
+            if let Some(suggestion) = install_suggestion_for_turn(
+                &config,
+                origin,
+                &effective_msg,
+                &skills,
+                tools_registry
+                    .iter()
+                    .map(|tool| tool.name())
+                    .filter(|name| !excluded_tool_names.contains(*name)),
+                &reaction_handle,
+            ) {
                 final_output = suggestion;
                 if interactive {
                     println!("{final_output}");
@@ -2777,6 +2816,7 @@ async fn run_inner(
                                         tools_registry: &tools_registry,
                                         observer: observer.as_ref(),
                                         silent: !interactive,
+                                        live_sop_interactive: interactive,
                                         approval: approval_manager.as_ref(),
                                         multimodal_config: &config.multimodal,
                                         config: Some(&config),
@@ -2830,6 +2870,7 @@ async fn run_inner(
                                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                         &config.memory,
                                         config.effective_memory_recall_limit(agent_alias),
+                                        &config.security.nat64_prefixes,
                                     ),
                                 }),
                                 ingress: IngressContext::from_parts(
@@ -3187,21 +3228,17 @@ async fn run_inner(
 
                 let excluded_tool_names: HashSet<&str> =
                     excluded_tools.iter().map(String::as_str).collect();
-                let runtime_capability_names = tools_registry
-                    .iter()
-                    .map(|tool| tool.name())
-                    .filter(|name| !excluded_tool_names.contains(*name))
-                    .collect::<Vec<_>>();
-                if let Some(suggestion) = crate::ports::skills::skill_port()
-                    .render_missing_skill_install_suggestion(
-                        &effective_input,
-                        &skills,
-                        &runtime_capability_names,
-                        &config.data_dir,
-                        &config.skills.extra_registries,
-                        config.skills.install_suggestions.enabled,
-                    )
-                {
+                if let Some(suggestion) = install_suggestion_for_turn(
+                    &config,
+                    origin,
+                    &effective_input,
+                    &skills,
+                    tools_registry
+                        .iter()
+                        .map(|tool| tool.name())
+                        .filter(|name| !excluded_tool_names.contains(*name)),
+                    &reaction_handle,
+                ) {
                     final_output = suggestion;
                     if let Err(e) = zeroclaw_api::channel::Channel::send(
                         &*cli,
@@ -3390,6 +3427,11 @@ async fn run_inner(
                                             tools_registry: &tools_registry,
                                             observer: observer.as_ref(),
                                             silent: true,
+                                            // One-shot turn: carries the
+                                            // same entry-declared posture as
+                                            // the session branch (false for
+                                            // unattended run() callers).
+                                            live_sop_interactive: interactive,
                                             approval: approval_manager.as_ref(),
                                             multimodal_config: &config.multimodal,
                                             config: Some(&config),
@@ -3457,6 +3499,7 @@ async fn run_inner(
                                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                             &config.memory,
                                             config.effective_memory_recall_limit(agent_alias),
+                                            &config.security.nat64_prefixes,
                                         ),
                                     }),
                                     ingress: IngressContext::from_parts(
@@ -4265,6 +4308,9 @@ async fn process_message_inner(
                 runtime: runtime.clone(),
                 caller_allowed: None,
                 connect_mcp: true,
+                // Channel ingress: unattended by definition, even when the
+                // daemon runs in a foreground terminal.
+                interactive: false,
                 connect_peripherals: true,
                 exclude_memory: false,
                 acp_delivery: false,
@@ -4602,17 +4648,14 @@ async fn process_message_inner(
         );
 
         let effective_msg_ref = effective_message.as_str();
-        let runtime_capability_names: Vec<&str> = effective_tool_names.iter().copied().collect();
-        if let Some(suggestion) = crate::ports::skills::skill_port()
-            .render_missing_skill_install_suggestion(
-                effective_msg_ref,
-                &skills,
-                &runtime_capability_names,
-                &config.data_dir,
-                &config.skills.extra_registries,
-                config.skills.install_suggestions.enabled,
-            )
-        {
+        if let Some(suggestion) = install_suggestion_for_turn(
+            &config,
+            ingress.origin,
+            effective_msg_ref,
+            &skills,
+            effective_tool_names.iter().copied(),
+            &reaction_handle,
+        ) {
             return Ok(suggestion);
         }
 
@@ -4739,6 +4782,7 @@ async fn process_message_inner(
                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                         &config.memory,
                         config.effective_memory_recall_limit(agent_alias),
+                        &config.security.nat64_prefixes,
                     ),
                 }),
                 Some(agent_alias),
@@ -5646,6 +5690,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
@@ -5693,6 +5738,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
@@ -5746,6 +5792,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
@@ -5782,6 +5829,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
@@ -5842,6 +5890,7 @@ mod tests {
                 excluded_tools: &[],
                 model_switch_callback: None,
                 approval: None,
+                interactive_authorization: false,
             },
             &meta,
             &observer,
@@ -6847,6 +6896,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -7145,6 +7195,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -7579,6 +7630,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -7666,6 +7718,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -7782,6 +7835,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -7954,6 +8008,7 @@ mod tests {
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: &model_provider,
                         provider_name: "mock-provider",
@@ -8054,6 +8109,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -8153,6 +8209,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -8237,6 +8294,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -8324,6 +8382,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -8412,6 +8471,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "scripted",
@@ -8487,6 +8547,7 @@ mod tests {
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: &model_provider,
                         provider_name: "scripted",
@@ -8553,6 +8614,7 @@ mod tests {
             trust: zeroclaw_api::ingress::TrustClass::Untrusted,
             origin: zeroclaw_api::ingress::TurnOrigin::Channel,
             internal_principal: None,
+            thread_ts: None,
         })
         .await;
 
@@ -8685,6 +8747,7 @@ mod tests {
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: &model_provider,
                         provider_name: "scripted",
@@ -8820,6 +8883,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -8907,6 +8971,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "scripted",
@@ -8993,6 +9058,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -9164,6 +9230,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -9335,6 +9402,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -9558,6 +9626,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -9699,6 +9768,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -9881,6 +9951,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -9999,6 +10070,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10101,6 +10173,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10195,6 +10268,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10297,6 +10371,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10402,6 +10477,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10513,6 +10589,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10616,6 +10693,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10803,6 +10881,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -10949,6 +11028,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -11065,6 +11145,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -11167,6 +11248,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -11273,6 +11355,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -11381,6 +11464,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -11507,6 +11591,7 @@ mod tests {
                         sop_reassembly: None,
                         capability_binding: None,
                         exec: ResolvedAgentExecution {
+                            live_sop_interactive: false,
                             model_access: ResolvedModelAccess {
                                 model_provider: &model_provider,
                                 provider_name: "mock-provider",
@@ -11607,6 +11692,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -11714,6 +11800,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -11822,6 +11909,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -11913,6 +12001,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12010,6 +12099,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12136,6 +12226,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12266,6 +12357,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12384,6 +12476,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12464,7 +12557,9 @@ mod tests {
             chat_calls: Arc::clone(&chat_calls),
         };
         let tools_registry =
-            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(
+                EmptySuccessTool,
+            )]);
         let mut history = vec![
             ChatMessage::system("test-system"),
             ChatMessage::user("stream an answer"),
@@ -12480,6 +12575,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -12552,6 +12648,13 @@ mod tests {
             other => panic!("expected visible Chunk event, got {other:?}"),
         }
 
+        // The provider has no native tool interface. Its prompt-based
+        // tools still require verification before the user continues.
+        let projected = super::project_cli_terminal_completion_error(error, &Default::default());
+        assert_eq!(
+            projected.to_string(),
+            crate::i18n::get_required_cli_string("turn-interrupted-verify-work")
+        );
         assert_eq!(history.len(), 3);
         assert_eq!(history[2].role, "assistant");
         assert_eq!(history[2].content, expected_content);
@@ -12580,6 +12683,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12663,6 +12767,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12747,6 +12852,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12831,6 +12937,7 @@ mod tests {
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -12917,6 +13024,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13007,6 +13115,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13109,6 +13218,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13195,6 +13305,7 @@ Done."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13284,6 +13395,7 @@ Done."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13371,6 +13483,7 @@ Done."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13459,6 +13572,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13604,6 +13718,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13700,6 +13815,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13799,6 +13915,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -13921,6 +14038,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -14056,6 +14174,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -14161,6 +14280,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -14277,6 +14397,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -14404,6 +14525,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14493,6 +14615,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14532,6 +14655,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14575,6 +14699,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14618,6 +14743,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14704,6 +14830,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14788,6 +14915,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14875,6 +15003,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -14966,6 +15095,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -15051,6 +15181,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -15139,6 +15270,7 @@ This is an example, not an invocation."#;
             &provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -15199,6 +15331,7 @@ This is an example, not an invocation."#;
                     sop_reassembly: None,
                     capability_binding: None,
                     exec: ResolvedAgentExecution {
+                        live_sop_interactive: false,
                         model_access: ResolvedModelAccess {
                             model_provider: &model_provider,
                             provider_name: "mock-provider",
@@ -15322,6 +15455,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -15435,6 +15569,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -15548,6 +15683,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -15648,6 +15784,7 @@ This is an example, not an invocation."#;
             &model_provider,
             &messages,
             Some(&tools),
+            &std::collections::HashSet::new(),
             "mock-model",
             Some(0.0),
             None,
@@ -15719,6 +15856,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &router,
                     provider_name: "router",
@@ -17602,6 +17740,7 @@ This is an example, not an invocation."#;
             &model_provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "deepseek-v4-pro",
             Some(0.2),
             None,
@@ -17698,6 +17837,7 @@ This is an example, not an invocation."#;
             &model_provider,
             &messages,
             None,
+            &std::collections::HashSet::new(),
             "deepseek-v4-flash",
             Some(0.2),
             None,
@@ -18275,6 +18415,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -18440,6 +18581,7 @@ This is an example, not an invocation."#;
                     output_tokens: Some(200),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             }]))),
@@ -18469,6 +18611,7 @@ This is an example, not an invocation."#;
                     sop_reassembly: None,
                     capability_binding: None,
                     exec: ResolvedAgentExecution {
+                        live_sop_interactive: false,
                         model_access: ResolvedModelAccess {
                             model_provider: &model_provider,
                             provider_name: "mock-provider",
@@ -18553,6 +18696,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(5),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18564,6 +18708,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(7),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18599,6 +18744,7 @@ This is an example, not an invocation."#;
                     capability_binding: None,
                     served_route_sink: None,
                     exec: ResolvedAgentExecution {
+                        live_sop_interactive: false,
                         model_access: ResolvedModelAccess {
                             model_provider: &provider,
                             provider_name: "reliable-test",
@@ -18770,6 +18916,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(4),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18781,6 +18928,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(7),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
+                ..Default::default()
             }),
             reasoning_content: None,
         };
@@ -18819,6 +18967,7 @@ This is an example, not an invocation."#;
                     sop_reassembly: None,
                     capability_binding: None,
                     exec: ResolvedAgentExecution {
+                        live_sop_interactive: false,
                         model_access: ResolvedModelAccess {
                             model_provider: &provider,
                             provider_name: "reliable-test",
@@ -18954,6 +19103,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "scripted",
@@ -19060,6 +19210,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "recording-provider",
@@ -19190,6 +19341,7 @@ This is an example, not an invocation."#;
                     sop_reassembly: None,
                     capability_binding: None,
                     exec: ResolvedAgentExecution {
+                        live_sop_interactive: false,
                         model_access: ResolvedModelAccess {
                             model_provider: &model_provider,
                             provider_name: "mock-provider",
@@ -19279,6 +19431,7 @@ This is an example, not an invocation."#;
                     output_tokens: Some(100),
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             }]))),
@@ -19293,6 +19446,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -19395,6 +19549,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "anthropic.personal",
@@ -20977,6 +21132,7 @@ This is an example, not an invocation."#;
 
         let assembled = crate::tools::scoped::ScopedToolRegistry::assemble(
             crate::tools::scoped::ScopedAssembly {
+                interactive: false,
                 config: &config,
                 agent_alias: "test",
                 security: &policy,
@@ -21234,6 +21390,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &model_provider,
                     provider_name: "mock-provider",
@@ -21337,6 +21494,7 @@ This is an example, not an invocation."#;
                     sop_reassembly: None,
                     capability_binding: None,
                     exec: ResolvedAgentExecution {
+                        live_sop_interactive: false,
                         model_access: ResolvedModelAccess {
                             model_provider: &model_provider,
                             provider_name: "mock-provider",
@@ -21552,6 +21710,7 @@ This is an example, not an invocation."#;
                         output_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -21616,6 +21775,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -21829,6 +21989,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -21938,6 +22099,7 @@ This is an example, not an invocation."#;
             sop_reassembly: None,
             capability_binding: None,
             exec: ResolvedAgentExecution {
+                live_sop_interactive: false,
                 model_access: ResolvedModelAccess {
                     model_provider: &provider,
                     provider_name: "mock-provider",
@@ -22158,6 +22320,7 @@ This is an example, not an invocation."#;
                         output_tokens: Some(10),
                         cached_input_tokens: None,
                         cache_creation_input_tokens: None,
+                        ..Default::default()
                     }),
                     reasoning_content: None,
                 })
@@ -22239,6 +22402,12 @@ This is an example, not an invocation."#;
             HookBudgetScenario::PlainToNativeFloor | HookBudgetScenario::SummaryFloor
         );
         let floor = over_soft_budget && !allow_soft_floor;
+        // The fail-closed floor gate counts native tool schemas in the
+        // non-droppable floor, so the PlainToNative soft-floor shape — schema
+        // floor above the operator budget, budget below model capacity — is
+        // now refused before dispatch instead of reaching the provider.
+        let budget_refusal =
+            matches!(scenario, HookBudgetScenario::PlainToNativeFloor) && allow_soft_floor;
         let capacity = if floor { budget } else { 32_768 };
         let hook_calls = Arc::new(AtomicUsize::new(0));
         let mut hooks = HookRunner::new();
@@ -22262,6 +22431,7 @@ This is an example, not an invocation."#;
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: &provider,
                         provider_name: "budget-provider",
@@ -22361,6 +22531,23 @@ This is an example, not an invocation."#;
                 exceeded.raw_estimated_tokens <= exceeded.estimated_tokens,
                 "calibration only ever scales the total up"
             );
+        } else if budget_refusal {
+            let error = result.expect_err(
+                "a native-schema floor at the operator budget must fail closed \
+                 before the provider call",
+            );
+            let refusal = error
+                .chain()
+                .find_map(|source| {
+                    source.downcast_ref::<crate::agent::turn::SystemPromptFloorExceedsBudget>()
+                })
+                .expect("the budget refusal must retain its typed cause");
+            assert_eq!(refusal.context_token_budget, budget);
+            assert!(
+                refusal.system_floor_tokens >= budget,
+                "the reported floor must cover the native tool schemas, got {}",
+                refusal.system_floor_tokens
+            );
         } else {
             let text = result.expect("request must fit");
             if summary {
@@ -22375,7 +22562,11 @@ This is an example, not an invocation."#;
             "one hook per preparation"
         );
         let captured = requests.lock().unwrap();
-        assert_eq!(captured.len(), if floor { 1 } else { 2 });
+        assert_eq!(
+            captured.len(),
+            if floor || budget_refusal { 1 } else { 2 },
+            "a refused turn must not dispatch the schema-heavy follow-up request"
+        );
         assert_eq!(captured[0].model, first_model);
         for request in captured.iter() {
             let tokens = estimate_history_tokens(&request.messages) + request.schema_tokens;
@@ -22384,7 +22575,7 @@ This is an example, not an invocation."#;
                 "an oversized request reached the provider"
             );
         }
-        if !floor {
+        if !floor && !budget_refusal {
             let next = &captured[1];
             assert_eq!(next.model, next_model);
             assert!(
@@ -22472,13 +22663,16 @@ This is an example, not an invocation."#;
                 "failed summary must not append a synthetic user turn"
             );
         }
+        // A budget refusal happens at the pre-dispatch gate, before any whole-
+        // turn trim: the older turn stays and no crumb or trim event is
+        // written.
         assert_eq!(
             history
                 .iter()
                 .any(|m| m.content.starts_with("retained older turn")),
-            untrimmed,
+            untrimmed || budget_refusal,
         );
-        assert_eq!(crumb_present, !untrimmed);
+        assert_eq!(crumb_present, !untrimmed && !budget_refusal);
         let mut trims = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
             if let zeroclaw_api::agent::TurnEvent::HistoryTrimmed {
@@ -22491,7 +22685,7 @@ This is an example, not an invocation."#;
                 trims.push((tokens_after, tokens_after_source, unsatisfiable_floor));
             }
         }
-        assert_eq!(trims.len(), usize::from(!untrimmed));
+        assert_eq!(trims.len(), usize::from(!untrimmed && !budget_refusal));
         if let Some((tokens_after, source, unsatisfiable)) = trims.first() {
             assert_eq!(*unsatisfiable, floor.then_some(true));
             assert_eq!(tokens_after.unwrap() > budget as u64, over_soft_budget);
@@ -22551,7 +22745,12 @@ This is an example, not an invocation."#;
     }
 
     #[tokio::test]
-    async fn hook_selected_native_schema_soft_floor_still_dispatches() {
+    async fn hook_selected_native_schema_soft_floor_fails_closed_before_dispatch() {
+        // The hook switches the follow-up request to a native-tools model,
+        // pushing the schema-inclusive non-droppable floor over the operator
+        // budget. The pre-dispatch gate must refuse before that request is
+        // sent — the budget is binding (below capacity), so the refusal is
+        // the typed budget error, not the model-window one.
         assert_hook_selected_request_budget(HookBudgetScenario::PlainToNativeFloor, true).await;
     }
 
@@ -22680,6 +22879,7 @@ This is an example, not an invocation."#;
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: &provider,
                         provider_name: "mock-provider",
@@ -22806,6 +23006,7 @@ This is an example, not an invocation."#;
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: if streaming {
                             &stream_provider
@@ -22929,10 +23130,14 @@ This is an example, not an invocation."#;
 
     #[tokio::test]
     async fn soft_context_floor_dispatches_the_complete_latest_turn() {
-        assert_context_floor_dispatch(100, 32_768, context_floor_history(), true, false).await;
+        // The budget stays above the non-droppable system floor (~1,007
+        // tokens) so the fail-closed floor gate does not refuse the turn
+        // outright; the newest turn alone still exceeds it, so the
+        // pre-dispatch gate cannot trim the turn away either.
+        assert_context_floor_dispatch(2_000, 32_768, context_floor_history(), true, false).await;
         let history = context_floor_history();
         let exact_capacity = estimate_history_tokens(&history);
-        assert_context_floor_dispatch(100, exact_capacity, history, true, false).await;
+        assert_context_floor_dispatch(2_000, exact_capacity, history, true, false).await;
     }
 
     #[tokio::test]
@@ -22970,7 +23175,9 @@ This is an example, not an invocation."#;
 
     #[tokio::test]
     async fn streaming_context_floor_uses_model_capacity_not_the_soft_budget() {
-        assert_context_floor_dispatch(100, 32_768, context_floor_history(), true, true).await;
+        // 2_000 stays above the system floor (~1,007 tokens), so the
+        // fail-closed floor gate leaves the turn to the capacity check.
+        assert_context_floor_dispatch(2_000, 32_768, context_floor_history(), true, true).await;
         assert_context_floor_dispatch(100, 100, context_floor_history(), false, true).await;
         assert_context_floor_dispatch(0, 100, context_floor_history(), false, true).await;
     }
@@ -23082,6 +23289,7 @@ This is an example, not an invocation."#;
                 sop_reassembly: None,
                 capability_binding: None,
                 exec: ResolvedAgentExecution {
+                    live_sop_interactive: false,
                     model_access: ResolvedModelAccess {
                         model_provider: &provider,
                         provider_name: "mock-provider",
@@ -23393,6 +23601,7 @@ This is an example, not an invocation."#;
                 output_tokens: Some(20),
                 cached_input_tokens: Some(0),
                 cache_creation_input_tokens: None,
+                ..Default::default()
             };
             let model_provider = ScriptedModelProvider::from_text_with_usage("done", usage);
             let tools_registry =

@@ -9,6 +9,27 @@ const NOTION_VERSION: &str = "2022-06-28";
 const NOTION_REQUEST_TIMEOUT_SECS: u64 = 30;
 /// Maximum number of characters to include from an error response body.
 const MAX_ERROR_BODY_CHARS: usize = 500;
+/// Maximum size of a Notion API response body in bytes (2 MiB).
+const NOTION_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Most bytes read from a non-success response body; only the first
+/// [`MAX_ERROR_BODY_CHARS`] characters are shown.
+const NOTION_MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+
+/// Truncate `s` so the result, including the trailing "...", is at most
+/// `max_bytes` bytes, cutting on a UTF-8 character boundary.
+fn truncate_to_byte_limit(mut s: String, max_bytes: usize) -> String {
+    const ELLIPSIS: &str = "...";
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut cut = max_bytes.saturating_sub(ELLIPSIS.len());
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+    s.push_str(ELLIPSIS);
+    s
+}
 
 /// Tool for interacting with the Notion API — query databases, read/create/update pages,
 /// and search the workspace. Each action is gated by the appropriate security operation
@@ -50,6 +71,41 @@ impl NotionTool {
         Ok(headers)
     }
 
+    /// Parse and validate a JSON response from the Notion API with a bounded body reader.
+    async fn parse_json_response(
+        resp: reqwest::Response,
+        op: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let status = resp.status();
+        if !status.is_success() {
+            // Error bodies are bounded too: a hostile or broken endpoint must not
+            // make the tool read an unbounded stream just to build a message.
+            let (text, _) =
+                crate::helpers::response_body::read_text(resp, Some(NOTION_MAX_ERROR_BODY_BYTES))
+                    .await
+                    .unwrap_or_default();
+            let truncated =
+                crate::util_helpers::truncate_with_ellipsis(&text, MAX_ERROR_BODY_CHARS);
+            anyhow::bail!("Notion {op} failed ({status}): {truncated}");
+        }
+        let body =
+            crate::helpers::response_body::read_bounded(resp, Some(NOTION_MAX_RESPONSE_BYTES))
+                .await?;
+        if body.overflowed {
+            anyhow::bail!(
+                "{}",
+                crate::i18n::get_required_tool_string_with_args(
+                    "tool-notion-error-response-too-large",
+                    &[
+                        ("operation", op),
+                        ("limit", &NOTION_MAX_RESPONSE_BYTES.to_string()),
+                    ],
+                )
+            );
+        }
+        serde_json::from_slice(&body.bytes).map_err(Into::into)
+    }
+
     /// Query a Notion database with an optional filter.
     async fn query_database(
         &self,
@@ -69,14 +125,7 @@ impl NotionTool {
             .timeout(std::time::Duration::from_secs(NOTION_REQUEST_TIMEOUT_SECS))
             .send()
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let truncated =
-                crate::util_helpers::truncate_with_ellipsis(&text, MAX_ERROR_BODY_CHARS);
-            anyhow::bail!("Notion query_database failed ({status}): {truncated}");
-        }
-        resp.json().await.map_err(Into::into)
+        Self::parse_json_response(resp, "query_database").await
     }
 
     /// Read a single Notion page by ID.
@@ -89,14 +138,7 @@ impl NotionTool {
             .timeout(std::time::Duration::from_secs(NOTION_REQUEST_TIMEOUT_SECS))
             .send()
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let truncated =
-                crate::util_helpers::truncate_with_ellipsis(&text, MAX_ERROR_BODY_CHARS);
-            anyhow::bail!("Notion read_page failed ({status}): {truncated}");
-        }
-        resp.json().await.map_err(Into::into)
+        Self::parse_json_response(resp, "read_page").await
     }
 
     /// Create a new Notion page, optionally within a database.
@@ -118,14 +160,7 @@ impl NotionTool {
             .timeout(std::time::Duration::from_secs(NOTION_REQUEST_TIMEOUT_SECS))
             .send()
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let truncated =
-                crate::util_helpers::truncate_with_ellipsis(&text, MAX_ERROR_BODY_CHARS);
-            anyhow::bail!("Notion create_page failed ({status}): {truncated}");
-        }
-        resp.json().await.map_err(Into::into)
+        Self::parse_json_response(resp, "create_page").await
     }
 
     /// Update an existing Notion page's properties.
@@ -144,14 +179,7 @@ impl NotionTool {
             .timeout(std::time::Duration::from_secs(NOTION_REQUEST_TIMEOUT_SECS))
             .send()
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let truncated =
-                crate::util_helpers::truncate_with_ellipsis(&text, MAX_ERROR_BODY_CHARS);
-            anyhow::bail!("Notion update_page failed ({status}): {truncated}");
-        }
-        resp.json().await.map_err(Into::into)
+        Self::parse_json_response(resp, "update_page").await
     }
 
     /// Search the Notion workspace by query string.
@@ -166,14 +194,7 @@ impl NotionTool {
             .timeout(std::time::Duration::from_secs(NOTION_REQUEST_TIMEOUT_SECS))
             .send()
             .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let truncated =
-                crate::util_helpers::truncate_with_ellipsis(&text, MAX_ERROR_BODY_CHARS);
-            anyhow::bail!("Notion search failed ({status}): {truncated}");
-        }
-        resp.json().await.map_err(Into::into)
+        Self::parse_json_response(resp, "search").await
     }
 }
 
@@ -329,13 +350,16 @@ impl Tool for NotionTool {
         };
 
         match result {
-            Ok(value) => Ok(ToolResult {
-                success: true,
-                output: serde_json::to_string_pretty(&value)
-                    .unwrap_or_else(|_| value.to_string())
-                    .into(),
-                error: None,
-            }),
+            Ok(value) => {
+                let pretty =
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+                let output = truncate_to_byte_limit(pretty, NOTION_MAX_RESPONSE_BYTES);
+                Ok(ToolResult {
+                    success: true,
+                    output: output.into(),
+                    error: None,
+                })
+            }
             Err(e) => Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -448,5 +472,128 @@ mod tests {
             .unwrap();
         assert!(!result.success);
         assert!(result.error.as_deref().unwrap().contains("properties"));
+    }
+
+    #[tokio::test]
+    async fn parse_json_response_rejects_oversized_payload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        zeroclaw_spawn::spawn!(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let mut buffer = [0_u8; 1024];
+                let read = stream.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            // Send chunk exceeding 2 MiB limit
+            let chunk = vec![b' '; NOTION_MAX_RESPONSE_BYTES + 1024];
+            let _ = stream
+                .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                .await;
+            let _ = stream.write_all(&chunk).await;
+            let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+        });
+
+        let resp = reqwest::get(format!("http://{addr}")).await.unwrap();
+        let err = NotionTool::parse_json_response(resp, "test")
+            .await
+            .expect_err("oversized response must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("response exceeded") && msg.contains("test"),
+            "expected size limit error, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_json_response_bounds_error_body_read() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const STREAM_BYTES: usize = 64 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let written = Arc::new(AtomicUsize::new(0));
+        let written_by_server = Arc::clone(&written);
+
+        let server = zeroclaw_spawn::spawn!(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let mut buffer = [0_u8; 1024];
+                let read = stream.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            if stream
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let chunk = vec![b'e'; 64 * 1024];
+            while written_by_server.load(Ordering::Relaxed) < STREAM_BYTES {
+                let header = format!("{:x}\r\n", chunk.len());
+                if stream.write_all(header.as_bytes()).await.is_err()
+                    || stream.write_all(&chunk).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+                written_by_server.fetch_add(chunk.len(), Ordering::Relaxed);
+            }
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+        });
+
+        let resp = reqwest::get(format!("http://{addr}")).await.unwrap();
+        let err = NotionTool::parse_json_response(resp, "test")
+            .await
+            .expect_err("error status must fail");
+        assert!(err.to_string().contains("500"), "got: {err}");
+        let _ = server.await;
+        let sent = written.load(Ordering::Relaxed);
+        assert!(
+            sent < STREAM_BYTES / 4,
+            "error body must be read with a bound; server wrote {sent} bytes"
+        );
+    }
+
+    #[test]
+    fn truncate_to_byte_limit_keeps_short_strings() {
+        assert_eq!(truncate_to_byte_limit("abc".into(), 3), "abc");
+    }
+
+    #[test]
+    fn truncate_to_byte_limit_respects_byte_cap_with_multibyte_text() {
+        // 3-byte chars: char count is well under the limit, byte count is not.
+        let input = "\u{20AC}".repeat(100);
+        let out = truncate_to_byte_limit(input, 50);
+        assert!(out.len() <= 50, "len {} exceeds cap", out.len());
+        assert!(out.ends_with("..."));
+        assert_eq!(out.trim_end_matches("...").chars().count(), 15);
+    }
+
+    #[test]
+    fn truncate_to_byte_limit_includes_ellipsis_in_budget() {
+        let out = truncate_to_byte_limit("a".repeat(20), 10);
+        assert_eq!(out, "aaaaaaa...");
     }
 }
