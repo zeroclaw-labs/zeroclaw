@@ -24,6 +24,10 @@ use zeroclaw_config::schema::SearchMode;
 
 /// Maximum allowed open timeout (seconds) to avoid unreasonable waits.
 const SQLITE_OPEN_TIMEOUT_CAP_SECS: u64 = 300;
+/// Maximum distinct terms in one FTS5 MATCH expression. Bounds the BM25
+/// evaluation cost when a caller passes an unusually long recall query; the
+/// query runs under the connection mutex and must not stall concurrent stores.
+const MAX_FTS5_QUERY_TERMS: usize = 64;
 static SQLITE_MEMORY_STARTUP_LOCK: StdMutex<()> = StdMutex::new(());
 
 fn acquire_sqlite_startup_lock() -> MutexGuard<'static, ()> {
@@ -892,12 +896,8 @@ impl SqliteMemory {
         session_id: Option<&str>,
         allowed_agent_ids: Option<&[String]>,
     ) -> anyhow::Result<Vec<(String, f32)>> {
-        // Escape FTS5 special chars and build query
-        let fts_query: String = query
-            .split_whitespace()
-            .map(Self::fts5_term_query)
-            .collect::<Vec<_>>()
-            .join(" OR ");
+        // Escape FTS5 special chars and build a bounded MATCH expression.
+        let fts_query = Self::build_fts5_match_query(query);
 
         if fts_query.is_empty() {
             return Ok(Vec::new());
@@ -961,6 +961,25 @@ impl SqliteMemory {
             results.push(row?);
         }
         Ok(results)
+    }
+
+    /// Build a bounded FTS5 MATCH expression from a raw recall query:
+    /// ASCII case-insensitive token dedup preserves the first spelling, and
+    /// the OR chain stops at [`MAX_FTS5_QUERY_TERMS`] distinct terms. Each term
+    /// goes through [`Self::fts5_term_query`] so syntax quoting stays intact.
+    fn build_fts5_match_query(query: &str) -> String {
+        let mut seen = std::collections::HashSet::new();
+        let mut terms = Vec::new();
+        for term in query.split_whitespace() {
+            if !seen.insert(term.to_ascii_lowercase()) {
+                continue;
+            }
+            terms.push(Self::fts5_term_query(term));
+            if terms.len() >= MAX_FTS5_QUERY_TERMS {
+                break;
+            }
+        }
+        terms.join(" OR ")
     }
 
     fn fts5_term_query(term: &str) -> String {
@@ -4786,6 +4805,87 @@ mod tests {
                 hit.key
             );
         }
+    }
+
+    #[test]
+    fn fts5_match_query_dedupes_and_caps_terms() {
+        let repeated = (0..5_000)
+            .map(|i| format!("Token{}", i % 16))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let query = SqliteMemory::build_fts5_match_query(&repeated);
+        assert_eq!(
+            query.matches(" OR ").count() + 1,
+            16,
+            "ASCII case-insensitive duplicates collapse to one OR term each: {query}"
+        );
+
+        let mixed = SqliteMemory::build_fts5_match_query("Alpha alpha ALPHA beta");
+        assert_eq!(mixed, "\"Alpha\" OR \"beta\"");
+
+        let many = (0..1_000)
+            .map(|i| format!("term{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let capped = SqliteMemory::build_fts5_match_query(&many);
+        assert_eq!(
+            capped.matches(" OR ").count() + 1,
+            MAX_FTS5_QUERY_TERMS,
+            "OR term chain must stop at the cap"
+        );
+
+        assert_eq!(
+            SqliteMemory::build_fts5_match_query("prefix* \"quoted\""),
+            "\"prefix\"* OR \"\"\"quoted\"\"\"",
+            "fts5_term_query quoting and prefix wildcard must stay intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_attachment_preview_recall_completes_and_does_not_block_store() {
+        let (_tmp, mem) = temp_sqlite();
+        for i in 0..32 {
+            mem.store(
+                &format!("preview_match_{i}"),
+                &format!("repeated preview token alpha beta row {i}"),
+                MemoryCategory::Core,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let preview = format!(
+            "summarize [FILE:notes.txt]\n```txt\n{}\n```",
+            "repeated preview token alpha beta ".repeat(1_600)
+        );
+        assert!(preview.len() > 50_000, "preview fixture must be ~50KB");
+
+        let recall = mem.recall(&preview, 10, None, None, None);
+        let store = mem.store(
+            "saved_during_recall",
+            "concurrent write while recall runs",
+            MemoryCategory::Core,
+            None,
+        );
+        let (recalled, stored) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(recall, store)
+        })
+        .await
+        .expect("a giant attachment preview must not stall recall or block a concurrent store");
+        let recalled = recalled.unwrap();
+        stored.unwrap();
+        assert!(
+            !recalled.is_empty(),
+            "the matching preview rows must exercise BM25 scoring"
+        );
+        assert_eq!(
+            mem.get("saved_during_recall")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "concurrent write while recall runs"
+        );
     }
 
     /// With keyword reach on, a session-scoped recall on the BM25-only path

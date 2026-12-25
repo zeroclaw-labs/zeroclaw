@@ -217,8 +217,10 @@ fn build_rerank_config(
 pub struct TurnMemory<'a> {
     /// The agent's memory backend for this turn.
     pub handle: &'a dyn Memory,
-    /// The RAW user message to recall against (before any timestamp or
-    /// site-added prefix reaches the history message).
+    /// The user-message text to recall against (before any timestamp or
+    /// site-added prefix reaches the history message). Channel turns may pass
+    /// a bounded, attachment-stripped derivative so large previews do not
+    /// become recall queries.
     pub query: String,
     /// Session scopes to recall from (multi-scope recalls are key-deduped
     /// in order). Empty means one unscoped recall.

@@ -356,15 +356,53 @@ fn configured_provider_allowed_for_turn(
         || attempt_allowlist.is_none_or(|allowed| allowed.contains(provider_ref))
 }
 
-fn effort_routing_classification_content(message: &str) -> String {
-    static ATTACHMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| {
-            regex::Regex::new(
-                r"(?i)\[\s*(?:IMAGE|PHOTO|DOCUMENT|FILE|VIDEO|AUDIO|VOICE|LOCATION)\s*:[^\]]+\]",
-            )
-            .expect("attachment marker regex must compile")
-        });
+/// Maximum characters of the raw user message kept as the automatic memory
+/// recall query. A giant attachment preview must never become the raw FTS5
+/// retrieval query; the memory crate also caps/dedupes terms defensively.
+const MAX_MEMORY_RECALL_QUERY_CHARS: usize = 512;
 
+/// Inline attachment markers stripped before a message becomes an automatic
+/// memory recall query or an effort-routing classification input.
+static ATTACHMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\[\s*(?:IMAGE|PHOTO|DOCUMENT|FILE|VIDEO|AUDIO|VOICE|LOCATION|ATTACHMENT)\s*:[^\]]*\]",
+    )
+    .expect("attachment marker regex must compile")
+});
+
+/// Build the automatic memory recall query from a raw turn message: drop
+/// inline attachment markers and the fenced preview body attached to a
+/// `[FILE:...]` marker, collapse whitespace, then cap the length. The greedy
+/// match consumes embedded code fences inside a Markdown preview through the
+/// preview's final closing fence.
+fn memory_recall_query(raw: &str) -> String {
+    static FILE_PREVIEW_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)\[\s*FILE\s*:[^\]]*\]\s*```[^\n]*\n.*```")
+            .expect("file preview regex must compile")
+    });
+
+    let without_preview = FILE_PREVIEW_RE.replace_all(raw, " ");
+    let without_markers = ATTACHMENT_MARKER_RE.replace_all(&without_preview, " ");
+    let compact = without_markers
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    compact
+        .chars()
+        .take(MAX_MEMORY_RECALL_QUERY_CHARS)
+        .collect()
+}
+
+/// Return the automatic recall query only when auto-recall is enabled and the
+/// normalized message still contains searchable text. Attachment-only turns
+/// must not fall through to the memory backend's empty-query recent-entries
+/// path.
+fn automatic_memory_recall_query(raw: &str, auto_recall_enabled: bool) -> Option<String> {
+    let query = memory_recall_query(raw);
+    (auto_recall_enabled && !query.is_empty()).then_some(query)
+}
+
+fn effort_routing_classification_content(message: &str) -> String {
     ATTACHMENT_MARKER_RE
         .replace_all(message, "")
         .trim()
@@ -12283,6 +12321,12 @@ async fn process_channel_message_body(
             loop_knobs.provider_attempt_allowlist = attempt_allowlist.clone();
             // Cancel only this attempt's work; the received token may be the channel generation.
             let tool_loop_cancel = cancellation_token.child_token();
+            let memory_query = automatic_memory_recall_query(
+                &msg.content,
+                runtime_defaults
+                    .config
+                    .effective_memory_auto_recall(&ctx.agent_alias),
+            );
             let tool_loop = Box::pin(zeroclaw_runtime::agent::loop_::run_tool_call_loop_with_recovery(ToolLoop {
                 exec: ResolvedAgentExecution::resolve(
                     ResolvedModelAccess {
@@ -12348,11 +12392,9 @@ async fn process_channel_message_body(
                 image_cache: None,
                 memory: Some(zeroclaw_runtime::agent::memory_inject::TurnMemory {
                     handle: ctx.memory.as_ref(),
-                    query: msg.content.clone(),
+                    query: memory_query.clone().unwrap_or_default(),
                     sessions: memory_sessions.clone(),
-                    suppress: !runtime_defaults
-                        .config
-                        .effective_memory_auto_recall(&ctx.agent_alias),
+                    suppress: memory_query.is_none(),
                     // From this turn's config snapshot, so an accepted reload
                     // (endpoint removed, guard tightened, floor changed)
                     // reaches the next turn without a restart.
@@ -63197,6 +63239,70 @@ This is an example JSON object for profile settings."#;
         assert_eq!(
             turns[4].content, "[IMAGE:/tmp/media/current.png] and this?",
             "current turn is never collapsed"
+        );
+    }
+
+    #[test]
+    fn memory_recall_query_strips_giant_attachment_preview() {
+        let repeated = "attachment preview repeated token ".repeat(1500);
+        let raw = format!(
+            "summarize this file\n[Document: notes.txt] /tmp/lark_files/notes.txt\n[FILE:notes.txt]\n```txt\n{repeated}\n```"
+        );
+
+        let query = memory_recall_query(&raw);
+
+        assert!(
+            query.contains("summarize this file"),
+            "user prose must survive: {query}"
+        );
+        assert!(
+            !query.contains("attachment preview repeated token"),
+            "fenced attachment preview body must be stripped: {query}"
+        );
+        assert!(
+            !query.contains("[FILE:") && !query.contains("[Document:"),
+            "attachment markers must be stripped: {query}"
+        );
+        assert!(
+            query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS,
+            "recall query must stay bounded, got {} chars",
+            query.chars().count()
+        );
+    }
+
+    #[test]
+    fn memory_recall_query_caps_plain_oversized_message() {
+        let raw = "word ".repeat(10_000);
+        let query = memory_recall_query(&raw);
+        assert!(query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+        assert!(query.split_whitespace().count() > 0);
+    }
+
+    #[test]
+    fn memory_recall_query_strips_embedded_fences_in_markdown_preview() {
+        let raw = "summarize this\n[FILE:readme.md]\n```md\n# Title\n```rust\nlet x = 1;\n```\nsecret trailing attachment text\n```";
+        let query = memory_recall_query(&raw);
+        assert_eq!(query, "summarize this");
+        assert!(
+            !query.contains("secret trailing attachment text"),
+            "embedded fences must not leak preview body into recall: {query}"
+        );
+    }
+
+    #[test]
+    fn automatic_memory_recall_query_skips_attachment_only_turns() {
+        assert_eq!(
+            automatic_memory_recall_query("[FILE:notes.txt]\n```txt\nhello from file\n```", true),
+            None
+        );
+        assert_eq!(
+            automatic_memory_recall_query("[IMAGE:data:image/png;base64,AAAA]", true),
+            None
+        );
+        assert_eq!(automatic_memory_recall_query("summarize this", false), None);
+        assert_eq!(
+            automatic_memory_recall_query("summarize this", true).as_deref(),
+            Some("summarize this")
         );
     }
 
