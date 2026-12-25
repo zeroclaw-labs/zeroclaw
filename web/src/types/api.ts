@@ -164,6 +164,18 @@ export interface ModelStats {
   request_count: number;
 }
 
+export interface ModelSpend {
+  model: string;
+  cost_usd: number;
+}
+
+/** `period_models` on `GET /api/cost`: paid spend per model for the current UTC
+ * day and month, across all activity. Absent from the `?agent=` view. */
+export interface PeriodModelCosts {
+  daily: ModelSpend[];
+  monthly: ModelSpend[];
+}
+
 /** `conversation` on `GET /api/cost?conversation=<session_id>`: that chat's
  * ledger totals, over all time. */
 export interface ConversationCostStats {

@@ -392,6 +392,20 @@ pub struct ConversationCostStats {
     pub by_model: std::collections::HashMap<String, ModelStats>,
 }
 
+/// Paid spend attributed to one model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSpend {
+    pub model: String,
+    pub cost_usd: f64,
+}
+
+/// Paid spend per model for the current UTC day and month, costliest first.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeriodModelCosts {
+    pub daily: Vec<ModelSpend>,
+    pub monthly: Vec<ModelSpend>,
+}
+
 /// Statistics for a specific model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelStats {

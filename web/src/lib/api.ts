@@ -7,6 +7,7 @@ import type {
   DiagResult,
   MemoryEntry,
   ConversationCostStats,
+  PeriodModelCosts,
   CostBudget,
   CostSummary,
   OpenRouterCredits,
@@ -38,6 +39,7 @@ import {
   type AuthFailureReason,
 } from "./authSession";
 import { apiOrigin, basePath } from "./basePath";
+import { parsePeriodModelCosts } from "./routeUsage.logic";
 
 // ---------------------------------------------------------------------------
 // Base fetch wrapper
@@ -2283,15 +2285,18 @@ export function getCostForConversation(
   cost: CostSummary;
   budget: CostBudget | null;
   conversation: ConversationCostStats | null;
+  periodModels: PeriodModelCosts | null;
 }> {
   return apiFetch<{
     cost: CostSummary;
     budget?: CostBudget;
     conversation?: ConversationCostStats;
+    period_models?: unknown;
   }>(`/api/cost?conversation=${encodeURIComponent(sessionId)}`, { signal }).then((data) => ({
     cost: data.cost,
     budget: data.budget ?? null,
     conversation: data.conversation ?? null,
+    periodModels: parsePeriodModelCosts(data.period_models),
   }));
 }
 

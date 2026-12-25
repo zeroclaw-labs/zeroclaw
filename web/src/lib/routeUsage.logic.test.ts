@@ -4,7 +4,9 @@ import {
   EMPTY_ACTIVE_ROUTE,
   EMPTY_LIVE_USAGE,
   computeCacheHitPercent,
+  formatModelSpendSummary,
   formatUsd,
+  parsePeriodModelCosts,
   reconcileConversationUsage,
   resolveRoutePresentation,
 } from './routeUsage.logic.ts';
@@ -100,4 +102,57 @@ test('the ledger wins only once it has recorded requests', () => {
   });
   assert.equal(reconcileConversationUsage({ ...ledger, request_count: 0 }, live).inputTokens, 10);
   assert.equal(reconcileConversationUsage(null, live).costUsd, 0.5);
+});
+
+test('period model costs keep only named, finite, positive entries', () => {
+  const valid = { model: 'gemini-helium', cost_usd: 6.5 };
+  assert.deepEqual(parsePeriodModelCosts({ daily: [valid], monthly: [] }), {
+    daily: [valid], monthly: [],
+  });
+  const junk = [
+    null, 'x', { model: '', cost_usd: 1 }, { model: 7, cost_usd: 1 }, { model: 'free', cost_usd: 0 },
+    { model: 'negative', cost_usd: -1 }, { model: 'nan', cost_usd: Number.NaN },
+    { model: 'inf', cost_usd: Number.POSITIVE_INFINITY }, { model: 'text', cost_usd: '1' },
+  ];
+  assert.deepEqual(parsePeriodModelCosts({ daily: junk, monthly: [...junk, valid] }), {
+    daily: [], monthly: [valid],
+  });
+});
+
+test('a malformed period model costs root is unknown, not empty', () => {
+  for (const raw of [undefined, null, 'x', 3, [], {}, { daily: [] }, { daily: {}, monthly: [] }]) {
+    assert.equal(parsePeriodModelCosts(raw), null, JSON.stringify(raw));
+  }
+});
+
+test('model spend summary is null without paid models', () => {
+  assert.equal(formatModelSpendSummary(undefined), null);
+  assert.equal(formatModelSpendSummary(null), null);
+  assert.equal(formatModelSpendSummary([]), null);
+  assert.equal(formatModelSpendSummary([{ model: 'free', cost_usd: 0 }, { model: '', cost_usd: 2 }]), null);
+});
+
+test('model spend summary lists paid models by cost, then name', () => {
+  assert.equal(formatModelSpendSummary([{ model: 'gemini-helium', cost_usd: 6.5 }]), 'gemini-helium: $6.50');
+  assert.equal(
+    formatModelSpendSummary([
+      { model: 'b', cost_usd: 1 }, { model: 'c', cost_usd: 3 }, { model: 'a', cost_usd: 1 },
+    ]),
+    'c: $3.00 · a: $1.00 · b: $1.00',
+  );
+});
+
+test('model spend summary folds everything past three into one entry', () => {
+  const models = [
+    { model: 'e', cost_usd: 0.002 }, { model: 'a', cost_usd: 3 }, { model: 'd', cost_usd: 0.003 },
+    { model: 'c', cost_usd: 1 }, { model: 'b', cost_usd: 2 },
+  ];
+  assert.equal(
+    formatModelSpendSummary(models),
+    'a: $3.00 · b: $2.00 · c: $1.00 · +2 more ($0.0050)',
+  );
+  assert.equal(
+    formatModelSpendSummary(models, '{amount} in {count} others'),
+    'a: $3.00 · b: $2.00 · c: $1.00 · $0.0050 in 2 others',
+  );
 });

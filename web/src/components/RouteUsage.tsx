@@ -8,6 +8,7 @@ import { formatPercent, type CodexUsageFetcher } from '@/lib/codexUsage.logic';
 import { t } from '@/lib/i18n';
 import {
   computeCacheHitPercent,
+  formatModelSpendSummary,
   formatUsd,
   reconcileConversationUsage,
   resolveRoutePresentation,
@@ -20,6 +21,7 @@ import {
   nextUtcMonthStart,
   type CostBar,
 } from '@/pages/costBudget.logic';
+import type { ModelSpend } from '@/types/api';
 
 type CostReply = Awaited<ReturnType<typeof getCostForConversation>>;
 type CostState =
@@ -34,12 +36,14 @@ const BAR_TONE: Record<CostBar['tone'], string> = {
   reached: 'bg-status-error',
 };
 
-function BudgetRow({ label, spentUsd, bar, resetsAt }: {
+function BudgetRow({ label, spentUsd, bar, resetsAt, models }: {
   label: string;
   spentUsd: number;
   bar: CostBar | null;
   resetsAt: Date;
+  models: ModelSpend[] | undefined;
 }) {
+  const summary = formatModelSpendSummary(models, t('agent.route_usage_models_more'));
   const spent = bar
     ? t('agent.route_usage_spent_of')
       .replace('{spent}', () => formatUsd(spentUsd))
@@ -64,6 +68,7 @@ function BudgetRow({ label, spentUsd, bar, resetsAt }: {
           <div className={`h-full ${BAR_TONE[bar.tone]}`} style={{ width: `${bar.percent}%` }} />
         </div>
       )}
+      {summary !== null && <p className="text-pc-text-secondary break-words">{summary}</p>}
       <p className="text-pc-text-secondary">
         {t('agent.route_usage_resets').replace('{time}', () => reset)}
       </p>
@@ -155,12 +160,14 @@ function MeteredUsage({ sessionId, modelInfoVersion, switching, connected, liveU
               spentUsd={data.cost.daily_cost_usd}
               bar={bars?.daily ?? null}
               resetsAt={nextUtcDayStart()}
+              models={data.periodModels?.daily}
             />
             <BudgetRow
               label={t('agent.route_usage_monthly')}
               spentUsd={data.cost.monthly_cost_usd}
               bar={bars?.monthly ?? null}
               resetsAt={nextUtcMonthStart()}
+              models={data.periodModels?.monthly}
             />
           </>
         ) : (

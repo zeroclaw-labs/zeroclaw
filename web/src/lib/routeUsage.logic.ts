@@ -1,6 +1,6 @@
 // Active-route usage popover: pure logic, no React or network imports, so it
 // runs under plain `node --test`.
-import type { ConversationCostStats } from '../types/api';
+import type { ConversationCostStats, ModelSpend, PeriodModelCosts } from '../types/api';
 
 export interface ActiveRouteState {
   primaryProviderRef: string | null;
@@ -80,6 +80,41 @@ export function computeCacheHitPercent(inputTokens: number, cachedInputTokens: n
 /** Sub-cent amounts keep four decimals so they don't read as zero. */
 export function formatUsd(usd: number): string {
   return `$${usd.toFixed(usd > 0 && usd < 0.01 ? 4 : 2)}`;
+}
+
+function isPaidModelSpend(entry: unknown): entry is ModelSpend {
+  if (typeof entry !== 'object' || entry === null) return false;
+  const { model, cost_usd: cost } = entry as Partial<ModelSpend>;
+  return typeof model === 'string' && model !== ''
+    && typeof cost === 'number' && Number.isFinite(cost) && cost > 0;
+}
+
+/** `null` for a reply without a usable breakdown (e.g. an older daemon). */
+export function parsePeriodModelCosts(raw: unknown): PeriodModelCosts | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const { daily, monthly } = raw as Record<string, unknown>;
+  if (!Array.isArray(daily) || !Array.isArray(monthly)) return null;
+  return { daily: daily.filter(isPaidModelSpend), monthly: monthly.filter(isPaidModelSpend) };
+}
+
+/** The three costliest models, with the rest folded into one entry. */
+export function formatModelSpendSummary(
+  models: readonly ModelSpend[] | null | undefined,
+  moreTemplate = '+{count} more ({amount})',
+): string | null {
+  const paid = (models ?? []).filter(isPaidModelSpend).sort(
+    (a, b) => b.cost_usd - a.cost_usd || (a.model < b.model ? -1 : a.model > b.model ? 1 : 0),
+  );
+  if (paid.length === 0) return null;
+  const parts = paid.slice(0, 3).map((m) => `${m.model}: ${formatUsd(m.cost_usd)}`);
+  const rest = paid.slice(3);
+  if (rest.length > 0) {
+    const restSum = rest.reduce((sum, m) => sum + m.cost_usd, 0);
+    parts.push(moreTemplate
+      .replace('{count}', () => String(rest.length))
+      .replace('{amount}', () => formatUsd(restSum)));
+  }
+  return parts.join(' · ');
 }
 
 export interface ConversationUsage {

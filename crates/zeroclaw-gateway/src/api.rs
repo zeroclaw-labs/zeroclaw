@@ -1399,7 +1399,9 @@ fn cost_budget(state: &AppState) -> serde_json::Value {
 /// = unbounded on that side), plus the spending limits as `budget` (see
 /// `cost_budget`). Pass `?agent=<alias>` for the per-agent view, which
 /// ignores from/to and returns the alias's session+daily rollup. Pass
-/// `?conversation=<session_id>` to also get that chat's totals.
+/// `?conversation=<session_id>` to also get that chat's totals. Without
+/// `?agent=`, `period_models` lists paid spend per model for the current UTC
+/// day and month.
 pub async fn handle_api_cost(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1434,23 +1436,34 @@ pub async fn handle_api_cost(
             .into_response()
     };
 
-    let cost = match &state.cost_tracker {
-        Some(tracker) => {
-            let result = match query.agent.as_deref().filter(|s| !s.is_empty()) {
-                Some(alias) => tracker.get_summary_for_agent(alias),
-                None => tracker.get_summary_in_bounds(from, to),
-            };
-            match result {
-                Ok(summary) => serde_json::json!(summary),
-                Err(e) => return summary_failed(e),
-            }
-        }
-        None => serde_json::json!(zeroclaw_config::cost::CostSummary::default()),
+    let agent = query.agent.as_deref().filter(|s| !s.is_empty());
+    let (cost, period_models) = match (&state.cost_tracker, agent) {
+        (Some(tracker), Some(alias)) => match tracker.get_summary_for_agent(alias) {
+            Ok(summary) => (serde_json::json!(summary), None),
+            Err(e) => return summary_failed(e),
+        },
+        (Some(tracker), None) => match tracker.get_summary_in_bounds_with_period_models(from, to) {
+            Ok((summary, models)) => (serde_json::json!(summary), Some(models)),
+            Err(e) => return summary_failed(e),
+        },
+        (None, Some(_)) => (
+            serde_json::json!(zeroclaw_config::cost::CostSummary::default()),
+            None,
+        ),
+        (None, None) => (
+            serde_json::json!(zeroclaw_config::cost::CostSummary::default()),
+            Some(zeroclaw_config::cost::PeriodModelCosts::default()),
+        ),
     };
     let mut body = serde_json::json!({
         "cost": cost,
         "budget": cost_budget(&state),
     });
+
+    // Global spend only: the per-agent view must not carry other agents' models.
+    if let Some(period_models) = period_models {
+        body["period_models"] = serde_json::json!(period_models);
+    }
 
     if let Some(id) = conversation {
         // WebSocket turns record the gateway session key, RPC turns the bare id.
@@ -3719,11 +3732,55 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn api_cost_lists_paid_models_only_outside_the_agent_view() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = zeroclaw_config::schema::Config::default();
+        let tracker =
+            zeroclaw_runtime::cost::CostTracker::new(config.cost.clone(), temp.path()).unwrap();
+        for (model, price) in [("paid/model", 2.0), ("local/model", 0.0)] {
+            tracker
+                .record_usage(zeroclaw_config::cost::types::TokenUsage::new(
+                    model, 1_000_000, 0, 0, price, 0.0, 0.0,
+                ))
+                .unwrap();
+        }
+        let mut state = test_state(config);
+        state.cost_tracker = Some(Arc::new(tracker));
+
+        let (status, json) = conversation_cost_response(state.clone(), "chat-1").await;
+        assert_eq!(status, StatusCode::OK);
+        let paid = serde_json::json!([{"model": "paid/model", "cost_usd": 2.0}]);
+        assert_eq!(
+            json["period_models"],
+            serde_json::json!({"daily": paid, "monthly": paid})
+        );
+
+        let response = handle_api_cost(
+            State(state),
+            HeaderMap::new(),
+            Query(CostQuery {
+                agent: Some("agent-a".into()),
+                from: None,
+                to: None,
+                conversation: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response_json(response).await.get("period_models").is_none());
+    }
+
+    #[tokio::test]
     async fn api_cost_reports_an_empty_conversation_without_a_tracker() {
         let state = test_state(zeroclaw_config::schema::Config::default());
         let (status, json) = conversation_cost_response(state, "chat-1").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["conversation"]["request_count"], 0);
+        assert_eq!(
+            json["period_models"],
+            serde_json::json!({"daily": [], "monthly": []})
+        );
     }
 
     #[tokio::test]

@@ -36,6 +36,10 @@ const costReply = {
     cache_creation_input_tokens: 0, total_tokens: 2_300, unpriced_tokens: 0,
     request_count: 2, by_model: {},
   },
+  period_models: {
+    daily: [{ model: 'gemini-helium', cost_usd: 1.42 }],
+    monthly: [{ model: 'gemini-helium', cost_usd: 6.5 }, { model: 'astra-1', cost_usd: 6 }],
+  },
 };
 globalThis.fetch = async (input) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -635,9 +639,10 @@ test('metered route fetches this conversation once on open and shows the estimat
     await chat.click('Usage');
     await settle();
     assert.deepEqual(costRequests, ['/api/cost?conversation=meter-session']);
-    assert.match(chat.text(), /Today, all chats\$1\.42 of \$10\.00/);
-    assert.match(chat.text(), /This month, all chats\$12\.50 of \$100\.00/);
-    assert.equal(document.querySelectorAll('[role="progressbar"][aria-label$="all chats"]').length, 2);
+    assert.match(chat.text(), /Estimated spend/);
+    assert.match(chat.text(), /Today, all activity\$1\.42 of \$10\.00gemini-helium: \$1\.42Resets/);
+    assert.match(chat.text(), /This month, all activity\$12\.50 of \$100\.00gemini-helium: \$6\.50 · astra-1: \$6\.00Resets/);
+    assert.equal(document.querySelectorAll('[role="progressbar"][aria-label$="all activity"]').length, 2);
     assert.match(chat.text(), /Input tokens2,000Output tokens300Cache hit25%Est\. spend\$0\.0042/);
     assert.match(chat.text(), /Estimated local spend — not provider billing balance\./);
     await chat.click('Refresh');
@@ -669,7 +674,7 @@ test('a fallback turn shows both routes and the metered block until a switch', a
     assert.equal(checks, 0, 'opening must not check Codex usage');
     assert.match(chat.text(), /Primary route: openai\.astra/);
     assert.match(chat.text(), /served by gemini\.helium · gemini-helium/);
-    assert.match(chat.text(), /Metered fallback usage/);
+    assert.match(chat.text(), /Estimated fallback spend/);
     await settle();
     assert.equal(costRequests.length, 1);
     await chat.click('Check Codex usage');
@@ -677,14 +682,14 @@ test('a fallback turn shows both routes and the metered block until a switch', a
 
     await chat.switchModel('anthropic.other');
     assert.equal(chat.context()?.activeRoute.lastServingProviderRef, null);
-    assert.doesNotMatch(chat.text(), /gemini\.helium|Metered fallback usage/);
+    assert.doesNotMatch(chat.text(), /gemini\.helium|Estimated fallback spend/);
 
     await chat.receive(start('meter-session'));
     await chat.receive(fallback);
     assert.equal(chat.context()?.activeRoute.lastServingProviderRef, 'gemini.helium');
     await chat.switchSession();
     assert.equal(chat.context()?.activeRoute.lastServingProviderRef, null);
-    assert.doesNotMatch(chat.text(), /gemini\.helium|Metered fallback usage/);
+    assert.doesNotMatch(chat.text(), /gemini\.helium|Estimated fallback spend/);
   } finally {
     await chat.unmount();
   }
@@ -708,7 +713,7 @@ test('a prompt-routed turn on the same provider shows the serving model neutrall
       .find((p) => p.textContent?.includes('served by openai.astra · astra-mini'));
     assert.ok(served, 'the concrete serving model is shown');
     assert.doesNotMatch(served.getAttribute('class') ?? '', /text-status-warning/);
-    assert.doesNotMatch(chat.text(), /Metered fallback usage/);
+    assert.doesNotMatch(chat.text(), /Estimated fallback spend/);
   } finally {
     await chat.unmount();
   }
@@ -739,7 +744,7 @@ test('an open usage popover does not fetch spend during a model switch or socket
   }
   function assertNoMetered() {
     assert.deepEqual(costRequests, []);
-    assert.doesNotMatch(chat.text(), /Metered usage/);
+    assert.doesNotMatch(chat.text(), /Estimated spend/);
   }
   try {
     await chat.receive(start(true));
@@ -787,16 +792,16 @@ test('routeReady recovers after failed switches, older daemons, and closed-durin
     await chat.receive(legacyStart(false));
     await chat.click('Usage');
     await settle();
-    assert.match(chat.text(), /Metered usage/);
+    assert.match(chat.text(), /Estimated spend/);
     await act(async () => { chat.socket.onClose?.(new CloseEvent('close')); });
     await settle();
-    assert.doesNotMatch(chat.text(), /Metered usage/);
+    assert.doesNotMatch(chat.text(), /Estimated spend/);
     await act(async () => { chat.socket.onOpen?.(); });
     await settle();
-    assert.doesNotMatch(chat.text(), /Metered usage/);
+    assert.doesNotMatch(chat.text(), /Estimated spend/);
     await chat.receive(legacyStart(false));
     await settle();
-    assert.match(chat.text(), /Metered usage/);
+    assert.match(chat.text(), /Estimated spend/);
 
     // 2. Failed switchModel without replacing the socket does not wedge on Loading.
     let failSwitch!: (reason?: unknown) => void;
@@ -811,7 +816,7 @@ test('routeReady recovers after failed switches, older daemons, and closed-durin
     modelPickerProperty = undefined;
     await settle();
     assert.equal(chat.context()?.modelLoading, false);
-    assert.match(chat.text(), /Metered usage/);
+    assert.match(chat.text(), /Estimated spend/);
 
     // 3. Reopening after socket replacement before session_start does not fetch /api/cost on a Codex route.
     await chat.click('Usage'); // close
@@ -822,7 +827,7 @@ test('routeReady recovers after failed switches, older daemons, and closed-durin
     await chat.click('Usage'); // reopen while connected: true, switching: false, routeReady: false
     await settle();
     assert.deepEqual(costRequests, []);
-    assert.doesNotMatch(chat.text(), /Metered usage/);
+    assert.doesNotMatch(chat.text(), /Estimated spend/);
     await chat.receive(legacyStart(true));
     await settle();
     assert.match(chat.text(), /Check Codex usage/);
