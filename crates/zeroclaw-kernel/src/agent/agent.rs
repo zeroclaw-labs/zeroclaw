@@ -2267,10 +2267,6 @@ impl Agent {
         // Admission has reconciled any pending edit from the previous turn,
         // including a handler dropped before its normal finish boundary.
         self.switched_in_turn = false;
-        self.pin_turn_config(turn);
-    }
-
-    fn pin_turn_config(&mut self, turn: &Arc<()>) {
         self.sync_config_generation();
         self.stream_generation_pin = Arc::downgrade(turn);
     }
@@ -4417,17 +4413,17 @@ impl Agent {
         Ok(prompt)
     }
 
-    /// Keep the budget and prompt on one generation. RPC already has a turn
-    /// lifetime. A bridge without one owns it only until its stream finishes.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn hold_prompt_generation(&mut self) -> Arc<()> {
-        self.stream_generation_pin.upgrade().unwrap_or_else(|| {
-            let turn = Arc::new(());
-            // A standalone budget has no authority to consume a model switch.
-            self.pin_turn_config(&turn);
-            turn
-        })
+    /// A primary bridge computes its budget on this agent under the same
+    /// exclusive guard used for streaming. The existing turn scope ends on
+    /// cancellation or return. Other calls can inherit it, so only a primary
+    /// bridge with the capability enabled may rely on this evidence.
+    fn bridge_has_prompt_budget() -> bool {
+        zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+            .try_with(|allowed| *allowed)
+            .unwrap_or(false)
+            && zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_TURN
+                .try_with(|turn| turn.as_ref().is_some_and(|turn| turn.budget.is_some()))
+                .unwrap_or(false)
     }
 
     /// RPC computes this budget after admitting a turn. Keep its generation
@@ -5538,7 +5534,7 @@ impl Agent {
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
-        bridge_profile_effort: bool,
+        bridge_turn: bool,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         let mut steering = CloseSteeringOnExit(steering_rx);
         // One logical turn owns SSH across every SteeringPending re-entry.
@@ -5575,7 +5571,7 @@ impl Agent {
                     event_tx,
                     cancel_token,
                     steering.0.as_deref_mut(),
-                    bridge_profile_effort,
+                    bridge_turn,
                 ));
                 outcome = Some(
                     zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
@@ -5619,10 +5615,11 @@ impl Agent {
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         mut steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
-        bridge_profile_effort: bool,
+        bridge_turn: bool,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         // Consume the admission pin even if this stream is refused or cancelled.
-        let generation_pinned = std::mem::take(&mut self.stream_generation_pin).strong_count() > 0;
+        let generation_pinned = std::mem::take(&mut self.stream_generation_pin).strong_count() > 0
+            || (bridge_turn && Self::bridge_has_prompt_budget());
         // See `Agent::turn` for the rationale. Same guard: blank input would
         // push a timestamp-only user message into history and the model would
         // narrate the trailing prompt-template sentinel instead of replying.
@@ -5652,8 +5649,8 @@ impl Agent {
         }
 
         // ── Preamble (identical to turn) ───────────────────────────────
-        // RPC pins the generation at admission. Other streams pin it here,
-        // before building the prompt, so the model and limits agree.
+        // RPC pins on admission. A standalone bridge can instead have
+        // selected its generation when computing the active prompt budget.
         if !generation_pinned {
             self.sync_config_generation();
         }
@@ -6068,7 +6065,7 @@ impl Agent {
                         initial_ingress_subject,
                         carried_reported_usage.take(),
                         Some(&repetition_guard),
-                        bridge_profile_effort,
+                        bridge_turn,
                     )),
                 ),
             );
@@ -13395,25 +13392,13 @@ mod tests {
         #[tokio::test]
         async fn rpc_prompt_cap_stays_pinned_through_admission_then_refreshes() {
             let attachment = "## Session Prompts\n- id: \"task\"; content: \"retain task\"\n";
-            for (admitted, published, first_fits, already_admitted) in [
-                (100, 100_000, false, true),
-                (100_000, 100, true, true),
-                (100_000, 100, true, false),
-            ] {
+            for (admitted, published, first_fits) in [(100, 100_000, false), (100_000, 100, true)] {
                 let tmp = tempfile::tempdir().unwrap();
                 let (provider, captured) = capturing_provider(true);
                 let (mut agent, live, mut cfg) =
                     live_prompt_cap_agent(tmp.path(), provider, admitted);
-                let admission = already_admitted.then(|| Arc::new(()));
-                agent.switched_in_turn = true;
-                if let Some(turn) = &admission {
-                    agent.pin_stream_generation(turn);
-                }
-                let budget_turn = agent.hold_prompt_generation();
-                assert_eq!(agent.take_turn_model_switch(), !already_admitted);
-                if let Some(turn) = &admission {
-                    assert!(Arc::ptr_eq(&budget_turn, turn));
-                }
+                let admission = Arc::new(());
+                agent.pin_stream_generation(&admission);
                 cfg.runtime_profiles
                     .get_mut("default")
                     .unwrap()
@@ -13450,6 +13435,58 @@ mod tests {
                 assert_eq!(requests.len(), 1);
                 let system = requests[0].iter().find(|m| m.role == "system").unwrap();
                 assert!(system.content.ends_with(attachment));
+            }
+        }
+
+        #[tokio::test]
+        async fn bridge_prompt_budget_holds_only_for_its_scoped_primary_turn() {
+            use zeroclaw_infra::session_backend::SessionPromptTurn;
+
+            for (bridge, allowed, has_budget) in [
+                (true, true, true),
+                (true, false, true),
+                (true, true, false),
+                (false, true, true),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let (provider, captured) = capturing_provider(true);
+                let (mut agent, live, mut cfg) =
+                    live_prompt_cap_agent(tmp.path(), provider, 100_000);
+                agent.switched_in_turn = true;
+                let budget = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
+                    .sync_scope(true, || agent.session_prompt_budget())
+                    .unwrap();
+                assert!(agent.take_turn_model_switch());
+                let context = SessionPromptTurn {
+                    backend: Arc::new(
+                        zeroclaw_infra::session_store::SessionStore::new(tmp.path()).unwrap(),
+                    ),
+                    owner: None,
+                    budget: has_budget.then_some(budget),
+                };
+                cfg.runtime_profiles
+                    .get_mut("default")
+                    .unwrap()
+                    .max_system_prompt_chars = Some(100);
+                live.publish(live.next_revision().unwrap(), cfg).unwrap();
+                let attachment = "## Session Prompts\n- required task\n";
+                agent.set_session_prompt_attachments(attachment.into());
+                let (tx, _rx) = tokio::sync::mpsc::channel(64);
+                let dispatched = SessionPromptTurn::scope(allowed, Some(context), async {
+                    if bridge {
+                        agent
+                            .turn_streamed_for_bridge("first", tx, None, None)
+                            .await
+                            .is_ok()
+                    } else {
+                        agent.turn_streamed("first", tx, None).await.is_ok()
+                    }
+                })
+                .await;
+                let expected = bridge && allowed && has_budget;
+                assert_eq!(dispatched, expected);
+                assert_eq!(captured.lock().len(), usize::from(expected));
+                assert!(!agent.session_prompt_budget().unwrap().permits(attachment));
             }
         }
 
