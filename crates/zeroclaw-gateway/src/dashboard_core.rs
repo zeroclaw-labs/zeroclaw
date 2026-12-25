@@ -3334,6 +3334,78 @@ mod tests {
         assert!(model_requests_with(&fixture._model, marker).await > 0);
     }
 
+    #[tokio::test]
+    async fn scoped_acp_second_reconnect_answers_pending_approval() {
+        let fixture = Fixture::with_config(asking_file_read).await;
+        let note = fixture
+            .config
+            .agent_workspace_dir("support")
+            .join("note.txt");
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        std::fs::write(&note, "second reconnect note").unwrap();
+        let addr = serve(fixture.router()).await;
+        let (cookie, _) = fixture.sign_in("alice").await;
+        let mut origin = open_scoped_acp(addr, &cookie, Some("support"), None)
+            .await
+            .unwrap();
+        let created = call_acp(&mut origin, 1, "session/new", json!({})).await;
+        let sid = created["result"]["sessionId"].as_str().unwrap();
+        send_acp(
+            &mut origin,
+            2,
+            "session/prompt",
+            json!({
+                "sessionId":sid,"prompt":[{"type":"text","text":"please read the note"}],
+            }),
+        )
+        .await;
+        receive_acp_method(&mut origin, "session/request_permission").await;
+        origin.close(None).await.unwrap();
+        read_to_close(&mut origin).await;
+
+        let mut first = open_scoped_acp(addr, &cookie, Some("support"), Some(sid))
+            .await
+            .unwrap();
+        let resume = call_acp(&mut first, 3, "session/resume", json!({"sessionId":sid})).await;
+        assert!(resume["result"].is_object(), "{resume}");
+        first.close(None).await.unwrap();
+        read_to_close(&mut first).await;
+
+        let mut second = open_scoped_acp(addr, &cookie, Some("support"), Some(sid))
+            .await
+            .unwrap();
+        let resume = call_acp(&mut second, 4, "session/resume", json!({"sessionId":sid})).await;
+        assert!(resume["result"].is_object(), "{resume}");
+        let reattach = call_acp(
+            &mut second,
+            5,
+            "_zeroclaw/session/reattach",
+            json!({"sessionId":sid}),
+        )
+        .await;
+        assert_eq!(reattach["result"]["inFlight"], true, "{reattach}");
+        let replay = receive_acp_method(&mut second, "session/request_permission").await;
+        let allowed = replay["params"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["kind"] == "allow_once")
+            .unwrap();
+        second
+            .send(ClientMessage::Text(
+                json!({
+                    "jsonrpc":"2.0","id":replay["id"],
+                    "result":{"outcome":{"outcome":"selected","optionId":allowed["optionId"]}}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let done = receive_acp_method(&mut second, "_zeroclaw/turn_complete").await;
+        assert_eq!(done["params"]["result"]["stopReason"], "end_turn", "{done}");
+    }
+
     /// Drive `open` until the core has started creating its session behind
     /// the armed start gate, then drop it there, as a caller that gives up
     /// mid-creation does. Waiting on the gate, not a fixed timeout, keeps a

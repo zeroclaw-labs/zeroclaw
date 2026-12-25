@@ -825,6 +825,7 @@ async fn handle_socket(
             .with_connection_default_agent(default_agent),
         )
     };
+    server.arm_live_holder();
 
     let server_for_run = Arc::clone(&server);
     let server_task = zeroclaw_spawn::spawn!(server_for_run.run_messages(input_rx));
@@ -1109,6 +1110,9 @@ async fn handle_socket(
                             .try_adopt_disconnected_session(&origin, sid)
                             .await
                     {
+                        if method == "session/load" {
+                            server.replay_loaded_session_history(sid).await;
+                        }
                         if let Some(id) = parsed.get("id") {
                             let _ = wire_tx
                                 .send(
