@@ -23,6 +23,13 @@ tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI fo
 
 tool-browser-open = Open an approved HTTPS URL in the system browser. Security constraints: allowlist-only domains, no local/private hosts, no scraping.
 
+tool-canvas-rendered = Rendered { $content_type } content to canvas '{ $canvas_id }' (frame: { $frame_id })
+tool-canvas-cleared = Canvas '{ $canvas_id }' cleared
+tool-canvas-already-empty = Canvas '{ $canvas_id }' was already empty
+tool-canvas-eval-sent = Eval request sent to canvas '{ $canvas_id }' (frame: { $frame_id }). Result will be available to connected viewers.
+tool-canvas-snapshot-empty = Canvas '{ $canvas_id }' has no content: it was never rendered or has been cleared, so nothing is displayed. Render it again to show something.
+tool-canvas-render-not-saved = Canvas '{ $canvas_id }' shows content that could not be saved, so after a restart it may be empty or show older content.
+tool-canvas-clear-not-saved = Canvas '{ $canvas_id }' is empty now, but its saved copy could not be removed, so the old content may come back after a restart.
 tool-calculator-error-non-finite = Result is not a finite number ({ $value }); the inputs overflow or are outside the function's domain
 
 tool-channel-room = Create rooms and invite users through an active channel. Provide a channel key such as 'matrix.default', action 'create_room' or 'invite_user', and the action-specific room fields.
@@ -455,6 +462,29 @@ tool-native-ssh-latched = This SSH transport already failed in this task and wil
 tool-native-ssh-host-key = SSH host-key verification failed. Check the operator-managed known-hosts configuration.
 tool-native-ssh-authentication = SSH authentication failed. Check the configured service agent and identity.
 
+tool-send-via-param-attachments = Workspace file paths to attach to an immediate send. Only accepted together with body and target; refused for routing instructions. Paths follow the same read policy as file_read. The target channel must support attachments and the recipient's peer group must enable them. At most { $max_attachments } files, { $max_attachment_bytes } bytes per file, { $max_total_attachment_bytes } bytes in total; any refused file means nothing is sent.
+tool-send-via-error-attachments-not-array = `attachments` must be an array of file path strings
+tool-send-via-error-attachments-need-immediate-send = `attachments` need an immediate send: pass `body` and `target` with them; a routing instruction cannot carry files
+tool-send-via-error-channel-no-attachments = Channel '{ $channel }' cannot deliver file attachments; send without `attachments` or pick a channel that supports them
+tool-send-via-error-attachments-disabled = Attachments are not enabled for peer group '{ $peer_group }'; the operator must set `attachments_enabled = true` on it
+tool-send-via-error-too-many-attachments = Too many attachments: { $count } (limit: { $limit } per call)
+tool-send-via-error-attachments-total-too-large = Attachments exceed the combined limit of { $limit } bytes per call (reached at '{ $path }')
+tool-send-via-error-attachments-load-failed = Attachments could not be loaded ({ $err }); nothing was sent
+tool-outbound-attachment-error-empty-path = attachment path is empty
+tool-outbound-attachment-error-nul-byte = attachment '{ $path }' is not allowed: the path contains a NUL byte
+tool-outbound-attachment-error-parent-dir = attachment '{ $path }' is not allowed: '..' path components are refused
+tool-outbound-attachment-error-policy = attachment '{ $path }' is not allowed by security policy
+tool-outbound-attachment-error-resolve = attachment '{ $path }' cannot be resolved: { $err }
+tool-outbound-attachment-error-outside-readable = attachment '{ $path }' is outside the readable workspace
+tool-outbound-attachment-error-runtime-config = attachment '{ $path }' is a runtime configuration file and cannot be sent
+tool-outbound-attachment-error-pattern-not-allowed = attachment '{ $path }' is not allowed by the file_read allowed patterns
+tool-outbound-attachment-error-inspect = attachment '{ $path }' cannot be inspected: { $err }
+tool-outbound-attachment-error-not-regular = attachment '{ $path }' is not a regular file
+tool-outbound-attachment-error-too-large = attachment '{ $path }' is too large: { $len } bytes (limit: { $limit } bytes per file)
+tool-outbound-attachment-error-no-file-name = attachment '{ $path }' has no file name
+tool-outbound-attachment-error-open = attachment '{ $path }' cannot be opened: { $err }
+tool-outbound-attachment-error-symlink = attachment '{ $path }' was refused: a symlink appeared on its path while it was opened
+tool-outbound-attachment-error-read = attachment '{ $path }' cannot be read: { $err }
 # send_via: external-peer routes
 tool-send-via-error-no-routed-peer = Peer group '{ $group }' has no routed external peer on '{ $channel }'. This channel identifies external peers by user, not by a place to post, so delivery needs an explicit route: add [peer_groups.{ $group }.routes."<peer>"] with destination = "<where to post>"
 tool-send-via-error-routes-unsupported = Peer group '{ $group }' sets routes, but '{ $channel }' does not support peer routes; remove [peer_groups.{ $group }.routes] or use a channel that supports them
@@ -464,7 +494,7 @@ tool-send-via-error-route-conflict = External peer '{ $peer }' is routed differe
 tool-send-via-error-no-active-reply = No active channel reply to redirect. To start or resume a conversation, call send_via with both `target` and a non-empty `body`.
 
 tool-send-via-description-background =
-    Send a message immediately to a configured channel peer. Both `target` and a non-empty `body` are required: this task has no active channel reply to redirect. Sending starts or resumes the recipient's conversation; no inbound message is required. The target must be a channel alias or a peer group the active agent belongs to. `modality` defaults to the peer group's output modality.
+    Send a message immediately to a configured channel peer. Both `target` and a non-empty `body` are required: this task has no active channel reply to redirect. Sending starts or resumes the recipient's conversation; no inbound message is required. The target must be a channel alias or a peer group the active agent belongs to. `modality` defaults to the peer group's output modality. To attach workspace files, pass `attachments` with the send.
 
 tool-send-via-description-routing =
     Control where and how this turn's reply is delivered, or send an extra message to another channel.
@@ -481,7 +511,8 @@ tool-send-via-description-routing =
 
     With `body` (immediate fanout — main reply still goes to originating channel):
     - `send_via(target: "email.default", body: "...")` — send separate content elsewhere
-    `target` is required when `body` is present.
+    - `send_via(target: "email.default", body: "...", attachments: ["out/report.pdf"])` — also attach workspace files
+    `target` is required when `body` is present. `attachments` is accepted only here.
 
     `target` must be a channel alias (e.g. `telegram.default`) or a peer group name the active agent belongs to. `modality` defaults to the peer group's output_modality.
 

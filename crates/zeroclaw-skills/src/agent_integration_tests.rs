@@ -163,6 +163,7 @@ async fn native_memory_registry(
     .unwrap();
     zeroclaw_kernel::tools::scoped::ScopedToolRegistry::assemble(
         zeroclaw_kernel::tools::scoped::ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "default",
             security: &security,

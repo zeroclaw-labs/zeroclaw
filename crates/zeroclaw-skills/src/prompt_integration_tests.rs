@@ -596,6 +596,7 @@ async fn turn_prompt_skill_callable_names_follow_assembled_registry() {
     };
     let assembled = zeroclaw_kernel::tools::scoped::ScopedToolRegistry::assemble(
         zeroclaw_kernel::tools::scoped::ScopedAssembly {
+            interactive: false,
             config: &config,
             agent_alias: "test",
             security: &security,
