@@ -6,23 +6,71 @@
 use super::embed::DiscordEmbed;
 use super::types::DISCORD_MAX_MESSAGE_LENGTH;
 
+/// Room kept free in each chunk of a fenced message for the fence that closes
+/// a code block at the end of one chunk and the one that reopens it at the
+/// start of the next.
+const FENCE_RESERVE: usize = 32;
+/// Longest opening fence line (with its language tag) repeated when a code
+/// block is reopened; a longer one is reopened as a bare fence.
+const MAX_REOPEN_FENCE_CHARS: usize = 24;
+
 /// Split a message into chunks that respect Discord's 2000-character limit.
-/// Tries to split at word boundaries when possible.
+/// Tries to split at word boundaries when possible. A fenced code block cut
+/// across chunks is closed at the end of each chunk and reopened (with its
+/// language tag) at the start of the next, so every chunk renders on its own.
 pub(crate) fn split_message_for_discord(message: &str) -> Vec<String> {
     if message.chars().count() <= DISCORD_MAX_MESSAGE_LENGTH {
         return vec![message.to_string()];
     }
+    if !message.contains("```") {
+        return split_plain(message, DISCORD_MAX_MESSAGE_LENGTH);
+    }
 
+    let mut chunks = Vec::new();
+    let mut open_fence: Option<String> = None;
+    for piece in split_plain(message, DISCORD_MAX_MESSAGE_LENGTH - FENCE_RESERVE) {
+        let mut chunk = String::with_capacity(piece.len() + FENCE_RESERVE);
+        if let Some(fence) = &open_fence {
+            chunk.push_str(fence);
+            chunk.push('\n');
+        }
+        chunk.push_str(&piece);
+        for line in piece.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") {
+                open_fence = match open_fence {
+                    Some(_) => None,
+                    None if trimmed.chars().count() <= MAX_REOPEN_FENCE_CHARS => {
+                        Some(trimmed.trim_end().to_string())
+                    }
+                    None => Some("```".to_string()),
+                };
+            }
+        }
+        if open_fence.is_some() {
+            if !chunk.ends_with('\n') {
+                chunk.push('\n');
+            }
+            chunk.push_str("```");
+        }
+        chunks.push(chunk);
+    }
+    chunks
+}
+
+/// Split `message` into chunks of at most `limit` characters, breaking at a
+/// newline or space when one is close enough to the limit.
+fn split_plain(message: &str, limit: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut remaining = message;
 
     while !remaining.is_empty() {
-        // Split at the 2000th character boundary. If there are fewer than
-        // 2000 chars left, `after_limit` is empty and the tail is emitted
+        // Split at the `limit`th character boundary. If there are fewer than
+        // `limit` chars left, `after_limit` is empty and the tail is emitted
         // directly.
         let (search_area, after_limit) = remaining
             .char_indices()
-            .nth(DISCORD_MAX_MESSAGE_LENGTH)
+            .nth(limit)
             .and_then(|(idx, _)| remaining.split_at_checked(idx))
             .unwrap_or((remaining, ""));
         let hard_split = search_area.len();
@@ -34,7 +82,7 @@ pub(crate) fn split_message_for_discord(message: &str) -> Vec<String> {
             // Prefer splitting at newline
             if let Some((before_newline, _)) = search_area.rsplit_once('\n') {
                 // Don't split if the newline is too close to the end
-                if before_newline.chars().count() >= DISCORD_MAX_MESSAGE_LENGTH / 2 {
+                if before_newline.chars().count() >= limit / 2 {
                     before_newline.len() + 1
                 } else {
                     // Try space as fallback
@@ -48,7 +96,7 @@ pub(crate) fn split_message_for_discord(message: &str) -> Vec<String> {
             }
         };
 
-        // Every candidate end is a char boundary: the 2000th char's offset or
+        // Every candidate end is a char boundary: the `limit`th char's offset or
         // one byte past an ASCII `\n` or ` `.
         let Some((chunk, rest)) = remaining.split_at_checked(chunk_end) else {
             chunks.push(remaining.to_string());
@@ -349,5 +397,41 @@ mod embed_budget_tests {
         let before = embeds.clone();
         assert!(!budget_embeds(&mut embeds));
         assert_eq!(embeds, before);
+    }
+}
+
+#[cfg(test)]
+mod fence_split_tests {
+    use super::*;
+
+    fn fence_count(chunk: &str) -> usize {
+        chunk
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count()
+    }
+
+    #[test]
+    fn long_code_block_split_keeps_every_chunk_fenced() {
+        let body: String = (0..120)
+            .map(|i| format!("let value_{i:03} = {i};\n"))
+            .collect();
+        let message = format!("Here is the file:\n\n```rust\n{body}```\n");
+        assert!(message.chars().count() > DISCORD_MAX_MESSAGE_LENGTH);
+        let chunks = split_message_for_discord(&message);
+        assert!(chunks.len() > 1);
+        assert!(
+            chunks[1].starts_with("```rust\n"),
+            "continuation chunk should reopen the code block: {:?}",
+            chunks[1]
+        );
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= DISCORD_MAX_MESSAGE_LENGTH);
+            assert_eq!(
+                fence_count(chunk) % 2,
+                0,
+                "unbalanced fence in chunk: {chunk:?}"
+            );
+        }
     }
 }
