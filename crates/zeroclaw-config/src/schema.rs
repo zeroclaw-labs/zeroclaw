@@ -31365,6 +31365,23 @@ impl Config {
         Ok(config_path)
     }
 
+    fn finish_dirty_save(&mut self) {
+        // The writer intentionally skips restoring references at explicitly
+        // edited paths. Retire those old references only after the write
+        // succeeds, before this config is published or used for another save.
+        self.onepassword_reference_snapshots.retain(|path, _| {
+            if self.dirty_paths.contains(path) {
+                return false;
+            }
+            // Removing a route marks the whole entry dirty. Match the
+            // full hint so deleting "fast" preserves "fast.code".
+            path.strip_prefix("model_routes.")
+                .and_then(|field| field.strip_suffix(".api_key"))
+                .is_none_or(|hint| self.model_routes.iter().any(|r| r.hint == hint))
+        });
+        self.clear_dirty();
+    }
+
     /// Incremental save: only the paths in `self.dirty_paths` are written
     /// against the existing on-disk file. Non-dirty entries (including
     /// secret ciphertext) are left untouched; dirty paths whose value
@@ -31420,7 +31437,7 @@ impl Config {
                     // This value just created the file; `written` is the
                     // path the full save actually wrote.
                     self.loaded_from = Some(written);
-                    self.clear_dirty();
+                    self.finish_dirty_save();
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -31558,7 +31575,7 @@ impl Config {
         write_config_atomically(&config_path, &toml_str).await?;
         log_migration_saved(&migrated);
         log_retirements_saved(&retired);
-        self.clear_dirty();
+        self.finish_dirty_save();
         Ok(())
     }
 }
@@ -58638,6 +58655,70 @@ api_key = "op://zeroclaw/provider/openai-api-key"
         );
     }
 
+    /// A header name can contain dots. Losing its reference at load would make
+    /// every direct model edit look like drift, and a full save write the
+    /// resolved value.
+    #[cfg(unix)]
+    #[test]
+    async fn onepassword_reference_under_a_dotted_header_survives_loading() {
+        let _env_guard = env_override_lock().await;
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        write_fake_op(&bin_dir, "#!/bin/sh\nprintf '%s\\n' 'resolved-header'\n");
+        let path = match std::env::var_os("PATH") {
+            Some(existing) if !existing.is_empty() => {
+                format!("{}:{}", bin_dir.display(), existing.to_string_lossy())
+            }
+            _ => bin_dir.display().to_string(),
+        };
+        let _path_guard = EnvValueGuard::set("PATH", path);
+        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+schema_version = 4
+
+[risk_profiles.default]
+
+[agents.research]
+model_provider = "custom.old"
+risk_profile = "default"
+
+[providers.models.custom.old]
+model = "test-model"
+uri = "http://127.0.0.1:9001"
+
+[providers.models.custom.new]
+model = "test-model"
+uri = "http://127.0.0.1:9002"
+
+[providers.models.custom.new.extra_headers]
+"X-Foo.bar" = "op://test/header/key"
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load_or_init().await.unwrap();
+        let (_, _, profile) = config.providers.models.find_by_name("custom.new").unwrap();
+        assert_eq!(profile.extra_headers["X-Foo.bar"], "resolved-header");
+        config
+            .check_model_edit_base("research", "custom.new")
+            .await
+            .expect("nothing changed on disk");
+
+        config.save().await.unwrap();
+        let saved: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            saved["providers"]["models"]["custom"]["new"]["extra_headers"]["X-Foo.bar"].as_str(),
+            Some("op://test/header/key")
+        );
+    }
+
     #[cfg(unix)]
     #[expect(
         clippy::disallowed_methods,
@@ -58768,6 +58849,140 @@ api_key = "op://zeroclaw/provider/openai-api-key"
 
     #[cfg(unix)]
     #[test]
+    async fn model_edit_guard_keeps_loaded_route_references_and_encrypted_oauth() {
+        check_loaded_route_references("op://test/route/key", "resolved-route-fixture").await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    async fn model_edit_guard_distinguishes_overlapping_route_references() {
+        check_loaded_route_references("op://test/route/code", "resolved-code-fixture").await;
+    }
+
+    #[cfg(unix)]
+    async fn check_loaded_route_references(code_ref: &str, code_value: &str) {
+        let _env_guard = env_override_lock().await;
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let op = write_fake_op(
+            &bin,
+            r#"#!/bin/sh
+test "$1" = read || exit 65
+case "$2" in
+    op://test/route/key) echo resolved-route-fixture ;;
+    op://test/route/code) echo resolved-code-fixture ;;
+    *) exit 65 ;;
+esac
+echo "$2" >> "$0.log"
+"#,
+        );
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let search_path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&existing)))
+                .unwrap();
+        let _path_guard = EnvValueGuard::set("PATH", search_path);
+        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+        let path = dir.path().join("config.toml");
+        let store = crate::secrets::SecretStore::new(dir.path(), true);
+        let token = store.encrypt("oauth-fixture").unwrap();
+        let input = format!(
+            r#"
+schema_version = 4
+[secrets]
+encrypt = true
+[providers.models.custom.old]
+model = "old"
+uri = "http://127.0.0.1:9001"
+[providers.models.qwen.selected]
+model = "new"
+oauth_refresh_token = "{token}"
+[agents.research]
+model_provider = "custom.old"
+[[model_routes]]
+hint = "fast"
+model_provider = "custom.old"
+model = "old"
+api_key = "op://test/route/key"
+[[model_routes]]
+hint = "fast.code"
+model_provider = "qwen.selected"
+model = "new"
+api_key = "{code_ref}"
+"#
+        );
+        std::fs::write(&path, &input).unwrap();
+        let mut config = Config::load_or_init().await.unwrap();
+        assert_eq!(
+            config.model_routes[0].api_key.as_deref(),
+            Some("resolved-route-fixture")
+        );
+        assert_eq!(config.model_routes[1].api_key.as_deref(), Some(code_value));
+        assert_eq!(
+            config.providers.models.qwen["selected"]
+                .oauth_refresh_token
+                .as_deref(),
+            Some("oauth-fixture")
+        );
+        config
+            .check_model_edit_base("research", "qwen.selected")
+            .await
+            .unwrap();
+
+        for (changed, expected) in [
+            (
+                // In the distinct case, only the longer hint changes.
+                input.replace(code_ref, "op://test/route/other"),
+                crate::ModelEditError::RoutesDrift,
+            ),
+            (
+                input.replace(&token, &store.encrypt("rotated-fixture").unwrap()),
+                crate::ModelEditError::ProviderSettingsDrift,
+            ),
+        ] {
+            std::fs::write(&path, &changed).unwrap();
+            let error = config
+                .check_model_edit_base("research", "qwen.selected")
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        }
+        std::fs::write(&path, input).unwrap();
+        config
+            .set_prop_persistent("agents.research.model_provider", "qwen.selected")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        config
+            .check_model_edit_base("research", "custom.old")
+            .await
+            .unwrap();
+        assert!(config.delete_map_key("model_routes", "fast").unwrap());
+        config.mark_dirty("model_routes.fast");
+        config.save_dirty().await.unwrap();
+        config
+            .check_model_edit_base("research", "custom.old")
+            .await
+            .unwrap();
+        config.save().await.unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = toml::from_str(&saved).unwrap();
+        let routes = parsed["model_routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["hint"].as_str(), Some("fast.code"));
+        assert_eq!(routes[0]["api_key"].as_str(), Some(code_ref));
+        assert!(!saved.contains(code_value));
+        assert!(!saved.contains("resolved-route-fixture"));
+        // No additional reads during comparison, drift rejection, or either save.
+        let log = std::fs::read_to_string(op.with_extension("log")).unwrap();
+        let mut reads: Vec<_> = log.lines().collect();
+        reads.sort_unstable();
+        assert_eq!(reads, [code_ref, "op://test/route/key"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     async fn dirty_onepassword_secret_edit_replaces_reference() {
         let _env_guard = env_override_lock().await;
         let dir = TempDir::new().unwrap();
@@ -58831,6 +59046,14 @@ api_key = "op://zeroclaw/provider/openai-api-key"
             .unwrap();
         let store = crate::secrets::SecretStore::new(dir.path(), true);
         assert_eq!(store.decrypt(encrypted).unwrap(), "sk-proj-new-direct-key");
+        config
+            .check_model_edit_base("research", "openai.default")
+            .await
+            .unwrap();
+        config.save().await.unwrap();
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!saved.contains("op://zeroclaw/provider/openai-api-key"));
+        assert!(!saved.contains("sk-proj-new-direct-key"));
     }
 
     #[test]
