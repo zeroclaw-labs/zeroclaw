@@ -3235,6 +3235,44 @@ mod tests {
         vector
     }
 
+    #[derive(Clone)]
+    struct MapEmbedding {
+        dims: usize,
+        vectors: std::collections::HashMap<&'static str, Vec<f32>>,
+    }
+
+    impl MapEmbedding {
+        fn new(dims: usize, entries: impl IntoIterator<Item = (&'static str, Vec<f32>)>) -> Self {
+            Self {
+                dims,
+                vectors: entries.into_iter().collect(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for MapEmbedding {
+        fn name(&self) -> &str {
+            "test-map"
+        }
+
+        fn dimensions(&self) -> usize {
+            self.dims
+        }
+
+        async fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    self.vectors
+                        .get(text)
+                        .cloned()
+                        .unwrap_or_else(|| concept_vector(text, self.dims))
+                })
+                .collect())
+        }
+    }
+
     fn test_identity(model: &str, dimensions: usize) -> EmbeddingIdentity {
         EmbeddingIdentity {
             provider: "test".to_string(),
@@ -3378,7 +3416,21 @@ mod tests {
         let database_url = postgres_test_url();
         let schema = TestSchema::create(&database_url, "hybrid_modes");
         let runtime = vector_test_runtime();
-        let embedder = TestEmbedding::new(4);
+        let query = vec![1.0_f32, 0.0, 0.0, 0.0];
+        let keyword_row = vec![0.5_f32, 0.866_025_4, 0.0, 0.0];
+        let vector_row = vec![0.6_f32, 0.8, 0.0, 0.0];
+        let embedder = MapEmbedding::new(
+            4,
+            vec![
+                ("alpha", query.clone()),
+                ("alpha gamma?", query.clone()),
+                ("favourite color", query),
+                ("alpha keyword", keyword_row.clone()),
+                ("alpha gamma", keyword_row),
+                ("beta vector", vector_row),
+                ("teal paint", vec![1.0_f32, 0.0, 0.0, 0.0]),
+            ],
+        );
         let memory = new_vector_memory(
             &database_url,
             &schema,
@@ -3391,7 +3443,16 @@ mod tests {
 
         runtime.block_on(async {
             memory
-                .store("kw", "blue whale", MemoryCategory::Core, Some("kw"))
+                .store("kw", "alpha keyword", MemoryCategory::Core, Some("kw"))
+                .await
+                .unwrap();
+            memory
+                .store(
+                    "kw_vec_comp",
+                    "beta vector",
+                    MemoryCategory::Core,
+                    Some("kw"),
+                )
                 .await
                 .unwrap();
             memory
@@ -3399,18 +3460,35 @@ mod tests {
                 .await
                 .unwrap();
             memory
-                .store("both", "teal zebra", MemoryCategory::Core, Some("both"))
+                .store("both", "alpha gamma", MemoryCategory::Core, Some("both"))
+                .await
+                .unwrap();
+            memory
+                .store(
+                    "both_vec_comp",
+                    "beta vector",
+                    MemoryCategory::Core,
+                    Some("both"),
+                )
                 .await
                 .unwrap();
 
-            // Keyword matches "blue whale"; the query embedding is orthogonal.
+            // Keyword matches "alpha keyword" while the competing vector row
+            // has a higher cosine score. Only the keyword contribution moves
+            // "kw" into first place after hybrid_merge.
             let kw_hits = memory
-                .recall("blue whale facts", 10, Some("kw"), None, None)
+                .recall("alpha", 10, Some("kw"), None, None)
                 .await
                 .unwrap();
-            assert_eq!(kw_hits.first().map(|entry| entry.key.as_str()), Some("kw"));
+            assert_eq!(
+                kw_hits
+                    .iter()
+                    .map(|entry| entry.key.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["kw", "kw_vec_comp"]
+            );
 
-            // Only the vector stage matches "teal paint"; the keyword stage is empty.
+            // Vector only; no keyword overlap.
             let vec_hits = memory
                 .recall("favourite color", 10, Some("vec"), None, None)
                 .await
@@ -3420,14 +3498,18 @@ mod tests {
                 Some("vec")
             );
 
-            // Both stages match "teal zebra".
+            // Both stages match "both"; its lower cosine score is lifted above
+            // the vector-only competitor by the keyword score.
             let both_hits = memory
-                .recall("favourite color zebra", 10, Some("both"), None, None)
+                .recall("alpha gamma?", 10, Some("both"), None, None)
                 .await
                 .unwrap();
             assert_eq!(
-                both_hits.first().map(|entry| entry.key.as_str()),
-                Some("both")
+                both_hits
+                    .iter()
+                    .map(|entry| entry.key.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["both", "both_vec_comp"]
             );
         });
     }
@@ -4630,6 +4712,7 @@ mod tests {
         let qualified_table = memory.qualified_table.clone();
         let qualified_meta = memory.qualified_meta.clone();
         let qualified_agents = memory.qualified_agents.clone();
+        let schema_name_for_admin = schema.name.clone();
         let database_url_for_admin = database_url.clone();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel();
@@ -4645,17 +4728,21 @@ mod tests {
             go_rx.recv().expect("wait for recall start");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                let blocked: i64 = tx
+                let blocked: bool = tx
                     .query_one(
-                        "SELECT COUNT(*) FROM pg_stat_activity
-                         WHERE datname = current_database()
-                           AND wait_event_type = 'Lock'
-                           AND query ILIKE '%FROM %memories%'",
-                        &[],
+                        "SELECT EXISTS (
+                            SELECT 1 FROM pg_locks l
+                            JOIN pg_class c ON c.oid = l.relation
+                            JOIN pg_namespace n ON n.oid = c.relnamespace
+                            WHERE NOT l.granted
+                              AND n.nspname = $1
+                              AND c.relname = 'memories'
+                        )",
+                        &[&schema_name_for_admin],
                     )
                     .expect("poll blocked recall")
                     .get(0);
-                if blocked > 0 {
+                if blocked {
                     break;
                 }
                 assert!(
