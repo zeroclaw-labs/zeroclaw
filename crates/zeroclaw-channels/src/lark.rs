@@ -292,6 +292,19 @@ fn should_refresh_last_recv(msg: &WsMsg) -> bool {
     matches!(msg, WsMsg::Binary(_) | WsMsg::Ping(_) | WsMsg::Pong(_))
 }
 
+async fn send_lark_ws_ack<W>(write: &mut W, frame: &PbFrame)
+where
+    W: futures_util::Sink<WsMsg> + Unpin,
+{
+    let mut ack = frame.clone();
+    ack.payload = Some(br#"{"code":200,"headers":{},"data":[]}"#.to_vec());
+    ack.headers.push(PbHeader {
+        key: "biz_rt".into(),
+        value: "0".into(),
+    });
+    let _ = write.send(WsMsg::Binary(ack.encode_to_vec().into())).await;
+}
+
 // message_id → (fragment_slots, created_at) for multi-part reassembly
 type FragEntry = (Vec<Option<Vec<u8>>>, Instant);
 
@@ -1758,8 +1771,9 @@ impl LarkChannel {
         }
         let mut frag_cache: HashMap<String, FragEntry> = HashMap::new();
         let (outbound_tx, outbound_rx) =
-            tokio::sync::mpsc::channel::<WsOutboundItem>(LARK_WS_OUTBOUND_QUEUE_CAPACITY);
+            tokio::sync::mpsc::channel::<PendingWsMessage>(LARK_WS_OUTBOUND_QUEUE_CAPACITY);
         let mut outbound_worker = Box::pin(run_ws_outbound_worker(self.clone(), outbound_rx, tx));
+        let mut worker_exited = false;
 
         loop {
             tokio::select! {
@@ -1789,6 +1803,7 @@ impl LarkChannel {
                 }
 
                 _ = outbound_worker.as_mut() => {
+                    worker_exited = true;
                     break;
                 }
 
@@ -1832,36 +1847,41 @@ impl LarkChannel {
 
                     // DATA frame
                     let msg_type = frame.header_value("type").to_string();
-                    let msg_id   = frame.header_value("message_id").to_string();
-                    let sum      = frame.header_value("sum");
-                    let seq_num  = frame.header_value("seq").parse::<usize>().unwrap_or(0);
+                    let msg_id = frame.header_value("message_id").to_string();
+                    let sum = frame.header_value("sum");
+                    let seq_num = frame.header_value("seq").parse::<usize>().unwrap_or(0);
 
-                    // ACK immediately (Feishu requires within 3 s)
-                    {
-                        let mut ack = frame.clone();
-                        ack.payload = Some(br#"{"code":200,"headers":{},"data":[]}"#.to_vec());
-                        ack.headers.push(PbHeader { key: "biz_rt".into(), value: "0".into() });
-                        let _ = write.send(WsMsg::Binary(ack.encode_to_vec().into())).await;
-                    }
-
-                    // Fragment reassembly
+                    // Reassemble before ACK so the final frame of an accepted
+                    // event can be withheld when the outbound queue is full.
+                    // Incomplete fragments are acknowledged immediately.
                     let Some(payload) = reassemble_lark_ws_frame(
                         &mut frag_cache, &msg_id, sum, seq_num, frame.payload.as_deref(),
-                    ) else { continue; };
+                    ) else {
+                        send_lark_ws_ack(&mut write, &frame).await;
+                        continue;
+                    };
 
-                    if msg_type != "event" { continue; }
+                    if msg_type != "event" {
+                        send_lark_ws_ack(&mut write, &frame).await;
+                        continue;
+                    }
 
                     let event: LarkEvent = match serde_json::from_slice(&payload) {
                         Ok(e) => e,
-                        Err(e) => { ::zeroclaw_log::record!(ERROR, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail).with_outcome(::zeroclaw_log::EventOutcome::Failure).with_attrs(::serde_json::json!({"error": format!("{}", e)})), "event JSON"); continue; }
+                        Err(e) => {
+                            ::zeroclaw_log::record!(ERROR, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail).with_outcome(::zeroclaw_log::EventOutcome::Failure).with_attrs(::serde_json::json!({"error": format!("{}", e)})), "event JSON");
+                            send_lark_ws_ack(&mut write, &frame).await;
+                            continue;
+                        }
                     };
-                    if self
-                        .handle_card_action_ingress(&event.header.event_type, Some(&event.event))
-                        .await
-                    {
-                        continue;
-                    }
                     if event.header.event_type != "im.message.receive_v1" {
+                        send_lark_ws_ack(&mut write, &frame).await;
+                        let _ = self
+                            .handle_card_action_ingress(
+                                &event.header.event_type,
+                                Some(&event.event),
+                            )
+                            .await;
                         continue;
                     }
 
@@ -1869,142 +1889,190 @@ impl LarkChannel {
 
                     let recv: MsgReceivePayload = match serde_json::from_value(event_payload.clone()) {
                         Ok(r) => r,
-                        Err(e) => { ::zeroclaw_log::record!(ERROR, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail).with_outcome(::zeroclaw_log::EventOutcome::Failure).with_attrs(::serde_json::json!({"error": format!("{}", e)})), "payload parse"); continue; }
+                        Err(e) => {
+                            ::zeroclaw_log::record!(ERROR, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail).with_outcome(::zeroclaw_log::EventOutcome::Failure).with_attrs(::serde_json::json!({"error": format!("{}", e)})), "payload parse");
+                            send_lark_ws_ack(&mut write, &frame).await;
+                            continue;
+                        }
                     };
 
-                    if recv.sender.sender_type == "app" || recv.sender.sender_type == "bot" { continue; }
+                    if recv.sender.sender_type == "app" || recv.sender.sender_type == "bot" {
+                        send_lark_ws_ack(&mut write, &frame).await;
+                        continue;
+                    }
 
                     let sender_open_id = recv.sender.sender_id.open_id.as_deref().unwrap_or("");
                     if !self.is_user_allowed(sender_open_id) {
                         ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"sender_open_id": sender_open_id})), "WS: ignoring (not in peer group)");
+                        send_lark_ws_ack(&mut write, &frame).await;
                         continue;
                     }
 
                     let lark_msg = &recv.message;
 
-                    // Dedup
-                    {
+                    // Dedup; remove the id again if the queue cannot accept the
+                    // event so a later Feishu retry can be processed.
+                    let is_duplicate = {
                         let now = Instant::now();
                         let mut seen = self.ws_seen_ids.write().await;
                         // GC
                         seen.retain(|_, t| now.duration_since(*t) < Duration::from_secs(30 * 60));
                         if seen.contains_key(&lark_msg.message_id) {
-                            ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), &format!("WS: dup {}", lark_msg.message_id));
-                            continue;
+                            true
+                        } else {
+                            seen.insert(lark_msg.message_id.clone(), now);
+                            false
                         }
-                        seen.insert(lark_msg.message_id.clone(), now);
+                    };
+                    if is_duplicate {
+                        ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), &format!("WS: dup {}", lark_msg.message_id));
+                        send_lark_ws_ack(&mut write, &frame).await;
+                        continue;
                     }
 
-                    // Decode content by type (mirrors clawdbot-feishu parsing).
-                    // Post attachments are only parsed and mention-gated here;
-                    // downloads happen on the outbound worker so this socket
-                    // loop keeps reading, acknowledging, and heartbeating.
-                    let outbound_item = if lark_msg.message_type == "post" {
-                        let Some(parsed) = self.parse_gated_post_content(
+                    // Decode content synchronously; all network work happens on
+                    // the outbound worker so this loop keeps reading, acking,
+                    // and heartbeating.
+                    let (pending_payload, group_gate_checked) = match lark_msg.message_type.as_str() {
+                        "post" => match self.parse_gated_post_content(
                             &lark_msg.content,
                             &lark_msg.chat_type,
                             &lark_msg.mentions,
-                        ) else {
-                            continue;
-                        };
-                        WsOutboundItem::Post(PendingWsPost {
-                            message_id: lark_msg.message_id.clone(),
-                            chat_id: lark_msg.chat_id.clone(),
-                            sender_open_id: sender_open_id.to_string(),
-                            text: parsed.text,
-                            attachments: parsed.attachments,
-                        })
-                    } else {
-                        let text = match lark_msg.message_type.as_str() {
-                            "text" => {
-                                let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
-                                    Ok(v) => v,
-                                    Err(_) => continue,
-                                };
-                                match v.get("text").and_then(|t| t.as_str()).filter(|s| !s.is_empty()) {
+                        ) {
+                            Some(parsed) => (
+                                WsPendingPayload::Post {
+                                    text: parsed.text,
+                                    attachments: parsed.attachments,
+                                },
+                                true,
+                            ),
+                            None => {
+                                send_lark_ws_ack(&mut write, &frame).await;
+                                continue;
+                            }
+                        },
+                        "text" => {
+                            let text = match serde_json::from_str::<serde_json::Value>(&lark_msg.content) {
+                                Ok(v) => match v
+                                    .get("text")
+                                    .and_then(|t| t.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
                                     Some(t) => t.to_string(),
-                                    None => continue,
-                                }
-                            }
-                            "image" => {
-                                let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
-                                    Ok(v) => v,
-                                    Err(_) => continue,
-                                };
-                                let image_key = match v.get("image_key").and_then(|k| k.as_str()) {
-                                    Some(k) => k.to_string(),
-                                    None => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: image message missing image_key"); continue; }
-                                };
-                                self.resolve_image_marker(&lark_msg.message_id, &image_key)
-                                    .await
-                            }
-                            "file" => {
-                                let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
-                                    Ok(v) => v,
-                                    Err(_) => continue,
-                                };
-                                let file_key = match v.get("file_key").and_then(|k| k.as_str()) {
-                                    Some(k) => k.to_string(),
-                                    None => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: file message missing file_key"); continue; }
-                                };
-                                let file_name = v.get("file_name")
-                                    .and_then(|n| n.as_str())
-                                    .unwrap_or("unknown_file")
-                                    .to_string();
-                                self.resolve_file_content(
-                                    &lark_msg.message_id,
-                                    &file_key,
-                                    &file_name,
-                                )
-                                .await
-                            }
-                            "audio" => {
-                                let Some(manager) = self.transcription_manager.as_deref() else {
-                                    ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), &format!("WS: audio message in {} (transcription not configured)", lark_msg.chat_id));
+                                    None => {
+                                        send_lark_ws_ack(&mut write, &frame).await;
+                                        continue;
+                                    }
+                                },
+                                Err(_) => {
+                                    send_lark_ws_ack(&mut write, &frame).await;
                                     continue;
-                                };
-                                let transcript = self.try_transcribe_audio_message(
-                                    &lark_msg.message_id,
-                                    &lark_msg.content,
-                                    manager,
-                                ).await;
-                                let Some(text) = transcript else { continue; };
-                                text
-                            }
-                            "list" => match parse_list_content(&lark_msg.content) {
-                                Some(t) => t,
-                                None => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: list message with no extractable text"); continue; }
-                            },
-                            _ => { ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), &format!("WS: skipping unsupported type '{}'", lark_msg.message_type)); continue; }
-                        };
-
-                        let text = text.trim().to_string();
-                        if text.is_empty() { continue; }
-
-                        // Group-chat: only respond when explicitly @-mentioned
-                        let bot_open_id = self.resolved_bot_open_id();
-                        if lark_msg.chat_type == "group"
-                            && !should_respond_in_group(
-                                self.mention_only,
-                                bot_open_id.as_deref(),
-                                &lark_msg.mentions,
-                                &[],
+                                }
+                            };
+                            (WsPendingPayload::Ready(text), false)
+                        }
+                        "image" => {
+                            let image_key = match serde_json::from_str::<serde_json::Value>(&lark_msg.content) {
+                                Ok(v) => match v.get("image_key").and_then(|k| k.as_str()) {
+                                    Some(k) => k.to_string(),
+                                    None => {
+                                        ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: image message missing image_key");
+                                        send_lark_ws_ack(&mut write, &frame).await;
+                                        continue;
+                                    }
+                                },
+                                Err(_) => {
+                                    send_lark_ws_ack(&mut write, &frame).await;
+                                    continue;
+                                }
+                            };
+                            (WsPendingPayload::Image { image_key }, false)
+                        }
+                        "file" => {
+                            let v: serde_json::Value = match serde_json::from_str(&lark_msg.content) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    send_lark_ws_ack(&mut write, &frame).await;
+                                    continue;
+                                }
+                            };
+                            let file_key = match v.get("file_key").and_then(|k| k.as_str()) {
+                                Some(k) => k.to_string(),
+                                None => {
+                                    ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: file message missing file_key");
+                                    send_lark_ws_ack(&mut write, &frame).await;
+                                    continue;
+                                }
+                            };
+                            let file_name = v
+                                .get("file_name")
+                                .and_then(|n| n.as_str())
+                                .unwrap_or("unknown_file")
+                                .to_string();
+                            (WsPendingPayload::File { file_key, file_name }, false)
+                        }
+                        "audio" => {
+                            let Some(manager) = self.transcription_manager.as_ref() else {
+                                ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), &format!("WS: audio message in {} (transcription not configured)", lark_msg.chat_id));
+                                send_lark_ws_ack(&mut write, &frame).await;
+                                continue;
+                            };
+                            (
+                                WsPendingPayload::Audio {
+                                    content: lark_msg.content.clone(),
+                                    manager: Arc::clone(manager),
+                                },
+                                false,
                             )
-                        {
+                        }
+                        "list" => match parse_list_content(&lark_msg.content) {
+                            Some(t) => (WsPendingPayload::Ready(t), false),
+                            None => {
+                                ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), "WS: list message with no extractable text");
+                                send_lark_ws_ack(&mut write, &frame).await;
+                                continue;
+                            }
+                        },
+                        _ => {
+                            ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note), &format!("WS: skipping unsupported type '{}'", lark_msg.message_type));
+                            send_lark_ws_ack(&mut write, &frame).await;
                             continue;
                         }
-
-                        WsOutboundItem::Ready(Box::new(self.build_ws_channel_message(
-                            &lark_msg.message_id,
-                            &lark_msg.chat_id,
-                            sender_open_id,
-                            text,
-                        )))
                     };
 
-                    match outbound_tx.try_send(outbound_item) {
-                        Ok(()) => {}
+                    // Group-chat: only respond when explicitly @-mentioned.
+                    // Post mentions were already checked above.
+                    if !group_gate_checked
+                        && lark_msg.chat_type == "group"
+                        && !should_respond_in_group(
+                            self.mention_only,
+                            self.resolved_bot_open_id().as_deref(),
+                            &lark_msg.mentions,
+                            &[],
+                        )
+                    {
+                        send_lark_ws_ack(&mut write, &frame).await;
+                        continue;
+                    }
+
+                    let pending = PendingWsMessage {
+                        message_id: lark_msg.message_id.clone(),
+                        chat_id: lark_msg.chat_id.clone(),
+                        sender_open_id: sender_open_id.to_string(),
+                        payload: pending_payload,
+                    };
+                    match outbound_tx.try_send(pending) {
+                        Ok(()) => {
+                            // Acknowledge only after the worker queue accepts the
+                            // event so a full queue leaves it unacked for Feishu
+                            // to retry instead of dropping it.
+                            send_lark_ws_ack(&mut write, &frame).await;
+                        }
                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            self.ws_seen_ids
+                                .write()
+                                .await
+                                .remove(&lark_msg.message_id);
                             ::zeroclaw_log::record!(
                                 WARN,
                                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -2013,7 +2081,7 @@ impl LarkChannel {
                                         "message_id": lark_msg.message_id,
                                         "error_key": "lark.ws.outbound_queue_full",
                                     })),
-                                "WS: outbound queue full; dropping message"
+                                "WS: outbound queue full; withholding ack for retry"
                             );
                             continue;
                         }
@@ -2057,6 +2125,13 @@ impl LarkChannel {
                     } // if let Some(ack_emoji) = self.ack_emoji()
                 }
             }
+        }
+        // Close the queue and finish accepted work before returning for a
+        // reconnect. Dropping the worker here would lose already-acknowledged
+        // messages that the orchestrator can never recover.
+        drop(outbound_tx);
+        if !worker_exited {
+            let _ = outbound_worker.await;
         }
         Ok(())
     }
@@ -4531,42 +4606,78 @@ struct ParsedPostContent {
     attachments: Vec<PostAttachment>,
 }
 
-struct PendingWsPost {
+enum WsPendingPayload {
+    Ready(String),
+    Post {
+        text: String,
+        attachments: Vec<PostAttachment>,
+    },
+    Image {
+        image_key: String,
+    },
+    File {
+        file_key: String,
+        file_name: String,
+    },
+    Audio {
+        content: String,
+        manager: Arc<zeroclaw_providers::transcription::TranscriptionManager>,
+    },
+}
+
+struct PendingWsMessage {
     message_id: String,
     chat_id: String,
     sender_open_id: String,
-    text: String,
-    attachments: Vec<PostAttachment>,
-}
-
-enum WsOutboundItem {
-    Ready(Box<ChannelMessage>),
-    Post(PendingWsPost),
+    payload: WsPendingPayload,
 }
 
 async fn run_ws_outbound_worker(
     channel: LarkChannel,
-    mut rx: tokio::sync::mpsc::Receiver<WsOutboundItem>,
+    mut rx: tokio::sync::mpsc::Receiver<PendingWsMessage>,
     tx: tokio::sync::mpsc::Sender<ChannelMessage>,
 ) {
-    while let Some(item) = rx.recv().await {
-        let message = match item {
-            WsOutboundItem::Ready(message) => *message,
-            WsOutboundItem::Post(post) => {
-                let content = channel
-                    .resolve_post_content(&post.message_id, post.text, post.attachments)
-                    .await;
-                if content.trim().is_empty() {
-                    continue;
+    while let Some(pending) = rx.recv().await {
+        let content = match pending.payload {
+            WsPendingPayload::Ready(text) => text,
+            WsPendingPayload::Post { text, attachments } => {
+                channel
+                    .resolve_post_content(&pending.message_id, text, attachments)
+                    .await
+            }
+            WsPendingPayload::Image { image_key } => {
+                channel
+                    .resolve_image_marker(&pending.message_id, &image_key)
+                    .await
+            }
+            WsPendingPayload::File {
+                file_key,
+                file_name,
+            } => {
+                channel
+                    .resolve_file_content(&pending.message_id, &file_key, &file_name)
+                    .await
+            }
+            WsPendingPayload::Audio { content, manager } => {
+                match channel
+                    .try_transcribe_audio_message(&pending.message_id, &content, &manager)
+                    .await
+                {
+                    Some(text) => text,
+                    None => continue,
                 }
-                channel.build_ws_channel_message(
-                    &post.message_id,
-                    &post.chat_id,
-                    &post.sender_open_id,
-                    content,
-                )
             }
         };
+        let content = content.trim().to_string();
+        if content.is_empty() {
+            continue;
+        }
+        let message = channel.build_ws_channel_message(
+            &pending.message_id,
+            &pending.chat_id,
+            &pending.sender_open_id,
+            content,
+        );
         ::zeroclaw_log::record!(
             DEBUG,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -4987,6 +5098,50 @@ mod tests {
             b"\x89PNG\r\n\x1a\npost-image".to_vec(),
         )
             .into_response()
+    }
+
+    fn ws_test_event_frame(message_id: &str, message_type: &str, content: &str) -> WsMsg {
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_id": message_id,
+                    "message_type": message_type,
+                    "chat_type": "p2p",
+                    "chat_id": "oc_ws_chat",
+                    "mentions": [],
+                    "content": content
+                }
+            }
+        }))
+        .unwrap();
+        let frame = PbFrame {
+            seq_id: 1,
+            log_id: 0,
+            service: 0,
+            method: 1,
+            headers: vec![
+                PbHeader {
+                    key: "type".into(),
+                    value: "event".into(),
+                },
+                PbHeader {
+                    key: "message_id".into(),
+                    value: message_id.into(),
+                },
+                PbHeader {
+                    key: "sum".into(),
+                    value: "1".into(),
+                },
+                PbHeader {
+                    key: "seq".into(),
+                    value: "0".into(),
+                },
+            ],
+            payload: Some(payload),
+        };
+        WsMsg::Binary(frame.encode_to_vec().into())
     }
 
     // The inbound fast-ack emoji must be resolved from the canonical live
@@ -7047,6 +7202,313 @@ mod tests {
         assert_eq!(second.content, "after");
 
         close_ws.notify_one();
+        let _ = timeout(Duration::from_secs(2), ws_task).await;
+        listen_task.abort();
+        api_task.abort();
+    }
+
+    #[tokio::test]
+    async fn lark_ws_socket_close_drains_accepted_messages_before_reconnect() {
+        use axum::routing::{get, post};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+        use tokio::time::{Duration, timeout};
+
+        let resource_started = Arc::new(Notify::new());
+        let release_resource = Arc::new(Notify::new());
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let state = WsPostTestApiState {
+            ws_url: format!("ws://{ws_addr}/ws"),
+            resource_started: resource_started.clone(),
+            release_resource: release_resource.clone(),
+        };
+        let app = axum::Router::new()
+            .route("/callback/ws/endpoint", post(ws_post_test_ws_endpoint))
+            .route(
+                "/auth/v3/tenant_access_token/internal",
+                post(ws_post_test_token),
+            )
+            .route(
+                "/im/v1/messages/om_ws_close_post/resources/img_ws_close",
+                get(ws_post_test_slow_resource),
+            )
+            .with_state(state);
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let api_task = zeroclaw_spawn::spawn!(async move {
+            axum::serve(api_listener, app).await.unwrap();
+        });
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(format!("http://{api_addr}"));
+        ch.ack_reactions = false;
+
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let ws_task = zeroclaw_spawn::spawn!(async move {
+            let (tcp, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let post_content = r#"{"title":"","content":[[{"tag":"text","text":"caption","style":[]}],[{"tag":"img","image_key":"img_ws_close","width":156,"height":84}]]}"#;
+            ws.send(ws_test_event_frame(
+                "om_ws_close_post",
+                "post",
+                post_content,
+            ))
+            .await
+            .unwrap();
+            timeout(Duration::from_secs(2), resource_started.notified())
+                .await
+                .expect("post attachment download should start");
+            ws.send(ws_test_event_frame(
+                "om_ws_close_text",
+                "text",
+                "{\"text\":\"queued\"}",
+            ))
+            .await
+            .unwrap();
+
+            let mut acked_post = false;
+            let mut acked_text = false;
+            timeout(Duration::from_secs(2), async {
+                while !(acked_post && acked_text) {
+                    let msg = ws.next().await.unwrap().unwrap();
+                    let WsMsg::Binary(bytes) = msg else {
+                        continue;
+                    };
+                    let frame = PbFrame::decode(&bytes[..]).unwrap();
+                    if frame.method == 1 && frame.header_value("biz_rt") == "0" {
+                        match frame.header_value("message_id") {
+                            "om_ws_close_post" => acked_post = true,
+                            "om_ws_close_text" => acked_text = true,
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("both events should be acknowledged before socket close");
+            let _ = closed_tx.send(());
+            drop(ws);
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = ch.clone();
+        let mut listen_task = zeroclaw_spawn::spawn!(async move { listen_ch.listen_ws(tx).await });
+
+        let _ = timeout(Duration::from_secs(2), closed_rx)
+            .await
+            .expect("socket close should be signalled");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !listen_task.is_finished(),
+            "listen_ws must drain accepted work before returning for reconnect"
+        );
+
+        release_resource.notify_one();
+        let first = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("post message should be delivered after socket close")
+            .expect("channel should be open");
+        let second = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("queued text should be delivered after socket close")
+            .expect("channel should be open");
+        let png = b"\x89PNG\r\n\x1a\npost-image";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        assert_eq!(first.id, "om_ws_close_post");
+        assert_eq!(
+            first.content,
+            format!("caption\n[IMAGE:data:image/png;base64,{encoded}]")
+        );
+        assert_eq!(second.id, "om_ws_close_text");
+        assert_eq!(second.content, "queued");
+
+        let listen_result = timeout(Duration::from_secs(2), &mut listen_task)
+            .await
+            .expect("listen_ws should return after draining")
+            .expect("listen task should not panic");
+        assert!(listen_result.is_ok());
+        let _ = timeout(Duration::from_secs(2), ws_task).await;
+        api_task.abort();
+    }
+
+    #[tokio::test]
+    async fn lark_ws_full_queue_withholds_ack_and_accepts_retry() {
+        use axum::routing::{get, post};
+        use std::collections::HashSet;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+        use tokio::time::{Duration, timeout};
+
+        let resource_started = Arc::new(Notify::new());
+        let release_resource = Arc::new(Notify::new());
+        let retry_now = Arc::new(Notify::new());
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let state = WsPostTestApiState {
+            ws_url: format!("ws://{ws_addr}/ws"),
+            resource_started: resource_started.clone(),
+            release_resource: release_resource.clone(),
+        };
+        let app = axum::Router::new()
+            .route("/callback/ws/endpoint", post(ws_post_test_ws_endpoint))
+            .route(
+                "/auth/v3/tenant_access_token/internal",
+                post(ws_post_test_token),
+            )
+            .route(
+                "/im/v1/messages/om_ws_full_post/resources/img_ws_full",
+                get(ws_post_test_slow_resource),
+            )
+            .with_state(state);
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let api_task = zeroclaw_spawn::spawn!(async move {
+            axum::serve(api_listener, app).await.unwrap();
+        });
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(format!("http://{api_addr}"));
+        ch.ack_reactions = false;
+
+        let (overflow_ack_tx, overflow_ack_rx) = tokio::sync::oneshot::channel();
+        let retry_notify = retry_now.clone();
+        let ws_task = zeroclaw_spawn::spawn!(async move {
+            let (tcp, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let post_content = r#"{"title":"","content":[[{"tag":"text","text":"caption","style":[]}],[{"tag":"img","image_key":"img_ws_full","width":156,"height":84}]]}"#;
+            ws.send(ws_test_event_frame("om_ws_full_post", "post", post_content))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(2), resource_started.notified())
+                .await
+                .expect("post attachment download should start");
+            for i in 0..LARK_WS_OUTBOUND_QUEUE_CAPACITY {
+                ws.send(ws_test_event_frame(
+                    &format!("om_ws_fill_{i}"),
+                    "text",
+                    &format!("{{\"text\":\"fill-{i}\"}}"),
+                ))
+                .await
+                .unwrap();
+            }
+            ws.send(ws_test_event_frame(
+                "om_ws_overflow",
+                "text",
+                "{\"text\":\"overflow\"}",
+            ))
+            .await
+            .unwrap();
+
+            let mut expected: HashSet<String> = (0..LARK_WS_OUTBOUND_QUEUE_CAPACITY)
+                .map(|i| format!("om_ws_fill_{i}"))
+                .collect();
+            expected.insert("om_ws_full_post".into());
+            timeout(Duration::from_secs(2), async {
+                while !expected.is_empty() {
+                    let msg = ws.next().await.unwrap().unwrap();
+                    let WsMsg::Binary(bytes) = msg else {
+                        continue;
+                    };
+                    let frame = PbFrame::decode(&bytes[..]).unwrap();
+                    if frame.method == 1 && frame.header_value("biz_rt") == "0" {
+                        expected.remove(frame.header_value("message_id"));
+                    }
+                }
+            })
+            .await
+            .expect("accepted queue entries should be acknowledged");
+
+            let overflow_acked_while_full = timeout(Duration::from_millis(150), async {
+                loop {
+                    let msg = ws
+                        .next()
+                        .await
+                        .expect("ws should stay open")
+                        .expect("frame");
+                    let WsMsg::Binary(bytes) = msg else {
+                        continue;
+                    };
+                    let frame = PbFrame::decode(&bytes[..]).unwrap();
+                    if frame.method == 1
+                        && frame.header_value("biz_rt") == "0"
+                        && frame.header_value("message_id") == "om_ws_overflow"
+                    {
+                        return true;
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false);
+
+            release_resource.notify_one();
+            let _ = overflow_ack_tx.send(overflow_acked_while_full);
+            retry_notify.notified().await;
+            ws.send(ws_test_event_frame(
+                "om_ws_overflow",
+                "text",
+                "{\"text\":\"overflow\"}",
+            ))
+            .await
+            .unwrap();
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    let msg = ws
+                        .next()
+                        .await
+                        .expect("ws should stay open")
+                        .expect("frame");
+                    let WsMsg::Binary(bytes) = msg else {
+                        continue;
+                    };
+                    let frame = PbFrame::decode(&bytes[..]).unwrap();
+                    if frame.method == 1
+                        && frame.header_value("biz_rt") == "0"
+                        && frame.header_value("message_id") == "om_ws_overflow"
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("retried overflow event should be acknowledged");
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+        let listen_ch = ch.clone();
+        let listen_task = zeroclaw_spawn::spawn!(async move { listen_ch.listen_ws(tx).await });
+
+        let overflow_acked_while_full = timeout(Duration::from_secs(2), overflow_ack_rx)
+            .await
+            .expect("overflow check should report")
+            .expect("overflow task should send result");
+        assert!(
+            !overflow_acked_while_full,
+            "a full queue must withhold the ack so Feishu retries the event"
+        );
+
+        let mut received = Vec::new();
+        for _ in 0..=LARK_WS_OUTBOUND_QUEUE_CAPACITY {
+            received.push(
+                timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("accepted message should be delivered")
+                    .expect("channel should be open"),
+            );
+        }
+        assert_eq!(received[0].id, "om_ws_full_post");
+        for (i, msg) in received.iter().skip(1).enumerate() {
+            assert_eq!(msg.id, format!("om_ws_fill_{i}"));
+        }
+
+        retry_now.notify_one();
+        let retried = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("retried overflow event should be delivered")
+            .expect("channel should be open");
+        assert_eq!(retried.id, "om_ws_overflow");
+        assert_eq!(retried.content, "overflow");
+
         let _ = timeout(Duration::from_secs(2), ws_task).await;
         listen_task.abort();
         api_task.abort();
