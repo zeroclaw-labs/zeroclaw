@@ -456,7 +456,7 @@ fn ensure_canonical_session_id(session_id: &str) -> Result<(), JsonRpcError> {
 /// prompts and steering. A wildcard tool or agent selector does not grant
 /// ownership of other sessions, or authority for work that runs later, on
 /// another agent or as SOP steps without the caller's principal.
-fn principal_tool_posture(
+pub fn principal_tool_posture(
     grants: &zeroclaw_api::grants::ResolvedGrants,
 ) -> crate::agent::SteeringPosture {
     crate::agent::SteeringPosture {
@@ -9390,6 +9390,7 @@ impl RpcDispatcher {
             trust: TrustClass::Untrusted,
             origin: TurnOrigin::Interactive,
             internal_principal: None,
+            thread_ts: None,
         });
         // Fence the current transport owner through queue insertion. Consumption
         // checks the revocable binding too, without contending on the global map.
@@ -19127,6 +19128,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wss_bound_token_binds_its_roster_principal_and_revocation_bites_live() {
+        use zeroclaw_api::grants::{Resource, Verb};
+        let mut config = roster_config(4242);
+        config.gateway.paired_token_users.insert(
+            zeroclaw_config::pairing::PairingGuard::token_hash("zc_bound"),
+            "alice".into(),
+        );
+        let ctx = enforcement_ctx(config);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(Arc::clone(&ctx), tx, "wss:test".into())
+            .with_transport(
+                crate::rpc::transport::TransportKind::Wss,
+                crate::security::auth_provider::Credential::None,
+            );
+        let result = dispatcher
+            .handle_initialize(&json!({"auth_token": "zc_bound"}))
+            .await
+            .expect("a bound pairing token authenticates over wss");
+        assert_eq!(result["principal_id"].as_str(), Some("user:alice"));
+        assert!(
+            dispatcher
+                .authorize(Method::SessionList, Resource::Sessions, Verb::Read)
+                .is_ok(),
+            "the roster user's profile grant applies"
+        );
+        let denied = dispatcher
+            .authorize(Method::ConfigSet, Resource::Config, Verb::Update)
+            .expect_err("a bound token carries only its roster user's grants");
+        assert_eq!(denied.code, zeroclaw_api::jsonrpc::error_codes::FORBIDDEN);
+
+        assert!(ctx.auth.pairing().revoke_token("zc_bound"));
+        let denied = dispatcher
+            .authorize(Method::SessionList, Resource::Sessions, Verb::Read)
+            .expect_err("a revoked bound token invalidates the connection");
+        assert_eq!(denied.code, AUTH_REQUIRED);
+    }
+
+    #[tokio::test]
     async fn selectors_gate_agents_config_paths_and_constrained_tools() {
         use zeroclaw_config::schema::{PermissionProfileConfig, UserConfig};
         let mut config = roster_config(4242);
@@ -28128,6 +28167,7 @@ mod tests {
                             arguments_summary: "private-approval".into(),
                             raw_arguments: None,
                             position: None,
+                            thread_ts: None,
                             strict_session_prompt_approval: false,
                         },
                     )
@@ -36553,6 +36593,7 @@ mod tests {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+                ..zeroclaw_config::builtin_tools::BuiltinToolsConfig::default()
             },
             data_dir: workspace_dir,
             config_path: tmp.path().join("config.toml"),
@@ -37044,7 +37085,7 @@ mod tests {
     #[tokio::test]
     async fn cron_trigger_rpc_reports_degraded_status_and_broadcasts() {
         crate::cron::scheduler::register_delivery_fn(Box::new(
-            |_config, channel, _target, _thread_id, _unfurl, _output| {
+            |_config, channel, _target, _thread_id, _unfurl, _output, _addressing| {
                 Box::pin(async move {
                     if channel == "fail-delivery" {
                         anyhow::bail!("synthetic delivery failure");
@@ -52934,6 +52975,48 @@ mod tests {
     }
 
     #[test]
+    fn codex_search_billing_change_needs_an_explicit_config_grant() {
+        run_on_a_large_stack(|| async move {
+            const BINDING: &str = "web_search.codex_auth_profile";
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = config_write_roster_config(&tmp, 4242, &["web_search.*"]);
+            config.set_prop_persistent(BINDING, "research").unwrap();
+            config.save_dirty().await.unwrap();
+            let ctx = enforcement_ctx(config);
+            let (writer, _rx) = roster_peer(&ctx, 4242).await;
+            let before = std::fs::read(tmp.path().join("config.toml")).unwrap();
+            let change = json!({"prop": BINDING, "value": "other"});
+            assert_eq!(
+                writer.handle_config_set(&change).await.unwrap_err().code,
+                FORBIDDEN
+            );
+            assert_eq!(
+                writer
+                    .handle_config_set_many(&json!({"sets": [
+                        {"prop": "web_search.max_results", "value": 3}, change
+                    ]}))
+                    .await
+                    .unwrap_err()
+                    .code,
+                FORBIDDEN
+            );
+            assert_eq!(
+                ctx.config.read().web_search.codex_auth_profile.as_deref(),
+                Some("research")
+            );
+            assert_eq!(
+                std::fs::read(tmp.path().join("config.toml")).unwrap(),
+                before
+            );
+            writer
+                .handle_config_set(&json!({"prop": "web_search.max_results", "value": 3}))
+                .await
+                .unwrap();
+            assert_eq!(ctx.config.read().web_search.max_results, 3);
+        });
+    }
+
+    #[test]
     fn config_set_revoked_while_queued_on_the_write_lock_is_refused() {
         run_on_a_large_stack(|| async move {
             let tmp = tempfile::TempDir::new().unwrap();
@@ -63359,7 +63442,11 @@ mod tests {
             rx: &mut tokio::sync::mpsc::Receiver<String>,
             payload: serde_json::Value,
         ) -> serde_json::Value {
-            disp.process_line(&payload.to_string()).await;
+            // Heap-pin so this helper does not keep `process_line` on the
+            // test-thread stack. After earlier dispatch tests install the
+            // process-global subscriber, the unpinned future overflows the
+            // default 2 MiB stack in the OIDC refresh race test.
+            Box::pin(disp.process_line(&payload.to_string())).await;
             let raw = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
                 .await
                 .expect("response arrives")
@@ -64270,8 +64357,12 @@ mod tests {
             assert_eq!(idp.token_calls(), 0);
         }
 
-        #[tokio::test]
-        async fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+        #[test]
+        fn oidc_refresh_in_flight_races_never_release_losing_access_token() {
+            run_on_a_large_stack(oidc_refresh_in_flight_races);
+        }
+
+        async fn oidc_refresh_in_flight_races() {
             // Race 1: Sign-out during in-flight IdP token exchange.
             {
                 let idp = MockRefreshIdp::start(true).await;

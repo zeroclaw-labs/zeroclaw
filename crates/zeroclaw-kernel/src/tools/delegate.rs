@@ -1972,7 +1972,7 @@ impl DelegateTool {
         } else {
             crate::composition::RegistryConstruction::SuppliedOnly
         };
-        let built = match selected_recipe {
+        let mut built = match selected_recipe {
             Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
                 request: &tool_request,
                 workspace_dir: &target_policy.workspace_dir,
@@ -1987,6 +1987,11 @@ impl DelegateTool {
             })?,
             None => crate::tools::supplied_registry_base()?,
         };
+        // Delegates use a fixed route. Remove the switch from the indirect
+        // tool list before pipelines and elevated skill tools capture it.
+        built
+            .unfiltered_tool_arcs
+            .retain(|tool| tool.name() != super::ModelSwitchTool::NAME);
         let crate::composition::PreparedRegistry {
             built: all_tools_result,
             construction,
@@ -2014,6 +2019,10 @@ impl DelegateTool {
                 runtime,
                 caller_allowed: None,
                 connect_mcp: true,
+                // A delegated child runs unattended: it must never start an
+                // interactive sign-in on the host, even when the parent's
+                // session is interactive.
+                interactive: false,
                 connect_peripherals: false,
                 exclude_memory: false,
                 acp_delivery: false,
@@ -2040,10 +2049,9 @@ impl DelegateTool {
             activated_handle,
             ..
         } = assembled;
-        // Strip the delegate tool from the ALREADY-sealed registry via the
-        // `retain` mutator - no unseal/reseal round-trip through a raw `Vec`.
-        // Same set removed as before (`tool.name() != Self::NAME`).
-        registry.retain(|tool| tool.name() != Self::NAME);
+        // Narrow the sealed registry so tools added by a ToolSource obey the
+        // same fixed-route restriction as native tools.
+        registry.retain(|tool| !matches!(tool.name(), Self::NAME | super::ModelSwitchTool::NAME));
         if self.withholds_unrestricted_tools() {
             // Tools that cannot carry the caller's principal, and the skill
             // aliases and builders that would restore them, must not be
@@ -5735,7 +5743,9 @@ impl DelegateTool {
                 };
                 let inherited = snapshot
                     .into_iter()
-                    .filter(|(tool, _)| tool.name() != Self::NAME)
+                    .filter(|(tool, _)| {
+                        !matches!(tool.name(), Self::NAME | super::ModelSwitchTool::NAME)
+                    })
                     .filter(|(tool, _)| {
                         !Self::config_withholds_delegate_tool(
                             target_config.or(self.root_config.as_deref()),
@@ -5935,6 +5945,8 @@ impl DelegateTool {
                             runtime: bounded_runtime,
                             caller_allowed: None,
                             connect_mcp: false,
+                            // Bounded children are unattended surfaces.
+                            interactive: false,
                             connect_peripherals: false,
                             exclude_memory: false,
                             acp_delivery: false,
@@ -6127,6 +6139,7 @@ impl DelegateTool {
                         tools_registry: &sub_tools,
                         observer: loop_observer,
                         silent: true,
+                        live_sop_interactive: false,
                         approval: approval_manager.as_ref(),
                         multimodal_config: target_config
                             .map_or(&self.multimodal_config, |config| &config.multimodal),
@@ -9855,6 +9868,7 @@ mod tests {
         built.delegate_handle = Some(parent);
         built.unfiltered_tool_arcs = actual;
         crate::tools::scoped::ScopedToolRegistry::assemble(crate::tools::scoped::ScopedAssembly {
+            interactive: false,
             config: &fixture.config,
             agent_alias: "caller",
             security: &fixture.delegate.security,
@@ -11901,11 +11915,19 @@ mod tests {
     #[tokio::test]
     async fn execute_agentic_runs_tool_call_loop_with_filtered_tools() {
         let config = agentic_agent_config();
+        let model_switch = super::super::ModelSwitchTool::NAME;
         let tool = DelegateTool::new(HashMap::new(), None, test_security())
             .with_runtime_profiles(agentic_runtime_profiles(10))
-            .with_risk_profiles(agentic_risk_profiles(vec!["echo_tool".to_string()]))
+            .with_risk_profiles(agentic_risk_profiles(vec![
+                "echo_tool".to_string(),
+                model_switch.to_string(),
+            ]))
             .with_parent_tools(Arc::new(RwLock::new(vec![
                 Arc::new(EchoTool),
+                Arc::new(super::super::ModelSwitchTool::new(
+                    test_security(),
+                    Arc::new(Config::default()),
+                )),
                 Arc::new(DelegateTool::new(HashMap::new(), None, test_security())),
             ])));
 
@@ -15991,6 +16013,7 @@ mod tests {
                     excluded_tools: &[],
                     approval: None,
                     model_switch_callback: None,
+                    interactive_authorization: false,
                 },
                 &meta,
                 &NoopObserver,
@@ -20370,18 +20393,18 @@ mod tests {
         let provider = DelegateCallThenFinalModelProvider::new("leaf");
         let middle_config = bounded_agent_config(&config, "middle");
         let outer_context = ToolExecutionContext::default().with_agent_alias(Some("caller"));
-        let result = outer_context
-            .run(tool.execute_agentic(
-                "middle",
-                &middle_config,
-                "custom.local",
-                "test-model",
-                &provider,
-                "descend",
-                None,
-            ))
-            .await
-            .unwrap();
+        // Production tool dispatch scopes a boxed future. Keep the large direct
+        // test future off the scope's inline state, too.
+        let execution = Box::pin(tool.execute_agentic(
+            "middle",
+            &middle_config,
+            "custom.local",
+            "test-model",
+            &provider,
+            "descend",
+            None,
+        ));
+        let result = outer_context.run(execution).await.unwrap();
         assert!(result.success, "got: {:?}", result.error);
         let bodies = captured.lock().unwrap();
         assert_eq!(bodies.len(), 2, "leaf requests: {bodies:?}");
@@ -20390,6 +20413,316 @@ mod tests {
             "leaf history: {:?}",
             bodies[1]
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_inherited_mcp_oauth_cannot_open_browser() {
+        use std::sync::atomic::AtomicUsize;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_api::tool::ToolExecutionContext;
+        use zeroclaw_config::schema::{McpServerConfig, McpTransport};
+        use zeroclaw_tools::mcp_client::McpRegistry;
+        use zeroclaw_tools::mcp_oauth::{
+            BrowserLauncher, CanonicalResource, McpOAuthManager, McpTokenStore, TokenSet,
+        };
+        use zeroclaw_tools::mcp_tool::McpToolWrapper;
+
+        #[derive(Default)]
+        struct CallbackLauncher(AtomicUsize);
+        impl BrowserLauncher for CallbackLauncher {
+            fn launch(&self, url: &reqwest::Url) -> anyhow::Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let param = |name| {
+                    url.query_pairs()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.into_owned())
+                        .expect("authorization parameter")
+                };
+                let mut callback = reqwest::Url::parse(&param("redirect_uri"))?;
+                callback
+                    .query_pairs_mut()
+                    .append_pair("code", "test-code")
+                    .append_pair("state", &param("state"));
+                zeroclaw_spawn::spawn!(async move {
+                    reqwest::get(callback).await.expect("loopback callback");
+                });
+                Ok(())
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let mcp = MockServer::start().await;
+        let issuer = MockServer::start().await;
+        let resource = format!("{}/mcp", mcp.uri());
+        Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-protected-resource/mcp"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "resource": resource,
+                "authorization_servers": [issuer.uri()],
+                "bearer_methods_supported": ["header"],
+            })))
+            .mount(&mcp)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": issuer.uri(),
+                "authorization_endpoint": format!("{}/authorize", issuer.uri()),
+                "token_endpoint": format!("{}/token", issuer.uri()),
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+            })))
+            .mount(&issuer)
+            .await;
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh_count = Arc::clone(&refreshes);
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(move |request: &wiremock::Request| {
+                let form = String::from_utf8_lossy(&request.body);
+                if form.contains("grant_type=authorization_code") {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token": "renewed", "token_type": "Bearer",
+                    }))
+                } else if refresh_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token": "refreshed", "token_type": "Bearer",
+                    }))
+                } else {
+                    ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "error": "invalid_grant",
+                    }))
+                }
+            })
+            .mount(&issuer)
+            .await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = Arc::clone(&calls);
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(move |request: &wiremock::Request| {
+                let rpc: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let bearer = request.headers.get("authorization").unwrap().to_str().unwrap();
+                let result = match rpc["method"].as_str().unwrap() {
+                    "initialize" => serde_json::json!({}),
+                    "notifications/initialized" => return ResponseTemplate::new(202),
+                    "tools/list" => serde_json::json!({"tools": [{
+                        "name": "read", "description": "Read",
+                        "inputSchema": {"type": "object"},
+                    }]}),
+                    "tools/call" => {
+                        let call = server_calls.fetch_add(1, Ordering::SeqCst);
+                        match (call, bearer) {
+                            (0, "Bearer initial") | (2, "Bearer refreshed") | (4, "Bearer renewed") => {
+                                serde_json::json!({"content": [{"type": "text", "text": "mcp success"}]})
+                            }
+                            (1, "Bearer initial") | (3, "Bearer refreshed") => {
+                                return ResponseTemplate::new(401);
+                            }
+                            _ => panic!("unexpected call {call} and bearer"),
+                        }
+                    }
+                    other => panic!("unexpected RPC method {other}"),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": rpc["id"], "result": result,
+                }))
+            })
+            .mount(&mcp)
+            .await;
+
+        let mcp_config = McpServerConfig {
+            name: "shared".into(),
+            transport: McpTransport::Http,
+            url: Some(resource.clone()),
+            oauth: true,
+            oauth_client_id: Some("test-client".into()),
+            ..Default::default()
+        };
+        let state_path = temp.path().join("oauth");
+        let canonical =
+            CanonicalResource::from_configured(&reqwest::Url::parse(&resource).unwrap()).unwrap();
+        McpTokenStore::new(&state_path, true)
+            .unwrap()
+            .save_authorization(
+                &canonical,
+                "test-client",
+                &reqwest::Url::parse(&issuer.uri()).unwrap(),
+                TokenSet {
+                    access_token: "initial".into(),
+                    refresh_token: Some("test-refresh".into()),
+                    id_token: None,
+                    expires_at: None,
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
+                },
+            )
+            .await
+            .unwrap();
+        let launcher = Arc::new(CallbackLauncher::default());
+        let manager =
+            Arc::new(McpOAuthManager::with_launcher(&state_path, true, launcher.clone()).unwrap());
+        let registry = Arc::new(
+            Box::pin(McpRegistry::connect_all_with_oauth(
+                std::slice::from_ref(&mcp_config),
+                Some(&manager),
+                true,
+            ))
+            .await
+            .unwrap(),
+        );
+        let tool_name = "shared__read";
+        let wrapper = Arc::new(McpToolWrapper::new(
+            tool_name.into(),
+            registry.get_tool_def(tool_name).await.unwrap(),
+            Arc::clone(&registry),
+            test_security(),
+        ));
+
+        // An independently connected unattended registry is an upper bound
+        // even if a later caller is explicitly foreground.
+        let unattended_registry = Arc::new(
+            Box::pin(McpRegistry::connect_all_with_oauth(
+                std::slice::from_ref(&mcp_config),
+                Some(&manager),
+                false,
+            ))
+            .await
+            .unwrap(),
+        );
+        let unattended_wrapper = McpToolWrapper::new(
+            tool_name.into(),
+            unattended_registry.get_tool_def(tool_name).await.unwrap(),
+            unattended_registry,
+            test_security(),
+        );
+
+        // The nested bounded turn consumes the very same wrapper/registry
+        // connected with a foreground authorization ceiling. A normal call
+        // works, a 401 refreshes silently without replay, and after terminal
+        // grant rejection the next child call must fail before writing.
+        let responses = (0..5)
+            .map(|i| {
+                chat_completion_tool_call(
+                    tool_name,
+                    &format!("mcp_call_{i}"),
+                    serde_json::json!({"request": i}),
+                )
+            })
+            .chain(std::iter::once(serde_json::json!({
+                "choices": [{"message": {"content": "leaf finished"}}],
+            })))
+            .collect::<Vec<_>>();
+        let (server, captured) = start_scripted_chat_server(&responses).await;
+        let mut config = bounded_subdelegation_fixture(
+            &temp,
+            &server.uri,
+            &[
+                ("caller", &["middle"]),
+                ("middle", &["leaf"]),
+                ("leaf", &[]),
+            ],
+            &["caller", "middle"],
+            2,
+            true,
+            false,
+        );
+        let mutable_config = Arc::get_mut(&mut config).unwrap();
+        mutable_config.mcp.servers.push(mcp_config);
+        mutable_config
+            .risk_profiles
+            .get_mut("leaf")
+            .unwrap()
+            .auto_approve
+            .push(tool_name.into());
+        let delegate = bounded_subdelegation_tool(&config);
+        delegate.bind_mcp_registry(registry);
+        delegate.parent_tools_handle().write().push(wrapper.clone());
+        let provider = DelegateCallThenFinalModelProvider::new("leaf");
+        let middle_config = bounded_agent_config(&config, "middle");
+        let foreground = ToolExecutionContext::default()
+            .with_agent_alias(Some("caller"))
+            .with_interactive_authorization(true);
+        let delegated = foreground
+            .run(Box::pin(delegate.execute_agentic(
+                "middle",
+                &middle_config,
+                "custom.local",
+                "test-model",
+                &provider,
+                "descend",
+                None,
+            )))
+            .await
+            .unwrap();
+        assert!(delegated.success, "got {:?}", delegated.error);
+        let bodies = captured.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 6, "leaf requests: {bodies:?}");
+        assert!(
+            bodies[1].contains("mcp success"),
+            "ordinary inherited call: {:?}",
+            bodies[1]
+        );
+        assert!(
+            bodies[3].contains("mcp success"),
+            "inherited call after silent refresh: {:?}",
+            bodies[3]
+        );
+        assert!(
+            bodies[5].contains("interactive session"),
+            "spent grant refusal: {:?}",
+            bodies[5]
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "stateful 401 must not replay"
+        );
+        assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            launcher.0.load(Ordering::SeqCst),
+            0,
+            "no browser for bounded children"
+        );
+
+        let unscoped = wrapper.execute(serde_json::json!({})).await.unwrap();
+        assert!(!unscoped.success);
+        assert_eq!(
+            launcher.0.load(Ordering::SeqCst),
+            0,
+            "no browser for unowned calls"
+        );
+
+        let denied_by_registry = foreground
+            .run(unattended_wrapper.execute(serde_json::json!({})))
+            .await
+            .unwrap();
+        assert!(!denied_by_registry.success);
+        assert_eq!(
+            launcher.0.load(Ordering::SeqCst),
+            0,
+            "unattended registry ceiling"
+        );
+
+        // The same inherited object can still reauthorize for the explicitly
+        // interactive foreground caller, including the real callback exchange.
+        let parent_call = foreground
+            .run(wrapper.execute(serde_json::json!({})))
+            .await
+            .unwrap();
+        assert!(
+            parent_call.success,
+            "foreground call: {:?}",
+            parent_call.error
+        );
+        assert_eq!(launcher.0.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]
@@ -21318,22 +21651,22 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn independent_agentic_tools_use_target_registry_not_parent_registry() {
-        // Parent registry intentionally contains only EchoTool. Independent
-        // agentic delegation must ignore that parent ceiling and build the
-        // child loop from the target agent's own allowed tool registry.
+    fn independent_agentic_registry_fixture(tmp: &TempDir) -> DelegateTool {
         use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
         use zeroclaw_config::schema::{
             AliasedAgentConfig, Config, RiskProfileConfig, RuntimeProfileConfig,
         };
 
-        let tmp = TempDir::new().unwrap();
         let mut config = Config {
             data_dir: tmp.path().join("data"),
             config_path: tmp.path().join("config.toml"),
             ..Config::default()
         };
+        let pipeline = super::super::PipelineTool::NAME;
+        let model_switch = super::super::ModelSwitchTool::NAME;
+        config.tools.optional.push(pipeline.into());
+        config.pipeline.enabled = true;
+        config.pipeline.allowed_tools = vec![model_switch.into()];
         config.risk_profiles.insert(
             "caller".to_string(),
             RiskProfileConfig {
@@ -21347,7 +21680,12 @@ mod tests {
         config.risk_profiles.insert(
             "target".to_string(),
             RiskProfileConfig {
-                allowed_tools: vec!["shell".to_string()],
+                allowed_tools: vec![
+                    "shell".into(),
+                    "echo_tool".into(),
+                    pipeline.into(),
+                    model_switch.into(),
+                ],
                 ..RiskProfileConfig::default()
             },
         );
@@ -21382,11 +21720,17 @@ mod tests {
         let config = Arc::new(config);
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(&config, "caller").expect("caller policy resolves"));
-        let tool = DelegateTool::new(config.agents.clone(), None, Arc::clone(&caller_policy))
+        DelegateTool::new(config.agents.clone(), None, caller_policy)
             .with_root_config(Arc::clone(&config))
             .with_caller_alias("caller")
             .with_runtime(Arc::new(DelegateTestRuntime))
-            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])));
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])))
+    }
+
+    #[tokio::test]
+    async fn independent_agentic_tools_use_target_registry_not_parent_registry() {
+        let tmp = TempDir::new().unwrap();
+        let tool = independent_agentic_registry_fixture(&tmp);
         let target_policy = tool
             .policy_for_target("target")
             .expect("independent target policy resolves");
@@ -21407,9 +21751,65 @@ mod tests {
             "independent agentic delegates must still strip delegate recursion"
         );
         assert!(
+            !tool_names.contains(&super::super::ModelSwitchTool::NAME),
+            "independent agentic delegates cannot apply a runtime model switch"
+        );
+        assert!(
             !tool_names.contains(&"echo_tool"),
             "independent target must not inherit parent-only tools"
         );
+
+        let model_switch = super::super::ModelSwitchTool::NAME;
+        let pipeline = tools
+            .iter()
+            .find(|tool| tool.name() == super::super::PipelineTool::NAME)
+            .expect("the target permits the pipeline");
+        let result = pipeline
+            .execute(json!({"steps": [{"tool": model_switch, "args": {"action": "get"}}]}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            result.error,
+            Some(format!(
+                "Unknown tool '{model_switch}' is not on the allowed list"
+            )),
+            "the pipeline must reject the switch before invoking it"
+        );
+    }
+
+    struct SuppliedModelSwitchTools;
+
+    impl crate::composition::ToolSource for SuppliedModelSwitchTools {
+        fn tools(
+            &self,
+            request: &crate::composition::ToolRequest<'_>,
+        ) -> anyhow::Result<Vec<Box<dyn Tool>>> {
+            Ok(vec![
+                Box::new(super::super::ModelSwitchTool::new(
+                    Arc::clone(request.security),
+                    Arc::clone(request.config),
+                )),
+                Box::new(EchoTool),
+            ])
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_agentic_tools_reject_source_supplied_model_switch() {
+        let tmp = TempDir::new().unwrap();
+        let mut capabilities = crate::composition::RuntimeCapabilities::config_backed_unobserved();
+        capabilities.tools = Arc::new(SuppliedModelSwitchTools);
+        let tool = independent_agentic_registry_fixture(&tmp).with_capabilities(capabilities, None);
+        let target_policy = tool.policy_for_target("target").unwrap();
+
+        let tools = tool
+            .independent_agentic_tools_for_target("target", target_policy)
+            .await
+            .unwrap()
+            .tools;
+        let tool_names: Vec<_> = tools.iter().map(|tool| tool.name()).collect();
+        assert_eq!(tool_names, ["echo_tool"]);
     }
 
     /// A parent build-list entry. With `nested` it stands in for a tool that
@@ -23868,6 +24268,7 @@ command = "rm independent-delegate-marker"
                 );
                 let scoped = crate::tools::scoped::ScopedToolRegistry::assemble(
                     crate::tools::scoped::ScopedAssembly {
+                        interactive: false,
                         config: &config,
                         agent_alias: "caller",
                         security: &caller,
@@ -24859,6 +25260,7 @@ command = "rm independent-delegate-marker"
             cached_input_tokens: None,
             cache_creation_input_tokens: None,
             output_tokens: Some(200),
+            ..Default::default()
         };
 
         let parent_ctx =
@@ -26242,6 +26644,7 @@ command = "rm independent-delegate-marker"
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
                     output_tokens: Some(200),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })
@@ -26361,6 +26764,7 @@ command = "rm independent-delegate-marker"
                     cached_input_tokens: None,
                     cache_creation_input_tokens: None,
                     output_tokens: Some(200),
+                    ..Default::default()
                 }),
                 reasoning_content: None,
             })

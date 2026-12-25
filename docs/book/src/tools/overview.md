@@ -166,7 +166,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, DeepSeek, or Context.dev (no key required) |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, SpecStream, Autom, Sofya, SearchApi, Perplexity, DeepSeek, Context.dev (no key required), Exa, or Codex (opt-in subscription) |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -249,6 +249,24 @@ cargo test -p zeroclaw-tools --features tools-external --lib contextdev_live -- 
 The output should include `(via Context.dev)` and a numbered list of sources.
 To switch back, restore your previous `search_provider` or remove the setting
 to use DuckDuckGo.
+
+### Codex subscription search (experimental)
+
+Any main model can use `web_search_tool` to ask Codex for a cited answer:
+
+```toml
+[web_search]
+search_provider = "codex"
+codex_model = "gpt-6.2-astra" # Choose a hosted-search model available on your account.
+codex_auth_profile = "research" # Existing ZeroClaw OAuth profile, not a provider alias.
+timeout_secs = 60
+```
+
+Choosing the billed account is a separate permission: a delegated `web_search.*` config writer can tune search but cannot change `web_search.codex_auth_profile` or replace the entire section without an additional exact grant for the binding. This changes whole-section writes on upgrade even when Codex search is disabled. Existing delegates can still update non-billing fields individually. Administrators and unrestricted config writers retain access. After a change of billing profile, a retained search tool refuses lookups until rebuilt on reload; it cannot switch accounts mid-conversation.
+
+Each tool call sends the explicit query (not chat history, workspace files, or other tools) to the native ChatGPT Codex endpoint. It reads only the named ZeroClaw Codex OAuth profile, never switches the active profile, and uses neither the Codex CLI nor a custom gateway. Subscription search requires a locally stored OAuth access token (plaintext or ZeroClaw-encrypted). It rejects a 1Password (`op://`) reference before invoking `op`, charging an action, or sending a request. The CLI and WebUI quota checks still report their own selected account, not the last search account. The lookup does not refresh an expired token. For the example above, refresh the research profile explicitly with `zeroclaw auth refresh --model-provider openai-codex --profile research`. If refresh cannot renew it (for example, the token expired before the stored expiry), sign in again with `zeroclaw auth login --model-provider openai-codex --profile research`. For login, use the short name (`research`), not the full ID (`openai-codex:research`). Login activates that profile; use `zeroclaw auth use` to restore the previous chat profile if needed. Search uses the `tool.web_search` proxy policy; quota checks continue to use `model_provider.openai`. A lookup consumes one action when the request is dispatched, even if the transport fails or the answer lacks citations. A local rejection (such as a missing profile) does not consume an action. OpenAI may perform multiple searches within one request. The reply is JSON text: `answer`, URL `citations`, and `additional_sources` (consulted URLs, not necessarily cited). Answers longer than 4,000 characters return the first 4,000 characters followed by `[excerpt truncated]`; the source lists still describe the full answer. `max_results` limits the combined source list (1–10), not upstream searches. No snippets or rankings are inferred. Missing auth, timeout, or missing evidence of a completed cited search is an error, not a fallback. Restore your previous `search_provider` to switch back.
+
+When `web_fetch` checks link provenance, only the returned `citations` and `additional_sources` count as search results. Links mentioned solely in `answer` do not count. The same query-echo filter as for other providers applies; a result does not authorize its entire host.
 
 ### Keenable provider
 
@@ -336,6 +354,31 @@ to a third-party service under SpecStream's
 [Terms](https://specstream.ai/terms) and
 [Privacy Policy](https://specstream.ai/privacy). It does not change the default
 provider and is not used as an automatic fallback.
+
+### Exa provider
+
+[Exa](https://docs.exa.ai) is an explicit, opt-in backend for
+`web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "exa"
+exa_api_key = "..." # set via the CLI so it is stored encrypted
+# exa_search_type = "lite" # optional; default "auto"
+```
+
+The key can also come from `ZEROCLAW_web_search__exa_api_key`, and the
+search type from `ZEROCLAW_web_search__exa_search_type`, which wins over
+the file value when set. Search queries
+and the configured result limit are sent to `https://api.exa.ai/search`, with
+the key only in the `x-api-key` header, and redirects are not followed. Each
+result is a title, URL, and highlights snippet like the other providers.
+`exa_search_type` defaults to `"auto"` (live retrieval, full parameter set);
+`"lite"` is the cheaper cache-only tier, which never fetches a page live and
+rejects `contents.summary`, `outputSchema`, `subpages` and freshness
+parameters. Selecting this provider sends search queries to a third-party
+service. It does not change the default provider and is not used as an
+automatic fallback.
 
 ### Autom provider
 
@@ -470,6 +513,77 @@ Selected tools also retain these prerequisites:
 | `sop_*` tools | Registered when the SOP runtime is enabled (`sop.sops_dir` set to a non-empty value; unset by default, which disables it; the documented value is `shared/sops`): run and inspect SOPs |
 | `discord_search` | Registered when a Discord alias has `archive` enabled |
 
+## Sending files with send_via
+
+`send_via` sends an extra message to another channel during a turn (`target`
+plus `body`). In that immediate mode it also accepts `attachments`, a list of
+file paths:
+
+```json
+{
+  "target": "client_mail",
+  "body": "The report you asked for is attached.",
+  "attachments": ["out/report.pdf", "out/figures.zip"]
+}
+```
+
+The `attachments` list is off until the operator allows it. All of these must
+hold, or the call is refused and nothing is sent:
+
+- The call is an immediate send. A routing instruction (no `body`) cannot carry
+  files.
+- The target channel can deliver files. Email (IMAP/SMTP), Slack and Matrix
+  can; every other channel, including plugin channels, is refused by name.
+  The channel's own limits still apply: Slack takes at most 8 files of up to
+  20 MiB each and refuses empty files, and it refuses the whole send before
+  posting anything when a file breaks those limits.
+- The peer group the target resolves to sets `attachments_enabled = true`
+  (see [Peer groups](../channels/peer-groups.md)). The default is `false`.
+- Every path passes the same read policy as `file_read`: relative paths resolve
+  from the workspace, `..` components are refused, symlinks are resolved before
+  the check, the file must be inside the workspace or a readable allowed
+  root, and it must match `file_read_allowed_patterns` when that list is set.
+  Runtime configuration files such as `config.toml` are refused by path;
+  a copy or hard link inside the workspace is not recognised.
+  Each path must name a regular file.
+- The call stays within the limits in `[tools.send_via]`:
+
+```toml
+[tools.send_via]
+max_attachments = 10                       # files per call
+max_attachment_bytes = 10485760            # 10 MiB per file
+max_total_attachment_bytes = 20971520      # 20 MiB per call
+```
+
+An unknown key or a wrong value in this table is handled like a broken
+security section: the defaults may be looser than a limit you tightened, such
+as `max_attachments = 0`, so the daemon refuses to start until the table is
+fixed, or until it is started with `--allow-degraded-security`. The same
+applies when this table is set and a mistake elsewhere in `[tools]` drops the
+whole `[tools]` table.
+
+Sizes are checked on the bytes actually read. Every file is checked and loaded
+before the message is sent, so one refused file means no message and no partial
+delivery. A failure in the channel itself after sending has started, such as a
+network error halfway through an upload, can still leave part of the message
+delivered. The limits are read from the live configuration on every call, so a
+change applies to the next send and to the limits the tool advertises to the
+model, without rebuilding the tool registry.
+
+`send_via` messages are sent with inline attachments off. Several channels
+(among them Slack, Matrix, Telegram and Discord) normally turn file markers such
+as `[FILE:/path]` or `[IMAGE:/path]`, or a message that is only a file path,
+into uploads. For a `send_via` message the built-in channels do not: markers
+and bare paths in `body` are delivered as plain text and never become uploads.
+Files go through `attachments` only. Ordinary replies keep their channel's
+marker handling.
+
+A plugin channel receives `body` as written, with no inline-attachments flag,
+because the plugin interface does not carry one. A plugin that turns markers
+into media still does so for a `send_via` message. A plugin runs in its own
+sandbox with no access to host files, so it cannot upload a file from the
+workspace this way.
+
 ## Built-in schema discovery
 
 Enable `deferred_builtin_tools` on the agent's runtime profile through the ZeroCode Config editor to reduce the built-in tool catalog sent to the model. It defaults to `false`, which preserves eager schema loading. The setting is independent of MCP's `deferred_loading` option.
@@ -503,6 +617,11 @@ Every `Tool` is also `Attributable`, so a tool call's log emissions and audit tr
 Register via the runtime's tool factory. See [Developing → Plugin protocol](../developing/plugin-protocol.md) for the full pattern.
 
 ## Describing tools to the model
+
+The memory consolidator also uses an internal
+[`extract_consolidation` envelope](../architecture/memory-payload-lifecycle.md#consolidation-extraction).
+It validates structured output without registering or executing a tool action.
+It does not enter the ordinary approval, execution, or receipt lifecycle.
 
 Tool descriptions are [Mozilla Fluent](https://projectfluent.org/) strings: one per tool, localised per locale. This keeps tool descriptions terse in the model's context window while allowing UI localisation.
 
@@ -620,6 +739,11 @@ URL-encoded or HTML-escaped can expose that value; authorize only trusted origin
 Grant changes require the revision returned by the list API; refresh after a
 conflict. Changing the origin or credential kind clears the grant. Delete remains
 available when the encryption key is missing, including for unreadable aliases.
+
+Authorization `Token` records require a binary supporting that scheme. Before
+rolling back to an older binary, revoke and delete Token aliases or explicitly
+replace them with a supported scheme. An older binary cannot interpret the Token
+record; retain a compatible encrypted configuration backup for rollback.
 
 Aliases controlled by `ZEROCLAW_http_request__scoped_credentials__<alias>` cannot
 be changed through the editor, including revocation, replacement and deletion.

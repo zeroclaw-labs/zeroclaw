@@ -841,6 +841,16 @@ impl DashboardAuth {
         })
     }
 
+    pub(crate) fn chat_grants(&self, session: &SessionAuth) -> Option<ResolvedGrants> {
+        if session.ended_now().is_some() {
+            return None;
+        }
+        self.inbound
+            .current_grants(&session.connection)
+            .ok()
+            .filter(crate::dashboard_core::may_chat)
+    }
+
     /// Check again, from a long-lived socket, the session a request admitted
     /// earlier: the same checks as for a request.
     pub(crate) async fn recheck(&self, state: &AppState, session: &SessionAuth) -> DashboardCaller {
@@ -1403,6 +1413,7 @@ pub(crate) struct SessionWatch {
     /// grants a chat needs and that agent, as the upgrade checked them, or
     /// the socket closes as an administrator's does on demotion.
     chat_agent: Option<String>,
+    require_same_grants: bool,
     recheck: tokio::time::Interval,
     /// A recheck in progress. Kept here, not in a `lost` future, because
     /// a socket's loop drops that future whenever another branch fires: a
@@ -1440,6 +1451,7 @@ impl SessionWatch {
             session,
             require_admin,
             chat_agent: None,
+            require_same_grants: false,
             recheck,
             pending: None,
             stopping,
@@ -1460,8 +1472,24 @@ impl SessionWatch {
         watch
     }
 
+    pub(crate) fn for_acp_chat(
+        auth: Arc<DashboardAuth>,
+        session: Arc<SessionAuth>,
+        agent: &str,
+        state: &AppState,
+    ) -> Self {
+        let mut watch = Self::for_chat(auth, session, agent, state);
+        watch.require_same_grants = true;
+        watch
+    }
+
     pub(crate) fn principal_id(&self) -> &str {
         self.session.principal().id.as_str()
+    }
+
+    /// Whether this watch belongs to an admitted in-process operator socket.
+    pub(crate) fn is_operator(&self) -> bool {
+        self.require_admin && self.session.is_admin() && self.session.ended_now().is_none()
     }
 
     /// The ends a stream can see by itself, without waiting for the task
@@ -1510,6 +1538,9 @@ impl SessionWatch {
     /// operator stream; for a scoped chat, the session grants a chat needs
     /// and its agent.
     fn still_admits(&self, session: &SessionAuth) -> bool {
+        if self.require_same_grants && self.session.grants != session.grants {
+            return false;
+        }
         if self.require_admin && !session.is_admin() {
             return false;
         }
@@ -1969,6 +2000,18 @@ pub(crate) mod test_support {
         (addr, server)
     }
 
+    pub(crate) fn loopback_ws_request(
+        addr: SocketAddr,
+        path: &str,
+    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        assert!(addr.ip().is_loopback());
+        // This URL connects only to the test's loopback listener.
+        format!("ws://{addr}{path}") // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+            .into_client_request()
+            .expect("WebSocket request")
+    }
+
     /// Open a WebSocket on `path` presenting the session `cookie` from the
     /// gateway's own origin, as the dashboard does. `Err` carries the HTTP
     /// status when the upgrade is refused.
@@ -1977,11 +2020,7 @@ pub(crate) mod test_support {
         path: &str,
         cookie: &str,
     ) -> Result<WsClient, u16> {
-        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-        // This URL connects only to the test's loopback listener.
-        let mut request = format!("ws://{addr}{path}") // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
-            .into_client_request()
-            .expect("WebSocket request");
+        let mut request = loopback_ws_request(addr, path);
         let headers = request.headers_mut();
         headers.insert("cookie", cookie.parse().expect("cookie header"));
         headers.insert(

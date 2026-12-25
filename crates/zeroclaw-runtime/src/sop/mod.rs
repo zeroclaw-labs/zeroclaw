@@ -2373,6 +2373,41 @@ pub fn validate_sop(sop: &Sop) -> Vec<String> {
         if step.title.is_empty() {
             warnings.push(format!("Step {} has an empty title", step.number));
         }
+        // The Markdown parser keeps unrecognized bullets in the step body.
+        // Match the lowercase spelling of its config keys so labels like
+        // "Note:" are left as prose.
+        let mut fence = None;
+        for line in step.body.lines().map(str::trim) {
+            if let Some((marker, len)) = fence {
+                if line.len() >= len && line.trim_start_matches(marker).is_empty() {
+                    fence = None;
+                }
+                continue;
+            }
+            if let Some(marker @ ('`' | '~')) = line.chars().next() {
+                let rest = line.trim_start_matches(marker);
+                let len = line.len() - rest.len();
+                if len >= 3 && (marker != '`' || !rest.contains('`')) {
+                    fence = Some((marker, len));
+                }
+                continue;
+            }
+            let Some(bullet) = line.strip_prefix("- ").map(str::trim) else {
+                continue;
+            };
+            if let Some((key, _)) = bullet.split_once(':')
+                && key.starts_with(|c: char| c.is_ascii_lowercase())
+                && key.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                })
+                && parse_step_bullet(bullet).is_none()
+            {
+                warnings.push(crate::i18n::get_required_cli_string_with_args(
+                    "cli-sop-unknown-step-bullet",
+                    &[("step", &step.number.to_string()), ("key", key)],
+                ));
+            }
+        }
     }
 
     warnings
@@ -4202,6 +4237,79 @@ mod tests {
         );
         assert_eq!(steps[1].unless_decided, Some(1));
         assert_eq!(parse_steps(&render_steps(&steps)), steps);
+    }
+
+    #[test]
+    fn validate_sop_warns_on_unknown_step_bullets() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("SOP.toml"),
+            "[sop]\nname = \"example\"\ndescription = \"Example\"\n[[triggers]]\ntype = \"manual\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("SOP.md"),
+            r#"
+## Steps
+1. **Collect** - Gather context.
+   - tools: shell
+   - allow_tools: shell
+   - capability-input: {"path":"example"}
+   - Note: Keep this text.
+   - Expected result: A summary.
+   - Follow up tomorrow.
+   - address : A space before the colon.
+2. **Review** - Review the summary.
+   - toolz: shell
+## Notes
+- outside: This is outside the steps.
+"#,
+        )
+        .unwrap();
+
+        let sop = load_sop(dir.path(), SopExecutionMode::Supervised).unwrap();
+        let warnings = validate_sop(&sop);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("capability-input"), "{warnings:?}");
+        assert!(warnings[1].contains("toolz"), "{warnings:?}");
+        assert!(sop.steps[0].body.contains("- Note: Keep this text."));
+    }
+
+    #[test]
+    fn validate_sop_warns_on_unknown_bullet_after_inline_backticks() {
+        let mut step = titled_step(1, "Collect");
+        step.body = "```echo `pwd` ```\n- toolz: shell".into();
+
+        let warnings = validate_sop(&authoring_sop(vec![step]));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("toolz"), "{warnings:?}");
+    }
+
+    #[test]
+    fn validate_sop_ignores_unknown_step_bullets_in_fenced_code() {
+        let mut step = titled_step(1, "Collect");
+        step.body = r#"
+   ````yaml
+   - name: example
+   ```
+   - short: still fenced
+   ~~~~
+   - mismatched: still fenced
+   ````text
+   - trailing: still fenced
+   `````
+   - toolz: shell
+   ~~~yaml
+   - name: another example
+   ~~~
+   - retryz: 3
+"#
+        .into();
+
+        let warnings = validate_sop(&authoring_sop(vec![step]));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("toolz"), "{warnings:?}");
+        assert!(warnings[1].contains("retryz"), "{warnings:?}");
     }
 
     #[test]

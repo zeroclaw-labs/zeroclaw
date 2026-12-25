@@ -203,7 +203,7 @@ pub fn build_spec() -> serde_json::Value {
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConfigApiError" } } }
         },
         "409": {
-            "description": "On-disk config drifted from in-memory state.",
+            "description": "The saved configuration conflicts with the requested change or could not be compared.",
             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConfigApiError" } } }
         },
         "500": {
@@ -251,7 +251,7 @@ pub fn build_spec() -> serde_json::Value {
                                     "kind": {"type": "string"},
                                     "http_use_allowed": {"type": "boolean"},
                                     "revision": {"type": "string"},
-                                    "header": {"type": ["string", "null"], "enum": ["bearer", "x_api_key", null]}
+                                    "header": {"type": ["string", "null"], "enum": ["bearer", "x_api_key", "token", null]}
                                 }
                             }}
                         }
@@ -283,7 +283,7 @@ pub fn build_spec() -> serde_json::Value {
                                     "required": ["kind"],
                                     "properties": {
                                         "kind": {"type": "string", "enum": ["api_key", "user_password"]},
-                                        "header": {"type": "string", "enum": ["bearer", "x_api_key"]},
+                                        "header": {"type": "string", "enum": ["bearer", "x_api_key", "token"]},
                                         "username": {"type": "string", "writeOnly": true},
                                         "value": {"type": "string", "writeOnly": true},
                                         "password": {"type": "string", "writeOnly": true}
@@ -483,7 +483,7 @@ pub fn build_spec() -> serde_json::Value {
             "patch": {
                 "tags": ["config"],
                 "summary": "Apply a JSON Patch (RFC 6902) document atomically",
-                "description": "Operations execute in order against an in-memory copy; `Config::validate()` runs once at the end; on success the snapshot persists and swaps. On failure, on-disk and in-memory state are unchanged. `move`/`copy` return `op_not_supported`. `test` against a secret path returns `secret_test_forbidden`.\n\n**Drift guard:** if the on-disk file has drifted from in-memory state on any path being patched, returns 409 `config_changed_externally` unless the request carries `X-ZeroClaw-Override-Drift: true`. GET /api/config/drift to inspect first.",
+                "description": "Operations execute in order against an in-memory copy; `Config::validate()` runs once at the end; on success the snapshot persists and swaps. On failure, on-disk and in-memory state are unchanged. `move`/`copy` return `op_not_supported`. `test` against a secret path returns `secret_test_forbidden`.\n\n**Drift guard:** if a patched path differs on disk or the comparison fails, returns 409 `config_changed_externally` unless the request carries `X-ZeroClaw-Override-Drift: true`. GET /api/config/drift?for_write=true to inspect first.",
                 "parameters": [{
                     "name": "X-ZeroClaw-Override-Drift",
                     "in": "header",
@@ -531,11 +531,26 @@ pub fn build_spec() -> serde_json::Value {
             "get": {
                 "tags": ["config"],
                 "summary": "Drift between in-memory and on-disk config",
-                "description": "Returns properties whose in-memory values differ from what's on disk now. Empty when they agree. Secret entries carry only `{path, secret: true, drifted: true}`; values never leave the server.",
+                "description": "Reload notices omit differences resolved by filling in built-in approvals on the existing default profile at startup. Secret entries carry only `{path, secret: true, drifted: true}`; secret values never leave the server.",
+                "parameters": [{
+                    "name": "for_write",
+                    "in": "query",
+                    "description": "Inspect PATCH conflicts before the startup approval merge. This does not override any conflict.",
+                    "required": false,
+                    "schema": { "type": "boolean", "default": false }
+                }],
                 "responses": {
                     "200": {
                         "description": "Drift summary.",
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DriftResponse" } } }
+                    },
+                    "400": {
+                        "description": "Invalid for_write query parameter. Expected true or false.",
+                        "content": { "text/plain": { "schema": { "type": "string" } } }
+                    },
+                    "409": {
+                        "description": "With for_write=true, the saved configuration could not be compared.",
+                        "content": error_responses["409"]["content"].clone()
                     }
                 }
             }
@@ -866,6 +881,21 @@ mod tests {
         assert_eq!(schema["required"], serde_json::json!(["configured"]));
         assert_eq!(schema["properties"]["configured"]["type"], "boolean");
         assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "schema-export")]
+    #[test]
+    fn drift_spec_documents_query_and_comparison_errors() {
+        let spec = build_spec();
+        let responses = &spec["paths"]["/api/config/drift"]["get"]["responses"];
+        assert_eq!(
+            responses["400"]["content"]["text/plain"]["schema"]["type"],
+            "string"
+        );
+        assert_eq!(
+            responses["409"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ConfigApiError"
+        );
     }
 
     #[cfg(feature = "schema-export")]
@@ -1206,6 +1236,13 @@ mod tests {
         let spec = build_spec();
         let path = &spec["paths"]["/api/config/http-credentials"];
         assert!(path["get"]["responses"]["200"].is_object());
+        assert!(
+            path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+                ["credentials"]["items"]["properties"]["header"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("token"))
+        );
         assert!(path["post"]["responses"]["204"].is_object());
         assert!(path["post"]["responses"]["409"].is_object());
         assert!(path["post"]["responses"]["422"].is_object());
