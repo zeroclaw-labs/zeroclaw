@@ -1096,6 +1096,31 @@ async fn handle_socket(
                         }
                         continue;
                     }
+                    if matches!(method, "session/load" | "session/resume")
+                        && parsed["jsonrpc"] == "2.0"
+                        && let Some(sid) = parsed
+                            .get("params")
+                            .and_then(|p| p.get("sessionId").or_else(|| p.get("session_id")))
+                            .and_then(serde_json::Value::as_str)
+                        && let Some(origin) =
+                            turn_hub.running_server(sid, principal_id.as_deref())
+                        && !Arc::ptr_eq(&origin, &server)
+                        && let Some(result) = server
+                            .try_adopt_disconnected_session(&origin, sid)
+                            .await
+                    {
+                        if let Some(id) = parsed.get("id") {
+                            let _ = wire_tx
+                                .send(
+                                    serde_json::json!({
+                                        "jsonrpc":"2.0","id":id,"result":result
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                        }
+                        continue;
+                    }
                     if method == "_zeroclaw/session/reattach" {
                         let req_id = parsed.get("id").cloned().unwrap_or(serde_json::Value::Null);
                         let sid = parsed
@@ -1372,7 +1397,9 @@ async fn handle_socket(
                             .insert(req_id.to_string(),sid.to_owned());
                         let params = parsed["params"].clone();
                         let server = Arc::clone(&server);
+                        let accepted = server.accept_gateway_request();
                         zeroclaw_spawn::spawn!(async move {
+                            let _accepted = accepted;
                             server.gateway_prompt(req_id,&params,turn_cancel,stale).await;
                         });
                         continue;
@@ -1391,6 +1418,7 @@ async fn handle_socket(
         reader.abort();
     }
     close_signal.notify_one();
+    server.mark_disconnected();
     drop(input_tx);
     drop(server);
     drop(wire_tx);
