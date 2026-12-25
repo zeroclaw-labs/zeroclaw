@@ -257,6 +257,89 @@ pub(crate) fn action_row(components: Vec<DiscordComponent>) -> DiscordActionRow 
     DiscordActionRow { components: capped }
 }
 
+/// One child of a Components V2 [`DiscordContainer`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DiscordContainerChild {
+    /// type 10 — Markdown text display.
+    TextDisplay(String),
+    /// type 14 — visual divider.
+    Separator,
+    /// type 1 — an action row of buttons/selects.
+    ActionRow(DiscordActionRow),
+}
+
+impl DiscordContainerChild {
+    fn to_api(&self) -> Option<Value> {
+        match self {
+            DiscordContainerChild::TextDisplay(content) => Some(json!({
+                "type": 10,
+                "content": content,
+            })),
+            DiscordContainerChild::Separator => Some(json!({
+                "type": 14,
+                "divider": true,
+                "spacing": 1,
+            })),
+            DiscordContainerChild::ActionRow(row) => row.to_api(),
+        }
+    }
+}
+
+/// type 17 — a Components V2 container grouping text, separators, and action
+/// rows under an optional accent color bar. Requires the message flag
+/// `IS_COMPONENTS_V2` (set by [`super::types::DiscordOutgoing::with_v2_components`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DiscordContainer {
+    pub(crate) accent_color: Option<u32>,
+    pub(crate) components: Vec<DiscordContainerChild>,
+}
+
+impl DiscordContainer {
+    pub(crate) fn new(accent_color: Option<u32>) -> Self {
+        Self {
+            accent_color,
+            components: Vec::new(),
+        }
+    }
+
+    pub(crate) fn text(mut self, content: impl Into<String>) -> Self {
+        self.components
+            .push(DiscordContainerChild::TextDisplay(content.into()));
+        self
+    }
+
+    pub(crate) fn separator(mut self) -> Self {
+        self.components.push(DiscordContainerChild::Separator);
+        self
+    }
+
+    pub(crate) fn action_row(mut self, row: DiscordActionRow) -> Self {
+        self.components.push(DiscordContainerChild::ActionRow(row));
+        self
+    }
+
+    /// Serialize to `{ "type": 17, "components": [...] }`. `None` when the
+    /// container has no renderable children (Discord rejects an empty container).
+    pub(crate) fn to_api(&self) -> Option<Value> {
+        let rendered: Vec<Value> = self
+            .components
+            .iter()
+            .filter_map(DiscordContainerChild::to_api)
+            .collect();
+        if rendered.is_empty() {
+            return None;
+        }
+        let mut obj = json!({
+            "type": 17,
+            "components": rendered,
+        });
+        if let Some(color) = self.accent_color {
+            obj["accent_color"] = json!(color);
+        }
+        Some(obj)
+    }
+}
+
 /// Cap a set of action rows to Discord's per-message limit of 5.
 pub(crate) fn cap_rows(rows: Vec<DiscordActionRow>) -> Vec<DiscordActionRow> {
     if rows.len() > MAX_ROWS_PER_MESSAGE {
@@ -468,6 +551,33 @@ mod tests {
     #[test]
     fn empty_row_serializes_to_none() {
         assert!(DiscordActionRow::default().to_api().is_none());
+    }
+
+    #[test]
+    fn v2_container_serializes_layout_children() {
+        let container = DiscordContainer::new(Some(0xFEE75C))
+            .text("**APPROVAL REQUIRED**")
+            .separator()
+            .text("Tool: `shell`")
+            .action_row(action_row(vec![button(
+                ButtonStyle::Success,
+                "Allow once",
+                CustomId::new("apv", "t.1"),
+            )]));
+        let api = container.to_api().expect("non-empty container serializes");
+        assert_eq!(api["type"], json!(17));
+        assert_eq!(api["accent_color"], json!(0xFEE75C));
+        let children = api["components"].as_array().unwrap();
+        assert_eq!(children[0]["type"], json!(10));
+        assert_eq!(children[1]["type"], json!(14));
+        assert_eq!(children[2]["content"], json!("Tool: `shell`"));
+        assert_eq!(children[3]["type"], json!(1));
+        assert_eq!(children[3]["components"][0]["type"], json!(2));
+    }
+
+    #[test]
+    fn empty_v2_container_serializes_to_none() {
+        assert!(DiscordContainer::new(None).to_api().is_none());
     }
 
     #[test]
