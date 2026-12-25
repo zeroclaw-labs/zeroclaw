@@ -976,12 +976,12 @@ impl Tool for HttpRequestTool {
                 // Get response headers (redact sensitive ones)
                 let response_headers = response.headers().iter();
                 let headers_text = response_headers
-                    .map(|(k, _)| {
+                    .map(|(k, v)| {
                         let is_sensitive = k.as_str().to_lowercase().contains("set-cookie");
                         if is_sensitive {
                             format!("{}: ***REDACTED***", k.as_str())
                         } else {
-                            format!("{}: {:?}", k.as_str(), k.as_str())
+                            format!("{}: {:?}", k.as_str(), v)
                         }
                     })
                     .collect::<Vec<_>>()
@@ -1198,6 +1198,56 @@ mod tests {
         });
 
         reqwest::get(format!("http://{addr}")).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn execute_response_headers_show_header_values() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Non-sensitive response headers must be rendered as `name: value`.
+        // Rendering the name twice hides values such as Location or
+        // X-Request-Id from the agent.
+        let server = MockServer::start().await;
+        let addr = server.address();
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-request-id", "req-7f3a")
+                    .insert_header("set-cookie", "session=secret-cookie")
+                    .set_body_string("ok"),
+            )
+            .mount(&server)
+            .await;
+
+        let tool = HttpRequestTool::new(
+            Arc::new(SecurityPolicy::default()),
+            vec!["*".into()],
+            1_048_576,
+            30,
+            true,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let url = format!("http://{}:{}/", addr.ip(), addr.port());
+        let result = tool
+            .execute(json!({ "url": url }))
+            .await
+            .expect("execute resolves");
+
+        assert!(result.success, "error={:?}", result.error);
+        let output = result.output.as_str();
+        assert!(
+            output.contains("x-request-id: \"req-7f3a\""),
+            "header value must be rendered: {output}"
+        );
+        assert!(
+            output.contains("set-cookie: ***REDACTED***"),
+            "got {output}"
+        );
+        assert!(!output.contains("secret-cookie"), "got {output}");
     }
 
     fn test_tool(allowed_domains: Vec<&str>) -> HttpRequestTool {
