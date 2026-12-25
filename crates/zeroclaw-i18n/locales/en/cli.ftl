@@ -195,7 +195,8 @@ cli-memory-list-long-about = Filter memory entries by category or session. Use -
 cli-memory-get-about = Get a specific memory entry by key
 cli-memory-stats-about = Show memory backend statistics and health
 cli-memory-clear-about = Clear memories by category, by key, or clear all
-cli-memory-clear-long-about = Clear memories by category, by key, or clear all. On SQLite, a batch clear includes matching entries on every page.
+cli-memory-clear-long-about = Clear all memories or choose one filter. --key and --category cannot be combined. On SQLite, a batch clear includes matching entries on every page.
+cli-memory-clear-conflicting-filters = --key and --category cannot be combined. Use only one filter.
 cli-memory-clear-unsupported-backend = memory clear is unsupported for append-only backend '{$backend}'; switch to a deletable backend (sqlite or postgres)
 
 cli-estop-status-about = Not enforced: refuses to run
