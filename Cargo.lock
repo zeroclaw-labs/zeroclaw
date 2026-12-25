@@ -14525,13 +14525,17 @@ dependencies = [
  "wiremock",
  "x25519-dalek",
  "zeroclaw-api",
+ "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-memory",
+ "zeroclaw-observability",
  "zeroclaw-providers",
  "zeroclaw-runtime",
+ "zeroclaw-security",
  "zeroclaw-session-host",
  "zeroclaw-spawn",
  "zeroclaw-tool-call-parser",
@@ -14655,7 +14659,6 @@ dependencies = [
  "zeroclaw-memory",
  "zeroclaw-runtime",
 ]
-
 
 [[package]]
 name = "zeroclaw-gateway"
