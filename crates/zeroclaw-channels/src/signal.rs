@@ -1206,7 +1206,11 @@ impl Channel for SignalChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
-        let (text, attachments) = self.prepare_outbound(&message.content).await;
+        let (text, attachments) = if message.inline_attachments {
+            self.prepare_outbound(&message.content).await
+        } else {
+            (message.content.clone(), Vec::new())
+        };
         self.send_payload(&message.recipient, text, attachments)
             .await
     }
@@ -1572,7 +1576,8 @@ impl Channel for SignalChannel {
         let delivery = if strict_session_prompt_approval {
             self.send_payload(recipient, text, Vec::new()).await
         } else {
-            self.send(&SendMessage::new(text, recipient)).await
+            self.send(&crate::util::approval_prompt_message(text, recipient))
+                .await
         };
         if let Err(err) = delivery {
             guard.remove().await;
@@ -3226,6 +3231,51 @@ mod tests {
             b64(PNG_BYTES)
         );
         assert_eq!(params["attachments"], serde_json::json!([expected]));
+    }
+
+    #[tokio::test]
+    async fn send_without_inline_attachments_sends_markers_as_text() {
+        let server = send_server().await;
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("photo.png"), PNG_BYTES).unwrap();
+        let ch = media_channel(&server.uri(), false).with_workspace_dir(workspace.path().into());
+
+        let text = "Here it is [IMAGE:photo.png]";
+        let msg = SendMessage::new(text, "+1111111111").with_inline_attachments(false);
+        let params = send_and_capture(&ch, &server, msg).await;
+
+        assert_eq!(params["message"], text);
+        assert!(params.get("attachments").is_none());
+    }
+
+    #[tokio::test]
+    async fn approval_prompt_sends_markers_in_arguments_as_text() {
+        let server = send_server().await;
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("photo.png"), PNG_BYTES).unwrap();
+        let ch = media_channel(&server.uri(), false)
+            .with_workspace_dir(workspace.path().into())
+            .with_approval_timeout_secs(0);
+        let summary = "body: [IMAGE:photo.png]";
+        let request = ChannelApprovalRequest {
+            tool_name: "send_via".into(),
+            arguments_summary: summary.into(),
+            raw_arguments: None,
+            position: None,
+            thread_ts: None,
+            strict_session_prompt_approval: false,
+        };
+
+        ch.request_approval_attributed("+1111111111", &request)
+            .await
+            .expect("prompt delivered");
+
+        let calls = server.received_requests().await.expect("HTTP requests");
+        assert_eq!(calls.len(), 1);
+        let body: serde_json::Value = calls[0].body_json().expect("RPC request");
+        let message = body["params"]["message"].as_str().expect("message");
+        assert!(message.contains(summary), "{message}");
+        assert!(body["params"].get("attachments").is_none());
     }
 
     #[tokio::test]
