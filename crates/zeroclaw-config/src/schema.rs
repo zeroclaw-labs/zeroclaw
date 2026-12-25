@@ -12044,6 +12044,10 @@ pub struct OpenAIImageProviderConfig {
     #[serde(default)]
     #[credential_class = "path_only_reference"]
     pub api_key_file: Option<PathBuf>,
+    /// Omit response_format only for services that always return inline PNGs
+    /// and reject the explicit b64_json request.
+    #[serde(default)]
+    pub omit_response_format: bool,
     /// Optional provider-specific JSON request defaults. Core request fields cannot be overridden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<serde_json::Value>,
@@ -12062,6 +12066,7 @@ impl Default for OpenAIImageProviderConfig {
             model: String::new(),
             api_key_env: default_image_openai_key_env(),
             api_key_file: None,
+            omit_response_format: false,
             extra_body: None,
         }
     }
@@ -12151,7 +12156,11 @@ impl OpenAIImageProviderConfig {
             );
         }
         if let Some(extra) = &self.extra_body {
-            Self::validate_extra_body(extra)?;
+            let fields = Self::validate_extra_body(extra)?;
+            anyhow::ensure!(
+                !self.omit_response_format || !fields.contains_key("response_format"),
+                "Image extra_body.response_format conflicts with omit_response_format"
+            );
         }
         Ok(())
     }
@@ -12239,6 +12248,7 @@ provider = "openai.fixture"
 uri = "http://127.0.0.1:9000/v1"
 model = "example/image-model"
 api_key_file = "/run/secrets/image-api.key"
+omit_response_format = true
 extra_body = { seed = 42 }
 "#,
         )
@@ -12251,6 +12261,10 @@ extra_body = { seed = 42 }
             "http://127.0.0.1:9000/v1/images/generations"
         );
         assert_eq!(profile.extra_body.as_ref().unwrap()["seed"], 42);
+        assert!(profile.omit_response_format);
+        let mut conflicting = profile.clone();
+        conflicting.extra_body = Some(serde_json::json!({"response_format":"b64_json"}));
+        assert!(conflicting.validate().is_err());
         let mut invalid = config.clone();
         invalid.image_gen.provider = Some("openai.missing".into());
         assert!(invalid.resolve_image_gen_provider().is_err());

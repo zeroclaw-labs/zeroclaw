@@ -425,13 +425,17 @@ impl ImageSettings {
     /// Materialize the selected operator-owned provider profile. Neither the URI
     /// nor the credential source is accepted from model/tool arguments.
     fn with_openai_profile(mut self, profile: &OpenAIImageProviderConfig) -> anyhow::Result<Self> {
-        let extra_body = profile
+        let mut extra_body = profile
             .extra_body
             .as_ref()
             .map(OpenAIImageProviderConfig::validate_extra_body)
             .transpose()?
             .cloned()
             .unwrap_or_default();
+        // Some endpoints otherwise complete a paid request with only a URL.
+        if !profile.omit_response_format {
+            extra_body.insert("response_format".into(), json!("b64_json"));
+        }
         self.openai = Some(OpenAIImageBackend {
             endpoint: profile.generation_url()?,
             extra_body,
@@ -655,7 +659,7 @@ impl ImageGenTool {
             });
         }
 
-        let openai_size = if settings.openai.is_some() {
+        let openai_size = if let Some(backend) = &settings.openai {
             let Some(size) = openai_image_size(size) else {
                 return Ok(ToolResult {
                     success: false,
@@ -664,7 +668,9 @@ impl ImageGenTool {
                 });
             };
             if let Some(extra) = args.get("extra_body")
-                && OpenAIImageProviderConfig::validate_extra_body(extra).is_err()
+                && (OpenAIImageProviderConfig::validate_extra_body(extra).is_err()
+                    || (extra.get("response_format").is_some()
+                        && !backend.extra_body.contains_key("response_format")))
             {
                 return Ok(ToolResult {
                     success: false,
@@ -995,10 +1001,20 @@ mod tests {
         let mut profile = openai_profile(&uri, Some(key_file.clone()));
         assert!(profile.validate().is_err());
         profile.allow_insecure_http = true;
+        // This provider rejects response_format. The exact body matcher checks omission.
+        profile.omit_response_format = true;
         profile.extra_body = Some(json!({"seed":7,"steps":4}));
         let mut tool = test_tool();
         tool.workspace_dir = workspace.path().into();
         let tool = tool.with_openai_profile(&profile).unwrap();
+        let blocked = tool
+            .execute(json!({
+                "prompt": "A circle", "extra_body": {"response_format":"b64_json"}
+            }))
+            .await
+            .unwrap();
+        assert!(!blocked.success);
+        assert!(server.received_requests().await.unwrap().is_empty());
         let bytes = png_fixture();
         for (index, key) in ["fixture-key-one", "fixture-key-two"].iter().enumerate() {
             tokio::fs::write(&key_file, format!("{key}\n"))
@@ -1140,6 +1156,44 @@ mod tests {
             assert!(!workspace.path().join("images").exists());
         }
     }
+    #[tokio::test]
+    async fn openai_image_requests_inline_png_from_url_default_endpoint() {
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let key = workspace.path().join("api.key");
+        tokio::fs::write(&key, "fixture-key").await.unwrap();
+        Mock::given(method("POST"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                let image = if body["response_format"] == "b64_json" {
+                    json!({"b64_json":base64::engine::general_purpose::STANDARD.encode(png_fixture())})
+                } else {
+                    json!({"url":"https://example.invalid/generated.png"})
+                };
+                ResponseTemplate::new(200).set_body_json(json!({"data":[image]}))
+            })
+            .expect(1)
+            .mount(&server).await;
+        let mut tool = test_tool();
+        tool.workspace_dir = workspace.path().into();
+        let tool = tool
+            .with_openai_profile(&openai_profile(&server.uri(), Some(key)))
+            .unwrap();
+        let result = tool
+            .execute(json!({"prompt":"A circle","filename":"inline"}))
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert_eq!(result.output.attachments().len(), 1);
+        assert_eq!(
+            tokio::fs::read(workspace.path().join("images/inline.png"))
+                .await
+                .unwrap(),
+            png_fixture()
+        );
+    }
+
     #[tokio::test]
     async fn retained_image_tool_uses_one_live_profile_per_generation() {
         use wiremock::{

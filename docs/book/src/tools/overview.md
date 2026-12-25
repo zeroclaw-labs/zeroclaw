@@ -689,6 +689,14 @@ trailing newline. The tool reads it on each request. If no file is configured,
 `OPENAI_API_KEY`. Credentials are not exposed as tool arguments. The endpoint
 and selected model must already be ready; this tool does not load models.
 
+By default the tool requests `response_format = "b64_json"` so services that
+normally return a download URL send the image inline. Set
+`omit_response_format = true` in the named provider profile only if the
+service rejects this field and already returns a base64 PNG. In that mode,
+leave `response_format` out of both profile and tool extras. If a service
+returns only a URL, the tool cannot save the image and does not automatically
+repeat the potentially billable request.
+
 The tool sends standard `model`, `prompt`, `size`, and `n = 1` fields. Omit `size`
 for `1024x1024`, or supply a string containing `WIDTHxHEIGHT`, `auto`, or an
 existing aspect-ratio preset. The provider validates supported dimensions.
