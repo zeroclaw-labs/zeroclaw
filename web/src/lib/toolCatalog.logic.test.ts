@@ -135,3 +135,46 @@ test('pre-invalidation in-flight fetch does not repopulate stale cache', async (
   assert.deepEqual(fresh.entries.map((e) => e.name), ['shell', 'kb__query']);
   assert.deepEqual(store.peek()?.map((e) => e.name), ['shell', 'kb__query']);
 });
+
+test('invalidate runs onInvalidate hook before notifying subscribers', () => {
+  const order: string[] = [];
+  const store = createToolCatalogStore(
+    {
+      fetchTools: async () => [],
+      fetchCliTools: async () => [],
+    },
+    {
+      onInvalidate: () => order.push('onInvalidate'),
+    },
+  );
+  store.subscribe(() => order.push('subscriber'));
+  store.invalidate();
+  assert.deepEqual(order, ['onInvalidate', 'subscriber']);
+});
+
+test('loadResult retries transient 503 gateway-is-starting responses within bound', async () => {
+  let calls = 0;
+  const store = createToolCatalogStore(
+    {
+      fetchTools: async () => {
+        calls += 1;
+        if (calls <= 2) {
+          const err = Object.assign(new Error('[STARTING] gateway is starting'), { status: 503 });
+          throw err;
+        }
+        return [agentTool];
+      },
+      fetchCliTools: async () => [cliTool],
+    },
+    {
+      startupRetryAttempts: 3,
+      startupRetryDelayMs: 0,
+    },
+  );
+
+  const result = await store.loadResult();
+  assert.equal(calls, 3);
+  assert.deepEqual(result.warnings, []);
+  assert.deepEqual(result.entries.map((e) => e.name), ['shell', 'git']);
+  assert.ok(store.peek() !== null);
+});

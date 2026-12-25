@@ -3,7 +3,7 @@
 // place that fetches and caches it so the two components (and anything else
 // that needs the catalog) stay in sync instead of hitting the network twice.
 
-import { getTools, getCliTools } from "@/lib/api";
+import { getTools, getCliTools, invalidateInFlightToolRequests } from "@/lib/api";
 import {
   createToolCatalogStore,
   type CatalogEntry,
@@ -18,10 +18,15 @@ export type { CatalogEntry, CatalogLoadWarning, ToolCatalogLoadResult } from "./
 // half is `getTools(agent)`, so a catalog bound to a specific agent (e.g. a
 // channel's owning agent) caches that agent's real scoped catalog separately
 // from the default. Invalidated whenever the daemon reloads in place.
-const store = createToolCatalogStore({
-  fetchTools: getTools,
-  fetchCliTools: getCliTools,
-});
+const store = createToolCatalogStore(
+  {
+    fetchTools: getTools,
+    fetchCliTools: getCliTools,
+  },
+  {
+    onInvalidate: invalidateInFlightToolRequests,
+  },
+);
 
 /** Synchronous cache peek — `null` when nothing has been fetched yet for
  *  this agent. Lets a consumer seed its initial state without waiting on

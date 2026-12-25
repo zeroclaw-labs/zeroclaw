@@ -161,6 +161,12 @@ function invalidateInFlightGet(path: string, includeQueries = false): void {
   }
 }
 
+/** Drop in-flight coalesced GETs for tool catalog endpoints (including agent queries). */
+export function invalidateInFlightToolRequests(): void {
+  invalidateInFlightGet("/api/tools", true);
+  invalidateInFlightGet("/api/cli-tools");
+}
+
 /**
  * Route a 401. Pairing clears the token and signs out, as always. A signed-in
  * session asks for re-authentication when it expired (keeping the page);
