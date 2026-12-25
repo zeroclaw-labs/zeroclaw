@@ -1203,6 +1203,7 @@ const V3_AGENT_FIELDS: &[&str] = &[
     "a2a",
     "accept_injected_webhooks",
     "acp_enable_mcp",
+    "avatar",
     "channels",
     "classifier_provider",
     "cron_jobs",
