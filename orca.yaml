@@ -1,0 +1,24 @@
+scripts:
+  setup: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec ./scripts/setup.sh
+
+environmentRecipes:
+  - id: docker-ssh
+    name: Local Docker (SSH)
+    description: Ephemeral local Docker container built from committed base and authenticated agent images.
+    create: ./scripts/orca-vm/docker-ssh-create.sh
+    suspend: ./scripts/orca-vm/docker-ssh-suspend.sh
+    resume: ./scripts/orca-vm/docker-ssh-resume.sh
+    destroy: ./scripts/orca-vm/docker-ssh-destroy.sh
+    timeoutSeconds:
+      create: 900
+      suspend: 120
+      resume: 120
+      destroy: 120
+    passEnv:
+      - GH_TOKEN
+      - GITHUB_TOKEN
+      - 'ORCA_DOCKER_*'
+      - ORCA_KNOWN_HOSTS

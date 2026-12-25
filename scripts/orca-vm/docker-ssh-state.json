@@ -1,0 +1,8 @@
+{
+  "baseName": "zeroclaw-orca-base",
+  "snapshotId": "",
+  "authSourceSnapshotId": "",
+  "repoUrl": "https://github.com/zeroclaw-labs/zeroclaw.git",
+  "repoRef": "master",
+  "projectRoot": "/home/agent/workspace/repo"
+}
