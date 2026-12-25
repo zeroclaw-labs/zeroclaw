@@ -792,6 +792,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'fieldform.no_entries_create_one': "No entries. Click \"+ Add\" to create one.",
     'fieldform.no_fields_match': "No fields match",
     'fieldform.no_fields_under': "No fields under",
+    'fieldform.object_placeholder': "{ \"key\": false }",
     'fieldform.no_unsaved_changes': "No unsaved changes",
     'fieldform.option_none': "— (none)",
     'fieldform.optional_label': "optional",
@@ -1481,6 +1482,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'cfg.field.validation.mustBeNumber': 'Must be a number.',
     'cfg.field.validation.mustBeWholeNumber': 'Must be a whole number.',
     'cfg.field.validation.noDecimals': 'Must be a whole number (no decimals).',
+    'cfg.field.validation.mustBeObject': 'Must be a JSON object (e.g. {"key": false}) or TOML inline table.',
 
     // Chat workspace (multi-agent tabs / split)
     'workspace.tablist_label': 'Open chats',
