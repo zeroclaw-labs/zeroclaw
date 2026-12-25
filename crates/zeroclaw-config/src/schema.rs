@@ -14677,18 +14677,10 @@ fn default_qdrant_collection() -> String {
     "zeroclaw_memories".into()
 }
 
-/// Search strategy for memory recall.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, zeroclaw_macros::ConfigEnum)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SearchMode {
-    /// Pure keyword search (FTS5 BM25)
-    Bm25,
-    /// Pure vector/semantic search
-    Embedding,
-    /// Weighted combination of keyword + vector (default)
-    #[default]
-    Hybrid,
+pub use zeroclaw_api::memory_traits::SearchMode;
+
+impl HasPropKind for SearchMode {
+    const PROP_KIND: PropKind = PropKind::Enum;
 }
 
 /// Memory backend configuration (`[memory]` section).

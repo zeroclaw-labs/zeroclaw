@@ -182,7 +182,7 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 use zeroclaw_api::memory_traits::{
     ExportFilter, MemoryCategory, MemoryEntry, MemoryStats, PrincipalScope, ProceduralMessage,
-    StoreOptions,
+    RecallOptions, StoreOptions,
 };
 use zeroclaw_config::schema::{AliasedAgentConfig, Config};
 use zeroclaw_memory::Memory;
@@ -992,6 +992,16 @@ impl Memory for NativeMemoryBinding {
     ) -> anyhow::Result<Vec<MemoryEntry>> {
         let actual = self.begin_operation();
         actual.recall(query, limit, session_id, since, until).await
+    }
+
+    async fn recall_with_options(
+        &self,
+        query: &str,
+        limit: usize,
+        options: RecallOptions<'_>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
+        let actual = self.begin_operation();
+        actual.recall_with_options(query, limit, options).await
     }
 
     async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
@@ -7895,6 +7905,23 @@ mod native_memory_binding_tests {
             Ok(Vec::new())
         }
 
+        async fn recall_with_options(
+            &self,
+            query: &str,
+            limit: usize,
+            options: RecallOptions<'_>,
+        ) -> anyhow::Result<Vec<MemoryEntry>> {
+            assert_eq!(query, "sentinel");
+            assert_eq!(limit, 3);
+            assert_eq!(
+                options.search_mode,
+                Some(zeroclaw_api::memory_traits::SearchMode::Bm25)
+            );
+            assert_eq!(options.allowed_agent_ids, Some(["sentinel"].as_slice()));
+            self.calls.lock().push("recall_with_options");
+            Ok(Vec::new())
+        }
+
         async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
             assert_eq!(key, "sentinel");
             self.calls.lock().push("get");
@@ -8347,6 +8374,15 @@ mod native_memory_binding_tests {
                 .unwrap()
                 .is_empty()
         );
+        let options = RecallOptions {
+            search_mode: Some(zeroclaw_api::memory_traits::SearchMode::Bm25),
+            ..RecallOptions::default()
+        }
+        .for_agents(&["sentinel"]);
+        binding
+            .recall_with_options("sentinel", 3, options)
+            .await
+            .unwrap();
         assert!(binding.get("sentinel").await.unwrap().is_none());
         assert!(
             binding
@@ -8584,6 +8620,7 @@ mod native_memory_binding_tests {
                 "name",
                 "store",
                 "recall",
+                "recall_with_options",
                 "get",
                 "get_for_agent",
                 "list",
