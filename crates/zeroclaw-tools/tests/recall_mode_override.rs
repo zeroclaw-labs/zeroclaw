@@ -66,7 +66,7 @@ async fn bm25_override_never_needs_the_embedding_service() -> Result<()> {
     let tool = MemoryRecallTool::new(seed(&config(&dir, &server), &server).await?);
     for response in [vector([1, 0]), ResponseTemplate::new(503)] {
         server.reset().await;
-        Mock::given(body_partial_json(json!({"input": ["cobalt"]})))
+        Mock::given(wiremock::matchers::any())
             .respond_with(response)
             .expect(0)
             .mount(&server)
@@ -77,6 +77,8 @@ async fn bm25_override_never_needs_the_embedding_service() -> Result<()> {
             &["lex"],
         )
         .await?;
+        // reset() discards the previous round's expectations without checking them.
+        server.verify().await;
     }
     Ok(())
 }
