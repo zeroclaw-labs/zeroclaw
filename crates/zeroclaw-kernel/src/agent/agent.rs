@@ -449,8 +449,13 @@ pub struct Agent {
     history_trim_generation: u64,
     classification_config: zeroclaw_config::schema::QueryClassificationConfig,
     /// True while the configured baseline may be replaced by automatic routing.
-    /// Explicit session and in-turn selection set this false.
+    /// An explicit session override disables automatic routing.
     automatic_model_routing: bool,
+    /// A successful model switch beats defaults staged during this turn.
+    /// It is independent of both effort routing and persistent overrides.
+    switched_in_turn: bool,
+    /// RPC admission already pinned the current generation for this stream.
+    stream_generation_pinned: bool,
     /// The exact immutable route table used by `model_provider` for hint
     /// dispatch. It is replaced atomically with the provider on model switch.
     model_route_resolver: Arc<zeroclaw_providers::router::ModelRouteResolver>,
@@ -1307,6 +1312,8 @@ impl AgentBuilder {
             history_trim_generation: 0,
             classification_config: self.classification_config.unwrap_or_default(),
             automatic_model_routing: true,
+            switched_in_turn: false,
+            stream_generation_pinned: false,
             model_route_resolver,
             response_cache: self.response_cache,
             security_summary: self.security_summary,
@@ -1923,7 +1930,30 @@ impl Agent {
         self.automatic_model_routing = false;
     }
 
+    /// RPC consumes this signal once, while holding both the canonical session
+    /// and its agent, before reconciling a queued profile with the last turn.
+    #[doc(hidden)]
+    pub fn take_turn_model_switch(&mut self) -> bool {
+        std::mem::take(&mut self.switched_in_turn)
+    }
+
+    /// RPC calls this with the admission gate and agent lock held, after it
+    /// confirms the session identity and before it reads attribution.
+    /// The prompt obtains attribution before handing the Agent to the stream
+    /// task. A config write in between must not move just the route limits or
+    /// switch source forward. Each RPC admission renews this pin, including
+    /// after cancellation before the previous task entered the stream.
+    #[doc(hidden)]
+    pub fn pin_stream_generation(&mut self) {
+        // Admission has reconciled any pending edit from the previous turn,
+        // including a handler dropped before its normal finish boundary.
+        self.switched_in_turn = false;
+        self.sync_config_generation();
+        self.stream_generation_pinned = true;
+    }
+
     pub fn set_model_provider(&mut self, model_provider: Box<dyn ModelProvider>) {
+        self.switched_in_turn = false;
         self.model_provider = model_provider;
     }
 
@@ -1977,6 +2007,22 @@ impl Agent {
                 });
             }
         }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn pause_stream_for_test(&mut self, pause: TestTurnEntryPause) {
+        self.turn_entry_pause = Some(pause);
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn switch_during_turn_for_test(&mut self, provider: &str, model: &str) {
+        let active = self.model_name.clone();
+        assert!(
+            self.try_apply_model_switch(&active, None, provider.into(), model.into())
+                .is_some()
+        );
     }
 
     /// Resolve a selector through the agent's CURRENT route resolver. Test-only
@@ -3846,6 +3892,104 @@ impl Agent {
         })
     }
 
+    fn try_apply_model_switch(
+        &mut self,
+        current_effective_model: &str,
+        routed_provider_name: Option<&str>,
+        new_model_provider: String,
+        new_model: String,
+    ) -> Option<String> {
+        // A turn-local provider can serve the same model name as the session
+        // provider. An explicit switch must still install the requested handle.
+        if routed_provider_name.is_none()
+            && new_model_provider == self.model_provider_name
+            && new_model == current_effective_model
+        {
+            return None;
+        }
+
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            &format!(
+                "Model switch detected in turn_streamed: {} {} -> {} {}",
+                routed_provider_name.unwrap_or(&self.model_provider_name),
+                current_effective_model,
+                new_model_provider,
+                new_model
+            )
+        );
+
+        let switch_outcome: anyhow::Result<(
+            Box<dyn ModelProvider>,
+            Arc<zeroclaw_providers::router::ModelRouteResolver>,
+        )> = match (
+            self.provider_switch_config
+                .as_ref()
+                .and_then(|cfg| cfg.config.as_ref()),
+            self.supplied_capabilities.as_ref(),
+        ) {
+            // A capability-built agent asks the source it was built from, so a
+            // switch cannot step outside the embedder's providers.
+            (Some(full_config), Some(supplied)) => supplied
+                .capabilities
+                .providers
+                .switched_model_provider(&crate::composition::ProviderRequest {
+                    config: full_config,
+                    agent_alias: &self.agent_alias,
+                    provider_ref: Some(&new_model_provider),
+                    model: Some(&new_model),
+                    principal: supplied.principal.as_ref(),
+                })
+                .map(|provider| {
+                    (
+                        Box::new(provider) as Box<dyn ModelProvider>,
+                        zeroclaw_providers::model_route_resolver(
+                            &new_model_provider,
+                            &full_config.model_routes,
+                            &new_model,
+                        ),
+                    )
+                }),
+            (Some(full_config), None) => config_switch_provider(
+                full_config.as_ref(),
+                &self.agent_alias,
+                &new_model_provider,
+                &new_model,
+            ),
+            (None, _) => Err(anyhow::Error::msg(
+                "model_switch requested but agent has no provider_switch_config; \
+                 cannot rebuild provider safely",
+            )),
+        };
+
+        match switch_outcome {
+            Ok((new_prov, new_route_resolver)) => {
+                // Commit state only after the provider was built
+                // successfully.
+                self.model_provider = new_prov;
+                self.switched_in_turn = true;
+                self.model_route_resolver = new_route_resolver;
+                self.model_provider_name = new_model_provider;
+                self.model_name = new_model.clone();
+                Some(new_model)
+            }
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"err": e.to_string()})),
+                    &format!(
+                        "Failed to apply model_switch in turn_streamed; staying on {} {}",
+                        self.model_provider_name, current_effective_model
+                    )
+                );
+                None
+            }
+        }
+    }
+
     fn classify_model(&self, user_message: &str) -> Result<TurnModelSelection> {
         let resolved_agent = self
             .full_config()
@@ -4782,7 +4926,9 @@ impl Agent {
         // Pin one config generation for this whole turn BEFORE resolving a
         // route, so a mid-turn `model_switch` rebuilds the provider from the
         // same generation the limits below are resolved from.
-        self.sync_config_generation();
+        if !std::mem::take(&mut self.stream_generation_pinned) {
+            self.sync_config_generation();
+        }
         let pacing = self.turn_pacing();
         let repetition_guard =
             std::sync::Mutex::new(super::turn::repetition::RepetitionGuard::default());
