@@ -158,11 +158,15 @@ impl WebSearchTool {
 
     /// Redirects are disabled so the keyed request is never replayed to an
     /// origin a response names; a redirect surfaces as its own status.
-    fn tinyfish_client(&self) -> reqwest::Result<reqwest::Client> {
+    /// An invalid proxy fails the search instead of sending the query direct.
+    fn tinyfish_client(&self) -> anyhow::Result<reqwest::Client> {
         let builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(self.timeout_secs))
             .redirect(reqwest::redirect::Policy::none());
-        zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "tool.web_search").build()
+        zeroclaw_config::schema::try_apply_runtime_proxy_to_builder(builder, "tool.web_search")
+            .map_err(|err| anyhow::Error::msg(err.to_string()))?
+            .build()
+            .map_err(|err| transport_search_failure("tinyfish", "request", &err))
     }
 
     pub(super) async fn search_tinyfish(&self, query: &str) -> anyhow::Result<String> {
@@ -288,11 +292,21 @@ fn tinyfish_config_parse_attrs(config_path: &Path, line: Option<usize>) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::RuntimeProxyStateGuard;
     use serde_json::json;
     use std::path::PathBuf;
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use zeroclaw_api::tool::Tool;
+    use zeroclaw_config::schema::{ProxyConfig, ProxyScope, set_runtime_proxy_config};
+
+    /// The shipped client reads the process-wide runtime proxy state, so each
+    /// test holds the shared lock and starts from a direct connection.
+    async fn direct_connection() -> RuntimeProxyStateGuard {
+        let guard = RuntimeProxyStateGuard::acquire().await;
+        set_runtime_proxy_config(ProxyConfig::default());
+        guard
+    }
 
     fn tinyfish_tool(config_path: PathBuf, secrets_encrypt: bool) -> WebSearchTool {
         WebSearchTool::new_with_config(
@@ -373,6 +387,7 @@ mod tests {
 
     #[tokio::test]
     async fn execute_without_api_key_fails_before_any_request() {
+        let _guard = direct_connection().await;
         let tmp = tempfile::tempdir().unwrap();
         let config_path = tmp.path().join("config.toml");
         std::fs::write(&config_path, "[web_search]\n").unwrap();
@@ -447,6 +462,7 @@ mod tests {
 
     #[tokio::test]
     async fn config_parse_failure_withholds_the_offending_line() {
+        let _guard = direct_connection().await;
         const SECRET: &str = "tinyfish-7f3a9c2e-DISTINCTIVE-5b8d1e0f";
 
         let tmp = tempfile::tempdir().unwrap();
@@ -640,6 +656,7 @@ mod tests {
 
     #[tokio::test]
     async fn does_not_follow_a_redirect() {
+        let _guard = direct_connection().await;
         let target = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200))
@@ -667,11 +684,33 @@ mod tests {
         assert!(err.to_string().contains("http=307"), "{err}");
     }
 
+    /// An invalid proxy must fail; the best-effort helper would go direct.
+    #[tokio::test]
+    async fn invalid_proxy_config_fails_closed() {
+        let _guard = RuntimeProxyStateGuard::acquire().await;
+        set_runtime_proxy_config(ProxyConfig {
+            enabled: true,
+            scope: ProxyScope::Services,
+            services: vec!["tool.web_search".into()],
+            all_proxy: Some("not a proxy url".into()),
+            ..Default::default()
+        });
+        let (_tmp, tool) = tinyfish_tool_with_key("k");
+        let err = tool
+            .tinyfish_client()
+            .expect_err("an invalid proxy config must fail before any request");
+        assert_eq!(
+            err.to_string(),
+            "Invalid runtime proxy configuration for tool.web_search"
+        );
+    }
+
     /// Live check against the real API, with `TINYFISH_API_KEY` exported:
     /// `cargo test -p zeroclaw-tools --features tools-external --lib tinyfish_live -- --ignored`.
     #[tokio::test]
     #[ignore = "calls the live TinyFish API"]
     async fn tinyfish_live() {
+        let _guard = direct_connection().await;
         let key = std::env::var("TINYFISH_API_KEY").expect("TINYFISH_API_KEY must be set");
         let tool = WebSearchTool::new("tinyfish".to_string(), None, None, 5, 15)
             .with_tinyfish_api_key_override(Some(Some(key)));
