@@ -470,6 +470,10 @@ impl Channel for PacedChannel {
             .map(|_| ())
     }
 
+    async fn complete_final_reply(&self, message: &SendMessage) -> Result<()> {
+        self.inner.complete_final_reply(message).await
+    }
+
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
         self.inner.listen(tx).await
     }

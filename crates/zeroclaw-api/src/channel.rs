@@ -1202,6 +1202,18 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         self.send(message).await
     }
 
+    /// Finish turn-level work that [`Self::send_final`] would do after a
+    /// successful final reply, without sending the body again.
+    ///
+    /// Used when the ordinary reply is skipped because the same content
+    /// already landed this turn. Channels whose `send_final` only delivers
+    /// the message keep the default no-op. Channels that swap a native
+    /// acknowledgement on the inbound message must override this so that
+    /// acknowledgement is not left in the in-progress state.
+    async fn complete_final_reply(&self, _message: &SendMessage) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Start listening for incoming messages (long-running)
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()>;
 

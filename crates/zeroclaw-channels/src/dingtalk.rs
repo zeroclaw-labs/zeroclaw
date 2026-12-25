@@ -632,6 +632,11 @@ impl Channel for DingTalkChannel {
         Ok(())
     }
 
+    async fn complete_final_reply(&self, message: &SendMessage) -> anyhow::Result<()> {
+        self.spawn_completion_reaction(message, EMOTION_DONE).await;
+        Ok(())
+    }
+
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         let _liveness_guard = StreamLivenessGuard(&self.stream_liveness);
         ::zeroclaw_log::record!(
@@ -1104,6 +1109,24 @@ mod tests {
         let msg_ids: Vec<&str> = taken.iter().map(|t| t.msg_id.as_str()).collect();
         assert_eq!(msg_ids, ["msg-1", "msg-2"]);
         assert_eq!(ch.reaction_targets.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn complete_final_reply_consumes_thinking_targets_without_sending() {
+        let ch = DingTalkChannel::new("id".into(), "secret".into(), "test", Arc::new(Vec::new));
+        {
+            let mut targets = ch.reaction_targets.write().await;
+            targets.insert("inbound-1".into(), fake_reaction_target("msg-1"));
+            targets.insert("inbound-2".into(), fake_reaction_target("msg-2"));
+        }
+        let reply = SendMessage::new("already delivered", "chat")
+            .in_reply_to(Some("inbound-1".into()))
+            .merged_in_reply_to(vec!["inbound-2".into()]);
+        ch.complete_final_reply(&reply).await.unwrap();
+        assert!(
+            ch.reaction_targets.read().await.is_empty(),
+            "a skipped final reply must still resolve Thinking on the answered messages"
+        );
     }
 
     #[tokio::test]

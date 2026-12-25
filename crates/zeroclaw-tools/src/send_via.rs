@@ -41,6 +41,9 @@ tokio::task_local! {
 /// Originating reply identity for the active channel turn.
 #[derive(Debug, Clone)]
 pub struct TurnReplyContext {
+    /// Registry key of the originating channel, when the turn resolved one.
+    /// Immediate sends inherit reply identity only on this channel.
+    pub channel_key: Option<String>,
     /// Inbound `reply_target` the ordinary reply would address.
     pub recipient: String,
     /// Inbound thread identifier, if the turn is threaded.
@@ -155,6 +158,10 @@ pub struct ImmediateSendRecord {
     pub subject: Option<String>,
     /// References chain carried by the immediate send.
     pub references: Vec<String>,
+    /// Whether the immediate send allowed the channel to derive uploads
+    /// from `body`. Immediate `send_via` turns this off, so a body that
+    /// contains file markers is not equivalent to the ordinary reply.
+    pub inline_attachments: bool,
 }
 
 /// One turn's routing state: routing instructions written in no-body mode and
@@ -896,6 +903,7 @@ impl Tool for SendViaTool {
                 .ok()
                 .flatten()
                 && ctx.recipient == recipient.address
+                && ctx.channel_key.as_deref() == Some(channel_key.as_str())
             {
                 message = message
                     .in_thread(ctx.thread_ts.clone())
@@ -927,6 +935,7 @@ impl Tool for SendViaTool {
                                     in_reply_to: message.in_reply_to.clone(),
                                     subject: message.subject.clone(),
                                     references: message.references.clone(),
+                                    inline_attachments: message.inline_attachments,
                                 });
                         }
                     });
@@ -1716,6 +1725,7 @@ mod tests {
         let result = TURN_REPLY_CONTEXT
             .scope(
                 Some(TurnReplyContext {
+                    channel_key: Some("telegram.default".to_string()),
                     recipient: "@amaury".to_string(),
                     thread_ts: Some("thread-9".to_string()),
                     in_reply_to: Some("msg-1".to_string()),
@@ -1755,6 +1765,63 @@ mod tests {
             state.immediate_sends[0].references,
             ["parent-1".to_string(), "msg-1".to_string()]
         );
+        assert!(!state.immediate_sends[0].inline_attachments);
+    }
+
+    /// Reply identity belongs to the originating channel. A second account
+    /// that happens to share the same recipient address must not join that
+    /// conversation.
+    #[tokio::test]
+    async fn immediate_send_does_not_inherit_reply_identity_across_channels() {
+        let work = Arc::new(StubChannel::new("email.work"));
+        let personal = Arc::new(StubChannel::new("email.personal"));
+        let personal_sent = Arc::clone(&personal.sent);
+        let mut groups = HashMap::new();
+        groups.insert(
+            "work".to_string(),
+            pg_with_peers("email.work", &["elisa"], &["ana@example.com"]),
+        );
+        groups.insert(
+            "personal".to_string(),
+            pg_with_peers("email.personal", &["elisa"], &["ana@example.com"]),
+        );
+        let (tool, routing) = make_tool(
+            vec![
+                ("email.work", work as Arc<dyn Channel>),
+                ("email.personal", personal as Arc<dyn Channel>),
+            ],
+            groups,
+        );
+
+        let result = TURN_REPLY_CONTEXT
+            .scope(
+                Some(TurnReplyContext {
+                    channel_key: Some("email.work".to_string()),
+                    recipient: "ana@example.com".to_string(),
+                    thread_ts: None,
+                    in_reply_to: Some("msg-1".to_string()),
+                    subject: Some("Re: Status".to_string()),
+                    references: vec!["parent-1".to_string(), "msg-1".to_string()],
+                }),
+                tool.execute(json!({
+                    "target": "personal",
+                    "body": "Hello"
+                })),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.success, "{}", result.output);
+        let sent = personal_sent.read();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].recipient, "ana@example.com");
+        assert_eq!(sent[0].subject, None);
+        assert!(sent[0].references.is_empty());
+        assert_eq!(sent[0].in_reply_to, None);
+        let state = routing.lock().unwrap();
+        assert_eq!(state.immediate_sends[0].channel_key, "email.personal");
+        assert_eq!(state.immediate_sends[0].subject, None);
+        assert!(state.immediate_sends[0].references.is_empty());
     }
 
     #[tokio::test]

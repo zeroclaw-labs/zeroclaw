@@ -10880,6 +10880,40 @@ fn resolve_cold_crumb_provenance_result(
     }
 }
 
+/// Whether an ordinary reply, which leaves inline attachments enabled, would
+/// upload from `content` instead of sending that content as plain text.
+fn ordinary_reply_would_derive_inline_attachments(content: &str) -> bool {
+    let (_, markers) = crate::util::parse_attachment_markers(content);
+    if !markers.is_empty() {
+        return true;
+    }
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return false;
+    }
+    let candidate = trimmed.trim_matches(|c| matches!(c, '`' | '"' | '\''));
+    if candidate.is_empty() || candidate.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let candidate = candidate.strip_prefix("file://").unwrap_or(candidate);
+    candidate.starts_with("http://")
+        || candidate.starts_with("https://")
+        || candidate.contains('/')
+        || std::path::Path::new(candidate)
+            .extension()
+            .is_some_and(|ext| !ext.is_empty())
+}
+
+/// Immediate `send_via` turns inline attachments off. A matching body is
+/// equivalent to the ordinary reply only when that reply would also send the
+/// body as text.
+fn immediate_send_matches_ordinary_inline_payload(
+    send: &tools::ImmediateSendRecord,
+    ordinary_body: &str,
+) -> bool {
+    send.inline_attachments || !ordinary_reply_would_derive_inline_attachments(ordinary_body)
+}
+
 async fn process_channel_message_body(
     ctx: Arc<ChannelRuntimeContext>,
     msg: zeroclaw_api::channel::ChannelMessage,
@@ -12381,6 +12415,7 @@ async fn process_channel_message_body(
             };
             let reply_identity = SendMessage::reply_to(&msg, "");
             let reply_context = tools::TurnReplyContext {
+                channel_key: originating_channel_key.clone(),
                 recipient: msg.reply_target.clone(),
                 thread_ts: reply_thread_ts,
                 in_reply_to: Some(msg.id.clone()),
@@ -13136,6 +13171,7 @@ async fn process_channel_message_body(
                         && s.in_reply_to == reply_in_reply_to
                         && s.subject == reply_subject
                         && s.references == reply_references
+                        && immediate_send_matches_ordinary_inline_payload(s, &delivered_response)
                 });
                 // Preserve the transport result until delivery logging and hooks
                 // distinguish complete, partial, and failed delivery.
@@ -13160,6 +13196,28 @@ async fn process_channel_message_body(
                             })),
                         "suppressing final reply: an immediate send_via delivery already sent identical content to this destination this turn"
                     );
+                    // The body already landed, but channels that swap a native
+                    // acknowledgement only from `send_final` still need that
+                    // completion. Skipping it would leave the inbound message
+                    // in the in-progress state.
+                    let completion = if is_redirect {
+                        SendMessage::new(&delivered_response, &delivery_recipient)
+                            .in_thread(msg.thread_ts.clone())
+                    } else {
+                        SendMessage::reply_to(&msg, &delivered_response)
+                    };
+                    if let Err(e) = channel.complete_final_reply(&completion).await {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            "failed to complete final-reply acknowledgement after duplicate suppression"
+                        );
+                    }
                     Ok(ReplyDelivery::Complete)
                 } else if is_redirect {
                     // Routing redirects to a different channel: cancel any in-progress
@@ -30893,6 +30951,7 @@ api_key = "anthropic-key"
     struct RecordingChannel {
         sent_messages: tokio::sync::Mutex<Vec<String>>,
         final_send_calls: AtomicUsize,
+        complete_final_reply_calls: AtomicUsize,
         start_typing_calls: AtomicUsize,
         stop_typing_calls: AtomicUsize,
         reactions_added: tokio::sync::Mutex<Vec<(String, String, String)>>,
@@ -31925,6 +31984,12 @@ api_key = "anthropic-key"
         async fn send_final(&self, message: &SendMessage) -> anyhow::Result<()> {
             self.final_send_calls.fetch_add(1, Ordering::SeqCst);
             self.send(message).await
+        }
+
+        async fn complete_final_reply(&self, _message: &SendMessage) -> anyhow::Result<()> {
+            self.complete_final_reply_calls
+                .fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
 
         async fn listen(
@@ -33879,6 +33944,13 @@ runtime_profile = "hinted"
             0,
             "the ordinary reply must be suppressed as a duplicate of the immediate send_via delivery"
         );
+        assert_eq!(
+            channel_impl
+                .complete_final_reply_calls
+                .load(Ordering::SeqCst),
+            1,
+            "skipping the ordinary reply must still complete native final-reply acknowledgements"
+        );
     }
 
     /// Distinct content is intentional fanout: both the immediate `send_via`
@@ -34190,6 +34262,59 @@ runtime_profile = "hinted"
             channel_impl.cancelled_drafts.lock().await.as_slice(),
             ["chat-42:draft-1"],
             "the originating channel and recipient must own draft cancellation"
+        );
+    }
+
+    /// Immediate `send_via` leaves file markers as text. The ordinary reply
+    /// still uploads those markers, so matching text must not suppress it.
+    #[tokio::test]
+    async fn duplicate_send_via_marker_body_does_not_suppress_final_reply() {
+        let channel_impl = Arc::new(SendMessageRecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let marker_body = "see [IMAGE:/tmp/chart.png]";
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            Arc::clone(&channel),
+            Arc::new(SendViaBodyModelProvider {
+                body: marker_body,
+                final_text: marker_body,
+            }),
+            zeroclaw_config::schema::Config::default(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![send_via_tool_for(Arc::clone(&channel))],
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            message_sent_hook_test_message(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let sent: Vec<_> = channel_impl
+            .sent_messages
+            .lock()
+            .await
+            .iter()
+            .filter(|entry| !entry.content.contains("🔧"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            sent.len(),
+            2,
+            "a marker body sent as text must not hide the ordinary reply that uploads it"
+        );
+        assert_eq!(sent[0].content, marker_body);
+        assert!(
+            !sent[0].inline_attachments,
+            "immediate send_via must keep markers as text"
+        );
+        assert_eq!(sent[1].content, marker_body);
+        assert!(
+            sent[1].inline_attachments,
+            "the ordinary reply must still be allowed to upload the marker"
         );
     }
 
