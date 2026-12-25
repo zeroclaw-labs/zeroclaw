@@ -871,6 +871,10 @@ impl GoalRuntime {
     /// Start and Resume fail closed with the typed configuration error before
     /// session binding. Commands that do not start or resume work produce no
     /// execution request.
+    ///
+    /// This is a transition API, not a turn scheduler. During an active
+    /// parent turn, the host must defer plain pause until that turn settles.
+    /// Only pause-now may apply the pause transition before that boundary.
     pub async fn submit(
         &self,
         settings: &GoalHostSettings<'_>,
@@ -1127,6 +1131,10 @@ impl GoalController {
     /// Start and Resume fail closed with the canonical typed Goal
     /// configuration error; administrative commands do not consult the
     /// verifier.
+    ///
+    /// This method commits a pause without waiting for a turn boundary. The
+    /// caller must submit a plain pause only after the active parent turn
+    /// settles; pause-now can fence that turn while admitted work settles.
     ///
     /// The caller must keep `settings` current for this admission. A disabled
     /// setting returns [`GoalResponse::Disabled`] for every command, local help

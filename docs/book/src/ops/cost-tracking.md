@@ -300,7 +300,12 @@ cancel affected nonterminal Goals when Goal permission is revoked, so that
 re-enabling it cannot silently revive a revoked Goal.
 
 The execution contracts described here do not by themselves enable a Goal
-host. Before enabling one, the host must ensure that a committed Start or
+host. The low-level pause transition does not wait for the active turn. A
+receiving host must defer `/goal pause` until the current parent turn settles.
+`/goal pause now` and its `/stop` shortcut may fence new Goal work immediately
+while already-admitted operations settle.
+
+Before enabling a Goal host, ensure that a committed Start or
 Resume cannot leave a running epoch without an executor if the command is
 cancelled or its status projection fails. It must also durably fence a tool
 phase until its validated history is saved. Otherwise a crash after a tool
