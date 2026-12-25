@@ -35,6 +35,7 @@ tool-canvas-snapshot-empty = Canvas '{ $canvas_id }' has no content: it was neve
 tool-canvas-render-not-saved = Canvas '{ $canvas_id }' shows content that could not be saved, so after a restart it may be empty or show older content.
 tool-canvas-clear-not-saved = Canvas '{ $canvas_id }' is empty now, but its saved copy could not be removed, so the old content may come back after a restart.
 tool-capability-status = Report whether a named capability can satisfy an intent now. V1 accepts only capability=browser. Read-only point-in-time guidance: it does not enable backends, change policy, or grant browser access. Destination and action policy still apply to each request. computer_use stays unknown until the desktop-control contract is implemented.
+tool-capability-status-param-capability = Capability to query. V1 supports only browser.
 tool-capability-status-guidance-disabled = Browser automation is disabled. Set browser.automation_enabled to true for an agent that needs it. This query does not enable the backend.
 tool-capability-status-guidance-unsupported-build = The selected rust-native browser backend is not present in this build. Rebuild with the browser-native feature, or choose a compiled backend.
 tool-capability-status-guidance-missing-configuration = Required non-secret browser configuration is absent or invalid. Check browser.backend and browser.timeout_secs. This query does not change configuration.

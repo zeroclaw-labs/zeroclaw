@@ -13,7 +13,7 @@ use crate::browser::{
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use zeroclaw_api::tool::{Tool, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::BrowserConfig;
@@ -398,7 +398,8 @@ impl Tool for CapabilityStatusTool {
     }
 
     fn description(&self) -> &str {
-        "Report whether a named capability can satisfy an intent now. V1 accepts only capability=browser. Read-only point-in-time guidance: it does not enable backends, change policy, or grant browser access. Destination and action policy still apply to each request. computer_use stays unknown until the desktop-control contract is implemented."
+        static DESCRIPTION: OnceLock<String> = OnceLock::new();
+        DESCRIPTION.get_or_init(|| crate::i18n::get_required_tool_string("tool-capability-status"))
     }
 
     fn parameters_schema(&self) -> Value {
@@ -408,7 +409,9 @@ impl Tool for CapabilityStatusTool {
                 "capability": {
                     "type": "string",
                     "enum": ["browser"],
-                    "description": "Capability to query. V1 supports only browser."
+                    "description": crate::i18n::get_required_tool_string(
+                        "tool-capability-status-param-capability"
+                    )
                 }
             },
             "required": ["capability"]
@@ -653,5 +656,21 @@ mod tests {
         assert!(!result.success);
         let payload = result_json(&result);
         assert_eq!(payload["reason"], reason::UNSUPPORTED_CAPABILITY);
+    }
+
+    #[test]
+    fn native_descriptions_resolve_through_the_tool_catalogue() {
+        let tool = tool_with(browser_config(), SecurityPolicy::default());
+        assert_eq!(
+            tool.description(),
+            crate::i18n::get_required_tool_string("tool-capability-status")
+        );
+        let schema = tool.parameters_schema();
+        assert_eq!(
+            schema["properties"]["capability"]["description"]
+                .as_str()
+                .expect("capability parameter description"),
+            crate::i18n::get_required_tool_string("tool-capability-status-param-capability")
+        );
     }
 }
