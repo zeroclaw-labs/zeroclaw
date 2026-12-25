@@ -8162,19 +8162,19 @@ impl RpcDispatcher {
                 .await);
         }
 
-        // Resolve the canonical Agent only after admission and reconciliation;
-        // this prevents executing through an orphaned predecessor handle.
-        let agent = self
-            .ctx
-            .sessions
-            .get_agent(sid)
-            .await
-            .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session not found"))?;
+        // All failures after queue admission must end the client's turn.
+        // Finish this step and release its locks before sending a refusal.
+        let admitted = async {
+            // Resolve the canonical Agent only after admission and reconciliation.
+            let agent = self
+                .ctx
+                .sessions
+                .get_agent(sid)
+                .await
+                .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session not found"))?;
 
-        // The handler Agent wait and the execution task's later Agent wait
-        // are distinct admission boundaries. Do not mutate tools/checkpoints
-        // here: the task performs preparation only after its final acquisition.
-        let (model_provider, model, provider_turn) = {
+            // The execution task takes the Agent again. Prepare its tools and
+            // checkpoints only after that final acquisition.
             self.ctx
                 .sessions
                 .wait_test_effect_pause("prompt-agent")
@@ -8206,20 +8206,20 @@ impl RpcDispatcher {
                     self.with_live_effect(Method::SessionPrompt, session, |_| ())?;
                     Ok(session.admit_provider_turn(sid, &mut agent_guard))
                 })
-                .await;
-            if checked.is_ok() {
-                agent_guard.pin_stream_generation();
-            }
+                .await?;
+            agent_guard.pin_stream_generation();
             let (_, model_provider, model) = agent_guard.attribution_fields();
             drop(admission);
             drop(agent_guard);
-            match checked {
-                Ok(lifetime) => (model_provider, model, lifetime),
-                Err(denied) => {
-                    return Err(self
-                        .refuse_admitted_prompt(sid, req.client_turn_generation, denied)
-                        .await);
-                }
+            Ok((agent, model_provider, model, checked))
+        }
+        .await;
+        let (agent, model_provider, model, provider_turn) = match admitted {
+            Ok(turn) => turn,
+            Err(denied) => {
+                return Err(self
+                    .refuse_admitted_prompt(sid, req.client_turn_generation, denied)
+                    .await);
             }
         };
         self.ctx.sessions.wait_test_prompt_execution_pause().await;
@@ -51674,6 +51674,58 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn provider_admission_timeout_completes_the_prompt_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dispatcher, mut rx, sessions) =
+            make_dispatcher_with_capture(direct_edit_config(&tmp, "http://127.0.0.1:1"));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        while rx.try_recv().is_ok() {}
+        let gate = sessions
+            .lock_provider_admission(&sid, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let denied = dispatcher
+            .handle_session_prompt(&json!({
+                "session_id": sid, "prompt": "never sent", "client_turn_generation": 34,
+            }))
+            .await
+            .unwrap_err();
+        tokio::time::resume();
+        assert_eq!(denied.code, SESSION_BUSY);
+        assert!(!sessions.has_inflight_turn(&sid));
+        drop(gate);
+        let raw = rx.try_recv().expect("missing terminal notification");
+        assert_turn_refused(&[serde_json::from_str(&raw).unwrap()], &sid, 34);
+        assert!(rx.try_recv().is_err(), "expected one termination event");
+        assert!(sessions.get_agent(&sid).await.unwrap().try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn provider_admission_completes_when_the_session_disappears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dispatcher, mut rx, sessions) =
+            make_dispatcher_with_capture(direct_edit_config(&tmp, "http://127.0.0.1:1"));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        while rx.try_recv().is_ok() {}
+        let (arrived, release) = sessions.set_test_effect_pause("prompt-agent");
+        let params = json!({"session_id":sid, "prompt":"never sent","client_turn_generation":35});
+        let handle = dispatcher.spawn_handle();
+        let prompt =
+            zeroclaw_spawn::spawn!(async move { handle.handle_session_prompt(&params).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+            .await
+            .unwrap();
+        sessions.remove(&sid).await;
+        release.notify_one();
+        let error = prompt.await.unwrap().unwrap_err();
+        assert_eq!(error.code, SESSION_NOT_FOUND);
+        let raw = rx.try_recv().expect("missing terminal notification");
+        assert_turn_refused(&[serde_json::from_str(&raw).unwrap()], &sid, 35);
+        assert!(rx.try_recv().is_err(), "expected one termination event");
     }
 
     #[tokio::test]

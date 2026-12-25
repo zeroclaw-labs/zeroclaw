@@ -271,7 +271,29 @@ fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
         })
 }
 
+/// Use the same longest matching alias as the setter. Resolve before
+/// mutating the map so deleting a dotted name cannot reassign its references.
+pub(crate) fn model_profile_field<'a>(
+    source: &Config,
+    path: &'a str,
+) -> Option<(&'a str, &'a str, String)> {
+    let profile = path.strip_prefix("providers.models.")?;
+    let (family, _) = profile.split_once('.')?;
+    let (alias, field) = crate::helpers::route_hashmap_path(
+        profile,
+        "",
+        family,
+        "",
+        source.providers.models.aliases_of(family),
+    )?;
+    Some((family, alias, field))
+}
+
 pub(crate) fn raw_value_for_path(source: &Config, path: &str) -> Option<String> {
+    if let Some((family, alias, field)) = model_profile_field(source, path) {
+        let models = toml::Value::try_from(&source.providers.models).ok()?;
+        return raw_table_value(models.get(family)?.get(alias)?, &field);
+    }
     // Model routes serialize as an array, but their property paths use the
     // route hint. Match the same (possibly dotted) hint as the config setter.
     if path.starts_with("model_routes.") {
@@ -395,6 +417,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn raw_profile_keys_match_every_typed_provider_family() {
+        let mut config = Config::default();
+        let families = crate::providers::ModelProviders::slot_names();
+        for family in families {
+            config
+                .providers
+                .models
+                .ensure(family, "a.b")
+                .unwrap()
+                .api_key = Some("op://test/fixture/key".into());
+        }
+        let fields = config
+            .prop_fields()
+            .into_iter()
+            .filter(|p| {
+                p.is_secret
+                    && p.name.starts_with("providers.models.")
+                    && p.name.ends_with(".a.b.api_key")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(fields.len(), families.len());
+        for p in fields {
+            assert_eq!(
+                raw_value_for_path(&config, &p.name).as_deref(),
+                Some("op://test/fixture/key"),
+                "{}",
+                p.name
+            );
+        }
+    }
+
+    #[test]
+    fn raw_profile_values_use_the_same_dotted_alias_as_the_setter() {
+        let mut config: Config = toml::from_str(
+            r#"
+[providers.models.anthropic.fable]
+api_key = "op://test/short/key"
+
+[providers.models.anthropic."fable.52"]
+api_key = "op://test/long/key"
+
+[providers.models.anthropic."fable.52".extra_headers]
+"X-User.Name" = "op://test/long/header"
+"#,
+        )
+        .unwrap();
+        let path = "providers.models.anthropic.fable.52.api_key";
+        let header = "providers.models.anthropic.fable.52.extra_headers.X-User.Name";
+        assert_eq!(
+            raw_value_for_path(&config, path).as_deref(),
+            Some("op://test/long/key")
+        );
+        assert_eq!(
+            raw_value_for_path(&config, header).as_deref(),
+            Some("op://test/long/header")
+        );
+        config.set_prop(path, "replacement").unwrap();
+        assert_eq!(
+            raw_value_for_path(&config, path).as_deref(),
+            Some("replacement")
+        );
+        assert_eq!(
+            raw_value_for_path(&config, "providers.models.anthropic.fable.api_key").as_deref(),
+            Some("op://test/short/key")
+        );
     }
 
     #[test]
